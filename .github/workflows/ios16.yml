@@ -186,6 +186,12 @@ jobs:
           app=build/host16/ios/S2Arm.app
           for exe in "$app/S2Arm" "$app/Frameworks/NS2Pro.framework/NS2Pro"; do
             xcrun lipo "$exe" -verify_arch arm64
+            # 只检查部署版本会漏掉预编译库引入的较新 libc++ 符号。
+            xcrun nm -u "$exe" > "$RUNNER_TEMP/ios16-imports.txt"
+            if grep -F '__ZNSt3__122__libcpp_verbose_abortEPKcz' "$RUNNER_TEMP/ios16-imports.txt"; then
+              echo "::error::$exe 依赖 iOS 16.3.1 缺失的 libc++ 终止函数"
+              exit 1
+            fi
             xcrun vtool -show-build "$exe" | tee "$RUNNER_TEMP/target.txt"
             grep -Eq 'platform +IOS$' "$RUNNER_TEMP/target.txt"
             grep -Eq 'minos +16\.3(\.0)?$' "$RUNNER_TEMP/target.txt"

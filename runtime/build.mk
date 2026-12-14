@@ -171,7 +171,7 @@ $(error 兼容宿主使用只读目录，不能同时链接原版界面)
 endif
 include ios/compat16/Makefile
 IOS_SCENE := CompatScene
-IOS_SRCS += ios/compat16/Main.m ios/compat16/Probe.m
+IOS_SRCS += ios/compat16/Main.m ios/compat16/Probe.m ios/compat16/LibcppAbort.c
 IOS_SHELLUI_LINK = $(BUILD)/ios/library.o $(BUILD)/ios/bridge.o -framework SwiftUI \
   -L$(shell xcrun --sdk iphoneos --find swiftc | sed 's|/bin/swiftc$$||')/lib/swift/iphoneos -L$(IOS_SDK)/usr/lib/swift
 .PHONY: ios16-catalogue
