@@ -1357,7 +1357,7 @@ int gal_bce_on(void) {
     if (!path || !*path) return g_bce_state = 0;
     if (!g_gdev) return 0;   // 设备还没起：下次再判
     g_bce_state = 0;
-    if (g_gdev.supportsBCTextureCompression && !gal_bce_test_nobc) { GLOG("BC 贴图：设备原生支持 BC，ASTC 包 %s 不用", path); return 0; }
+    if (gal_device_supports_bc(g_gdev) && !gal_bce_test_nobc) { GLOG("BC 贴图：设备原生支持 BC，ASTC 包 %s 不用", path); return 0; }
     if (![g_gdev supportsFamily:MTLGPUFamilyApple2]) { GLOG("【红】BC 贴图：设备不支持 ASTC，ASTC 包 %s 不用，BC 照旧在 CPU 上解压", path); return 0; }
     char why[160] = {0};
     g_bce_pack = gal_astc_open(path, why, sizeof why);

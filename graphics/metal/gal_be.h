@@ -1,6 +1,6 @@
 // GAL 后端抽象（10-19 维护者：下限 iOS 17 / macOS 14；Metal 4 为主路径（新机省 CPU、能耗好），Metal 3 为兼容路径，运行时按系统选）。
 // 下限修正（10-19 维护者据小菠萝 ~/xbl/docs/Metal3退回评估_秘境线_1013.md）：iOS 18 / macOS 15——驻留集在 18 / 15 就有、挂老队列照用；
-// 再往下要回到逐资源 useResource（正是换 Metal 4 要摆脱的开销），不做。
+// iOS 16.3–17 的实验路径先接入直接绑定，间接资源仍需逐编码器声明。
 // 规矩：新代码只经下表这些入口碰「Metal 4 专有概念」，不再新增直接的 MTL4 调用（门禁 graphics/gate.sh 按 graphics/metal 下 MTL4 出现处数棘轮，只减不增）。
 // 现状（10-23 M3-6 #113 起）：「选路径」「驻留」「编码器」三行的 Metal 3 侧已落地，提交段见 M3-5，其余（绑定 / 管线 / 上屏）待 M3-5 第二段、M3-7、M3-8。
 // 选路径：26 起缺省 Metal 4；26 以下缺省 Metal 3；26 上用 NXGAL_BE=mtl3 强制走 Metal 3（A/B 用，缺省关，日志一行「后端：Metal 3（强制）」）。
@@ -10,14 +10,14 @@
 // | 选路径 | gal_be_kind()；nxgal_init 调 gal_be_select() 定（gal_core.m） | macOS / iOS 26 起（缺省） | 26 以下缺省走它；26 上只由 NXGAL_BE=mtl3 强制（10-23 已落地） |
 // | 命令提交 / 分配器 | gal_cb_begin / gal_commit / gal_finish（gal_internal.h） | MTL4CommandQueue + 每帧轮转 MTL4CommandAllocator | MTLCommandQueue + 每次新命令缓冲 |
 // | 栅栏 | gal_wait / gal_done / gal_committed_fence | MTLSharedEvent signal / waitUntilSignaledValue | 同（MTLSharedEvent 两边都有） |
-// | 驻留 | gal_res_add / gal_res_remove | MTLResidencySet 挂 MTL4 队列 | 同一个 MTLResidencySet 用 addResidencySet 挂普通 MTLCommandQueue（18 / 15 就有，10-23 已落地）；图层上的驻留集 layer.residencySet 是 26 才有，老路径不用 |
+// | 驻留 | gal_res_add / gal_res_remove | MTLResidencySet 挂 MTL4 队列 | macOS 15 / iOS 18 起挂同一驻留集。iOS 16.3–17 实验路径用登记表统计预算，命令缓冲保留直接绑定的资源，间接访问仍需单独声明 |
 // | 参数绑定 | gal_be_bind(table, index, buf, off) / gal_be_table_* | MTL4ArgumentTable setAddress | 编码器 setVertexBuffer / setFragmentBuffer / setBuffer |
 // | 编码器 | gal_render_enc / gal_blit_enc / gal_cmp_enc / gal_preload_enc / gal_be_compute_dispatch；通道描述 gal_be_pass_desc | MTL4RenderCommandEncoder / MTL4ComputeCommandEncoder（拷贝也走计算编码器，gal_cmp_enc = gal_blit_enc） | MTLRenderCommandEncoder / MTLBlitCommandEncoder（拷贝，一条一个编码器）/ MTLComputeCommandEncoder（派发，编码器内 memoryBarrierWithScope）；编码器之间用栅栏 g_fence3 全序；预载是单独一条老命令缓冲，先提交；不分遍前段（10-23 M3-6 已落地，派发 / 绘制要等参数绑定）|
 // | 管线与归档 | gal_new_render_pso / gal_new_compute_pso / gal_be_compute_desc | MTL4Compiler + MTL4Archive | newRenderPipelineState + MTLBinaryArchive |
 // | 设备归档 | gal_core.m 设备归档（M4 用 gal_be_capture_compiler） | 挂只收二进制的 MTL4PipelineDataSetSerializer 的编译器，写 MTL4Archive | NXGAL_M3_ARCHIVE=1 开启完整描述的 MTLBinaryArchive 读取与 add/serialize，缺省关；设备目录另带 .mtl3 |
 // | 管线特化 | gal_pso_can_specialize / gal_specialize_render_pso / gal_pso_unspecialize_color（gal_core.m） | 片元输出留空的基础管线 + newRenderPipelineStateBySpecialization（实测中位 0.00 ms） | 没有特化接口：gal_pso_can_specialize 为假，按完整描述现建（首遇现建计数报红，见 设计.md 管线预建） |
 #pragma once
-enum { GAL_BE_NONE = 0, GAL_BE_MTL4 = 1, GAL_BE_MTL3 = 2 };
+#include "gal_backend_select.h"
 // 本段也由纯 C 单测引用，不依赖 Objective-C / Metal 头里的 API_AVAILABLE 宏。
 extern int g_gal_be __attribute__((availability(macos, introduced=15.0), availability(ios, introduced=18.0)));
 static inline int gal_be_kind(void) __attribute__((availability(macos, introduced=15.0), availability(ios, introduced=18.0)));

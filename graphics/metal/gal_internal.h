@@ -1,6 +1,7 @@
 // GAL Metal 后端内部共享（各块文件都包含）。约定见 gal_abi.h 与 设计.md。
 #pragma once
 #import <Metal/Metal.h>
+#include "gal_backend_select.h"  // 运行时版本判断放在 26 可用性区外
 #include "../dsx/gal_colorround.h"   // 颜色出口改写的槽号与原型（纯 C，在可用性区之外声明，gal_colorround.c 单独编时同一份）
 #include "../dsx/gal_log.h"          // GLOG / GRED_ONCE（纯 C，gal_spvx.c 单独编时同一份，#783）
 #include "../dsx/gal_spvx.h"         // SPIR-V 加固改写的绑定号、计数枚举与原型（纯 C，gal_spvx.c 单独编时同一份，#783）
@@ -54,6 +55,7 @@ int gal_present_drain(int timeout_ms);          // 等出图队列已提交的�
 const char *gal_mem_note(void);               // 分配失败时附的内存读数：进程实占 / 系统可用余量（iOS）/ Metal 已分配（线程局部缓冲，下次调用前有效）
 void gal_res_add(id<MTLAllocation> a);          // 进驻留集（下次提交前统一 commit）
 void gal_res_remove(id<MTLAllocation> a);
+uint64_t gal_res_bytes(void);   // 无驻留集时统计登记资源的分配字节
 // 延后释放：对象在当前在录命令（含已提交未完成的）用完前不能放；挂到下次提交的栅栏上，完成后再放（也移出驻留集）
 void gal_release_later(id obj, int residency);
 

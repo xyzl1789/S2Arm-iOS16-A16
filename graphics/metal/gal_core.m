@@ -42,14 +42,8 @@ static uint64_t g_m3_split;     // Metal 3 下同一 blit 编码器里第二条�
 // 主栅栏是缓冲尾 encodeSignalEvent 写的，比完成回调早一拍（Metal 校验层 25 局抓到 2 次「对象在命令缓冲仍需要时被销毁」）
 static _Atomic uint64_t g_cb3_done;
 static id<MTLSharedEvent> g_pev3; static uint64_t g_pev3_n;   // Metal 3 预载缓冲做完时写的事件：在录缓冲推进主栅栏之前等它（在录缓冲里没有编码器时也保证预载先做完）
-static int be_forced_mtl3(void) { const char *e = getenv("NXGAL_BE"); return e && !strcmp(e, "mtl3"); }   // 26 上强制走 Metal 3（A/B 用，缺省关）
-// 选后端：26 起缺省 Metal 4 主路径；26 以下只有 Metal 3 兼容路径（驻留集与老队列 addResidencySet 是 macOS 15 / iOS 18 起）。
-// *compat = 1 表示「26 以下缺省走 Metal 3」（与 26 上强制区分：强制才打「（强制）」）。返回 GAL_BE_NONE = 系统太老。
-static int gal_be_select(int *compat) {
-    if (@available(macOS 26.0, iOS 26.0, *)) return be_forced_mtl3() ? GAL_BE_MTL3 : GAL_BE_MTL4;
-    if (@available(macOS 15.0, iOS 18.0, *)) { if (compat) *compat = 1; return GAL_BE_MTL3; }
-    return GAL_BE_NONE;
-}
+#import "gal_legacy_context.h"
+static GalLegacyContext g_legacy;
 
 GAL_MTL4_ZONE_BEGIN   // Metal 4 可用性区（gal_internal.h）
 id<MTLDevice> g_gdev;
@@ -342,7 +336,7 @@ static uint32_t cb_split_draws(void) { if (gal_cb_split_draws_test >= 0) return 
 void gal_api_leave(int *tok) {
     (void)tok;
     if (g_api_depth == 1 && g_passcommit_due) { g_passcommit_due = 0; g_cwhy = 6; gal_commit(); }
-    if (--g_api_depth == 0) { g_api_owner = 0; os_unfair_lock_unlock(&g_api_lock); }
+    if (--g_api_depth == 0) { g_api_owner = (pthread_t)0; os_unfair_lock_unlock(&g_api_lock); }
 }
 
 // ---------- 热状态 ----------
@@ -398,8 +392,23 @@ void *gal_grow(void *p, size_t n, size_t elem, const char *what) {
 }
 
 // ---------- 驻留集 ----------
-void gal_res_add(id<MTLAllocation> a) { if (!a) return; RS_SCOPE(RS_RESADD); [g_gres addAllocation:a]; g_gres_dirty = 1; }
-void gal_res_remove(id<MTLAllocation> a) { if (!a) return; [g_gres removeAllocation:a]; g_gres_dirty = 1; }
+uint64_t gal_res_bytes(void) {
+    return g_legacy.resources ? gal_legacy_bytes(&g_legacy) : g_gres.allocatedSize;
+}
+void gal_res_add(id<MTLAllocation> a) {
+    if (!a) return;
+    RS_SCOPE(RS_RESADD);
+    if (g_legacy.resources) {
+        if (!gal_legacy_add(&g_legacy, (id<MTLResource>)a)) GLOG("【红】Metal 3 资源登记失败");
+        return;
+    }
+    [g_gres addAllocation:a]; g_gres_dirty = 1;
+}
+void gal_res_remove(id<MTLAllocation> a) {
+    if (!a) return;
+    if (g_legacy.resources) { gal_legacy_remove(&g_legacy, (id<MTLResource>)a); return; }
+    [g_gres removeAllocation:a]; g_gres_dirty = 1;
+}
 
 // ---------- 延后释放：挂在「当前在录命令提交后的栅栏」上 ----------
 typedef struct { void *obj; uint64_t fence; int res; } dead_ent;
@@ -508,7 +517,7 @@ NXGAL_API void nxgal_va_note(char *o, size_t n) {   // 地址账（诊断）：�
     for (int i = 0; i < GAL_NALLOC && cl < (int)sizeof cad; i++) cl += snprintf(cad + cl, sizeof cad - cl, "%s%.0f/%llu", i ? " " : "", g_galloc[i].allocatedSize / 1048576.0, (unsigned long long)(g_gp_frame - g_galloc_used[i]));
     if (cl < (int)sizeof cad) snprintf(cad + cl, sizeof cad - cl, "；闲置放掉 %llu 次 %.0f MB；按编码器数 / 字节切分提交 %llu 次", (unsigned long long)g_ca_trim_n, g_ca_trim_bytes / 1048576.0, (unsigned long long)g_cb_cap_commits);
     snprintf(o, n, "临时内存 %d 块 %llu MB（大于 4 MB 的 %d 块 %llu MB）、GPU 临时内存（私有）%d 块 %llu MB（%s）；待放对象 %d；驻留集 %.0f MB；Metal 已分配 %.0f MB；命令分配器 主 %.0f / 预载 %.0f / 遍前 %.0f MB（遍前分段 %llu 次、账本不给 %llu 次、总额度不给 %llu 次、单次提交最多 %d 个主命令缓冲；各主分配器 MB/闲置帧 %s；提交 %llu 次，其中 GPU 空闲即提交 %llu 次）；%s", g_ntr, (unsigned long long)(tot >> 20), nbig, (unsigned long long)(big >> 20), g_ntg, (unsigned long long)(tg >> 20), tgn,
-             g_ndead, g_gres.allocatedSize / 1048576.0, g_gdev.currentAllocatedSize / 1048576.0, ca[0] / 1048576.0, ca[1] / 1048576.0, ca[2] / 1048576.0, (unsigned long long)g_seg_n[0], (unsigned long long)g_seg_n[1], (unsigned long long)g_ca_cap_refuse, g_ca_max, cad, (unsigned long long)g_gfence, (unsigned long long)g_idle_commits, bn);
+             g_ndead, gal_res_bytes() / 1048576.0, g_gdev.currentAllocatedSize / 1048576.0, ca[0] / 1048576.0, ca[1] / 1048576.0, ca[2] / 1048576.0, (unsigned long long)g_seg_n[0], (unsigned long long)g_seg_n[1], (unsigned long long)g_ca_cap_refuse, g_ca_max, cad, (unsigned long long)g_gfence, (unsigned long long)g_idle_commits, bn);
 }
 // ---------- 只给 GPU 用的临时数据：私有存储成块，按提交栅栏回收（同上，CPU 不读不写）----------
 // 共享缓冲映射进进程地址空间。iPhone 上宿主能用的地址 = 低区约 1.8 GB + 窗口下方的宿主段（放不下标准布局的款：3 / 6 GB，
@@ -620,7 +629,7 @@ void gal_cb_begin(void) {
         // 栅栏身份与 Metal 4 同口径（g_gfence + 1）：延后释放 / 临时内存 / 已用区间 / 同步号都按这个号记
         // commandBufferWithUnretainedReferences 返回的是 autorelease 对象：本函数会从 C# 线程直接进来，那些线程上没有自动释放池，
         // 不包池的话每提交一条命令缓冲就漏一份（10-22 同类坑：C# 线程上的 ObjC 入口要自己包）。赋给静态强引用后池排空也不影响存活。
-        @autoreleasepool { g_cb3 = [g_cq3 commandBufferWithUnretainedReferences]; }
+        @autoreleasepool { g_cb3 = gal_m3_command_buffer(g_cq3, g_legacy.resources != nil); }
         if (!g_cb3) { GRED_ONCE("Metal 3：建命令缓冲失败（%s）", gal_mem_note()); return; }
         g_cb_thread = pthread_self(); g_cb_thread_set = 1;
         g_cb_fence = g_gfence + 1;
@@ -1023,7 +1032,7 @@ static id preload_enc3(void) {
     }
     gal_cb_begin();
     if (!g_cb3) return nil;
-    @autoreleasepool { g_pcb3 = [g_cq3 commandBufferWithUnretainedReferences]; g_pcb3.label = @"S2A 预载"; g_penc3 = [g_pcb3 blitCommandEncoder]; }
+    @autoreleasepool { g_pcb3 = gal_m3_command_buffer(g_cq3, g_legacy.resources != nil); g_pcb3.label = @"S2A 预载"; g_penc3 = [g_pcb3 blitCommandEncoder]; }
     enc_barrier(g_penc3); g_gp_n[GP_CENC]++; g_penc_used = 1;
     return g_penc3;
 }
@@ -1969,6 +1978,7 @@ static double pso_ns_ms(uint64_t t) { static mach_timebase_info_data_t tb; if (!
 static double pso_ms(uint64_t t0) { return pso_ns_ms(mach_absolute_time() - t0); }
 NXGAL_API void nxgal_warm_internal(void) { GAL_API_LOCK();
     if (!g_gdev) return;
+    if (g_legacy.resources) { GRED_ONCE("Metal 3 直接绑定路径尚未支持完整内部绘制管线预建"); return; }
     uint64_t t0 = mach_absolute_time(); g_pso_warming++;
     @autoreleasepool { gal_warm_present(); gal_warm_restride(); gal_warm_idx(); gal_warm_clear(); gal_warm_tex(); gal_warm_tess(); gal_warm_spec_combos(); }
     g_pso_warming--;
@@ -2794,7 +2804,7 @@ static void dev_caps(uint64_t out[4]) {
     int apple1 = [d supportsFamily:MTLGPUFamilyApple1], apple2 = [d supportsFamily:MTLGPUFamilyApple2];
     // BC：设备原生支持，或设备不支持而 BC 贴图经 ASTC 预转包（NXGAL_ASTC_PACK，gal_tex.m「BC → ASTC」）——后者让 Gpu 层交来原始 BC、由渲染器查包传 ASTC，不在 CPU 上整张解压
     int bce = gal_bce_on();   // 先判：它读 NXGAL_ASTC_FORCE（Mac 上把本机当成不支持 BC）
-    out[0] = ((d.supportsBCTextureCompression && !gal_bce_test_nobc) || bce ? NXGAL_CAP_BC : 0) | (apple2 ? NXGAL_CAP_ASTC : 0) | (apple1 ? NXGAL_CAP_ETC2 | NXGAL_CAP_PACKED16 : 0)
+    out[0] = ((gal_device_supports_bc(d) && !gal_bce_test_nobc) || bce ? NXGAL_CAP_BC : 0) | (apple2 ? NXGAL_CAP_ASTC : 0) | (apple1 ? NXGAL_CAP_ETC2 | NXGAL_CAP_PACKED16 : 0)
            | ([d supportsFamily:MTLGPUFamilyApple6] ? NXGAL_CAP_ASTC_HDR : 0);
     out[1] = d.maxThreadgroupMemoryLength; out[2] = d.recommendedMaxWorkingSetSize;
 }
@@ -2823,38 +2833,51 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
     (void)debug_level;
     void gal_present_begin_session(void); gal_present_begin_session();
     if (g_gdev) return 0;
-    // 选后端（gal_be.h 表中「选路径」）：26 起缺省 Metal 4 主路径；26 以下走 Metal 3 兼容路径（下限 macOS 15 / iOS 18，驻留集与老队列挂接要到那时才有）；
-    // 26 上用 NXGAL_BE=mtl3 强制走 Metal 3（A/B 用，缺省关）。Metal 4 专有对象只在选到 GAL_BE_MTL4 时建，老系统上不碰。
-    int compat = 0;
-    g_gal_be = gal_be_select(&compat);
-    if (g_gal_be == GAL_BE_NONE) { GLOG("【红】系统低于 macOS 15 / iOS 18：驻留集与老队列挂接没有，Metal 3 兼容路径也做不了，渲染器不可用"); return -2; }
+    // iOS 16.3–17 仅在实验开关下走无驻留集的 Metal 3 路径，18 起沿用原路径。
+    int compat, legacy;
+    g_gal_be = gal_be_select(&compat, &legacy);
+    if (g_gal_be == GAL_BE_NONE) { GLOG("【红】当前系统没有可用的 GAL 后端"); return -2; }
     if (g_gal_be == GAL_BE_MTL3) {
         GLOG("后端：Metal 3（%s）", compat ? "兼容" : "强制");
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
         if (compat && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
-        if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版在老系统上只完成初始化，绘制会失败");
+        if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版已支持拷贝与清屏，通用绘制仍未接通");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {
         s2a_mtl_slot_take("nxgal_init");   // 全机 Metal 客户进程名额（mtl_slot.h）：建设备前拿，持有到进程退出
-        g_gdev = MTLCreateSystemDefaultDevice(); if (!g_gdev) { GLOG("【红】没有 Metal 设备"); return -1; }
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) { GLOG("【红】没有 Metal 设备"); return -1; }
+        // 旧系统先完整建好上下文再发布 g_gdev。失败后再次调用不得误报已初始化。
+        if (legacy && !gal_legacy_init(&g_legacy, device)) {
+            GLOG("【红】Metal 3 直接绑定路径需要二级参数缓冲、主队列、读回队列和共享事件");
+            return -1;
+        }
+        g_gdev = device;
         fprintf(stderr, "[画] 满屏判据 已开\n");   // 测试契约 §4：画面格的满屏项靠这行判「已测」（判据本体在 gal_present.m，常开）
         NSError *e = nil;
-        // 驻留集两边共用（macOS 15 / iOS 18 起）：Metal 4 挂 MTL4CommandQueue，Metal 3 用 addResidencySet 挂普通 MTLCommandQueue（gal_be.h 表中「驻留」）
-        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = 4096;
-        g_gres = [g_gdev newResidencySetWithDescriptor:rd error:&e]; if (!g_gres) { GLOG("【红】建驻留集失败"); return -1; }
-        if (g_gal_be == GAL_BE_MTL4) {
-            g_gq = [g_gdev newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&e];
-            if (!g_gq) { GLOG("【红】建 MTL4CommandQueue 失败：%s", e.localizedDescription.UTF8String); return -1; }
-            [g_gq addResidencySet:g_gres];
+        if (legacy) {
+            g_cq3 = g_legacy.mainQueue;
+            g_bgq = g_legacy.readbackQueue;
+            g_gev = g_legacy.mainEvent;
+            g_bgev = g_legacy.readbackEvent;
+            GLOG("Metal 3 初始化：直接绑定资源，使用独立读回队列，无驻留集");
         } else {
-            // Metal 3 兼容路径：普通 MTLCommandQueue + 同一个驻留集挂老队列。图层上的 residencySet 是 26 才有的，老路径不用（上屏由出图命令缓冲管）
-            g_cq3 = [g_gdev newCommandQueue];
-            if (!g_cq3) { GLOG("【红】建 MTLCommandQueue（Metal 3 兼容路径）失败"); return -1; }
-            [g_cq3 addResidencySet:g_gres];
+            // macOS 15 / iOS 18 起，主队列与后台读回队列共用驻留集。
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = 4096;
+            g_gres = [g_gdev newResidencySetWithDescriptor:rd error:&e]; if (!g_gres) { GLOG("【红】建驻留集失败"); return -1; }
+            if (g_gal_be == GAL_BE_MTL4) {
+                g_gq = [g_gdev newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&e];
+                if (!g_gq) { GLOG("【红】建 MTL4CommandQueue 失败：%s", e.localizedDescription.UTF8String); return -1; }
+                [g_gq addResidencySet:g_gres];
+            } else {
+                g_cq3 = [g_gdev newCommandQueue];
+                if (!g_cq3) { GLOG("【红】建 MTLCommandQueue（Metal 3 兼容路径）失败"); return -1; }
+                [g_cq3 addResidencySet:g_gres];
+            }
+            g_bgq = [g_gdev newCommandQueue]; if (!g_bgq) { GLOG("【红】建后台读回队列失败"); return -1; }
+            [g_bgq addResidencySet:g_gres];
         }
-        g_bgq = [g_gdev newCommandQueue]; if (!g_bgq) { GLOG("【红】建后台读回队列失败"); return -1; }
-        [g_bgq addResidencySet:g_gres];
         if (g_gal_be == GAL_BE_MTL4) {
             for (int i = 0; i < GAL_NALLOC; i++) {
                 g_galloc[i] = ca_new();
@@ -2866,9 +2889,13 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
             g_gcomp = [g_gdev newCompilerWithDescriptor:cd error:&e];
             if (!g_gcomp) { GLOG("【红】建 MTL4Compiler 失败：%s", e.localizedDescription.UTF8String); return -1; }
         } else pso_cache_init3();
-        g_gev = [g_gdev newSharedEvent];
-        g_bgev = [g_gdev newSharedEvent];
-        { pthread_t th; if (pthread_create(&th, NULL, keepres_main, NULL) == 0) pthread_detach(th); else GLOG("【红】空闲保驻留：起线程失败"); }
+        if (!legacy) {
+            g_gev = [g_gdev newSharedEvent];
+            g_bgev = [g_gdev newSharedEvent];
+            pthread_t th;
+            if (pthread_create(&th, NULL, keepres_main, NULL) == 0) pthread_detach(th);
+            else GLOG("【红】空闲保驻留：起线程失败");
+        }
         { const char *v = getenv("NXGAL_PERF_TIME"); g_gp_time = v && *v == '1'; }
         gal_helpers_prewarm();
         { void gal_thrcpu_start(void); gal_thrcpu_start(); }   // 诊断 S2A_THR_CPU=<秒>（gal_thrcpu.m），缺省关

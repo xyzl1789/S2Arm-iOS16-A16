@@ -27,6 +27,16 @@ ios16:
 	/usr/bin/plutil -insert UIDeviceFamily -json '[1]' $(IOS16_APP)/Info.plist
 	/usr/bin/plutil -insert CFBundleSupportedPlatforms -json '["iPhoneOS"]' $(IOS16_APP)/Info.plist
 
+# 在同版只读宿主构建后单独链接，避免把会话测试或实验开关带入应用。
+.PHONY: gal-session-test
+gal-session-test:
+	mkdir -p build/ios16
+	xcrun --sdk iphoneos clang $(IOS16_TARGET) -O2 -Wall -Wextra -Werror \
+	  ios/compat16/tests/t_gal_session.c ios/compat16/LibcppAbort.c \
+	  build/gal/ios16/libnxgal.a build/dsx/ios16/ios/libdsx.a -lc++ -lz \
+	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework UIKit \
+	  -o build/ios16/gal-session
+
 catalogue-test:
 	mkdir -p build/ios16
 	xcrun --sdk macosx swiftc -parse-as-library -D S2A_CATALOGUE_ONLY $(IOS16_MODEL) tests/ios16_catalogue.swift -framework CoreGraphics -framework ImageIO -o build/ios16/catalogue-test

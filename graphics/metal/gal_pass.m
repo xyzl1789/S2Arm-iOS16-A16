@@ -506,6 +506,8 @@ static int clr_init(void) {
     NSError *e = nil;
     g_clr_lib = gal_helper_lib(GH_CLEAR, &e);
     if (!g_clr_lib) { GLOG("【红】清屏辅助着色器编译失败：%s", e.localizedDescription.UTF8String); return 0; }
+    // A16 / iOS 16.3.1：此处调用 newArgumentTableWithDescriptor:error: 会触发未识别选择子。
+    if (gal_be_kind() == GAL_BE_MTL3) return 1;
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1;
     g_clr_vt = [g_gdev newArgumentTableWithDescriptor:ad error:&e]; g_clr_ft = [g_gdev newArgumentTableWithDescriptor:ad error:&e];
     return g_clr_vt && g_clr_ft;
@@ -604,8 +606,7 @@ void gal_warm_clear(void) {
     spec_probe2();
 }
 static id<MTLRenderPipelineState> clr_pipeline(int index, uint32_t mask, int ctype) {
-    // Metal 3 参数绑定（M3-7）未合入：遍内清屏画不了，先报红跳过，不去编管线（不然每次清屏都编一次、失败一次刷屏；塞尔达 120 秒 4 万行）
-    if (gal_m3_unbound(2)) return nil;
+    const BOOL m3 = gal_be_kind() == GAL_BE_MTL3;
     clr_key k; memset(&k, 0, sizeof k);
     NSUInteger samples = 1;
     for (int i = 0; i < g_rt.ncolor; i++) { gal_tex *t = gal_tex_get(g_rt.color[i]); if (t) { k.cf[i] = t->tex.pixelFormat; samples = t->tex.sampleCount; } }
@@ -614,16 +615,30 @@ static id<MTLRenderPipelineState> clr_pipeline(int index, uint32_t mask, int cty
     if (dt) { int ds = gal_fmt_is_ds(dt->info.format); if (ds & 1) k.df = dt->tex.pixelFormat; if (ds & 2) k.sf = dt->tex.pixelFormat; samples = dt->tex.sampleCount; }
     k.samples = samples; k.index = index; k.mask = mask; k.ctype = ctype;
     for (int i = 0; i < g_nclr; i++) if (!memcmp(&g_clr_cache[i].k, &k, sizeof k)) return g_clr_cache[i].p;
-    __auto_type d = clr_desc(index, ctype, samples);
+    __auto_type d = m3 ? nil : clr_desc(index, ctype, samples);
+    MTLRenderPipelineDescriptor *rd = nil;
+    if (m3) {
+        rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [g_clr_lib newFunctionWithName:@"clr_vs"];
+        if (index >= 0) {
+            NSString *name = [NSString stringWithFormat:@"clr_fs_%c%d", ctype == 1 ? 'u' : ctype == 2 ? 'i' : 'f', index];
+            rd.fragmentFunction = [g_clr_lib newFunctionWithName:name];
+            if (!rd.fragmentFunction) { GLOG("【红】清屏片元函数缺失：%s", name.UTF8String); return nil; }
+        }
+        rd.rasterSampleCount = samples;
+        rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        rd.depthAttachmentPixelFormat = k.df;
+        rd.stencilAttachmentPixelFormat = k.sf;
+    }
     for (int i = 0; i < 8; i++) if (k.cf[i]) {
-        d.colorAttachments[i].pixelFormat = k.cf[i];
         // 只写被清的附件；GAL 掩码位 0–3 = R G B A，Metal 写掩码位 3–0 = R G B A
-        d.colorAttachments[i].writeMask = i == index ? ((mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) | (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0)) : MTLColorWriteMaskNone;
+        MTLColorWriteMask write = i == index ? ((mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) | (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0)) : MTLColorWriteMaskNone;
+        if (m3) { rd.colorAttachments[i].pixelFormat = k.cf[i]; rd.colorAttachments[i].writeMask = write; }
+        else { d.colorAttachments[i].pixelFormat = k.cf[i]; d.colorAttachments[i].writeMask = write; }
     }
     NSError *e = nil; id<MTLRenderPipelineState> p = nil;
-    // 两级（含只清深度 / 模板、没有片元的：附件 -1、分量类型按 0 记）；特化不可用或失败退回整条建
-    if (gal_pso_can_specialize()) { id<MTLRenderPipelineState> b = clr_base(index, index < 0 ? 0 : ctype, samples); if (b) p = gal_specialize_render_pso(d, b, &e); }
-    if (!p) p = gal_new_render_pso(d, &e);
+    if (!m3 && gal_pso_can_specialize()) { id<MTLRenderPipelineState> b = clr_base(index, index < 0 ? 0 : ctype, samples); if (b) p = gal_specialize_render_pso(d, b, &e); }
+    if (!p) p = gal_new_render_pso(m3 ? (id)rd : d, &e);
     if (!p) { GLOG("【红】清屏管线编译失败：%s", e.localizedDescription.UTF8String); return nil; }
     // 深度 / 模板格式不进 MTL4 管线描述（Metal 4 由通道决定），键里保留它们只为区分缓存
     g_clr_cache = realloc(g_clr_cache, (g_nclr + 1) * sizeof *g_clr_cache);
@@ -654,11 +669,18 @@ static void clr_draw(id<MTLRenderPipelineState> p, id<MTLDepthStencilState> dss,
     // 计数区间在本编码器里被辅助绘制切的段数到上限：先结束通道，让可见性槽链不再变长（gal_cnt.m VIS_SEG_MAX）
     if (gal_cnt_aux_wants_break()) gal_pass_close();
     id<MTL4RenderCommandEncoder> e = gal_render_enc();
-    // 临时内存取不到（gal_transient 已报红）：本次清屏跳过，不往 NULL 写（10-20 丝之歌测试设备2 第 24 帧 SIGSEGV）
-    uint64_t gpu; clr_params *cp = gal_transient(sizeof *cp, 16, &gpu); if (!cp) return;
-    *cp = *prm;
-    [g_clr_vt setAddress:gpu atIndex:0]; [g_clr_ft setAddress:gpu atIndex:0];
-    [e setArgumentTable:g_clr_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_clr_ft atStages:MTLRenderStageFragment];
+    if (!e) return;
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        // 编码器复制小常量，深度模板管线不含片元函数。
+        id<MTLRenderCommandEncoder> enc = (id)e;
+        [enc setVertexBytes:prm length:sizeof *prm atIndex:0];
+        [enc setFragmentBytes:prm length:sizeof *prm atIndex:0];
+    } else {
+        uint64_t gpu; clr_params *cp = gal_transient(sizeof *cp, 16, &gpu); if (!cp) return;
+        *cp = *prm;
+        [g_clr_vt setAddress:gpu atIndex:0]; [g_clr_ft setAddress:gpu atIndex:0];
+        [e setArgumentTable:g_clr_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_clr_ft atStages:MTLRenderStageFragment];
+    }
     [e setRenderPipelineState:p]; [e setDepthStencilState:dss]; [e setStencilReferenceValue:stencil_ref];
     [e setViewport:(MTLViewport){0, 0, g_rt.w, g_rt.h, 0, 1}]; [e setScissorRect:*r];
     [e setCullMode:MTLCullModeNone]; [e setTriangleFillMode:MTLTriangleFillModeFill]; [e setDepthBias:0 slopeScale:0 clamp:0];

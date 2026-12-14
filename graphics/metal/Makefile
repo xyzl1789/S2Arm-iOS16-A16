@@ -60,7 +60,9 @@ HDRS  += $(wildcard ../dsx/*.h)
 # t_prog 要输入目录（手写 SPIR-V 及其离线库），单列在下面
 # t_gpuwd（T10 / #635 GPU 挂死看门狗）单列：它不碰 Metal、不碰 gal_core，走通用规则要白搭 35 秒把整套源码再链一遍。
 #   从自动收集里摘出来，在 all 与 test 里各显式挂一次（test 里带 timeout 60，同 t_buf / t_draw 的写法）
-TESTS := $(filter-out t_prog t_gpuwd,$(sort $(basename $(notdir $(filter-out %_stubs.m,$(wildcard tests/t_*.c tests/t_*.m))))))
+# 这些真机程序需要 iOS 16/17 或 IPA 内的离线库和命令行参数，不能按 Mac 无参测试执行。
+IOS_DEVICE_TESTS := t_gal_legacy_context t_gal_present16 t_ios16_present
+TESTS := $(filter-out t_prog t_gpuwd $(IOS_DEVICE_TESTS),$(sort $(basename $(notdir $(filter-out %_stubs.m,$(wildcard tests/t_*.c tests/t_*.m))))))
 J     ?= 8
 
 all: $(OUT)/libnxgal.dylib $(addprefix $(OUT)/,$(TESTS)) $(OUT)/t_prog $(OUT)/t_gpuwd $(OUT)/gal_xc $(OUT)/xc_bench $(T_TESS) $(T_VRAW) $(HELPERS)

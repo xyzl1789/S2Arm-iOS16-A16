@@ -369,7 +369,10 @@ static id<MTLSamplerState> mk_smp(MTLSamplerMinMagFilter f) {
 }
 // Gpu 线程上调（或 set_layer 前已初始化过）
 static int p_init(void) {
-    if (@available(macOS 15.0, iOS 18.0, *)) {} else { return 0; }
+    if (gal_be_kind() == GAL_BE_MTL3 && !g_gres) {
+        GRED_ONCE("无驻留集的 Metal 3 路径尚未接入完整窗口出图");
+        return 0;
+    }
     if (g_cap_pso) return 1;
     if (!g_gdev) { GRED_ONCE("出图：nxgal_init 之前调用"); return 0; }
     NSError *e = nil;

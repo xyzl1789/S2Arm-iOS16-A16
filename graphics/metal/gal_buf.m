@@ -151,7 +151,7 @@ static int res_valve_ok(uint64_t n) {
     const char *e = getenv("NX_RES_CAP_GB");
     uint64_t cap = e && atof(e) > 0 ? (uint64_t)(atof(e) * (1ull << 30)) : 6ull << 30;
     static uint64_t phys; if (!phys) { size_t l = sizeof phys; sysctlbyname("hw.memsize", &phys, &l, NULL, 0); }
-    uint64_t have = g_gres.allocatedSize, wired = 0;
+    uint64_t have = gal_res_bytes(), wired = 0;
     vm_statistics64_data_t v; mach_msg_type_number_t c = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &c) == KERN_SUCCESS) wired = (uint64_t)v.wire_count * vm_kernel_page_size;
     if (have + n <= cap && (!phys || wired <= phys / 100 * 45)) return 1;
