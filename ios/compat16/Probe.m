@@ -64,8 +64,9 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
     [cb presentDrawable:drawable];
+    // 无保留引用的命令缓冲需要管线和画布存活到完成。提交后不能再取 drawable.texture。
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        (void)finished; (void)compute.label; (void)render.label; (void)drawable.texture;
+        (void)finished; (void)compute; (void)render; (void)drawable;
     }];
     [cb commit];
     [cb waitUntilCompleted];
