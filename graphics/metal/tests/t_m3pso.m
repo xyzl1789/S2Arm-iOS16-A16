@@ -47,8 +47,8 @@ static const char *k_msl =
 "    VOut o; o.pos = float4(in.pos,0,1); o.uv = float2(s.values[0], s.sizes[0] == lens[0] ? s.sizes[0] : 255u) + in.uv; return o; }\n"
 "fragment float4 fs_storage(VOut in [[stage_in]], constant Storage &s [[buffer(1)]], constant uint *lens [[buffer(24)]]) {\n"
 "    float n = s.sizes[0] == lens[0] ? s.sizes[0] : 255u; return float4(in.uv.x, s.values[0], in.uv.y + 2*n, 255) / 255.0; }\n"
-"struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; };\n"
-"kernel void cs_args(constant CArgs &a [[buffer(0)]], uint gid [[thread_position_in_grid]]) { a.output[gid] = a.input[gid] + 17u; }\n"
+"struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; constant uint *bias [[id(2)]]; texture2d<float> tex [[id(3)]]; sampler smp [[id(4)]]; const device uint *sizes [[id(5)]]; };\n"
+"kernel void cs_args(constant CArgs &a [[buffer(0)]], constant uint *lens [[buffer(24)]], uint gid [[thread_position_in_grid]]) { float4 c = a.tex.sample(a.smp,float2(0.5)); a.output[gid] = a.input[gid] + a.bias[0] + (a.sizes[0] == lens[0] ? uint(c.r * 255.0) : 1000u); }\n"
 "kernel void cs_main(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { o[gid] = gid; }\n";
 
 // 造一条「程序」：函数描述（库 + 名）+ 两个顶点输入属性 + 一张 RGBA8 渲染目标；成功返回 1
@@ -418,11 +418,13 @@ static int reopen_layer(void) {
     return g_fail ? 1 : 0;
 }
 
-// 计算参数缓冲：一条只读输入和一条可写输出，64 个线程逐项加 17。
+// 计算参数缓冲：只读与可写 SSBO、UBO、纹理采样器和 SSBO 长度表；64 个线程逐项求 input + 17 + 红通道 3。
 static int run_compute(void) {
     static gal_prog pg;
     static gal_arg args[] = {
-        {GAL_ARG_SSBO,0,7,0,1,1u<<0,0}, {GAL_ARG_SSBO,0,9,8,1,1u<<0,0},
+        {GAL_ARG_SSBO,0,7,0,1,1u<<0,0}, {GAL_ARG_SSBO,0,9,8,1,1u<<0,1},
+        {GAL_ARG_UBO,0,4,16,1,1u<<0,0}, {GAL_ARG_TEX,0,11,24,1,1u<<0,0},
+        {GAL_ARG_SMP,0,11,32,1,1u<<0,0}, {GAL_ARG_SIZES,0,0xffff,40,1,1u<<0,0},
     };
     (void)memset((void *)&pg,0,sizeof pg);
     NSError *error = nil;
@@ -431,26 +433,34 @@ static int run_compute(void) {
     pg.hash = 0x0000011500000013ull;
     pg.fn[0] = gal_be_fn_desc(lib,@"cs_args");
     pg.live = 1; pg.is_compute = 1; pg.threadgroup = MTLSizeMake(64,1,1);
-    pg.args = args; pg.nargs = 2;
-    pg.set_size[0] = pg.stage_set_size[0][0] = 16; pg.set_stages[0] = 1;
+    pg.args = args; pg.nargs = 6;
+    pg.set_size[0] = pg.stage_set_size[0][0] = 48; pg.set_stages[0] = 1;
     for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    pg.size_buf_index[0] = 24;
     uint32_t prog = gal_prog_register_builtin(&pg);
     enum { N = 64 };
-    uint32_t input = nxgal_buf_create(N*sizeof(uint32_t),0), output = nxgal_buf_create(N*sizeof(uint32_t),0);
-    uint32_t src[N], got[N]; for (uint32_t i=0;i<N;++i) src[i]=i*3+5;
-    if (!prog || !input || !output) return 2;
-    nxgal_buf_set_data(input,0,src,sizeof src);
+    uint32_t input = nxgal_buf_create(N*sizeof(uint32_t),0), output = nxgal_buf_create(N*sizeof(uint32_t),0), ubo = nxgal_buf_create(16,0);
+    uint32_t src[N], got[N], bias = 17; for (uint32_t i=0;i<N;++i) src[i]=i*3+5;
+    nxgal_tex_info ti = {1,1,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t tex = nxgal_tex_create(&ti); uint8_t pixel[4] = {3,0,0,255};
+    nxgal_sampler_info si = {1,1,1,0,2,2,0,8,{0},0,1000,0,1};
+    uint32_t smp = nxgal_sampler_create(&si);
+    if (!prog || !input || !output || !ubo || !tex || !smp) return 2;
+    nxgal_buf_set_data(input,0,src,sizeof src); nxgal_buf_set_data(ubo,0,&bias,sizeof bias);
+    nxgal_tex_set_data(tex,0,0,NULL,pixel,sizeof pixel);
     nxgal_buf_assign binds[] = {{7,{input,0,sizeof src,0}},{9,{output,0,sizeof got,1}}};
-    nxgal_set_storage_buffers(binds,2);
+    nxgal_buf_assign ub = {4,{ubo,0,16,0}};
+    nxgal_set_storage_buffers(binds,2); nxgal_set_uniform_buffers(&ub,1);
+    nxgal_set_texture_sampler(0,11,tex,smp);
     nxgal_set_program(prog);
     nxgal_dispatch(1,1,1);
     CHECK(nxgal_buf_get_data(output,0,sizeof got,got)==0,"Metal 3 计算输出读回失败");
-    for (uint32_t i=0;i<N;++i) CHECK(got[i]==src[i]+17,"计算元素 %u：期望 %u，实际 %u",i,src[i]+17,got[i]);
+    for (uint32_t i=0;i<N;++i) CHECK(got[i]==src[i]+20,"计算元素 %u：期望 %u，实际 %u",i,src[i]+20,got[i]);
     nxgal_buf_assign missing = {9,{0,0,0,1}}; nxgal_set_storage_buffers(&missing,1);
     nxgal_dispatch(1,1,1);
     uint32_t after[N]; CHECK(nxgal_buf_get_data(output,0,sizeof after,after)==0,"缺失输出后的保护读回失败");
     CHECK(!memcmp(after,got,sizeof got),"缺失可写 SSBO 时派发仍改动了输出");
-    nxgal_set_program(0); nxgal_buf_delete(input); nxgal_buf_delete(output);
+    nxgal_set_program(0); nxgal_sampler_release(smp); nxgal_tex_release(tex); nxgal_buf_delete(input); nxgal_buf_delete(output); nxgal_buf_delete(ubo);
     return g_fail ? 1 : 0;
 }
 
