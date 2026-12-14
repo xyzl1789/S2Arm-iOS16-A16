@@ -77,6 +77,22 @@ jobs:
           xcrun vtool -show-build "$app/S2ArmCheck" | tee "$RUNNER_TEMP/checker.txt"
           grep -Eq 'platform +IOS$' "$RUNNER_TEMP/checker.txt"
           grep -Eq 'minos +16\.3(\.0)?$' "$RUNNER_TEMP/checker.txt"
+      - name: 保存轻量检查版应用目录
+        run: bash ios/compat16/ci_archive.sh check
+      - name: 上传轻量检查版
+        id: check_download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: S2Arm-Check-iOS16
+          path: build/download/S2Arm-Check-iOS16/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: 在摘要显示轻量检查版下载入口
+        env:
+          DOWNLOAD_URL: ${{ steps.check_download.outputs.artifact-url }}
+        run: |
+          echo "[下载轻量检查版]($DOWNLOAD_URL) · 独立游戏库和 Metal 检查页" >> "$GITHUB_STEP_SUMMARY"
       - name: 编译并链接四个 iOS 16.3 Metal 测试程序
         run: |
           for src in graphics/nvn/tests/t_nvn_legacy.m graphics/nvn/tests/t_nvn_legacy_upload.m \
@@ -187,6 +203,23 @@ jobs:
             cmp "$lib" "$app/gal_helpers/${lib##*/}"
             cmp "$lib" "$app/gal_helpers/m3/${lib##*/}"
           done
+      - name: 保存已验证的只读宿主应用目录
+        run: bash ios/compat16/ci_archive.sh host
+      - name: 上传只读宿主
+        id: host_download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: S2Arm-Host-iOS16
+          path: build/download/S2Arm-Host-iOS16/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: 在摘要显示只读宿主下载入口
+        env:
+          DOWNLOAD_URL: ${{ steps.host_download.outputs.artifact-url }}
+        run: |
+          echo "[下载只读宿主]($DOWNLOAD_URL) · 包含 NativeAOT 和渲染库" >> "$GITHUB_STEP_SUMMARY"
+          echo '登录 GitHub 后下载。解开 ZIP 和 tar.gz 即可取得临时签名的 .app。游戏启动关闭。' >> "$GITHUB_STEP_SUMMARY"
 
   libraries:
     name: 发行实验性静态库
