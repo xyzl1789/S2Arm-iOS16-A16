@@ -490,7 +490,7 @@ void *gal_transient(uint32_t size, uint32_t align, uint64_t *gpu) {
     *gpu = g_tr[g_tr_cur].gpu + off;
     return g_tr[g_tr_cur].cpu + off;
 }
-// Metal 3 的索引绑定需要缓冲对象和相对偏移，沿用共享池按提交栅栏回收的规则。
+// Metal 3 的索引和长度表需要缓冲对象和相对偏移，沿用共享池按提交栅栏回收的规则。
 id<MTLBuffer> gal_transient_mtl(uint32_t size, uint64_t *off, void **cpu) {
     uint64_t address;
     *cpu = gal_transient(size, 16, &address);

@@ -996,9 +996,35 @@ static int wide_line_draw(int t, uint32_t n, uint32_t inst, uint64_t ib, int ity
 // 开遍前完成可能切遍的写回，开遍后按各阶段自己的布局把快照交给编码器。
 enum { M3_SCALAR_SETS = 4, M3_ARG_LIMIT = 64 };
 typedef struct {
+    id<MTLBuffer> buffer;
+    uint64_t offset;
+} m3_size_table;
+
+typedef struct {
     uint64_t value[M3_ARG_LIMIT];
     id<MTLResource> indirect[M3_ARG_LIMIT];
+    m3_size_table tables[2][M3_SCALAR_SETS];
 } m3_read_args;
+
+// 反射会合并两阶段相同位置的长度表参数，但表内的绑定仍按阶段独立编号。
+static int m3_prepare_sizes(const gal_prog *pg, int st, int set, m3_size_table *table) {
+    uint32_t sizes[M3_ARG_LIMIT] = {0}, n = 0;
+    for (int i = 0; i < pg->nargs; ++i) {
+        const gal_arg *a = &pg->args[i];
+        if (a->kind != GAL_ARG_SSBO || a->set != set || !(a->stages & (1u << st))) continue;
+        if (a->binding >= GS_MAX_BUF || a->slot >= M3_ARG_LIMIT || sizes[a->slot]) return 0;
+        const nxgal_buf_range *r = &g_gs.ssbo[a->binding];
+        if (r->write || r->size <= 0) return 0;
+        sizes[a->slot] = (uint32_t)r->size;
+        if (n <= a->slot) n = a->slot + 1;
+    }
+    if (!n || table->buffer) return 0;
+    void *cpu = NULL;
+    table->buffer = gal_transient_mtl(n * sizeof *sizes, &table->offset, &cpu);
+    if (!table->buffer || !table->buffer.gpuAddress) return 0;
+    memcpy(cpu, sizes, n * sizeof *sizes);
+    return 1;
+}
 
 static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
     const uint32_t graphics = (1u << 1) | (1u << 5);
@@ -1027,14 +1053,25 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         }
         if (pg->set_size[s] != max_size || pg->set_stages[s] != stages) return 0;
     }
+    uint32_t size_stages = 0;
     for (int i = 0; i < pg->nargs; ++i) {
         const gal_arg *a = &pg->args[i];
         unsigned b = a->binding;
-        if (a->kind == GAL_ARG_UBO && b < GS_MAX_BUF) {
-            const nxgal_buf_range *r = &g_gs.ubo[b];
+        if (a->kind == GAL_ARG_SIZES) {
+            if (b != 0xffff) return 0;
+            for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
+                if (!m3_prepare_sizes(pg, st, a->set, &out->tables[st == 5][a->set])) return 0;
+            }
+            size_stages |= a->stages;
+            continue;
+        }
+        if ((a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) && b < GS_MAX_BUF) {
+            int storage = a->kind == GAL_ARG_SSBO;
+            const nxgal_buf_range *r = storage ? &g_gs.ssbo[b] : &g_gs.ubo[b];
+            if (storage && r->write) return 0;
             uint64_t off = 0;
             id<MTLBuffer> m = gal_buf_read_mtl(r, &off);
-            if (!m || !m.gpuAddress || (off & 15) || r->size < 16) return 0;
+            if (!m || !m.gpuAddress || (off & 15) || r->size < (storage ? 4 : 16)) return 0;
             out->indirect[i] = m;
             out->value[i] = m.gpuAddress + off;
         } else if (a->kind == GAL_ARG_TEX && b < GS_MAX_TEX) {
@@ -1054,6 +1091,10 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         } else return 0;
         if (!out->value[i]) return 0;
     }
+    for (int st = 1; st <= 5; st += 4) {
+        int slot = pg->size_buf_index[st];
+        if (slot != -1 && (slot != 24 || !(size_stages & (1u << st)))) return 0;
+    }
     return 1;
 }
 
@@ -1066,8 +1107,8 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
         if (a->stages & (1u << 1)) stages |= MTLRenderStageVertex;
         if (a->stages & (1u << 5)) stages |= MTLRenderStageFragment;
         [enc useResource:args->indirect[i] usage:MTLResourceUsageRead stages:stages];
-        if (a->kind == GAL_ARG_UBO) {
-            const nxgal_buf_range *r = &g_gs.ubo[a->binding];
+        if (a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) {
+            const nxgal_buf_range *r = a->kind == GAL_ARG_UBO ? &g_gs.ubo[a->binding] : &g_gs.ssbo[a->binding];
             gal_buf_note_use(r->buf, r->offset, r->size);
         } else gal_pass_tex_note(gal_tex_get(g_gs.tex[a->binding])->root, 0);
     }
@@ -1077,7 +1118,17 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
         uint64_t words[M3_ARG_LIMIT] = {0};
         for (int i = 0; i < pg->nargs; ++i) {
             const gal_arg *a = &pg->args[i];
-            if (a->set == s && (a->stages & (1u << st))) words[a->offset / 8] = args->value[i];
+            if (a->set != s || !(a->stages & (1u << st))) continue;
+            if (a->kind == GAL_ARG_SIZES) {
+                const m3_size_table *t = &args->tables[st == 5][s];
+                [enc useResource:t->buffer usage:MTLResourceUsageRead stages:st == 1 ? MTLRenderStageVertex : MTLRenderStageFragment];
+                words[a->offset / 8] = t->buffer.gpuAddress + t->offset;
+                // SPIRV-Cross 的额外入口参数与集内的表指向相同的快照。
+                if (pg->size_buf_index[st] == 24) {
+                    if (st == 1) [enc setVertexBuffer:t->buffer offset:t->offset atIndex:24];
+                    else [enc setFragmentBuffer:t->buffer offset:t->offset atIndex:24];
+                }
+            } else words[a->offset / 8] = args->value[i];
         }
         if (st == 1) [enc setVertexBytes:words length:size atIndex:s];
         else [enc setFragmentBytes:words length:size atIndex:s];
@@ -1151,7 +1202,6 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
     if (pending) { gal_first_skip_note(g_gs.prog, "绘制"); return; }
     if (!pg || pg->status || !pg->fn[1] || pg->is_compute || pg->is_tess || pg->vs_pulled ||
         pg->border_stages || pg->fs_color_round || pg->fn_lo || pg->drawid ||
-        pg->size_buf_index[1] >= 0 || pg->size_buf_index[5] >= 0 ||
         g_gs.topology != 4 || first < 0 || base < 0) { gal_m3_unbound(0); return; }
     if (gal_state_cull_all()) return;
     m3_index_slice slice = {0};
