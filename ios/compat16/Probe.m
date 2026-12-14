@@ -19,7 +19,7 @@ static NSURL *presentLibrary(void) {
 #endif
 
 // 只用自有的 32 位整数与测试着色器。通过间接指针跨编码器传递 41 → 42，
-// 再由片元阶段从堆缓冲中读回。单队列，启用自动危险跟踪，不复用在途内存。
+// 再由片元阶段从堆缓冲中读回。只读宿主在定格完成后用独立显示队列采样。
 NSString *s2a_compat_probe(CAMetalLayer *layer) {
     id<MTLDevice> dev = layer.device;
     if (!dev || dev.argumentBuffersSupport != MTLArgumentBuffersTier2) return @"设备不支持二级参数缓冲";
@@ -66,6 +66,13 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     id<MTLBuffer> args = [dev newBufferWithBytes:addresses length:sizeof(addresses) options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+#ifdef S2A_READONLY_HOST16
+    id<MTLCommandQueue> display = [dev newCommandQueue];
+    id<MTLCommandBuffer> screen = [display commandBufferWithUnretainedReferences];
+    if (!screen || display == queue) return @"无法创建独立显示队列";
+#else
+    id<MTLCommandBuffer> screen = cb;
+#endif
     id<CAMetalDrawable> drawable = s2a_present_drawable(layer, nil);
     if (!args || !cb || !drawable) return @"命令缓冲或画布不可用";
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -93,17 +100,24 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
 #ifdef S2A_READONLY_HOST16
-    if (!s2a_gal16_encode(cb, &states, source, frame, drawable.texture, 0, 0, NO, NO))
+    if (!s2a_gal16_encode(cb, screen, &states, source, frame, drawable.texture, 0, 0, NO, NO))
         return @"GAL 定格或出图编码失败";
 #endif
-    [cb presentDrawable:drawable];
+    [screen presentDrawable:drawable];
     // 无保留引用的命令缓冲需要管线和画布存活到完成。提交后不能再取 drawable.texture。
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        (void)finished; (void)compute; (void)render; (void)drawable;
+        (void)finished; (void)compute; (void)render;
     }];
+    [screen addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        (void)finished; (void)drawable;
+    }];
+#ifdef S2A_READONLY_HOST16
+    if (!s2a_gal16_submit(cb, screen)) return cb.error.localizedDescription ?: screen.error.localizedDescription ?: @"双队列出图失败";
+#else
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) return cb.error.localizedDescription ?: @"GPU 执行失败";
+#endif
     if (*(uint32_t *)dst.contents != 42) return @"计算结果与预期 42 不符";
 #ifdef S2A_READONLY_HOST16
     // 仅回读自有的定格图，不读取画布。Probe.metal 的绿色在 BGRA8 中对应下列四个字节。
@@ -114,7 +128,7 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
         if (memcmp(pixels[y][x], expected, sizeof expected))
             return [NSString stringWithFormat:@"计算读回 42，GAL 定格像素（%u，%u）颜色不符。", x, y];
     }
-    return @"计算读回 42，GAL 定格像素校验通过。预览应为绿色。";
+    return @"计算读回 42，GAL 定格像素校验通过，双队列出图完成。预览应为绿色。";
 #else
     return @"计算读回 42，出图应为绿色。此检查仅覆盖一组缓冲。";
 #endif

@@ -22,6 +22,7 @@ int main(void) {
             fprintf(stderr, "%s\n", result.UTF8String);
             if (![result hasPrefix:@"计算读回 42"]) return 2;
 #ifdef S2A_READONLY_HOST16
+            if (![result containsString:@"双队列出图完成"]) return 4;
             if (![result containsString:@"GAL 定格像素校验通过"]) return 3;
 #endif
         }

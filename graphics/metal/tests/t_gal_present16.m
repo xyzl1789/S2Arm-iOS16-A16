@@ -31,21 +31,44 @@ int main(int argc, char **argv) {
             {1, 1, NO, YES, {10,11,12,6,7,8}}, {1, 1, YES, YES, {12,11,10,8,7,6}},
             {-1, -1, NO, NO, {1,1,2,1,1,2}}, {2, 2, NO, NO, {11,12,12,11,12,12}}
         };
-        for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) @autoreleasepool {
+        id<MTLCommandQueue> display = [dev newCommandQueue];
+        CHECK(display && display != queue);
+        for (unsigned i = 0; i < 2 * (sizeof cases / sizeof *cases); i++) @autoreleasepool {
+            unsigned k = i / 2;
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
-            CHECK(cb && !s2a_gal16_encode(cb, &states, input, input, output, 0, 0, NO, NO));
-            CHECK(!s2a_gal16_encode(cb, &states, input, frame, frame, 0, 0, NO, NO));
-            CHECK(!s2a_gal16_encode(cb, &states, input, frame, output, INT32_MAX, 0, NO, NO));
-            CHECK(s2a_gal16_encode(cb, &states, input, frame, output, cases[i].x, cases[i].y, cases[i].flipX, cases[i].flipY));
-            [cb commit];
-            [cb waitUntilCompleted];
-            CHECK(cb.status == MTLCommandBufferStatusCompleted);
+            id<MTLCommandBuffer> screen = (i & 1) ? [display commandBufferWithUnretainedReferences] : cb;
+            CHECK(screen);
+            CHECK(cb && !s2a_gal16_encode(cb, screen, &states, input, input, output, 0, 0, NO, NO));
+            CHECK(!s2a_gal16_encode(cb, screen, &states, input, frame, frame, 0, 0, NO, NO));
+            CHECK(!s2a_gal16_encode(cb, screen, &states, input, frame, output, INT32_MAX, 0, NO, NO));
+            // 每次先清空中间图和目标，防止上一轮的正确结果掩盖漏画。
+            const uint8_t zeros[96] = {0};
+            [frame replaceRegion:MTLRegionMake2D(0,0,3,2) mipmapLevel:0 withBytes:zeros bytesPerRow:12];
+            [output replaceRegion:MTLRegionMake2D(0,0,6,4) mipmapLevel:0 withBytes:zeros bytesPerRow:24];
+            CHECK(s2a_gal16_encode(cb, screen, &states, input, frame, output, cases[k].x, cases[k].y, cases[k].flipX, cases[k].flipY));
+            // 把观察点插在定格缓冲尾部。双队列下此时目标仍应全零，只有显示缓冲可以写它。
+            id<MTLBuffer> snapshot = nil;
+            if (cb != screen) {
+                snapshot = [dev newBufferWithLength:4 * 256 options:MTLResourceStorageModeShared];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                CHECK(snapshot && blit);
+                memset(snapshot.contents, 0xff, snapshot.length);
+                [blit copyFromTexture:output sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                           sourceSize:MTLSizeMake(6,4,1) toBuffer:snapshot destinationOffset:0
+                destinationBytesPerRow:256 destinationBytesPerImage:1024];
+                [blit endEncoding];
+            }
+            CHECK(s2a_gal16_submit(cb, screen));
+            if (snapshot) for (int row = 0; row < 4; ++row) {
+                CHECK(!memcmp((uint8_t *)snapshot.contents + row * 256, zeros, 24));
+            }
+            CHECK(!s2a_gal16_submit(cb, screen));
             for (int scale = 1; scale <= 2; ++scale) {
                 id<MTLTexture> t = scale == 1 ? frame : output;
                 uint8_t pixels[24][4];
                 [t getBytes:pixels bytesPerRow:t.width * 4 fromRegion:MTLRegionMake2D(0,0,t.width,t.height) mipmapLevel:0];
                 for (NSUInteger y = 0; y < t.height; ++y) for (NSUInteger x = 0; x < t.width; ++x) {
-                    int index = cases[i].expected[(y / scale) * 3 + x / scale] - 1;
+                    int index = cases[k].expected[(y / scale) * 3 + x / scale] - 1;
                     uint8_t *pixel = pixels[y * t.width + x];
                     CHECK(!memcmp(pixel, source[index], 3) && pixel[3] == 255);
                 }
@@ -64,7 +87,7 @@ int main(int argc, char **argv) {
                 CHECK(src && tmp && dst && control);
                 [src replaceRegion:MTLRegionMake2D(0, 0, 4, 3) mipmapLevel:0 withBytes:source bytesPerRow:16];
                 weakSource = src; weakFrame = tmp; weakTarget = dst; weakControl = control;
-                CHECK(s2a_gal16_encode(cb, &states, src, tmp, dst, 1, 1, NO, NO));
+                CHECK(s2a_gal16_encode(cb, cb, &states, src, tmp, dst, 1, 1, NO, NO));
             }
             @autoreleasepool { CHECK(!weakControl && weakSource && weakFrame && weakTarget); }
             [cb commit];
@@ -79,7 +102,7 @@ int main(int argc, char **argv) {
             usleep(1000);
         }
         CHECK(!weakSource && !weakFrame && !weakTarget);
-        printf("%s，6 组定格与采样，36 个定格像素、144 个放大像素及透明度全部正确，纹理在途存活且完成后释放\n", dev.name.UTF8String);
+        printf("%s，单、双队列各 6 组定格与采样，共 72 个定格像素、288 个放大像素及透明度全部正确，纹理在途存活且完成后释放\n", dev.name.UTF8String);
     }
     return 0;
 }
