@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include "gal_abi_hash.h"   // 构建时生成（Makefile → tools/abi_hash.py）
+#include "gal_formats.h"
 #include "gal_pstat.h"
 #include "gal_gpuwd.h"
 #include "mtl_slot.h"   // 全机 Metal 客户进程名额（建设备前拿）   // GPU 挂死看门狗（T10 / #635，缺省关）：见 gal_gpuwd.h 顶部与 gal_commit 的接线点
@@ -2831,20 +2832,25 @@ NXGAL_API void nxgal_barrier(int kind) { GAL_API_LOCK();
 }
 NXGAL_API void nxgal_flush(void) { GAL_API_LOCK(); SW_SCOPE(SW_COMMIT, 3); g_cwhy = 7; gal_commit(); }
 
-NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
+// 只读宿主与普通会话不共享已初始化的设备。检查只允许旧系统的固定用例，
+// 不改进程环境，且设备复用前仍要检查入口，不能因 g_gdev 已存在而误放行。
+static int g_probe_device;
+static int gal_init_session(int probe) { GAL_API_LOCK();
+    if (g_gdev && probe != g_probe_device) return -2;
+    int compat, legacy;
+    int selected = gal_be_select(&compat, &legacy);
+    if (probe && !legacy) return -2;
     atomic_store(&g_archive_stopping, 0); atomic_store(&g_dev_sched, 0);
-    (void)debug_level;
     void gal_present_begin_session(void); gal_present_begin_session();
     if (g_gdev) return 0;
-    // iOS 16.3–17 仅在实验开关下走无驻留集的 Metal 3 路径，18 起沿用原路径。
-    int compat, legacy;
-    g_gal_be = gal_be_select(&compat, &legacy);
+    g_gal_be = selected;
     if (g_gal_be == GAL_BE_NONE) { GLOG("【红】当前系统没有可用的 GAL 后端"); return -2; }
     if (g_gal_be == GAL_BE_MTL3) {
         GLOG("后端：Metal 3（%s）", compat ? "兼容" : "强制");
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
-        if (compat && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
-        if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版支持拷贝、清屏和非索引三角形的常量缓冲与纹理采样，完整参数绑定尚未接通");
+        if (compat && !probe && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
+        if (probe) GLOG("只读宿主正在检查 Metal 3 离屏窗口");
+        else if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版支持拷贝、清屏和非索引三角形的常量缓冲与纹理采样，完整参数绑定尚未接通");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {
@@ -2856,6 +2862,7 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
             GLOG("【红】Metal 3 直接绑定路径需要二级参数缓冲、主队列、读回队列和共享事件");
             return -1;
         }
+        g_probe_device = probe;
         g_gdev = device;
         fprintf(stderr, "[画] 满屏判据 已开\n");   // 测试契约 §4：画面格的满屏项靠这行判「已测」（判据本体在 gal_present.m，常开）
         NSError *e = nil;
@@ -2910,6 +2917,62 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
     }
     return 0;
 }
+NXGAL_API int nxgal_init(int debug_level) {
+    (void)debug_level;
+    return gal_init_session(0);
+}
+
+#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+// 只读检查不挂画布。36×20 源裁掉四周两列和两行，翻转后放大两倍，左右各留 16 列。
+void gal_present_in_pool(uint32_t tex, const nxgal_crop *crop);
+static int probe_window_pixels(void) {
+    uint8_t src[20][36][4], out[32][96][4];
+    for (int y = 0; y < 20; ++y) for (int x = 0; x < 36; ++x) {
+        src[y][x][0] = x * 7;
+        src[y][x][1] = y * 11;
+        src[y][x][2] = 42;
+        src[y][x][3] = 255;
+    }
+    nxgal_tex_info info = {36,20,1,1,1,1,1,4,F_R8G8B8A8Unorm,0,1,{2,3,4,5}};
+    uint32_t input = nxgal_tex_create(&info);
+    if (!input) return -2;
+    info.width = 96; info.height = 32;
+    uint32_t dst = nxgal_tex_create(&info);
+    if (!dst) { nxgal_tex_release(input); return -2; }
+    nxgal_tex_set_data(input, 0, 0, NULL, src, sizeof src);
+    nxgal_window_set_scaling(1, 0);
+    nxgal_crop crop = {2,34,2,18,1,0,0,2,1};
+    gal_present_in_pool(input, &crop);
+    nxgal_tex_release(input);
+    int ok = nxgal_window_render_to(dst) == 0 &&
+             nxgal_tex_get_data(dst, 0, 0, out, sizeof out) == sizeof out;
+    nxgal_tex_release(dst);
+    if (!ok) return -3;
+    const uint8_t black[] = {0,0,0,255};
+    int bad = 0;
+    for (int y = 0; y < 32; ++y) for (int x = 0; x < 96; ++x) {
+        const uint8_t *expected = x < 16 || x >= 80 ? black : src[2 + y/2][33 - (x-16)/2];
+        bad += memcmp(out[y][x], expected, 4) != 0;
+    }
+    return bad;
+}
+
+// 不接受外部资源。不同场景的按钮可能同时触发，不能让两轮会话交叠。
+int gal_probe_window16(void) {
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&busy)) return -5;
+    int result = -1;
+    @autoreleasepool {
+        if (gal_init_session(1) == 0) {
+            result = nxgal_helper_compiles() ? -6 : probe_window_pixels();
+            if (nxgal_shutdown_session()) result = -4;
+        }
+    }
+    atomic_flag_clear(&busy);
+    return result;
+}
+#endif
+
 NXGAL_API void nxgal_request_stop(void) {
     void gal_present_request_stop(void); gal_present_request_stop();
     pthread_mutex_lock(&g_hold_mu); g_hold = 0; pthread_cond_broadcast(&g_hold_cv); pthread_mutex_unlock(&g_hold_mu);

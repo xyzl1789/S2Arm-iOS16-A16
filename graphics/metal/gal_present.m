@@ -868,7 +868,13 @@ static uint64_t g_npresent;
 uint64_t gal_present_count(void) { return g_npresent; }
 static _Atomic int g_out_w, g_out_h;   // 最近一次出图的源矩形宽高
 NXGAL_API void nxgal_out_size(int *w, int *h) { *w = atomic_load_explicit(&g_out_w, memory_order_relaxed); *h = atomic_load_explicit(&g_out_h, memory_order_relaxed); }
-NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) { nxgal_pool_cycle();   // 先于入口锁与任何 @autoreleasepool：上一帧本线程的自动释放对象在这里放掉
+// 宿主检查运行在已有自动释放池的系统队列里，不能轮换 C# 线程专用的池。
+void gal_present_in_pool(uint32_t tex, const nxgal_crop *crop);
+NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) {
+    nxgal_pool_cycle();
+    gal_present_in_pool(tex, crop);
+}
+void gal_present_in_pool(uint32_t tex, const nxgal_crop *crop) {
     if (atomic_load(&g_session_stop)) return;
     GAL_API_LOCK(); gal_rtd_frame_end();
     // 实时声明（gal_rt.m，缺省关）：本线程 = Metal 编码线程，帧周期 = 最短显示间隔（SurfaceFlinger 按交换间隔设），没设按 60 帧

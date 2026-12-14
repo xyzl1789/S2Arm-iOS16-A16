@@ -4,6 +4,7 @@
 #import "../../graphics/metal/legacy_resources.h"
 #ifdef S2A_READONLY_HOST16
 #import "../../graphics/metal/gal_present16.h"
+extern int gal_probe_window16(void);
 
 static NSURL *presentLibrary(void) {
     NSURL *dir = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"gal_helpers/m3" isDirectory:YES];
@@ -128,7 +129,18 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
         if (memcmp(pixels[y][x], expected, sizeof expected))
             return [NSString stringWithFormat:@"计算读回 42，GAL 定格像素（%u，%u）颜色不符。", x, y];
     }
-    return @"计算读回 42，GAL 定格像素校验通过，双队列出图完成。预览应为绿色。";
+    if (@available(iOS 18.0, *)) {
+        return @"计算读回 42，GAL 定格像素校验通过，双队列出图完成。预览应为绿色。";
+    }
+    int result = gal_probe_window16();
+    if (result < 0) {
+        NSString *reason = result == -1 ? @"初始化失败" : result == -2 ? @"无法创建纹理" :
+            result == -3 ? @"出图或读回失败" : result == -4 ? @"会话未能释放" :
+            result == -5 ? @"检查正在运行" : @"离线辅助库不完整";
+        return [NSString stringWithFormat:@"计算读回 42，完整 GAL %@。请重新打开应用再试。", reason];
+    }
+    if (result) return [NSString stringWithFormat:@"计算读回 42，完整 GAL 离屏 3072 个像素中 %d 个不符。", result];
+    return @"计算读回 42，GAL 定格像素校验通过，双队列出图完成。完整 GAL 离屏 3072/3072，预览应为绿色。";
 #else
     return @"计算读回 42，出图应为绿色。此检查仅覆盖一组缓冲。";
 #endif
