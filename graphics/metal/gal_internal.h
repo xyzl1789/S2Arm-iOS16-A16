@@ -163,6 +163,7 @@ int32_t gal_buf_size(uint32_t buf);
 // 带长度的版本（第 2 块追加）：len = 本次要用到的字节数（≤ 0 = 到缓冲尾）。分窗的宿主映射缓冲按 [offset, offset + len) 取恰好覆盖它的窗口；
 // 不带长度的两个按「到缓冲尾」取（正确但可能多钉页）。凡交出 Metal 缓冲 / GPU 地址的调用都把该缓冲记为「GPU 碰过」（之后 SetData 走按序拷贝）
 id<MTLBuffer> gal_buf_mtl_range(uint32_t buf, int32_t offset, int32_t len, uint64_t *mtl_offset);
+id<MTLBuffer> gal_buf_read_mtl(const nxgal_buf_range *r, uint64_t *off);   // 直接绑定，可能切遍，开渲染通道前取
 uint64_t gal_buf_gpu_range(uint32_t buf, int32_t offset, int32_t len);
 uint64_t gal_buf_read_gpu(uint32_t buf, int32_t offset, int32_t len);   // 只读绑定（常量 / 顶点 / 索引）取址：有未拷回的镜像数据就给镜像
 const uint8_t *gal_buf_cpu_view(uint32_t bid, int32_t offset, int32_t len);   // CPU 侧此刻的逻辑内容（拿不准返回 NULL），见 gal_buf.m

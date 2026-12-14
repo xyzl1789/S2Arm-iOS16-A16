@@ -992,9 +992,73 @@ static int wide_line_draw(int t, uint32_t n, uint32_t inst, uint64_t ib, int ity
     return 1;
 }
 
+// Metal 3 直接绘制只绑定普通顶点槽。参数集、顶点自取和特殊入口仍由未实现路径报错。
+static int m3_direct_layout(const gal_prog *pg, uint64_t last, uint32_t *used) {
+    *used = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (!(pg->vs_inputs & (1u << i))) continue;
+        const nxgal_vattr *a = &g_gs.attr[i];
+        if (i >= g_gs.nattr || a->is_zero || (unsigned)a->buffer >= 16 || a->buffer >= g_gs.nvb) return 0;
+        const nxgal_vbuf *v = &g_gs.vb[a->buffer];
+        uint32_t bytes = gal_vertex_bytes(a->format);
+        if (!bytes || a->offset < 0 || a->offset > INT16_MAX || v->divisor ||
+            v->stride <= 0 || (v->stride & 3) || v->r.size <= 0) return 0;
+        uint64_t end = last * (uint32_t)v->stride + (uint32_t)a->offset + bytes;
+        if (end > (uint32_t)v->r.size) return 0;
+        *used |= 1u << a->buffer;
+    }
+    return 1;
+}
+
+static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int32_t base) {
+    int pending = 0;
+    const gal_prog *pg = gal_prog_get_draw(g_gs.prog, &pending);
+    if (pending) { gal_first_skip_note(g_gs.prog, "绘制"); return; }
+    if (!pg || pg->status || !pg->fn[1] || pg->is_compute || pg->is_tess || pg->vs_pulled ||
+        pg->nargs || pg->border_stages || pg->fs_color_round || pg->fn_lo || pg->drawid ||
+        pg->size_buf_index[1] >= 0 || pg->size_buf_index[5] >= 0 ||
+        g_gs.topology != 4 || first < 0 || base < 0) { gal_m3_unbound(0); return; }
+    for (int s = 0; s < GAL_MAX_SETS; ++s) {
+        if (pg->set_size[s] || pg->stage_set_size[1][s] || pg->stage_set_size[5][s]) { gal_m3_unbound(0); return; }
+    }
+    if (gal_state_cull_all()) return;
+    uint32_t used;
+    if (!m3_direct_layout(pg, (uint64_t)first + count - 1, &used)) {
+        GRED_ONCE("Metal 3 直接绘制跳过：顶点布局不支持或绑定区间不足"); return;
+    }
+    // 写回可能结束当前遍。先取齐所有对象，再开遍并逐次重绑，包含剪裁变化。
+    id<MTLBuffer> buffers[16] = {nil}; uint64_t off[16] = {0};
+    for (int b = 0; b < 16; ++b) if (used & (1u << b)) {
+        buffers[b] = gal_buf_read_mtl(&g_gs.vb[b].r, &off[b]);
+        if (!buffers[b] || (off[b] & 3)) { GRED_ONCE("Metal 3 顶点缓冲 %d 无效或偏移未对齐", b); return; }
+    }
+    if (gal_pass_membar_split(0)) gal_enc_end();
+    gal_pass_targetless_fit();
+    id<MTLRenderCommandEncoder> enc = (id)gal_render_enc();
+    if (!enc) { GRED_ONCE("Metal 3 直接绘制无法打开渲染通道"); return; }
+    id<MTLRenderPipelineState> p = gal_pso_get(pg, NULL, NULL);
+    if (!p) { if (gal_pso_pending()) gal_first_skip_note(g_gs.prog, "绘制（管线异步现建中）"); return; }
+    int w, h, hd, hs; gal_pass_info(&w, &h, &hd, &hs);
+    if ((hd && g_gs.depth.test && g_gs.depth.write) || (hs && g_gs.stencil.enable)) gal_pass_ds_written();
+    [enc setRenderPipelineState:p];
+    gal_state_apply_dynamic((id)enc, w, h, hd, hs);
+    for (int b = 0; b < 16; ++b) if (buffers[b]) {
+        // 开遍会递增通道编号。取对象时记录的是旧编号，绑定时须登记本遍实际读取的范围。
+        const nxgal_buf_range *r = &g_gs.vb[b].r;
+        gal_buf_note_use(r->buf, r->offset, r->size);
+        if (gal_fixed_vertex_stride()) [enc setVertexBuffer:buffers[b] offset:off[b] atIndex:GAL_VB_BASE + b];
+        else [enc setVertexBuffer:buffers[b] offset:off[b] attributeStride:g_gs.vb[b].stride atIndex:GAL_VB_BASE + b];
+    }
+    gal_cnt_on_draw((id)enc);
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count instanceCount:instances baseInstance:base];
+    extern uint32_t g_pass_draws;
+    g_stat_draws++; g_pass_draws++; gal_hang_note(1, pg, 0);
+}
+
 NXGAL_API void nxgal_draw(int32_t vertex_count, int32_t instance_count, int32_t first_vertex, int32_t first_instance) { GAL_API_LOCK();
     GP_SCOPE(GP_DRAW);
     if (vertex_count <= 0 || instance_count <= 0) return;
+    if (gal_be_kind() == GAL_BE_MTL3) { m3_draw_direct(vertex_count, instance_count, first_vertex, first_instance); return; }
     if (g_gs.topology == 14) { gal_tess_draw(0, (uint32_t)vertex_count, (uint32_t)instance_count, (uint32_t)first_vertex, 0, (uint32_t)first_instance); return; }   // 曲面片（gal_tess.m）
     int t = g_gs.topology, ok; MTLPrimitiveType pt = gal_prim(t, &ok);
     if (!ok) { GRED_ONCE("拓扑 %d 未实现（邻接），绘制跳过", t); return; }

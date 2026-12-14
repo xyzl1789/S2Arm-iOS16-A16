@@ -460,6 +460,24 @@ id<MTLBuffer> gal_buf_mtl_range(uint32_t bid, int32_t offset, int32_t len, uint6
     gbuf *b = buf_use_rw(bid, offset, len); if (!b) return nil;
     return buf_mtl(b, offset, len, mtl_offset);
 }
+// Metal 3 的直接绑定需要对象和偏移。开渲染通道前先按命令顺序写回，
+// 不把只读顶点区间标成 GPU 写入，也不丢弃暂存分配失败时保留的影子。
+id<MTLBuffer> gal_buf_read_mtl(const nxgal_buf_range *r, uint64_t *off) {
+    gbuf *b = buf_get(r->buf);
+    if (!b || r->offset < 0 || r->size <= 0 || r->offset > b->size - r->size) return nil;
+    int32_t hi = r->offset + r->size;
+    if (b->npend && pend_hit(b, r->offset, hi)) {
+        pend_flush(b);
+        if (pend_hit(b, r->offset, hi)) return nil;
+    }
+    if (b->ngp && gp_hit(b, r->offset, hi)) gp_flush(b);
+    id<MTLBuffer> m = buf_mtl(b, r->offset, r->size, off);
+    if (!m || *off > m.length || (uint64_t)r->size > m.length - *off) return nil;
+    b->touched = 1;
+    use_add(b, r->offset, hi);
+    return m;
+}
+
 // 只读绑定（常量 / 顶点 / 索引缓冲）：区间读到 pend → 绑影子的临时拷贝（镜像）；否则真缓冲
 uint64_t gal_buf_read_gpu(uint32_t bid, int32_t offset, int32_t len) {
     gbuf *b = buf_get(bid); if (!b) return 0;

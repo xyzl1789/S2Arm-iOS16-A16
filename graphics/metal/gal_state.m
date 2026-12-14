@@ -95,6 +95,14 @@ static MTLVertexFormat vfmt(int32_t f) {
     // R10G10B10A2Uint / Sint / Uscaled / Sscaled：Metal 无对应顶点格式（自取支持，gal_vpull.m），顶点描述符路径报红
     return (unsigned)f < F_COUNT ? t[f] : MTLVertexFormatInvalid;
 }
+
+// 仅接受顶点描述符能表示的格式。分量宽度沿用 gal_vpull_desc 的编码。
+uint32_t gal_vertex_bytes(int32_t fmt) {
+    if (vfmt(fmt) == MTLVertexFormatInvalid) return 0;
+    uint32_t d = gal_vpull_desc(fmt);
+    if (d == GAL_VPULL_BAD) return 0;
+    return (d & 0x80u) ? 4u : ((d & 3u) + 1u) << ((d >> 2) & 3u);
+}
 // 线宽：只记下来；线拓扑的宽线在绘制处展开（gal_draw.m / gal_wline.m），这里只管多边形线模式（三角形按边画）的宽线：照 1 像素画并报红
 float g_line_width = 1; int g_draw_wl; uint64_t g_wide_line_draws[3];
 MTLPrimitiveType gal_prim(int32_t topo, int *ok) {

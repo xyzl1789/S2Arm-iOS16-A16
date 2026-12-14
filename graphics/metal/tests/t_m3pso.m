@@ -184,6 +184,58 @@ static int run_m3_ds(void) {
     return g_fail ? 1 : 0;
 }
 
+// 通过 GAL 入口连续更新同一缓冲，第一次结果必须保留到第二次绘制之后。
+static int run_direct(void) {
+    static gal_prog pg;
+    uint32_t rt = 0;
+    if (!pso_fixture(&pg, &rt)) return 2;
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    uint32_t buf = nxgal_buf_create(96, 0);
+    if (!prog || !buf) return 2;
+    nxgal_set_program(prog);
+    nxgal_set_topology(4);
+    const float black[4] = {0,0,0,1};
+    nxgal_clear_color(0, 0, 1, 15, black);
+    for (int side = 0; side < 2; ++side) {
+        int stride = side ? 24 : 16;
+        float vertices[18] = {0};
+        for (int i = 0; i < 3; ++i) {
+            float *v = vertices + i * (stride / 4);
+            v[0] = i == 1 ? 3 : -1; v[1] = i == 2 ? 3 : -1;
+            v[2 + side] = 1;
+        }
+        nxgal_buf_set_data(buf, 16, vertices, 3 * stride);
+        nxgal_vbuf vb = {{buf, 16, 3 * stride, 0}, stride, 0};
+        nxgal_set_vertex_buffers(&vb, 1);
+        nxgal_rect sc = {side * 32, 0, 32, 64};
+        nxgal_set_scissors(&sc, 1);
+        nxgal_draw(3, 1, 0, 0);
+        CHECK(gal_buf_prepass_ok(buf, 16, 3 * stride, 1, 0) == 2,
+              "半区 %d 的顶点读取未登记到当前渲染通道", side);
+    }
+    // 末顶点的颜色到第 64 字节结束。只暴露 63 字节，即使底层缓冲够大也不能覆盖左半区。
+    extern uint64_t gal_draw_count(void);
+    CHECK(gal_draw_count() == 2, "两次正常绘制应各提交一次");
+    nxgal_vbuf short_vb = {{buf, 16, 63, 0}, 24, 0};
+    nxgal_set_vertex_buffers(&short_vb, 1);
+    nxgal_rect left = {0, 0, 32, 64}; nxgal_set_scissors(&left, 1);
+    nxgal_draw(3, 1, 0, 0);
+    CHECK(gal_draw_count() == 2, "顶点区间少一字节时不得提交");
+    uint8_t pixels[64*64][4] = {0};
+    CHECK(nxgal_tex_get_data(rt, 0, 0, pixels, sizeof pixels) == sizeof pixels, "颜色读回长度错误");
+    const uint8_t expected[2][4] = {{255,0,0,255}, {0,255,0,255}};
+    unsigned bad[2] = {0};
+    for (int n = 0; n < 64*64; ++n) {
+        int side = (n % 64) / 32;
+        bad[side] += memcmp(pixels[n], expected[side], 4) != 0;
+    }
+    for (int i = 0; i < 2; ++i) CHECK(!bad[i], "半区 %d 的 2048 个像素中 %u 个不符", i, bad[i]);
+    nxgal_set_program(0);   // 内置程序由本测试的静态变量持有
+    nxgal_buf_delete(buf); nxgal_tex_release(rt);
+    return g_fail ? 1 : 0;
+}
+
 static int run_stride(void) {
     gal_prog pg; uint32_t rt = 0;
     if (!pso_fixture(&pg, &rt)) return 2;
@@ -255,6 +307,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3async")) rc = run_m3_async();
         else if (!strcmp(mode, "m3ds")) rc = run_m3_ds();
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
+        else if (!strcmp(mode, "m3direct")) rc = run_direct();
         else rc = run_m4();
     }
     printf("%s：%d / %d 项通过\n", rc ? "失败" : "通过", g_checks - g_fail, g_checks);
@@ -307,6 +360,8 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：完整描述、无特化、5 条管线键", "mtl3", "m3", 1, 5, 1, 0);
     run_case("NXGAL_BE=mtl3：异步现建（老 completionHandler）", "mtl3", "m3async", 2, 1, 0, 1);
     run_case("NXGAL_BE=mtl3：深度 / 模板附件与 GPU 绘制", "mtl3", "m3ds", 4, 4, 0, 0);
+    run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("不设 NXGAL_BE：Metal 4 主路径（基础管线 + 特化）", NULL, "m4", 3, 1, 0, 0);
     printf("%s：%d / %d 项通过\n", g_fail ? "失败" : "通过", g_checks - g_fail, g_checks);
     return g_fail ? 1 : 0;

@@ -40,6 +40,7 @@ extern uint32_t g_obj_gen;    // 对象代数：删 / 建缓冲、贴图、采�
 void gal_state_init(void);
 MTLCompareFunction gal_cmp(int32_t op);
 MTLPrimitiveType gal_prim(int32_t topology, int *ok);
+uint32_t gal_vertex_bytes(int32_t fmt);
 id<MTLRenderPipelineState> gal_pso_get(const gal_prog *pg, uint8_t *color_round_mask, uint64_t *lop_addr);   // *lop_addr：逻辑运算入口管线的 S2ALop 参数地址（0 = 不用）
 int gal_pso_pending(void);   // 上次 gal_pso_get 返回空是因为基础管线异步现建中（调用方跳过绘制并计数，gal_state.m）
 id<MTLDepthStencilState> gal_dss_get(int has_depth, int has_stencil);

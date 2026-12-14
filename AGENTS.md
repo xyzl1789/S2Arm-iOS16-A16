@@ -19,9 +19,9 @@
 
 - 用同一组 GPU 参数编译 `graphics/metal/tests/t_gal_legacy_context.m`，签名后在 iOS 16.3–17 运行。预期选择后端 2，32 轮读回共 131072 字节一致，登记表归零。用例直接调用核心共用的选择、队列和登记函数，不链接完整 GAL。完整库实验仍需显式 `NXGAL_M3_RUNTIME=1`，已验证初始化、直接绑定拷贝和局部清屏，未接通游戏绘制。
 
-- `ios/compat16/tests/t_gal_session.c` 是单独进程的完整库回归。在 Mac 完成同版只读宿主构建后执行 `make -f ios/compat16/Makefile gal-session-test`，给 `build/ios16/gal-session` 签名后在 iOS 16.3–17 运行。把同版宿主的 `gal_helpers/m3` 放在程序旁的同名子目录中，或将 `NXGAL_HELPER_DIR` 指向该 `m3` 目录。测试先验证默认关闭，再仅在测试进程启用实验后端。每个进程执行两次会话，复用同一设备，合计 32 轮拷贝读回 131072 字节，两次检查 64×32 的两个颜色附件和深度附件，均应零错误。每轮还将 2×2 的 RGBA8 色阶图水平翻转并放大至 4×4，最近邻和线性采样各核 16 个像素。把测试中附件 1 的掩码从 5 改成 15，预期首轮仅附件 1 的 19×11 个像素不符。另可用相同库和框架，以 `-fobjc-arc` 编译 `graphics/metal/tests/t_m3enc.m`，在真机用 `NXGAL_M3_RUNTIME=1 ./t_m3enc --child mtl3 ./m3.bin` 单跑 Metal 3 分支，包含普通绘制仍会跳过的检查。
+- `ios/compat16/tests/t_gal_session.c` 是单独进程的完整库回归。在 Mac 完成同版只读宿主构建后执行 `make -f ios/compat16/Makefile gal-session-test`，给 `build/ios16/gal-session` 签名后在 iOS 16.3–17 运行。把同版宿主的 `gal_helpers/m3` 放在程序旁的同名子目录中，或将 `NXGAL_HELPER_DIR` 指向该 `m3` 目录。测试先验证默认关闭，再仅在测试进程启用实验后端。每个进程执行两次会话，复用同一设备，合计 32 轮拷贝读回 131072 字节，两次检查 64×32 的两个颜色附件和深度附件，均应零错误。每轮还将 2×2 的 RGBA8 色阶图水平翻转并放大至 4×4，最近邻和线性采样各核 16 个像素。把测试中附件 1 的掩码从 5 改成 15，预期首轮仅附件 1 的 19×11 个像素不符。另可用相同库和框架，以 `-fobjc-arc` 编译 `graphics/metal/tests/t_m3enc.m`，在真机用 `NXGAL_M3_RUNTIME=1 ./t_m3enc --child mtl3 ./m3.bin` 单跑 Metal 3 分支，包含未绑定程序时绘制会跳过的检查。
 
-- `graphics/metal/tests/t_m3pso.m` 用完整会话同一组库和框架，开启 `-fobjc-arc` 编译。iOS 测试用系统 Metal 编译固定的测试着色器。分别以 `NXGAL_M3_RUNTIME=1 ./t_m3pso --child 模式名` 启动，`m3`、`m3async`、`m3stride`、`m3ds` 分别验证同步管线、异步管线、16→24→16 字节的步长切换、三种深度模板附件下的颜色输出。iOS 16 需要两条固定步长管线，iOS 17 起用一条动态步长管线。`m3ds` 直接调用 Metal 编码器，每种附件检查 4096 个像素。
+- `graphics/metal/tests/t_m3pso.m` 用完整会话同一组库和框架，开启 `-fobjc-arc` 编译。iOS 测试用系统 Metal 编译固定的测试着色器。分别以 `NXGAL_M3_RUNTIME=1 ./t_m3pso --child 模式名` 启动，`m3`、`m3async`、`m3stride`、`m3ds` 分别验证同步管线、异步管线、16→24→16 字节的步长切换、三种深度模板附件下的颜色输出。iOS 16 需要两条固定步长管线，iOS 17 起用一条动态步长管线。`m3ds` 直接调用 Metal 编码器，每种附件检查 4096 个像素。`m3direct` 走 `nxgal_draw`，用同一缓冲的 16 字节偏移画出左红右绿各 2048 个像素。检查两次通道读取登记，再将第二次绑定的有效长度缩至 63 字节，末顶点缺一字节时应跳过，不覆盖左半区。另分别设 `NXGAL_NO_MIRROR=1` 和 `NXGAL_NO_PRELOAD=1` 复测。
 
 你在为 S2Arm 开发：把 Switch 游戏零配置移植到 iPhone / Mac / 安卓 / 鸿蒙。动手前按顺序读：
 

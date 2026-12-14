@@ -2843,7 +2843,7 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
         GLOG("后端：Metal 3（%s）", compat ? "兼容" : "强制");
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
         if (compat && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
-        if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版已支持拷贝与清屏，通用绘制仍未接通");
+        if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版已支持拷贝、清屏和无参数集的非索引三角形，完整参数绑定尚未接通");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {
