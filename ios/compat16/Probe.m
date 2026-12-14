@@ -2,6 +2,21 @@
 #import <UIKit/UIKit.h>
 #import "../../graphics/nvn/host/display_compat.h"
 #import "../../graphics/metal/legacy_resources.h"
+#ifdef S2A_READONLY_HOST16
+#import "../../graphics/metal/gal_present16.h"
+
+static NSURL *presentLibrary(void) {
+    NSURL *dir = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"gal_helpers/m3" isDirectory:YES];
+    NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:nil];
+    NSURL *result = nil;
+    for (NSURL *file in files) {
+        if (![file.lastPathComponent hasPrefix:@"gal_helper_present."] || ![file.pathExtension isEqualToString:@"metallib"]) continue;
+        if (result) return nil;
+        result = file;
+    }
+    return result;
+}
+#endif
 
 // 只用自有的 32 位整数与测试着色器。通过间接指针跨编码器传递 41 → 42，
 // 再由片元阶段从堆缓冲中读回。单队列，启用自动危险跟踪，不复用在途内存。
@@ -26,6 +41,16 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     id<MTLRenderPipelineState> render = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!render) return err.localizedDescription ?: @"渲染管线不可用";
 
+#ifdef S2A_READONLY_HOST16
+    NSURL *presentURL = presentLibrary();
+    if (!presentURL) return @"找不到唯一的 GAL 出图库，请重新安装完整的只读宿主。";
+    id<MTLLibrary> gal = [dev newLibraryWithURL:presentURL error:&err];
+    S2AGalPresent16 states = {0};
+    if (!gal || !s2a_gal16_prepare(&states, gal, &err)) return err.localizedDescription ?: @"GAL 定格或出图管线不可用";
+    id<MTLTexture> source = s2a_gal16_frame(dev, 96, 28);
+    id<MTLTexture> frame = s2a_gal16_frame(dev, 96, 28);
+    if (!source || !frame) return @"无法分配定格纹理";
+#endif
     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
     hd.storageMode = MTLStorageModeShared;
     hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
@@ -52,7 +77,11 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     [ce dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
     [ce endEncoding];
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+#ifdef S2A_READONLY_HOST16
+    pass.colorAttachments[0].texture = source;
+#else
     pass.colorAttachments[0].texture = drawable.texture;
+#endif
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
@@ -63,6 +92,10 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     [re setFragmentBuffer:args offset:0 atIndex:0];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [re endEncoding];
+#ifdef S2A_READONLY_HOST16
+    if (!s2a_gal16_encode(cb, &states, source, frame, drawable.texture, 0, 0, NO, NO))
+        return @"GAL 定格或出图编码失败";
+#endif
     [cb presentDrawable:drawable];
     // 无保留引用的命令缓冲需要管线和画布存活到完成。提交后不能再取 drawable.texture。
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
@@ -72,5 +105,17 @@ NSString *s2a_compat_probe(CAMetalLayer *layer) {
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) return cb.error.localizedDescription ?: @"GPU 执行失败";
     if (*(uint32_t *)dst.contents != 42) return @"计算结果与预期 42 不符";
+#ifdef S2A_READONLY_HOST16
+    // 仅回读自有的定格图，不读取画布。Probe.metal 的绿色在 BGRA8 中对应下列四个字节。
+    uint8_t pixels[28][96][4];
+    const uint8_t expected[] = {102, 166, 0, 255};
+    [frame getBytes:pixels bytesPerRow:sizeof pixels[0] fromRegion:MTLRegionMake2D(0, 0, 96, 28) mipmapLevel:0];
+    for (unsigned y = 0; y < 28; ++y) for (unsigned x = 0; x < 96; ++x) {
+        if (memcmp(pixels[y][x], expected, sizeof expected))
+            return [NSString stringWithFormat:@"计算读回 42，GAL 定格像素（%u，%u）颜色不符。", x, y];
+    }
+    return @"计算读回 42，GAL 定格像素校验通过。预览应为绿色。";
+#else
     return @"计算读回 42，出图应为绿色。此检查仅覆盖一组缓冲。";
+#endif
 }
