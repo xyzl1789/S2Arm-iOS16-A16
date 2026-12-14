@@ -992,7 +992,99 @@ static int wide_line_draw(int t, uint32_t n, uint32_t inst, uint64_t ib, int ity
     return 1;
 }
 
-// Metal 3 直接绘制只绑定普通顶点槽。参数集、顶点自取和特殊入口仍由未实现路径报错。
+// 只读标量参数。集 4 起是数组，另需数组对象和长度处理。每条参数占一个 64 位槽。
+// 开遍前完成可能切遍的写回，开遍后按各阶段自己的布局把快照交给编码器。
+enum { M3_SCALAR_SETS = 4, M3_ARG_LIMIT = 64 };
+typedef struct {
+    uint64_t value[M3_ARG_LIMIT];
+    id<MTLResource> indirect[M3_ARG_LIMIT];
+} m3_read_args;
+
+static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
+    const uint32_t graphics = (1u << 1) | (1u << 5);
+    if ((unsigned)pg->nargs > M3_ARG_LIMIT || (pg->nargs && (!pg->args ||
+        g_gdev.argumentBuffersSupport != MTLArgumentBuffersTier2))) return 0;
+    uint64_t slots[2][M3_SCALAR_SETS] = {0};
+    for (int i = 0; i < pg->nargs; ++i) {
+        const gal_arg *a = &pg->args[i];
+        if (a->set >= M3_SCALAR_SETS || a->count != 1 || !a->stages || (a->stages & ~graphics) ||
+            (a->offset & 7) || a->offset / 8 >= M3_ARG_LIMIT) return 0;
+        for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
+            uint64_t bit = 1ull << (a->offset / 8);
+            uint64_t *mask = &slots[st == 5][a->set];
+            if ((*mask & bit) || a->offset + 8 > pg->stage_set_size[st][a->set]) return 0;
+            *mask |= bit;
+        }
+    }
+    for (int s = 0; s < GAL_MAX_SETS; ++s) {
+        uint32_t stages = 0, max_size = 0;
+        for (int st = 1; st <= 5; st += 4) {
+            uint32_t size = pg->stage_set_size[st][s];
+            if (!size) continue;
+            if (s >= M3_SCALAR_SETS || size > M3_ARG_LIMIT * 8 || (size & 7) || !slots[st == 5][s]) return 0;
+            stages |= 1u << st;
+            if (size > max_size) max_size = size;
+        }
+        if (pg->set_size[s] != max_size || pg->set_stages[s] != stages) return 0;
+    }
+    for (int i = 0; i < pg->nargs; ++i) {
+        const gal_arg *a = &pg->args[i];
+        unsigned b = a->binding;
+        if (a->kind == GAL_ARG_UBO && b < GS_MAX_BUF) {
+            const nxgal_buf_range *r = &g_gs.ubo[b];
+            uint64_t off = 0;
+            id<MTLBuffer> m = gal_buf_read_mtl(r, &off);
+            if (!m || !m.gpuAddress || (off & 15) || r->size < 16) return 0;
+            out->indirect[i] = m;
+            out->value[i] = m.gpuAddress + off;
+        } else if (a->kind == GAL_ARG_TEX && b < GS_MAX_TEX) {
+            gal_tex *t = gal_tex_get(g_gs.tex[b]);
+            if (!t || !t->root || t->storage.buf || gal_pass_is_attachment(t->root)) return 0;
+            if (gal_pass_hidden_hit(t->root)) gal_enc_end();
+            gal_pass_clears_touch(t->root);
+            id<MTLTexture> view = t->smp ?: t->tex;
+            if (!view) return 0;
+            out->indirect[i] = view;
+            out->value[i] = res_id(view);
+        } else if (a->kind == GAL_ARG_SMP && b < GS_MAX_TEX) {
+            id<MTLSamplerState> smp = gal_sampler_get(g_gs.smp[b]);
+            uint64_t alt; float color[4], bias;
+            if (!smp || gal_sampler_border(g_gs.smp[b], &alt, color, &bias)) return 0;
+            out->value[i] = smp_id(smp);
+        } else return 0;
+        if (!out->value[i]) return 0;
+    }
+    return 1;
+}
+
+static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, const m3_read_args *args) {
+    // 写入地址和资源号不会隐式登记间接资源。采样器由 gal_release_later 保留到提交完成。
+    for (int i = 0; i < pg->nargs; ++i) {
+        const gal_arg *a = &pg->args[i];
+        if (!args->indirect[i]) continue;
+        MTLRenderStages stages = 0;
+        if (a->stages & (1u << 1)) stages |= MTLRenderStageVertex;
+        if (a->stages & (1u << 5)) stages |= MTLRenderStageFragment;
+        [enc useResource:args->indirect[i] usage:MTLResourceUsageRead stages:stages];
+        if (a->kind == GAL_ARG_UBO) {
+            const nxgal_buf_range *r = &g_gs.ubo[a->binding];
+            gal_buf_note_use(r->buf, r->offset, r->size);
+        } else gal_pass_tex_note(gal_tex_get(g_gs.tex[a->binding])->root, 0);
+    }
+    for (int st = 1; st <= 5; st += 4) for (int s = 0; s < M3_SCALAR_SETS; ++s) {
+        uint32_t size = pg->stage_set_size[st][s];
+        if (!size) continue;
+        uint64_t words[M3_ARG_LIMIT] = {0};
+        for (int i = 0; i < pg->nargs; ++i) {
+            const gal_arg *a = &pg->args[i];
+            if (a->set == s && (a->stages & (1u << st))) words[a->offset / 8] = args->value[i];
+        }
+        if (st == 1) [enc setVertexBytes:words length:size atIndex:s];
+        else [enc setFragmentBytes:words length:size atIndex:s];
+    }
+}
+
+// Metal 3 直接绘制只绑定普通顶点槽。顶点自取和特殊入口仍由未实现路径报错。
 static int m3_direct_layout(const gal_prog *pg, uint64_t last, uint32_t *used) {
     *used = 0;
     for (int i = 0; i < 32; ++i) {
@@ -1015,13 +1107,14 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
     const gal_prog *pg = gal_prog_get_draw(g_gs.prog, &pending);
     if (pending) { gal_first_skip_note(g_gs.prog, "绘制"); return; }
     if (!pg || pg->status || !pg->fn[1] || pg->is_compute || pg->is_tess || pg->vs_pulled ||
-        pg->nargs || pg->border_stages || pg->fs_color_round || pg->fn_lo || pg->drawid ||
+        pg->border_stages || pg->fs_color_round || pg->fn_lo || pg->drawid ||
         pg->size_buf_index[1] >= 0 || pg->size_buf_index[5] >= 0 ||
         g_gs.topology != 4 || first < 0 || base < 0) { gal_m3_unbound(0); return; }
-    for (int s = 0; s < GAL_MAX_SETS; ++s) {
-        if (pg->set_size[s] || pg->stage_set_size[1][s] || pg->stage_set_size[5][s]) { gal_m3_unbound(0); return; }
-    }
     if (gal_state_cull_all()) return;
+    m3_read_args args = {0};
+    if (!m3_prepare_args(pg, &args)) {
+        GRED_ONCE("Metal 3 直接绘制跳过：只读参数布局不支持或资源未绑定"); return;
+    }
     uint32_t used;
     if (!m3_direct_layout(pg, (uint64_t)first + count - 1, &used)) {
         GRED_ONCE("Metal 3 直接绘制跳过：顶点布局不支持或绑定区间不足"); return;
@@ -1049,6 +1142,7 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
         if (gal_fixed_vertex_stride()) [enc setVertexBuffer:buffers[b] offset:off[b] atIndex:GAL_VB_BASE + b];
         else [enc setVertexBuffer:buffers[b] offset:off[b] attributeStride:g_gs.vb[b].stride atIndex:GAL_VB_BASE + b];
     }
+    if (pg->nargs) m3_bind_args(enc, pg, &args);
     gal_cnt_on_draw((id)enc);
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count instanceCount:instances baseInstance:base];
     extern uint32_t g_pass_draws;

@@ -33,6 +33,10 @@ static const char *k_msl =
 "struct VOut { float4 pos [[position]]; float2 uv; };\n"
 "vertex VOut vs_main(VIn in [[stage_in]]) { VOut o; o.pos = float4(in.pos, 0.0, 1.0); o.uv = in.uv; return o; }\n"
 "fragment float4 fs_main(VOut in [[stage_in]]) { return float4(in.uv, 0.0, 1.0); }\n"
+"struct Tint { constant float4 *rgba [[id(0)]]; };\n"
+"vertex VOut vs_sample(VIn in [[stage_in]], constant Tint &t [[buffer(0)]]) { VOut o; o.pos = float4(in.pos, 0.0, t.rgba[0].w); o.uv = in.uv + float2(0.5 * t.rgba[0].y, 0); return o; }\n"
+"struct Sampled { texture2d<float> tex [[id(0)]]; sampler smp [[id(1)]]; };\n"
+"fragment float4 fs_sample(VOut in [[stage_in]], constant Tint &t [[buffer(0)]], constant Sampled &s [[buffer(2)]]) { return t.rgba[0] * s.tex.sample(s.smp, in.uv); }\n"
 "kernel void cs_main(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { o[gid] = gid; }\n";
 
 // 造一条「程序」：函数描述（库 + 名）+ 两个顶点输入属性 + 一张 RGBA8 渲染目标；成功返回 1
@@ -236,6 +240,68 @@ static int run_direct(void) {
     return g_fail ? 1 : 0;
 }
 
+static int run_args(void) {
+    static gal_prog pg;
+    static gal_arg args[] = {
+        {GAL_ARG_UBO, 0, 3, 0, 1, (1u << 1) | (1u << 5), 0},
+        {GAL_ARG_TEX, 2, 7, 0, 1, 1u << 5, 0},
+        {GAL_ARG_SMP, 2, 7, 8, 1, 1u << 5, 0},
+    };
+    uint32_t rt = 0;
+    if (!pso_fixture(&pg, &rt)) return 2;
+    pg.hash++;
+    pg.fn[1] = gal_be_fn_desc(pg.fn[1].library, @"vs_sample");
+    pg.fn[5] = gal_be_fn_desc(pg.fn[1].library, @"fs_sample");
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    pg.args = args; pg.nargs = 3;
+    pg.set_size[0] = pg.stage_set_size[1][0] = pg.stage_set_size[5][0] = 8;
+    pg.set_size[2] = pg.stage_set_size[5][2] = 16;
+    pg.set_stages[0] = (1u << 1) | (1u << 5);
+    pg.set_stages[2] = 1u << 5;
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    const float vertices[] = {-1,-1,.25f,.5f, 3,-1,.25f,.5f, -1,3,.25f,.5f};
+    uint32_t buf = nxgal_buf_create(sizeof vertices, 0), ubo = nxgal_buf_create(64, 0);
+    nxgal_sampler_info si = {1,1,1,2,2,2,0,8,{0},0,1000,0,1};
+    uint32_t smp = nxgal_sampler_create(&si);
+    nxgal_tex_info ti = {2,1,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t tex[] = {nxgal_tex_create(&ti), nxgal_tex_create(&ti)};
+    if (!prog || !buf || !ubo || !smp || !tex[0] || !tex[1]) return 2;
+    // 顶点用常量选列，片元用同一常量选通道。两张纹理的右列绿色都与左列不同。
+    const uint8_t data[2][8] = {{96,128,32,255, 255,64,255,255}, {32,192,64,255, 0,224,255,255}};
+    for (int i = 0; i < 2; ++i) nxgal_tex_set_data(tex[i], 0, 0, NULL, data[i], 8);
+    nxgal_buf_set_data(buf, 0, vertices, sizeof vertices);
+    nxgal_vbuf vb = {{buf,0,sizeof vertices,0},16,0}; nxgal_set_vertex_buffers(&vb, 1);
+    nxgal_buf_assign ua = {3,{ubo,16,16,0}}; nxgal_set_uniform_buffers(&ua, 1);
+    nxgal_set_program(prog); nxgal_set_topology(4);
+    const float black[] = {0,0,0,1}; nxgal_clear_color(0,0,1,15,black);
+    extern uint64_t gal_draw_count(void);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t tid = tex[i >= 2];
+        const float tint[] = {i == 0, i != 0, 0, 1};
+        if (i < 2) nxgal_buf_set_data(ubo,16,tint,sizeof tint);
+        nxgal_set_texture_sampler(5,7,tid,i == 3 ? 0 : smp);
+        nxgal_rect sc = {16*i,0,16,64}; nxgal_set_scissors(&sc,1);
+        nxgal_draw(3,1,0,0);
+        if (i < 3) {
+            CHECK(gal_draw_count() == (uint64_t)i + 1, "色带 %d 未提交", i);
+            CHECK(gal_buf_prepass_ok(ubo,16,16,1,0) == 2 && gal_pass_tex_used(gal_tex_get(tid)->root), "色带 %d 资源漏登记", i);
+        } else CHECK(gal_draw_count() == 3, "采样器缺失时不能复用旧绑定");
+    }
+    nxgal_sampler_release(smp); nxgal_tex_release(tex[0]); nxgal_tex_release(tex[1]);
+    nxgal_buf_delete(ubo); nxgal_buf_delete(buf);
+    uint8_t pixels[64*64][4] = {0};
+    CHECK(nxgal_tex_get_data(rt,0,0,pixels,sizeof pixels) == sizeof pixels, "参数集绘制读回长度错误");
+    const uint8_t expected[4][4] = {{96,0,0,255},{0,64,0,255},{0,224,0,255},{0,0,0,255}};
+    unsigned bad[4] = {0};
+    for (int n = 0; n < 64*64; ++n) {
+        int band = n % 64 / 16;
+        bad[band] += memcmp(pixels[n], expected[band], 4) != 0;
+    }
+    for (int i = 0; i < 4; ++i) CHECK(!bad[i], "色带 %d 的 1024 个像素中 %u 个不符", i, bad[i]);
+    nxgal_set_program(0); nxgal_tex_release(rt);
+    return g_fail ? 1 : 0;
+}
+
 static int run_stride(void) {
     gal_prog pg; uint32_t rt = 0;
     if (!pso_fixture(&pg, &rt)) return 2;
@@ -308,6 +374,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3ds")) rc = run_m3_ds();
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
+        else if (!strcmp(mode, "m3args")) rc = run_args();
         else rc = run_m4();
     }
     printf("%s：%d / %d 项通过\n", rc ? "失败" : "通过", g_checks - g_fail, g_checks);
@@ -362,6 +429,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：深度 / 模板附件与 GPU 绘制", "mtl3", "m3ds", 4, 4, 0, 0);
     run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
     run_case("不设 NXGAL_BE：Metal 4 主路径（基础管线 + 特化）", NULL, "m4", 3, 1, 0, 0);
     printf("%s：%d / %d 项通过\n", g_fail ? "失败" : "通过", g_checks - g_fail, g_checks);
     return g_fail ? 1 : 0;

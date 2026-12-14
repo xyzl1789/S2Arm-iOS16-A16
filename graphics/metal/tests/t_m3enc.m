@@ -4,7 +4,7 @@
 //   ② 预载：新缓冲之间的拷贝进预载命令缓冲，同一次提交里在录流再读它（预载必须排在在录缓冲之前）；
 //   ③ 贴图：RGBA8 写数据 → 贴图拷贝 → 读回；渲染目标整清（通道开头 load = Clear）→ 读回；D32 整清 → 读回；贴图拷到缓冲 → 读缓冲；
 //   ④ 只有 Metal 3：计算编码器本体（nxgal_test_m3_cmp_enc，setBuffer 绑定，不经参数表）两条相依派发（编码器内屏障）+ blit 拷出（编码器之间的栅栏）；
-//      试一次绘制：参数绑定（M3-7）未合入，应报红跳过、计数 +1、不崩。
+//      未绑定绘制程序时应报红跳过、计数 +1、不崩。
 // 期望值全部手算（不跑被测实现推），并且两个子进程的读回逐字节相同。
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -140,7 +140,7 @@ static void t_m3_compute(void) {
     nxgal_test_m3enc(st); uint64_t d0 = st[2];
     nxgal_draw(3, 1, 0, 0);
     nxgal_test_m3enc(st);
-    CHECK(st[2] == d0 + 1, "绘制应因参数绑定未合入报红跳过（跳过计数 %llu → %llu）", (unsigned long long)d0, (unsigned long long)st[2]);
+    CHECK(st[2] == d0 + 1, "未绑定绘制程序时应报红跳过（跳过计数 %llu → %llu）", (unsigned long long)d0, (unsigned long long)st[2]);
     CHECK(st[6] == 1, "Metal 3 编码器之间的栅栏没建");
     printf("  · blit 拆编码器 %llu 次；跳过 绘制 %llu / 派发 %llu / 遍内清屏 %llu / 辅助绘制 %llu\n",
            (unsigned long long)st[1], (unsigned long long)st[2], (unsigned long long)st[3], (unsigned long long)st[4], (unsigned long long)st[5]);
