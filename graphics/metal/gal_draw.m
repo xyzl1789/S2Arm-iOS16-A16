@@ -1010,7 +1010,7 @@ typedef struct {
     uint64_t value[M3_ARG_LIMIT];
     id<MTLResource> indirect[M3_ARG_LIMIT];
     id<MTLTexture> root[M3_ARG_LIMIT];
-    m3_size_table tables[2][M3_SCALAR_SETS];
+    m3_size_table tables[6][GAL_MAX_SETS];
 } m3_read_args;
 
 // 反射会合并两阶段相同位置的长度表参数，但表内的绑定仍按阶段独立编号。
@@ -1021,7 +1021,7 @@ static int m3_prepare_sizes(const gal_prog *pg, int st, int set, m3_size_table *
         if (a->kind != GAL_ARG_SSBO || a->set != set || !(a->stages & (1u << st))) continue;
         if (a->binding >= GS_MAX_BUF || a->slot >= M3_ARG_LIMIT || sizes[a->slot]) return 0;
         const nxgal_buf_range *r = &g_gs.ssbo[a->binding];
-        if (r->write || r->size <= 0) return 0;
+        if (r->size <= 0) return 0;
         sizes[a->slot] = (uint32_t)r->size;
         if (n <= a->slot) n = a->slot + 1;
     }
@@ -1034,33 +1034,33 @@ static int m3_prepare_sizes(const gal_prog *pg, int st, int set, m3_size_table *
 }
 
 static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
-    const uint32_t graphics = (1u << 1) | (1u << 5);
+    const uint32_t supported = (1u << 0) | (1u << 1) | (1u << 5);
     if ((unsigned)pg->nargs > M3_ARG_LIMIT || (pg->nargs && (!pg->args ||
         g_gdev.argumentBuffersSupport != MTLArgumentBuffersTier2))) return 0;
-    uint64_t slots[2][GAL_MAX_SETS] = {0};
+    uint64_t slots[6][GAL_MAX_SETS] = {{0}};
     uint32_t total = 0;
     for (int i = 0; i < pg->nargs; ++i) {
         const gal_arg *a = &pg->args[i];
         uint32_t start = a->offset / 8;
-        if (a->set >= GAL_MAX_SETS || !a->count || !a->stages || (a->stages & ~graphics) ||
+        if (a->set >= GAL_MAX_SETS || !a->count || !a->stages || (a->stages & ~supported) ||
             (a->offset & 7) || a->count > M3_ARG_LIMIT - total || start > M3_ARG_LIMIT - a->count) return 0;
         if ((a->count > 1 || a->set >= M3_SCALAR_SETS) &&
             a->kind != GAL_ARG_TEX && a->kind != GAL_ARG_SMP) return 0;
         out->first[i] = total;
         total += a->count;
         uint64_t bits = (UINT64_MAX >> (64 - a->count)) << start;
-        for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
-            uint64_t *mask = &slots[st == 5][a->set];
+        for (int st = 0; st <= 5; ++st) if (a->stages & (1u << st)) {
+            uint64_t *mask = &slots[st][a->set];
             if ((*mask & bits) || (start + a->count) * 8 > pg->stage_set_size[st][a->set]) return 0;
             *mask |= bits;
         }
     }
     for (int s = 0; s < GAL_MAX_SETS; ++s) {
         uint32_t stages = 0, max_size = 0;
-        for (int st = 1; st <= 5; st += 4) {
+        for (int st = 0; st < 6; ++st) {
             uint32_t size = pg->stage_set_size[st][s];
             if (!size) continue;
-            if (size > M3_ARG_LIMIT * 8 || (size & 7) || !slots[st == 5][s]) return 0;
+            if (size > M3_ARG_LIMIT * 8 || (size & 7) || !slots[st][s]) return 0;
             stages |= 1u << st;
             if (size > max_size) max_size = size;
         }
@@ -1072,8 +1072,8 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         unsigned b = a->binding;
         if (a->kind == GAL_ARG_SIZES) {
             if (b != 0xffff || a->set >= M3_SCALAR_SETS || a->count != 1) return 0;
-            for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
-                if (!m3_prepare_sizes(pg, st, a->set, &out->tables[st == 5][a->set])) return 0;
+            for (int st = 0; st < 6; ++st) if (a->stages & (1u << st)) {
+                if (!m3_prepare_sizes(pg, st, a->set, &out->tables[st][a->set])) return 0;
             }
             size_stages |= a->stages;
             continue;
@@ -1081,9 +1081,11 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         if ((a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) && b < GS_MAX_BUF) {
             int storage = a->kind == GAL_ARG_SSBO;
             const nxgal_buf_range *r = storage ? &g_gs.ssbo[b] : &g_gs.ubo[b];
-            if (storage && r->write) return 0;
+            if (storage && r->write && !(a->stages & 1u)) return 0;
             uint64_t off = 0;
-            id<MTLBuffer> m = gal_buf_read_mtl(r, &off);
+            id<MTLBuffer> m = storage && r->write
+                ? gal_buf_mtl_range(r->buf, r->offset, r->size, &off)
+                : gal_buf_read_mtl(r, &off);
             if (!m || !m.gpuAddress || (off & 15) || r->size < (storage ? 4 : 16)) return 0;
             unsigned first = out->first[i];
             out->indirect[first] = m;
@@ -1124,7 +1126,7 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
             if (!out->value[k]) return 0;
         }
     }
-    for (int st = 1; st <= 5; st += 4) {
+    for (int st = 0; st < 6; ++st) if (st == 0 || st == 1 || st == 5) {
         int slot = pg->size_buf_index[st];
         if (slot != -1 && (slot != 24 || !(size_stages & (1u << st)))) return 0;
     }
@@ -1157,7 +1159,7 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
             const gal_arg *a = &pg->args[i];
             if (a->set != s || !(a->stages & (1u << st))) continue;
             if (a->kind == GAL_ARG_SIZES) {
-                const m3_size_table *t = &args->tables[st == 5][s];
+                const m3_size_table *t = &args->tables[st][s];
                 [enc useResource:t->buffer usage:MTLResourceUsageRead stages:st == 1 ? MTLRenderStageVertex : MTLRenderStageFragment];
                 words[a->offset / 8] = t->buffer.gpuAddress + t->offset;
                 // SPIRV-Cross 的额外入口参数与集内的表指向相同的快照。
@@ -1172,6 +1174,41 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
         if (st == 1) [enc setVertexBytes:words length:size atIndex:s];
         else [enc setFragmentBytes:words length:size atIndex:s];
     }
+}
+
+static int m3_bind_compute(id<MTLComputeCommandEncoder> enc, const gal_prog *pg, const m3_read_args *args) {
+    for (int i = 0; i < pg->nargs; ++i) {
+        const gal_arg *a = &pg->args[i];
+        unsigned first = args->first[i];
+        if (!args->indirect[first]) continue;
+        MTLResourceUsage usage = MTLResourceUsageRead;
+        if (a->kind == GAL_ARG_SSBO && g_gs.ssbo[a->binding].write) usage |= MTLResourceUsageWrite;
+        for (uint32_t j = 0; j < a->count; ++j) {
+            id<MTLResource> resource = args->indirect[first + j];
+            if (!resource) return 0;
+            [enc useResource:resource usage:usage];
+        }
+    }
+    for (int s = 0; s < GAL_MAX_SETS; ++s) {
+        uint32_t size = pg->stage_set_size[0][s];
+        if (!size) continue;
+        uint64_t words[M3_ARG_LIMIT] = {0};
+        for (int i = 0; i < pg->nargs; ++i) {
+            const gal_arg *a = &pg->args[i];
+            if (a->set != s || !(a->stages & 1u)) continue;
+            if (a->kind == GAL_ARG_SIZES) {
+                const m3_size_table *t = &args->tables[0][s];
+                if (!t->buffer || !t->buffer.gpuAddress) return 0;
+                [enc useResource:t->buffer usage:MTLResourceUsageRead];
+                words[a->offset / 8] = t->buffer.gpuAddress + t->offset;
+                if (pg->size_buf_index[0] == 24) [enc setBuffer:t->buffer offset:t->offset atIndex:24];
+            } else {
+                memcpy(words + a->offset / 8, args->value + args->first[i], a->count * sizeof *words);
+            }
+        }
+        [enc setBytes:words length:size atIndex:s];
+    }
+    return 1;
 }
 
 // Metal 3 直接绘制只绑定普通顶点槽。顶点自取和特殊入口仍由未实现路径报错。
@@ -1621,10 +1658,15 @@ static cpso_ent *g_cpso; static int g_ncpso;
 // 着色器函数 → 计算管线，按键缓存（计算程序按程序哈希；曲面的顶点 / TCS 计算核按着色器键）
 id<MTLComputePipelineState> gal_fn_compute_pso(id fn, uint64_t key) {
     for (int i = 0; i < g_ncpso; i++) if (g_cpso[i].hash == key) return g_cpso[i].p;
-    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
-    d.computeFunctionDescriptor = fn;
     NSError *e = nil;
-    id<MTLComputePipelineState> p = gal_new_compute_pso(d, &e);
+    id descriptor;
+    if (gal_be_kind() == GAL_BE_MTL3) descriptor = gal_be_compute_desc((id)fn, nil);
+    else {
+        MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+        d.computeFunctionDescriptor = fn;
+        descriptor = d;
+    }
+    id<MTLComputePipelineState> p = gal_new_compute_pso(descriptor, &e);
     // 编不过也记进缓存（p = nil）：以后同键直接返回空、不再重编。10-21 怪猎 98e4eb43c87f2b1c 运行时编一次约 1.6 秒（系统编译服务中止后返回空），
     //   不缓存就每次派发都在 API 锁里重编一遍，表现为持续卡顿
     if (!p) { static int n; if (n++ < 8) GLOG("【红】计算管线编译失败（键 %016llx）：%s；记为编不过，同键不再重编", (unsigned long long)key, e.localizedDescription.UTF8String); }
@@ -1665,7 +1707,7 @@ static int dispatch_hoistable(const gal_prog *pg) {
 NXGAL_API void nxgal_dispatch(int32_t x, int32_t y, int32_t z) { GAL_API_LOCK();
     GP_SCOPE(GP_DRAW);
     if (x <= 0 || y <= 0 || z <= 0) return;
-    if (!draw_init()) return;
+    if (gal_be_kind() != GAL_BE_MTL3 && !draw_init()) return;
     int pend = 0; const gal_prog *pg = gal_prog_get_draw(g_gs.prog, &pend);
     if (pend) { gal_first_skip_note(g_gs.prog, "派发"); return; }
     if (!pg || !pg->is_compute || !pg->fn[0] || pg->status != 0) { GRED_ONCE("派发时没有有效的计算程序（程序 %u）", g_gs.prog); return; }
@@ -1673,8 +1715,26 @@ NXGAL_API void nxgal_dispatch(int32_t x, int32_t y, int32_t z) { GAL_API_LOCK();
     if (!p) return;
     // 线程组超管线上限（10-24 图形接口盘点静默 4）：Vulkan 里本地尺寸只受设备上限约束（Switch 程序 ≤ 1024，设备上限都够），Metal 按管线给上限，
     //   寄存器压满的程序可能 < 1024；按超限的尺寸派发是未定义行为。报红跳过（不改管线描述符：改了出包归档里的计算管线就对不上键、首遇现编）
-    { MTLSize tg0 = pg->threadgroup; NSUInteger tt = (tg0.width ? tg0.width : 1) * (tg0.height ? tg0.height : 1) * (tg0.depth ? tg0.depth : 1);
+    { MTLSize tg = pg->threadgroup; NSUInteger tt = (tg.width ? tg.width : 1) * (tg.height ? tg.height : 1) * (tg.depth ? tg.depth : 1);
       if (tt > p.maxTotalThreadsPerThreadgroup) { GRED_ONCE("计算着色器 %016llx 线程组 %lu 个线程超过管线上限 %lu（寄存器压力），跳过派发", (unsigned long long)pg->hash, (unsigned long)tt, (unsigned long)p.maxTotalThreadsPerThreadgroup); return; } }
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        if (pg->cs_spill || pg->border_stages) { GRED_ONCE("Metal 3 计算派发跳过：共享内存溢出或边框色模拟尚未接通"); return; }
+        preflush_nonmirror(pg);
+        clears_touch(pg);
+        m3_read_args args = {0};
+        if (!m3_prepare_args(pg, &args)) { GRED_ONCE("Metal 3 计算派发跳过：参数布局不支持或资源未绑定"); return; }
+        if (PSTAT_ON()) pstat_samples(pg, 1);
+        id<MTLComputeCommandEncoder> e = gal_m3_compute_enc();
+        if (!e) return;
+        g_disp_n[0]++;
+        [e setComputePipelineState:p];
+        if (!m3_bind_compute(e, pg, &args)) { GRED_ONCE("Metal 3 计算派发跳过：计算参数绑定失败"); return; }
+        MTLSize tg = pg->threadgroup; if (!tg.width) tg = MTLSizeMake(1, 1, 1);
+        [e dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:tg];
+        gal_hang_note(2, pg, (int64_t)x * y * z);
+        g_gs.dirty |= GS_ARGS;
+        return;
+    }
     SW_SCOPE(SW_DISPATCH, sw_dispatch_dep(pg));   // 调度测算：派发挪到遍外是否真有依赖
     // 遍内派发挪到当前遍之前（帧级调度，帧率能耗线 10-21；NXGAL_PREPASS_OFF=1 退回切遍）：判过 dispatch_hoistable 就录进遍前段，本遍照常接着画；
     // 遍前段没开（本帧前两帧没人要过）就记一笔「想要」，这次照旧切遍。用到的缓冲有待拷回镜像的，拷回先录进遍前段（之后 preflush 无事可做、不切遍）；

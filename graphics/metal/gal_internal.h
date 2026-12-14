@@ -79,7 +79,8 @@ id<MTLSharedEvent> gal_commit_event(void); // 只用于等待 gal_commit 返回�
 // 渲染编码器由 gal_pass.m 按当前渲染目标开（gal_render_enc），这里只负责登记 / 屏障
 id<MTL4RenderCommandEncoder> gal_render_begin_desc(MTL4RenderPassDescriptor *d);
 id<MTL4ComputeCommandEncoder> gal_blit_enc(void);    // 拷贝编码器（Metal 4 拷贝 / 计算合一；Metal 3 是 MTLBlitCommandEncoder，第二条起换新编码器）；同一编码器内相邻两条之间也加屏障
-id gal_cmp_enc(void);                                  // 计算派发用的编码器：Metal 4 = gal_blit_enc；Metal 3 = MTLComputeCommandEncoder（参数绑定 M3-7 合入前报红返回 nil）
+id gal_cmp_enc(void);                                  // 计算派发用的编码器：Metal 4 = gal_blit_enc；Metal 3 由参数绑定派发路径单独取编码器
+id gal_m3_compute_enc(void);                         // Metal 3 参数绑定派发用的 MTLComputeCommandEncoder
 id gal_preload_cmp_enc(void);                          // 预载里的计算派发：Metal 4 = gal_preload_enc；Metal 3 报红返回 nil（同上）
 int gal_m3_unbound(int what);                          // Metal 3 下参数绑定（M3-7）未合入：报红并返回 1 = 本次绘制 / 派发跳过（what：0 绘制 1 派发 2 遍内清屏 3 辅助绘制）；Metal 4 返回 0
 id gal_cur_enc(int *kind);

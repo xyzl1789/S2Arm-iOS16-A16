@@ -1033,6 +1033,9 @@ id gal_cmp_enc(void) {
     if (g_gal_be == GAL_BE_MTL4) return gal_blit_enc();
     return gal_m3_unbound(1) ? nil : cmp_enc3();
 }
+id<MTLComputeCommandEncoder> gal_m3_compute_enc(void) {
+    return g_gal_be == GAL_BE_MTL3 ? cmp_enc3() : nil;
+}
 // Metal 3 预载：单独一条命令缓冲上的 blit 编码器，提交时排在在录缓冲之前（gal_commit_mtl3）。开头等 g_fence3、收尾更新它；
 // 在录缓冲里比预载先开的编码器不等预载——预载只写本次提交还没用到的区间（调用方保证，同 Metal 4），它们不读这些区间
 static id preload_enc3(void) {
@@ -2858,7 +2861,7 @@ static int gal_init_session(int probe) { GAL_API_LOCK();
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
         if (compat && !probe && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
         if (probe) GLOG("只读宿主正在检查 Metal 3 离屏窗口");
-        else if (compat) GLOG("【注】NXGAL_M3_RUNTIME=1 放行实验：支持拷贝、清屏、三角形索引与非索引绘制、只读缓冲、纹理和采样器数组；计算与写入型参数绑定尚未开放");
+        else if (compat) GLOG("【注】NXGAL_M3_RUNTIME=1 放行实验：支持拷贝、清屏、三角形索引与非索引绘制、只读缓冲、纹理和采样器数组，以及计算阶段参数缓冲与只读 / 可写存储缓冲；图像写入、常量缓冲长度表、共享内存溢出和边框色模拟尚未开放");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {

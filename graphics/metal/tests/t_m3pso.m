@@ -47,6 +47,8 @@ static const char *k_msl =
 "    VOut o; o.pos = float4(in.pos,0,1); o.uv = float2(s.values[0], s.sizes[0] == lens[0] ? s.sizes[0] : 255u) + in.uv; return o; }\n"
 "fragment float4 fs_storage(VOut in [[stage_in]], constant Storage &s [[buffer(1)]], constant uint *lens [[buffer(24)]]) {\n"
 "    float n = s.sizes[0] == lens[0] ? s.sizes[0] : 255u; return float4(in.uv.x, s.values[0], in.uv.y + 2*n, 255) / 255.0; }\n"
+"struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; };\n"
+"kernel void cs_args(constant CArgs &a [[buffer(0)]], uint gid [[thread_position_in_grid]]) { a.output[gid] = a.input[gid] + 17u; }\n"
 "kernel void cs_main(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { o[gid] = gid; }\n";
 
 // 造一条「程序」：函数描述（库 + 名）+ 两个顶点输入属性 + 一张 RGBA8 渲染目标；成功返回 1
@@ -416,7 +418,42 @@ static int reopen_layer(void) {
     return g_fail ? 1 : 0;
 }
 
-// 两组数组各取两个元素。先更新纹理，再更新采样器，最后解除独立集绑定。
+// 计算参数缓冲：一条只读输入和一条可写输出，64 个线程逐项加 17。
+static int run_compute(void) {
+    static gal_prog pg;
+    static gal_arg args[] = {
+        {GAL_ARG_SSBO,0,7,0,1,1u<<0,0}, {GAL_ARG_SSBO,0,9,8,1,1u<<0,0},
+    };
+    (void)memset((void *)&pg,0,sizeof pg);
+    NSError *error = nil;
+    id<MTLLibrary> lib = fx_lib(g_gdev,@"m3compute",@(k_msl),&error);
+    if (!lib) { printf("  ✗ 建计算着色器库失败：%s\n",error.localizedDescription.UTF8String); return 2; }
+    pg.hash = 0x0000011500000013ull;
+    pg.fn[0] = gal_be_fn_desc(lib,@"cs_args");
+    pg.live = 1; pg.is_compute = 1; pg.threadgroup = MTLSizeMake(64,1,1);
+    pg.args = args; pg.nargs = 2;
+    pg.set_size[0] = pg.stage_set_size[0][0] = 16; pg.set_stages[0] = 1;
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    enum { N = 64 };
+    uint32_t input = nxgal_buf_create(N*sizeof(uint32_t),0), output = nxgal_buf_create(N*sizeof(uint32_t),0);
+    uint32_t src[N], got[N]; for (uint32_t i=0;i<N;++i) src[i]=i*3+5;
+    if (!prog || !input || !output) return 2;
+    nxgal_buf_set_data(input,0,src,sizeof src);
+    nxgal_buf_assign binds[] = {{7,{input,0,sizeof src,0}},{9,{output,0,sizeof got,1}}};
+    nxgal_set_storage_buffers(binds,2);
+    nxgal_set_program(prog);
+    nxgal_dispatch(1,1,1);
+    CHECK(nxgal_buf_get_data(output,0,sizeof got,got)==0,"Metal 3 计算输出读回失败");
+    for (uint32_t i=0;i<N;++i) CHECK(got[i]==src[i]+17,"计算元素 %u：期望 %u，实际 %u",i,src[i]+17,got[i]);
+    nxgal_buf_assign missing = {9,{0,0,0,1}}; nxgal_set_storage_buffers(&missing,1);
+    nxgal_dispatch(1,1,1);
+    uint32_t after[N]; CHECK(nxgal_buf_get_data(output,0,sizeof after,after)==0,"缺失输出后的保护读回失败");
+    CHECK(!memcmp(after,got,sizeof got),"缺失可写 SSBO 时派发仍改动了输出");
+    nxgal_set_program(0); nxgal_buf_delete(input); nxgal_buf_delete(output);
+    return g_fail ? 1 : 0;
+}
+
 static int run_arrays(void) {
     static gal_prog pg;
     static gal_arg args[] = {
@@ -695,6 +732,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
         else if (!strcmp(mode, "m3indexed")) rc = run_indexed();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
+        else if (!strcmp(mode, "m3compute")) rc = run_compute();
         else if (!strcmp(mode, "m3arrays")) rc = run_arrays();
         else if (!strcmp(mode, "m3storage")) rc = run_storage();
         else if (!strcmp(mode, "m3args")) rc = run_args(0);
@@ -758,6 +796,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：索引宽度、顶点偏移与区间", "mtl3", "m3indexed", 9, 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：计算参数只读输入与可写输出", "mtl3", "m3compute", 12, 0, 1, 0);
     run_case("NXGAL_BE=mtl3：纹理和采样器数组", "mtl3", "m3arrays", 11, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双阶段存储缓冲与长度表", "mtl3", "m3storage", 10, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
