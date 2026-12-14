@@ -1,5 +1,5 @@
 > [!IMPORTANT]
-> 这里是 [S2Arm](https://github.com/jhaizhou-ops/S2Arm) 的 A16 / iOS 16.3.1 实验分支。登录 GitHub，进入 [Actions](https://github.com/xyzl1789/S2Arm-iOS16-A16/actions/workflows/ios16.yml) 最近一次成功的运行，在摘要或 **Artifacts** 下载 `S2Arm-Host-iOS16`，也可选轻量检查版 `S2Arm-Check-iOS16`。解开 ZIP，在 Mac 上用 `shasum -a 256 -c SHA256SUMS` 校验，再解开 `.tar.gz` 得到临时签名的 `.app`。两版均不能直接在普通 iPhone 上安装，只提供目录浏览和 Metal 检查。以下是上游介绍。
+> 这里是 [S2Arm](https://github.com/jhaizhou-ops/S2Arm) 的 A16 / iOS 16.3.1 实验分支。登录 GitHub，进入 [Actions](https://github.com/xyzl1789/S2Arm-iOS16-A16/actions/workflows/ios16.yml) 最近一次成功的运行，在摘要或 **Artifacts** 下载 `S2Arm-Host-iOS16`，也可选轻量检查版 `S2Arm-Check-iOS16`。解开 ZIP 可取得临时签名的 `.ipa` 和 `SHA256SUMS`，在 Mac 上用 `shasum -a 256 -c SHA256SUMS` 校验。两版均不能直接在普通 iPhone 上安装，只提供目录浏览和 Metal 检查。以下是上游介绍。
 
 <p align="center"><a href="https://s2arm.com"><img src="docs/images/s2arm-wordmark.png" width="420" alt="S2Arm"></a><br><a href="https://s2arm.com">s2arm.com</a></p>
 

@@ -12,6 +12,9 @@ on:
       - 'tools/toolchain.env'
       - 'tools/pathfix.mk'
       - 'ios/compat16/**'
+      - 'pack/app_bundle.py'
+      - 'pack/shell/manifest.py'
+      - 'pack/widget_ext.py'
       - 'ios/widget/**'
       - 'shell/Sources/**'
       - 'ios/app.m'
@@ -219,7 +222,7 @@ jobs:
           DOWNLOAD_URL: ${{ steps.host_download.outputs.artifact-url }}
         run: |
           echo "[下载只读宿主]($DOWNLOAD_URL) · 包含 NativeAOT 和渲染库" >> "$GITHUB_STEP_SUMMARY"
-          echo '登录 GitHub 后下载。解开 ZIP 和 tar.gz 即可取得临时签名的 .app。游戏启动关闭。' >> "$GITHUB_STEP_SUMMARY"
+          echo '登录 GitHub 后下载并解开 ZIP，得到 IPA 和 SHA256SUMS。测试版使用临时签名，普通设备安装前需重签，游戏启动关闭。' >> "$GITHUB_STEP_SUMMARY"
 
   libraries:
     name: 发行实验性静态库

@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **A16 / iOS 16.3.1 实验分支**，基于 [S2Arm 上游](https://github.com/jhaizhou-ops/S2Arm)。登录 GitHub，打开 [Actions](https://github.com/xyzl1789/S2Arm-iOS16-A16/actions/workflows/ios16.yml) 最近一次成功的运行，在摘要或 **Artifacts** 里下载 `S2Arm-Host-iOS16`。只需检查界面和 Metal 时可下载 `S2Arm-Check-iOS16`。
 >
-> 解开下载的 ZIP 后可见 `.tar.gz` 和 `SHA256SUMS`，在 Mac 上运行 `shasum -a 256 -c SHA256SUMS` 校验，再解开 `.tar.gz` 得到 `.app`。两版只供浏览目录和检查 Metal，均使用临时签名，不能直接在普通 iPhone 上安装，未开放游戏启动。
+> 解开下载的 ZIP 后可见 `.ipa` 和 `SHA256SUMS`，在 Mac 上运行 `shasum -a 256 -c SHA256SUMS` 校验。两版只供浏览目录和检查 Metal，均使用临时签名，不能直接在普通 iPhone 上安装，未开放游戏启动。
 >
 > 在安装 Xcode 26 或更新版本的 Mac 上运行 `make ios16`，生成 `build/ios16/S2ArmCheck.app`。自行签名安装后点击「检查 Metal」，预期读回 42 并显示绿色预览。下文为上游介绍。
 

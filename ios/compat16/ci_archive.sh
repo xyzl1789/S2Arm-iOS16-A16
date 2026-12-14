@@ -32,9 +32,10 @@ if [[ $1 == host ]]; then
 fi
 codesign --force --sign - --timestamp=none "$copy"
 codesign --verify --strict --deep "$copy"
-tar -czf "${out:?}/$archive.tar.gz" -C "$stage/source" "$bundle"
-tar -xzf "$out/$archive.tar.gz" -C "$stage/readback"
-restored=$stage/readback/$bundle
+# 复用 S2Arm 的归档入口，直接保存本轮原生构建的签名字节。
+python3 pack/app_bundle.py write_ipa "$copy" "${out:?}/$archive.ipa"
+unzip -q "$out/$archive.ipa" -d "$stage/readback"
+restored=$stage/readback/Payload/S2Arm.app
 diff -qr "$copy" "$restored"
 codesign --verify --strict --deep "$restored"
 test -x "$restored/$exe"
@@ -45,4 +46,4 @@ test "$(plutil -extract MinimumOSVersion raw -o - "$restored/Info.plist")" = 16.
 if [[ $1 == host ]]; then
   test -x "$restored/Frameworks/NS2Pro.framework/NS2Pro"
 fi
-(cd "$out" && shasum -a 256 "$archive.tar.gz" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+(cd "${out:?}" && shasum -a 256 "$archive.ipa" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
