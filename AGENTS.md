@@ -11,6 +11,8 @@
 
 - 本机独立测试用 `clang -arch arm64 -mios-version-min=16.3 -O2 -Wall -Werror`。跨文件交接加 `-DS2A_TEST_CROSS_FILE=1 graphics/nvn/tests/t_addr_compat.c graphics/nvn/tests/addr_compat/waker.c -o build/wait16`。GPU 检查加 `-fobjc-arc -fblocks graphics/metal/tests/t_legacy_resources.m -framework Foundation -framework Metal -o build/gpu16`。先建 build 目录，每次链接后使用允许访问 Metal 的测试签名，在真机上分别限时运行两个用例。预期交接 4000 轮，GPU 读回 42 至 73。
 
+- 真机校验宿主离线出图时，把上面的 GPU 测试源换成 `graphics/metal/tests/t_ios16_present.m`，输出为 `build/present16`。使用同一份只读宿主 IPA 解出的 `Payload/S2Arm.app`，签名后运行 `build/present16 Payload/S2Arm.app/Probe.metallib Payload/S2Arm.app/gal_helpers/m3`。预期载入 Probe 和 10 个辅助库，四轮交替输入 41、40 时依次读回 42、41，GAL 采样前后每张 96×28 纹理应全绿、全红交替出现。此测试不经过屏幕合成，应用内预览仍需单独验证。
+
 你在为 S2Arm 开发：把 Switch 游戏零配置移植到 iPhone / Mac / 安卓 / 鸿蒙。动手前按顺序读：
 
 1. [CONTRIBUTING.md](CONTRIBUTING.md)：如何贡献、分支、提交、安全规矩。
