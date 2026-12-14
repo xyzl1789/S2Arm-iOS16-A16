@@ -166,10 +166,23 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           global-json-file: compat/tree/global.json
-      - name: 准备原生依赖构建工具
+      - name: 核对镜像工具并在临时环境安装 Meson
+        timeout-minutes: 5
         run: |
-          brew install bash meson ninja cmake
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          trap 'echo "::error::原生依赖准备失败，命令行号 $LINENO"' ERR
+          # Intel 镜像已有 CMake、Ninja 和 Bash。避免 Homebrew 更新或从源码重建依赖。
+          bash --version
+          cmake --version
+          ninja --version
+          venv="${RUNNER_TEMP:?}/meson-env"
+          python3 -m venv "$venv"
+          echo 'meson==1.9.1 --hash=sha256:f824ab770c041a202f532f69e114c971918ed2daff7ea56583d80642564598d0' > "$venv/requirements.txt"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$venv/requirements.txt"
+          "$venv/bin/meson" --version
+          mkdir -p "$RUNNER_TEMP/ios16-tools"
+          ln -s "$venv/bin/meson" "$RUNNER_TEMP/ios16-tools/meson"
+          echo "$RUNNER_TEMP/ios16-tools" >> "$GITHUB_PATH"
           echo "DOTNET=$(command -v dotnet)" >> "$GITHUB_ENV"
           echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
       - name: 编译和核对 MSL 3.0 辅助库
