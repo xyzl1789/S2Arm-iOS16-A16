@@ -490,6 +490,14 @@ void *gal_transient(uint32_t size, uint32_t align, uint64_t *gpu) {
     *gpu = g_tr[g_tr_cur].gpu + off;
     return g_tr[g_tr_cur].cpu + off;
 }
+// Metal 3 的索引绑定需要缓冲对象和相对偏移，沿用共享池按提交栅栏回收的规则。
+id<MTLBuffer> gal_transient_mtl(uint32_t size, uint64_t *off, void **cpu) {
+    uint64_t address;
+    *cpu = gal_transient(size, 16, &address);
+    if (!*cpu) return nil;
+    *off = address - g_tr[g_tr_cur].gpu;
+    return g_tr[g_tr_cur].buf;
+}
 void gal_buf_va_note(char *o, size_t n);
 void gal_tg_note(char *o, size_t n);
 // ---------- 线程自动释放池轮换（帧率能耗线 10-24）----------
@@ -2850,7 +2858,7 @@ static int gal_init_session(int probe) { GAL_API_LOCK();
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
         if (compat && !probe && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
         if (probe) GLOG("只读宿主正在检查 Metal 3 离屏窗口");
-        else if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版支持拷贝、清屏和非索引三角形的常量缓冲与纹理采样，完整参数绑定尚未接通");
+        else if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版支持拷贝、清屏、索引和非索引三角形的常量缓冲与纹理采样，完整参数绑定尚未接通");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {

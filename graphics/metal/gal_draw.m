@@ -1102,7 +1102,50 @@ static int m3_direct_layout(const gal_prog *pg, uint64_t last, uint32_t *used) {
     return 1;
 }
 
-static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int32_t base) {
+typedef struct {
+    id<MTLBuffer> buffer;
+    uint64_t offset;
+    nxgal_buf_range range;
+} m3_index_slice;
+
+// 仅处理三角形列表。取本次引用的区间，按字节解码以兼容未对齐起点。
+// 校验与绘制使用同一份快照，避免后续对原缓冲的覆盖改变已核过的索引。
+static int m3_indices(int32_t first, int32_t count, int32_t bias, m3_index_slice *slice, uint64_t *last) {
+    const nxgal_buf_range *ib = &g_gs.ib;
+    if ((unsigned)g_gs.ib_type > 2 || first < 0 || count <= 0 || ib->offset < 0 || ib->size <= 0 ||
+        ib->offset > gal_buf_size(ib->buf) - ib->size || count > INT32_MAX / 4) return 0;
+    int width = 1 << g_gs.ib_type;
+    if ((int64_t)first + count > ib->size / width) return 0;
+    int start = ib->offset + first * width, length = count * width;
+    slice->range = (nxgal_buf_range){ib->buf, start, length, 0};
+    const uint8_t *src = gal_buf_cpu_view(ib->buf, start, length);
+    uint8_t *copy = NULL;
+    if (!src) {
+        // GPU 刚写过时，先按原缓冲的写栅栏读回，再分配临时块，避免提交回收它。
+        if (!gal_on_rec_thread()) return 0;
+        copy = malloc((size_t)length);
+        if (!copy || nxgal_buf_get_data(ib->buf, start, length, copy)) { free(copy); return 0; }
+        src = copy;
+    }
+    void *cpu = NULL;
+    slice->buffer = gal_transient_mtl((uint32_t)count * 4, &slice->offset, &cpu);
+    if (!slice->buffer) { free(copy); return 0; }
+    uint32_t *out = cpu;
+    *last = 0;
+    for (int i = 0; i < count; ++i) {
+        uint32_t index = 0;
+        memcpy(&index, src + i * width, width);
+        int64_t vertex = (int64_t)index + bias;
+        if (vertex < 0 || vertex > UINT32_MAX) { free(copy); return 0; }
+        if ((uint64_t)vertex > *last) *last = (uint64_t)vertex;
+        out[i] = index;
+    }
+    free(copy);
+    return 1;
+}
+
+static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int32_t base,
+                           int indexed, int32_t vertex_bias) {
     int pending = 0;
     const gal_prog *pg = gal_prog_get_draw(g_gs.prog, &pending);
     if (pending) { gal_first_skip_note(g_gs.prog, "绘制"); return; }
@@ -1111,13 +1154,18 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
         pg->size_buf_index[1] >= 0 || pg->size_buf_index[5] >= 0 ||
         g_gs.topology != 4 || first < 0 || base < 0) { gal_m3_unbound(0); return; }
     if (gal_state_cull_all()) return;
+    m3_index_slice slice = {0};
+    uint64_t last = (uint64_t)first + count - 1;
+    if (indexed && !m3_indices(first, count, vertex_bias, &slice, &last)) {
+        GRED_ONCE("Metal 3 索引绘制跳过：区间无效、顶点偏移越界或无法取得索引"); return;
+    }
+    uint32_t used;
+    if (!m3_direct_layout(pg, last, &used)) {
+        GRED_ONCE("Metal 3 直接绘制跳过：顶点布局不支持或绑定区间不足"); return;
+    }
     m3_read_args args = {0};
     if (!m3_prepare_args(pg, &args)) {
         GRED_ONCE("Metal 3 直接绘制跳过：只读参数布局不支持或资源未绑定"); return;
-    }
-    uint32_t used;
-    if (!m3_direct_layout(pg, (uint64_t)first + count - 1, &used)) {
-        GRED_ONCE("Metal 3 直接绘制跳过：顶点布局不支持或绑定区间不足"); return;
     }
     // 写回可能结束当前遍。先取齐所有对象，再开遍并逐次重绑，包含剪裁变化。
     id<MTLBuffer> buffers[16] = {nil}; uint64_t off[16] = {0};
@@ -1144,7 +1192,14 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
     }
     if (pg->nargs) m3_bind_args(enc, pg, &args);
     gal_cnt_on_draw((id)enc);
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count instanceCount:instances baseInstance:base];
+    if (indexed) {
+        gal_buf_note_use(slice.range.buf, slice.range.offset, slice.range.size);
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
+                       indexBuffer:slice.buffer indexBufferOffset:slice.offset instanceCount:instances
+                        baseVertex:vertex_bias baseInstance:base];
+    } else {
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count instanceCount:instances baseInstance:base];
+    }
     extern uint32_t g_pass_draws;
     g_stat_draws++; g_pass_draws++; gal_hang_note(1, pg, 0);
 }
@@ -1152,7 +1207,7 @@ static void m3_draw_direct(int32_t count, int32_t instances, int32_t first, int3
 NXGAL_API void nxgal_draw(int32_t vertex_count, int32_t instance_count, int32_t first_vertex, int32_t first_instance) { GAL_API_LOCK();
     GP_SCOPE(GP_DRAW);
     if (vertex_count <= 0 || instance_count <= 0) return;
-    if (gal_be_kind() == GAL_BE_MTL3) { m3_draw_direct(vertex_count, instance_count, first_vertex, first_instance); return; }
+    if (gal_be_kind() == GAL_BE_MTL3) { m3_draw_direct(vertex_count, instance_count, first_vertex, first_instance, 0, 0); return; }
     if (g_gs.topology == 14) { gal_tess_draw(0, (uint32_t)vertex_count, (uint32_t)instance_count, (uint32_t)first_vertex, 0, (uint32_t)first_instance); return; }   // 曲面片（gal_tess.m）
     int t = g_gs.topology, ok; MTLPrimitiveType pt = gal_prim(t, &ok);
     if (!ok) { GRED_ONCE("拓扑 %d 未实现（邻接），绘制跳过", t); return; }
@@ -1173,6 +1228,10 @@ NXGAL_API void nxgal_draw(int32_t vertex_count, int32_t instance_count, int32_t 
 NXGAL_API void nxgal_draw_indexed(int32_t index_count, int32_t instance_count, int32_t first_index, int32_t first_vertex, int32_t first_instance) { GAL_API_LOCK();
     GP_SCOPE(GP_DRAW);
     if (index_count <= 0 || instance_count <= 0) return;
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        m3_draw_direct(index_count, instance_count, first_index, first_instance, 1, first_vertex);
+        return;
+    }
     if (g_gs.topology == 14) { gal_tess_draw(1, (uint32_t)index_count, (uint32_t)instance_count, (uint32_t)first_index, first_vertex, (uint32_t)first_instance); return; }   // 曲面片（gal_tess.m）
     int t = g_gs.topology, ok; MTLPrimitiveType pt = gal_prim(t, &ok);
     if (!ok) { GRED_ONCE("拓扑 %d 未实现（邻接），绘制跳过", t); return; }

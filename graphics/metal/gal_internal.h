@@ -62,6 +62,7 @@ void gal_release_later(id obj, int residency);
 // 临时数据（每次提交后随栅栏回收的共享内存）：返回 CPU 指针，*gpu = GPU 地址。用于常量、清屏颜色等小块数据
 // 建块失败返回 NULL（*gpu = 0，已报红）：调用方必须判空、跳过本次命令
 void *gal_transient(uint32_t size, uint32_t align, uint64_t *gpu);
+id<MTLBuffer> gal_transient_mtl(uint32_t size, uint64_t *off, void **cpu);
 uint64_t gal_transient_gpu(uint32_t size, uint32_t align);   // 只给 GPU 用的临时内存（私有存储，不占进程地址）：返回 GPU 地址，0 = 取不到（已报红）
 // 单测故障注入：非 0 时换块当作建块失败
 extern int gal_tr_test_fail;

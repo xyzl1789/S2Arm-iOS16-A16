@@ -241,6 +241,79 @@ static int run_direct(void) {
     return g_fail ? 1 : 0;
 }
 
+// 四条色带分别来自对齐 16 位、32 位、8 位和 GPU 拷贝到未对齐起点的 16 位索引。
+static int run_indexed(void) {
+    static gal_prog pg;
+    uint32_t rt = 0;
+    if (!pso_fixture(&pg, &rt)) return 2;
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    uint32_t vb = nxgal_buf_create(208, 0), ib = nxgal_buf_create(32, 0), upload = nxgal_buf_create(16, 0);
+    if (!prog || !vb || !ib || !upload) return 2;
+    nxgal_set_program(prog);
+    nxgal_set_topology(4);
+    const float black[4] = {0,0,0,1};
+    nxgal_clear_color(0, 0, 1, 15, black);
+    const uint8_t colors[4][4] = {{255,0,0,255},{0,255,0,255},{255,255,0,255},{64,192,0,255}};
+    float vertices[12][4];
+    for (int i = 0; i < 12; ++i) {
+        vertices[i][0] = i % 3 == 1 ? 3 : -1;
+        vertices[i][1] = i % 3 == 2 ? 3 : -1;
+        vertices[i][2] = colors[i/3][0] / 255.f;
+        vertices[i][3] = colors[i/3][1] / 255.f;
+    }
+    nxgal_buf_set_data(vb, 16, vertices, sizeof vertices);
+    nxgal_vbuf v = {{vb,16,sizeof vertices,0},16,0};
+    nxgal_set_vertex_buffers(&v, 1);
+    extern uint64_t gal_draw_count(void);
+    // 使宽索引的高字节非零，截成 8 位或 16 位就会选错顶点。第三条保留正偏移。
+    const int type[] = {1,2,0,1}, offset[] = {2,4,3,4}, bias[] = {-0x8100,-0x1020300,3,0};
+    for (int k = 0; k < 4; ++k) {
+        int bytes = 1 << type[k];
+        uint8_t data[16] = {0};
+        for (int i = 0; i < 3; ++i) {
+            uint32_t index = 3*k + (2-i) - bias[k];
+            memcpy(data + (1+i)*bytes, &index, bytes);
+        }
+        if (k == 3) {
+            nxgal_buf_set_data(upload, 0, data, 8);
+            nxgal_buf_copy(upload, ib, 0, offset[k], 8);
+        } else nxgal_buf_set_data(ib, offset[k], data, 4*bytes);
+        nxgal_buf_range r = {ib,offset[k],4*bytes,0};
+        nxgal_set_index_buffer(&r, type[k]);
+        nxgal_rect sc = {16*k,0,16,64}; nxgal_set_scissors(&sc, 1);
+        nxgal_draw_indexed(3, 1, 1, bias[k], 0);
+        CHECK(gal_draw_count() == (uint64_t)k + 1, "色带 %d 的 %d 位索引未提交", k, bytes*8);
+        CHECK(gal_buf_prepass_ok(ib,offset[k]+bytes,3*bytes,1,0) == 2, "色带 %d 索引未登记", k);
+        if (!gal_draw_count()) break; // 首次对齐绘制即未实现时，不进入旧版的索引转换管线。
+    }
+    uint64_t draws = gal_draw_count();
+    if (draws == 4) {
+        nxgal_rect left = {0,0,16,64}; nxgal_set_scissors(&left, 1);
+        nxgal_buf_range r = {ib,4,7,0}; nxgal_set_index_buffer(&r,1);
+        nxgal_draw_indexed(3,1,1,0,0);
+        CHECK(gal_draw_count() == draws, "索引绑定短一字节仍提交");
+        r.size = 8; nxgal_set_index_buffer(&r,1);
+        nxgal_draw_indexed(3,1,1,-10,0);
+        nxgal_draw_indexed(3,1,1,1,0);
+        nxgal_draw_indexed(3,1,INT32_MAX,0,0);
+        nxgal_draw_indexed(3,1,-1,0,0);
+        CHECK(gal_draw_count() == draws, "索引或顶点越界仍提交");
+        v.r.size--; nxgal_set_vertex_buffers(&v,1);
+        nxgal_draw_indexed(3,1,1,0,0);
+        CHECK(gal_draw_count() == draws, "末顶点短一字节仍提交");
+    }
+    nxgal_buf_delete(upload); nxgal_buf_delete(ib); nxgal_buf_delete(vb);
+    uint8_t pixels[64][64][4] = {0};
+    CHECK(nxgal_tex_get_data(rt,0,0,pixels,sizeof pixels) == sizeof pixels, "索引绘制读回长度不符");
+    unsigned bad[4] = {0};
+    for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x)
+        bad[x/16] += memcmp(pixels[y][x], colors[x/16], 4) != 0;
+    for (int k = 0; k < 4; ++k) CHECK(!bad[k], "索引色带 %d 的 1024 个像素中 %u 个不符", k, bad[k]);
+    nxgal_set_program(0); nxgal_tex_release(rt);
+    return g_fail ? 1 : 0;
+}
+
 // 在进程内验证 GAL 自己的离屏纹理，不挂系统显示层。
 static void check_window(uint32_t rt, const uint8_t colors[4][4]) {
     nxgal_tex_info target = {96, 32, 1, 1, 1, 1, 1, 4, 36, 0, 1, {2,3,4,5}};
@@ -470,6 +543,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3async")) rc = run_m3_async();
         else if (!strcmp(mode, "m3ds")) rc = run_m3_ds();
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
+        else if (!strcmp(mode, "m3indexed")) rc = run_indexed();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
         else if (!strcmp(mode, "m3args")) rc = run_args(0);
         else if (!strcmp(mode, "m3window")) rc = run_args(1);
@@ -531,6 +605,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：深度 / 模板附件与 GPU 绘制", "mtl3", "m3ds", 4, 4, 0, 0);
     run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：索引宽度、顶点偏移与区间", "mtl3", "m3indexed", 9, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：定格翻转和窗口缩放", "mtl3", "m3window", 8, 3, 0, 0);
     run_case("不设 NXGAL_BE：Metal 4 主路径（基础管线 + 特化）", NULL, "m4", 3, 1, 0, 0);
