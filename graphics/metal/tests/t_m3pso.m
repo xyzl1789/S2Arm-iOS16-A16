@@ -38,6 +38,10 @@ static const char *k_msl =
 "vertex VOut vs_sample(VIn in [[stage_in]], constant Tint &t [[buffer(0)]]) { VOut o; o.pos = float4(in.pos, 0.0, t.rgba[0].w); o.uv = in.uv + float2(0.5 * t.rgba[0].y, 0); return o; }\n"
 "struct Sampled { texture2d<float> tex [[id(0)]]; sampler smp [[id(1)]]; };\n"
 "fragment float4 fs_sample(VOut in [[stage_in]], constant Tint &t [[buffer(0)]], constant Sampled &s [[buffer(2)]]) { return t.rgba[0] * s.tex.sample(s.smp, in.uv); }\n"
+"struct Pairs { array<texture2d<float>,2> tex [[id(0)]]; array<sampler,2> smp [[id(2)]]; };\n"
+"fragment float4 fs_pairs(VOut in [[stage_in]], constant Pairs &a [[buffer(2)]], constant Pairs &b [[buffer(4)]]) {\n"
+"    return float4(a.tex[0].sample(a.smp[0], in.uv).r, a.tex[1].sample(a.smp[1], in.uv).r,\n"
+"                  b.tex[1].sample(b.smp[1], in.uv).r, b.tex[0].sample(b.smp[0], in.uv).r); }\n"
 "struct Storage { const device uint *values [[id(0)]]; constant uint *sizes [[id(1)]]; };\n"
 "vertex VOut vs_storage(VIn in [[stage_in]], constant Storage &s [[buffer(1)]], constant uint *lens [[buffer(24)]]) {\n"
 "    VOut o; o.pos = float4(in.pos,0,1); o.uv = float2(s.values[0], s.sizes[0] == lens[0] ? s.sizes[0] : 255u) + in.uv; return o; }\n"
@@ -412,6 +416,90 @@ static int reopen_layer(void) {
     return g_fail ? 1 : 0;
 }
 
+// 两组数组各取两个元素。先更新纹理，再更新采样器，最后解除独立集绑定。
+static int run_arrays(void) {
+    static gal_prog pg;
+    static gal_arg args[] = {
+        {GAL_ARG_TEX,2,7,0,2,1u<<5,0}, {GAL_ARG_SMP,2,7,16,2,1u<<5,0},
+        {GAL_ARG_TEX,4,7,0,2,1u<<5,0}, {GAL_ARG_SMP,4,7,16,2,1u<<5,0},
+    };
+    uint32_t rt = 0;
+    if (!pso_fixture(&pg, &rt)) return 2;
+    pg.hash += 3;
+    pg.fn[5] = gal_be_fn_desc(pg.fn[1].library, @"fs_pairs");
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    pg.args = args; pg.nargs = 4;
+    for (int s = 2; s <= 4; s += 2) {
+        pg.set_size[s] = pg.stage_set_size[5][s] = 32;
+        pg.set_stages[s] = 1u << 5;
+    }
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    // 横坐标 1.25：重复寻址取左列，钳位取右列。独立集和普通集使用同一绑定号。
+    const float vertices[] = {-1,-1,1.25f,.5f, 3,-1,1.25f,.5f, -1,3,1.25f,.5f};
+    uint32_t buf = nxgal_buf_create(sizeof vertices,0);
+    nxgal_sampler_info si = {1,1,1,0,2,2,0,8,{0},0,1000,0,1};
+    uint32_t repeat = nxgal_sampler_create(&si);
+    si.addr_u = 2;
+    uint32_t clamp = nxgal_sampler_create(&si);
+    uint32_t common = nxgal_tarr_create(2,0,0), separate = nxgal_tarr_create(2,0,0);
+    uint32_t short_arr = nxgal_tarr_create(1,0,0);
+    if (!prog || !buf || !repeat || !clamp || !common || !separate || !short_arr) return 2;
+    nxgal_tex_info ti = {2,1,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t tex[3];
+    const uint8_t data[3][8] = {{21,0,0,255, 47,0,0,255},{93,0,0,255, 119,0,0,255},{165,0,0,255, 191,0,0,255}};
+    for (int i = 0; i < 3; ++i) {
+        tex[i] = nxgal_tex_create(&ti); if (!tex[i]) return 2;
+        nxgal_tex_set_data(tex[i],0,0,NULL,data[i],8);
+    }
+    nxgal_tarr_set_textures(common,0,tex,2);
+    nxgal_tarr_set_samplers(common,0,(uint32_t[]){repeat,clamp},2);
+    nxgal_tarr_set_textures(separate,0,tex+1,2);
+    nxgal_tarr_set_samplers(separate,0,(uint32_t[]){clamp,repeat},2);
+    nxgal_tarr_set_textures(short_arr,0,tex,1);
+    nxgal_tarr_set_samplers(short_arr,0,&repeat,1);
+    nxgal_set_texture_array(5,7,common);
+    nxgal_set_texture_array_separate(5,4,separate);
+    nxgal_buf_set_data(buf,0,vertices,sizeof vertices);
+    nxgal_vbuf vb = {{buf,0,sizeof vertices,0},16,0}; nxgal_set_vertex_buffers(&vb,1);
+    nxgal_set_program(prog); nxgal_set_topology(4);
+    const float black[] = {0,0,0,1}; nxgal_clear_color(0,0,1,15,black);
+    extern uint64_t gal_draw_count(void);
+    for (int k = 0; k < 8; ++k) {
+        switch (k) {
+            case 1: nxgal_tarr_set_textures(separate,1,tex,1); break;
+            case 2: nxgal_tarr_set_samplers(separate,1,&clamp,1); break;
+            case 3: nxgal_set_texture_array_separate(5,4,0); break;
+            case 4: nxgal_set_texture_array_separate(5,4,short_arr); break;
+            case 5:
+                nxgal_set_texture_array_separate(5,4,separate);
+                nxgal_tarr_set_samplers(separate,1,(uint32_t[]){0},1); break;
+            case 6: nxgal_tarr_set_samplers(separate,1,&clamp,1); args[3].offset = 8; break;
+            case 7: args[3].offset = 24; break;
+        }
+        nxgal_rect sc = {k*8,0,8,64}; nxgal_set_scissors(&sc,1);
+        nxgal_draw(3,1,0,0);
+        CHECK(gal_draw_count() == (uint64_t)(k < 4 ? k+1 : 4), "数组色带 %d 提交次数不符", k);
+        if (!k) for (int j = 0; j < 3; ++j)
+            CHECK(gal_pass_tex_used(gal_tex_get(tex[j])->root), "数组纹理 %d 未登记", j);
+    }
+    args[3].offset = 16;
+    nxgal_tarr_release(common); nxgal_tarr_release(separate); nxgal_tarr_release(short_arr);
+    nxgal_sampler_release(repeat); nxgal_sampler_release(clamp);
+    for (int j = 0; j < 3; ++j) nxgal_tex_release(tex[j]);
+    nxgal_buf_delete(buf);
+    const uint8_t expected[][4] = {{21,119,165,119},{21,119,21,119},{21,119,47,119},{21,119,119,21},
+                                   {0,0,0,255},{0,0,0,255},{0,0,0,255},{0,0,0,255}};
+    uint8_t pixels[64*64][4] = {0}; unsigned bad[8] = {0};
+    CHECK(nxgal_tex_get_data(rt,0,0,pixels,sizeof pixels) == sizeof pixels, "数组读回长度不符");
+    for (int i = 0; i < 4096; ++i) {
+        int band = i%64/8;
+        bad[band] += memcmp(pixels[i],expected[band],4) != 0;
+    }
+    for (int k = 0; k < 8; ++k) CHECK(!bad[k], "数组色带 %d 的 512 个像素中 %u 个不符", k, bad[k]);
+    nxgal_set_program(0); nxgal_tex_release(rt);
+    return g_fail ? 1 : 0;
+}
+
 // 同一集的长度表按反射合并为一条参数，两个阶段在同一槽接收不同绑定。
 static int run_storage(void) {
     static gal_prog pg;
@@ -607,6 +695,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
         else if (!strcmp(mode, "m3indexed")) rc = run_indexed();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
+        else if (!strcmp(mode, "m3arrays")) rc = run_arrays();
         else if (!strcmp(mode, "m3storage")) rc = run_storage();
         else if (!strcmp(mode, "m3args")) rc = run_args(0);
         else if (!strcmp(mode, "m3window")) rc = run_args(1);
@@ -669,6 +758,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：索引宽度、顶点偏移与区间", "mtl3", "m3indexed", 9, 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：纹理和采样器数组", "mtl3", "m3arrays", 11, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双阶段存储缓冲与长度表", "mtl3", "m3storage", 10, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：定格翻转和窗口缩放", "mtl3", "m3window", 8, 3, 0, 0);

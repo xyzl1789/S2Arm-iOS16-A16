@@ -130,10 +130,14 @@ static uint64_t tex_value(uint32_t tid, int image, int *missing) {
     if (!(*missing)++) snprintf(g_miss_what, sizeof g_miss_what, "%s 编号 %u%s", image ? "图像" : "贴图", tid, tid ? (t ? "（对象在但无 Metal 贴图）" : "（编号无效 / 已释放）") : "（未绑定）");
     return dummy_tex();
 }
-static uint32_t arr_tex(int binding, int set, int j, int is_smp) {
+static gal_tarr *bound_array(int binding, int set) {
     gal_tarr *a = NULL;
     if (set >= 4) a = gal_tarr_get(g_gs.arr_set[set]);
     if (!a && (unsigned)binding < GS_MAX_ARR) a = gal_tarr_get(g_gs.arr[binding]);
+    return a;
+}
+static uint32_t arr_tex(int binding, int set, int j, int is_smp) {
+    gal_tarr *a = bound_array(binding, set);
     if (!a || j >= a->size) return 0;
     return is_smp ? (a->smp ? a->smp[j] : 0) : a->tex[j];
 }
@@ -992,17 +996,20 @@ static int wide_line_draw(int t, uint32_t n, uint32_t inst, uint64_t ib, int ity
     return 1;
 }
 
-// 只读标量参数。集 4 起是数组，另需数组对象和长度处理。每条参数占一个 64 位槽。
+// 只读参数。每个元素占一个 64 位槽，按反射项顺序摊平，合并阶段的参数共享快照。
 // 开遍前完成可能切遍的写回，开遍后按各阶段自己的布局把快照交给编码器。
 enum { M3_SCALAR_SETS = 4, M3_ARG_LIMIT = 64 };
+_Static_assert(GAL_MAX_SETS <= GAL_VB_BASE, "参数集不能覆盖顶点缓冲");
 typedef struct {
     id<MTLBuffer> buffer;
     uint64_t offset;
 } m3_size_table;
 
 typedef struct {
+    uint8_t first[M3_ARG_LIMIT];
     uint64_t value[M3_ARG_LIMIT];
     id<MTLResource> indirect[M3_ARG_LIMIT];
+    id<MTLTexture> root[M3_ARG_LIMIT];
     m3_size_table tables[2][M3_SCALAR_SETS];
 } m3_read_args;
 
@@ -1030,16 +1037,22 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
     const uint32_t graphics = (1u << 1) | (1u << 5);
     if ((unsigned)pg->nargs > M3_ARG_LIMIT || (pg->nargs && (!pg->args ||
         g_gdev.argumentBuffersSupport != MTLArgumentBuffersTier2))) return 0;
-    uint64_t slots[2][M3_SCALAR_SETS] = {0};
+    uint64_t slots[2][GAL_MAX_SETS] = {0};
+    uint32_t total = 0;
     for (int i = 0; i < pg->nargs; ++i) {
         const gal_arg *a = &pg->args[i];
-        if (a->set >= M3_SCALAR_SETS || a->count != 1 || !a->stages || (a->stages & ~graphics) ||
-            (a->offset & 7) || a->offset / 8 >= M3_ARG_LIMIT) return 0;
+        uint32_t start = a->offset / 8;
+        if (a->set >= GAL_MAX_SETS || !a->count || !a->stages || (a->stages & ~graphics) ||
+            (a->offset & 7) || a->count > M3_ARG_LIMIT - total || start > M3_ARG_LIMIT - a->count) return 0;
+        if ((a->count > 1 || a->set >= M3_SCALAR_SETS) &&
+            a->kind != GAL_ARG_TEX && a->kind != GAL_ARG_SMP) return 0;
+        out->first[i] = total;
+        total += a->count;
+        uint64_t bits = (UINT64_MAX >> (64 - a->count)) << start;
         for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
-            uint64_t bit = 1ull << (a->offset / 8);
             uint64_t *mask = &slots[st == 5][a->set];
-            if ((*mask & bit) || a->offset + 8 > pg->stage_set_size[st][a->set]) return 0;
-            *mask |= bit;
+            if ((*mask & bits) || (start + a->count) * 8 > pg->stage_set_size[st][a->set]) return 0;
+            *mask |= bits;
         }
     }
     for (int s = 0; s < GAL_MAX_SETS; ++s) {
@@ -1047,7 +1060,7 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         for (int st = 1; st <= 5; st += 4) {
             uint32_t size = pg->stage_set_size[st][s];
             if (!size) continue;
-            if (s >= M3_SCALAR_SETS || size > M3_ARG_LIMIT * 8 || (size & 7) || !slots[st == 5][s]) return 0;
+            if (size > M3_ARG_LIMIT * 8 || (size & 7) || !slots[st == 5][s]) return 0;
             stages |= 1u << st;
             if (size > max_size) max_size = size;
         }
@@ -1058,7 +1071,7 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
         const gal_arg *a = &pg->args[i];
         unsigned b = a->binding;
         if (a->kind == GAL_ARG_SIZES) {
-            if (b != 0xffff) return 0;
+            if (b != 0xffff || a->set >= M3_SCALAR_SETS || a->count != 1) return 0;
             for (int st = 1; st <= 5; st += 4) if (a->stages & (1u << st)) {
                 if (!m3_prepare_sizes(pg, st, a->set, &out->tables[st == 5][a->set])) return 0;
             }
@@ -1072,24 +1085,44 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
             uint64_t off = 0;
             id<MTLBuffer> m = gal_buf_read_mtl(r, &off);
             if (!m || !m.gpuAddress || (off & 15) || r->size < (storage ? 4 : 16)) return 0;
-            out->indirect[i] = m;
-            out->value[i] = m.gpuAddress + off;
-        } else if (a->kind == GAL_ARG_TEX && b < GS_MAX_TEX) {
-            gal_tex *t = gal_tex_get(g_gs.tex[b]);
-            if (!t || !t->root || t->storage.buf || gal_pass_is_attachment(t->root)) return 0;
-            if (gal_pass_hidden_hit(t->root)) gal_enc_end();
-            gal_pass_clears_touch(t->root);
-            id<MTLTexture> view = t->smp ?: t->tex;
-            if (!view) return 0;
-            out->indirect[i] = view;
-            out->value[i] = res_id(view);
-        } else if (a->kind == GAL_ARG_SMP && b < GS_MAX_TEX) {
-            id<MTLSamplerState> smp = gal_sampler_get(g_gs.smp[b]);
-            uint64_t alt; float color[4], bias;
-            if (!smp || gal_sampler_border(g_gs.smp[b], &alt, color, &bias)) return 0;
-            out->value[i] = smp_id(smp);
-        } else return 0;
-        if (!out->value[i]) return 0;
+            unsigned first = out->first[i];
+            out->indirect[first] = m;
+            out->value[first] = m.gpuAddress + off;
+            if (!out->value[first]) return 0;
+            continue;
+        }
+        if (a->kind != GAL_ARG_TEX && a->kind != GAL_ARG_SMP) return 0;
+        int sampler = a->kind == GAL_ARG_SMP;
+        const uint32_t *ids;
+        if (a->count > 1 || a->set >= M3_SCALAR_SETS) {
+            gal_tarr *array = bound_array(b, a->set);
+            if (!array || array->is_buffer || array->is_image || array->size < (int)a->count) return 0;
+            ids = sampler ? array->smp : array->tex;
+            if (!ids) return 0;
+        } else {
+            if (b >= GS_MAX_TEX) return 0;
+            ids = sampler ? &g_gs.smp[b] : &g_gs.tex[b];
+        }
+        for (uint32_t j = 0; j < a->count; ++j) {
+            unsigned k = out->first[i] + j;
+            if (sampler) {
+                id<MTLSamplerState> smp = gal_sampler_get(ids[j]);
+                uint64_t alt; float color[4], bias;
+                if (!smp || gal_sampler_border(ids[j], &alt, color, &bias)) return 0;
+                out->value[k] = smp_id(smp);
+            } else {
+                gal_tex *t = gal_tex_get(ids[j]);
+                if (!t || !t->root || t->storage.buf || gal_pass_is_attachment(t->root)) return 0;
+                if (gal_pass_hidden_hit(t->root)) gal_enc_end();
+                gal_pass_clears_touch(t->root);
+                id<MTLTexture> view = t->smp ?: t->tex;
+                if (!view) return 0;
+                out->indirect[k] = view;
+                out->root[k] = t->root;
+                out->value[k] = res_id(view);
+            }
+            if (!out->value[k]) return 0;
+        }
     }
     for (int st = 1; st <= 5; st += 4) {
         int slot = pg->size_buf_index[st];
@@ -1102,17 +1135,21 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
     // 写入地址和资源号不会隐式登记间接资源。采样器由 gal_release_later 保留到提交完成。
     for (int i = 0; i < pg->nargs; ++i) {
         const gal_arg *a = &pg->args[i];
-        if (!args->indirect[i]) continue;
+        if (!args->indirect[args->first[i]]) continue;
         MTLRenderStages stages = 0;
         if (a->stages & (1u << 1)) stages |= MTLRenderStageVertex;
         if (a->stages & (1u << 5)) stages |= MTLRenderStageFragment;
-        [enc useResource:args->indirect[i] usage:MTLResourceUsageRead stages:stages];
+        for (uint32_t j = 0; j < a->count; ++j) {
+            unsigned k = args->first[i] + j;
+            [enc useResource:args->indirect[k] usage:MTLResourceUsageRead stages:stages];
+            if (args->root[k]) gal_pass_tex_note(args->root[k], 0);
+        }
         if (a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) {
             const nxgal_buf_range *r = a->kind == GAL_ARG_UBO ? &g_gs.ubo[a->binding] : &g_gs.ssbo[a->binding];
             gal_buf_note_use(r->buf, r->offset, r->size);
-        } else gal_pass_tex_note(gal_tex_get(g_gs.tex[a->binding])->root, 0);
+        }
     }
-    for (int st = 1; st <= 5; st += 4) for (int s = 0; s < M3_SCALAR_SETS; ++s) {
+    for (int st = 1; st <= 5; st += 4) for (int s = 0; s < GAL_MAX_SETS; ++s) {
         uint32_t size = pg->stage_set_size[st][s];
         if (!size) continue;
         uint64_t words[M3_ARG_LIMIT] = {0};
@@ -1128,7 +1165,9 @@ static void m3_bind_args(id<MTLRenderCommandEncoder> enc, const gal_prog *pg, co
                     if (st == 1) [enc setVertexBuffer:t->buffer offset:t->offset atIndex:24];
                     else [enc setFragmentBuffer:t->buffer offset:t->offset atIndex:24];
                 }
-            } else words[a->offset / 8] = args->value[i];
+            } else {
+                memcpy(words + a->offset / 8, args->value + args->first[i], a->count * sizeof *words);
+            }
         }
         if (st == 1) [enc setVertexBytes:words length:size atIndex:s];
         else [enc setFragmentBytes:words length:size atIndex:s];

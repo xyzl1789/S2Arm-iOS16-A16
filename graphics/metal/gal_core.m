@@ -2858,7 +2858,7 @@ static int gal_init_session(int probe) { GAL_API_LOCK();
         // 临时闸（见文件头 GAL_M3_RUNTIME_READY）：Metal 3 运行时合齐前，26 以下缺省不启用，直接报红退出；NXGAL_M3_RUNTIME=1 放行（提前验初始化 / 后续卡）
         if (compat && !probe && !m3_runtime_enabled()) { GLOG("【红】Metal 3 运行时（提交 / 编码器 / 参数绑定 / 管线编译）尚未合齐：26 以下系统暂不支持（NXGAL_M3_RUNTIME=1 可放行试验）"); return -2; }
         if (probe) GLOG("只读宿主正在检查 Metal 3 离屏窗口");
-        else if (compat) GLOG("【注】Metal 3 运行时尚未合齐、NXGAL_M3_RUNTIME=1 放行：本版支持拷贝、清屏、索引和非索引三角形的常量缓冲与纹理采样，完整参数绑定尚未接通");
+        else if (compat) GLOG("【注】NXGAL_M3_RUNTIME=1 放行实验：支持拷贝、清屏、三角形索引与非索引绘制、只读缓冲、纹理和采样器数组；计算与写入型参数绑定尚未开放");
     }
     { void gal_state_init(void); gal_state_init(); }
     @autoreleasepool {
