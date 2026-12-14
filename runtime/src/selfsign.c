@@ -241,7 +241,10 @@ int s2a_selfsign_identity(const void *p12, size_t n, const char *password, SecKe
     CFStringRef pw = CFStringCreateWithCString(NULL, password ? password : "", kCFStringEncodingUTF8);
     // 只放进程内存、不进钥匙串（iOS 本来就这样；macOS 不加会写进登录钥匙串、可能弹授权框）
     const void *k[2] = {kSecImportExportPassphrase, NULL}, *v[2] = {pw, kCFBooleanTrue}; CFIndex nk = 1;
-    if (__builtin_available(iOS 18.0, macOS 15.0, *)) { k[1] = kSecImportToMemoryOnly; nk = 2; }   // 更老的 iOS 本来就只放内存
+#if !defined(__IPHONE_OS_VERSION_MAX_ALLOWED) || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000
+    // iOS 17 SDK 未声明此常量，旧系统默认只导入到内存。macOS 继续显式限定。
+    if (__builtin_available(iOS 18.0, macOS 15.0, *)) { k[1] = kSecImportToMemoryOnly; nk = 2; }
+#endif
     CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, nk, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFArrayRef items = NULL; OSStatus st = SecPKCS12Import(d, opt, &items);
     if (st == errSecDecode) {   // -26275：系统接口不认不带 MAC 的 p12（不论里面加没加密，iOS 26.5 模拟器 / macOS 实测），按玩家的密码补上 MAC 再交系统解（D-QSEB）
