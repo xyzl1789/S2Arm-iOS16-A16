@@ -684,17 +684,21 @@ static id<MTLLibrary> g_tlib;
 static id<MTL4ArgumentTable> g_tvt, g_tft, g_tct;
 static id<MTLSamplerState> g_smp_near, g_smp_lin;
 static int tl_init(void) {
-    if (g_tlib && g_tvt && g_tft && g_tct && g_smp_near && g_smp_lin) return 1;
+    BOOL m3 = gal_be_kind() == GAL_BE_MTL3;
+    if (g_tlib && (m3 || (g_tvt && g_tft && g_tct)) && g_smp_near && g_smp_lin) return 1;
     NSError *e = nil;
     if (!g_tlib) g_tlib = gal_helper_lib(GH_TEX, &e);
     if (!g_tlib) { GLOG("【红】贴图辅助着色器编译失败：%s", e.localizedDescription.UTF8String); return 0; }
-    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 4; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1;
-    g_tvt = [g_gdev newArgumentTableWithDescriptor:ad error:&e]; g_tft = [g_gdev newArgumentTableWithDescriptor:ad error:&e]; g_tct = [g_gdev newArgumentTableWithDescriptor:ad error:&e];
-    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.supportArgumentBuffers = YES;
+    if (!m3) {
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 4; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1;
+        g_tvt = [g_gdev newArgumentTableWithDescriptor:ad error:&e]; g_tft = [g_gdev newArgumentTableWithDescriptor:ad error:&e]; g_tct = [g_gdev newArgumentTableWithDescriptor:ad error:&e];
+        if (!g_tvt || !g_tft || !g_tct) return 0;
+    }
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.supportArgumentBuffers = !m3;
     sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     g_smp_near = [g_gdev newSamplerStateWithDescriptor:sd];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; g_smp_lin = [g_gdev newSamplerStateWithDescriptor:sd];
-    return g_tvt && g_tft && g_tct && g_smp_near && g_smp_lin;
+    return g_smp_near && g_smp_lin;
 }
 static MTL4LibraryFunctionDescriptor *tfn(NSString *name) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = g_tlib; f.name = name; return f; }
 
@@ -723,11 +727,23 @@ static id<MTLRenderPipelineState> tl_base(int fs, NSUInteger samples) {
 }
 static id<MTLRenderPipelineState> tl_render(int fs, MTLPixelFormat cf, NSUInteger samples) {
     for (int i = 0; i < g_nrp; i++) if (g_rp[i].fs == fs && g_rp[i].cf == cf && g_rp[i].samples == samples) return g_rp[i].p;
-    __auto_type d = tl_desc(fs, samples);
-    if (cf != MTLPixelFormatInvalid) d.colorAttachments[0].pixelFormat = cf;
+    BOOL m3 = gal_be_kind() == GAL_BE_MTL3;
     NSError *e = nil; id<MTLRenderPipelineState> p = nil;
-    if (cf != MTLPixelFormatInvalid && gal_pso_can_specialize()) { id<MTLRenderPipelineState> b = tl_base(fs, samples); if (b) p = gal_specialize_render_pso(d, b, &e); }
-    if (!p) p = gal_new_render_pso(d, &e);
+    if (m3) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [g_tlib newFunctionWithName:@"blit_vs"];
+        d.fragmentFunction = [g_tlib newFunctionWithName:k_fs_names[fs]];
+        if (!d.fragmentFunction) { GLOG("【红】缺少贴图采样函数 %s", k_fs_names[fs].UTF8String); return nil; }
+        d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        d.rasterSampleCount = samples;
+        d.colorAttachments[0].pixelFormat = cf;
+        p = gal_new_render_pso((id)d, &e);
+    } else {
+        __auto_type d = tl_desc(fs, samples);
+        if (cf != MTLPixelFormatInvalid) d.colorAttachments[0].pixelFormat = cf;
+        if (cf != MTLPixelFormatInvalid && gal_pso_can_specialize()) { id<MTLRenderPipelineState> b = tl_base(fs, samples); if (b) p = gal_specialize_render_pso(d, b, &e); }
+        if (!p) p = gal_new_render_pso(d, &e);
+    }
     if (!p) { GLOG("【红】贴图辅助管线 %s 编译失败：%s", k_fs_names[fs].UTF8String, e.localizedDescription.UTF8String); return nil; }
     rp_ent *nt = gal_grow(g_rp, (size_t)g_nrp + 1, sizeof *g_rp, "贴图辅助管线表"); if (!nt) return p;   // 审计 P1-67：同上
     g_rp = nt; memset((void *)&g_rp[g_nrp], 0, sizeof *g_rp);
@@ -735,7 +751,8 @@ static id<MTLRenderPipelineState> tl_render(int fs, MTLPixelFormat cf, NSUIntege
     return p;
 }
 void gal_warm_tex(void) {
-    if (!tl_init()) return;
+    // 老编码器目前只绑定颜色采样，深度模板预热需要完整的附件格式。
+    if (gal_be_kind() == GAL_BE_MTL3 || !tl_init()) return;
     if (gal_pso_can_specialize()) { const int cfs[] = {FS_F, FS_U, FS_I, FS_DF}; for (int i = 0; i < 4; i++) tl_base(cfs[i], 1); }
     const int dfs[] = {FS_D, FS_CD, FS_S}; for (int i = 0; i < 3; i++) tl_render(dfs[i], MTLPixelFormatInvalid, 1);
 }
@@ -779,7 +796,11 @@ static MTLPixelFormat stencil_view_fmt(const gal_tex *t) { return t->root.pixelF
 //   fs_color / fs_depth / fs_stencil = 各附件用的片元函数（-1 = 该平面不画）
 static void helper_blit(const gal_tex *src, int s_level, int s_slice, const gal_tex *dst, int d_level, int d_slice,
                         const float region[4], MTLViewport vp, int linear, int fs_color, int fs_depth, int fs_stencil, const int32_t ip[4]) {
-    if (gal_m3_unbound(3) || !tl_init()) return;
+    BOOL m3 = gal_be_kind() == GAL_BE_MTL3;
+    if (m3 && (fs_color != FS_F || fs_depth >= 0 || fs_stencil >= 0 || is_ms(&src->info) || is_ms(&dst->info))) {
+        gal_m3_unbound(3); return;
+    }
+    if (!tl_init()) return;
     if (is_3d(&src->info)) { GRED_ONCE("blit：3D 源贴图未实现"); return; }
     int dw = mipsz(dst->info.width, d_level), dh = mipsz(dst->info.height, d_level);
     MTL4RenderPassDescriptor *pd = gal_be_pass_desc();
@@ -789,12 +810,22 @@ static void helper_blit(const gal_tex *src, int s_level, int s_slice, const gal_
     pd.renderTargetWidth = dw; pd.renderTargetHeight = dh;
     gal_pass_close();
     // 临时内存取不到（gal_transient 已报红）：本次 blit 跳过，在开通道之前判
-    uint64_t gpu; blit_params *bp = gal_transient(sizeof *bp, 16, &gpu); if (!bp) return;
+    blit_params local;
+    uint64_t gpu = 0;
+    blit_params *bp = m3 ? &local : gal_transient(sizeof *bp, 16, &gpu); if (!bp) return;
     id<MTL4RenderCommandEncoder> e = gal_render_begin_desc(pd);
+    if (!e) return;
     memcpy(bp->region, region, sizeof bp->region); for (int k = 0; k < 4; k++) bp->ip[k] = ip ? ip[k] : 0;
-    [g_tvt setAddress:gpu atIndex:0]; [g_tft setAddress:gpu atIndex:0];
-    [g_tft setSamplerState:(linear ? g_smp_lin : g_smp_near).gpuResourceID atIndex:0];
-    [e setArgumentTable:g_tvt atStages:MTLRenderStageVertex];
+    id<MTLSamplerState> sampler = linear ? g_smp_lin : g_smp_near;
+    if (m3) {
+        id<MTLRenderCommandEncoder> enc = (id)e;
+        [enc setVertexBytes:bp length:sizeof *bp atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+    } else {
+        [g_tvt setAddress:gpu atIndex:0]; [g_tft setAddress:gpu atIndex:0];
+        [g_tft setSamplerState:sampler.gpuResourceID atIndex:0];
+        [e setArgumentTable:g_tvt atStages:MTLRenderStageVertex];
+    }
     [e setViewport:vp]; [e setScissorRect:(MTLScissorRect){0, 0, (NSUInteger)dw, (NSUInteger)dh}];
     [e setCullMode:MTLCullModeNone]; [e setTriangleFillMode:MTLTriangleFillModeFill]; [e setDepthBias:0 slopeScale:0 clamp:0];
     NSUInteger samples = imax(1, dst->info.samples);
@@ -807,8 +838,12 @@ static void helper_blit(const gal_tex *src, int s_level, int s_slice, const gal_
         MTLPixelFormat cf = k == 0 ? (fs == FS_SS2MS ? gal_raw_uint_fmt(dst->info.bpp) : dst->tex.pixelFormat) : MTLPixelFormatInvalid;
         id<MTLRenderPipelineState> p = tl_render(fs, cf, samples);
         if (!sv || !p) continue;
-        [g_tft setTexture:sv.gpuResourceID atIndex:0];
-        [e setArgumentTable:g_tft atStages:MTLRenderStageFragment];
+        if (m3) {
+            [(id<MTLRenderCommandEncoder>)e setFragmentTexture:sv atIndex:0];
+        } else {
+            [g_tft setTexture:sv.gpuResourceID atIndex:0];
+            [e setArgumentTable:g_tft atStages:MTLRenderStageFragment];
+        }
         [e setRenderPipelineState:p];
         [e setDepthStencilState:tl_dss(k == 1, k == 2)];
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -887,7 +922,7 @@ static void direct_copy(const gal_tex *s, int sl, int ss, const gal_tex *d, int 
 }
 // 多重采样 → 非多重采样（每层；只有颜色）
 static void ms_to_ss(const gal_tex *s, int ss, const gal_tex *d, int dl, int dsl) {
-    if (!tl_init()) return;
+    if (gal_m3_unbound(1) || !tl_init()) return;
     MTLPixelFormat raw = gal_raw_uint_fmt(s->info.bpp);
     if (raw == MTLPixelFormatInvalid || d->info.bpp != s->info.bpp) { GRED_ONCE("多重采样 → 非多重采样：每像素字节 %d → %d 未实现", s->info.bpp, d->info.bpp); return; }
     id<MTLTexture> sv = layer_view(s, raw, 0, ss), dv = root_view(d, raw, MTLTextureType2D, dl, 1, dsl, 1, MTLTextureSwizzleChannelsDefault);
@@ -1079,7 +1114,7 @@ NXGAL_API void nxgal_tex_copy_to_buffer(uint32_t src, const nxgal_buf_range *dst
             } else sub_copy(s, &sb, b, moff, rs, rs * rows, MTLBlitOptionNone, 1);
             return;
         }
-        if (!tl_init()) return;
+        if (gal_m3_unbound(1) || !tl_init()) return;
         uint64_t m = (uint64_t)g.w * g.h;
         id<MTLBuffer> t = gal_newbuf_test_fail ? nil : [g_gdev newBufferWithLength:m * 5 options:MTLResourceStorageModePrivate];
         if (!t) { GLOG("【红】深度模板拷进缓冲：建 %llu 字节中转缓冲失败（本次拷贝跳过）：%s", (unsigned long long)(m * 5), gal_mem_note()); return; }

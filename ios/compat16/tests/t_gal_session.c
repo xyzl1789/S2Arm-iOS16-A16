@@ -49,6 +49,34 @@ static int check_partial_clear(int session) {
     return 0;
 }
 
+// 用不同方向的色阶同时区分放大、水平翻转、最近邻和线性采样。
+static int check_scale(void) {
+    nxgal_tex_info info = {2,2,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t src = nxgal_tex_create(&info);
+    info.width = info.height = 4;
+    uint32_t dst = nxgal_tex_create(&info);
+    CHECK(src && dst);
+    const uint8_t input[16] = {0,0,0,255, 200,0,0,255, 0,200,0,255, 200,200,0,255};
+    nxgal_tex_set_data(src, -1, -1, NULL, input, sizeof input);
+    nxgal_rect from = {0,0,2,2}, to = {4,0,-4,4};
+    const uint8_t values[2][4] = {{0,0,200,200}, {0,50,150,200}};
+    for (int filter = 0; filter < 2; ++filter) {
+        uint8_t result[4][4][4] = {0};
+        nxgal_tex_set_data(dst, -1, -1, NULL, result, sizeof result);
+        nxgal_tex_copy_region(src, dst, &from, &to, filter);
+        CHECK(nxgal_tex_get_data(dst, 0, 0, result, sizeof result) == sizeof result);
+        int bad = 0;
+        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+            const uint8_t expected[4] = {values[filter][3-x],values[filter][y],0,255};
+            bad += memcmp(result[y][x], expected, 4) != 0;
+        }
+        printf("%s放大并翻转，16 个像素中 %d 个不符\n", filter ? "线性" : "最近邻", bad);
+        CHECK(!bad);
+    }
+    nxgal_tex_release(src); nxgal_tex_release(dst);
+    return 0;
+}
+
 int main(void) {
     alarm(40);
     CHECK(!unsetenv("NXGAL_M3_RUNTIME"));
@@ -79,6 +107,7 @@ int main(void) {
         nxgal_buf_delete(src);
         nxgal_buf_delete(dst);
         CHECK(check_partial_clear(session) == 0);
+        CHECK(check_scale() == 0);
         CHECK(nxgal_shutdown_session() == 0);
     }
     puts("完整 GAL 初始化和清理两次，32 轮拷贝读回共 131072 字节一致");
