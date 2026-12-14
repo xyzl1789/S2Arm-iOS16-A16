@@ -446,6 +446,7 @@ static tr_chunk *g_tg; static int g_ntg; static int g_tg_cur = -1; static uint32
 static uint64_t g_tg_epk[TG_NEP], g_tg_ep = UINT64_MAX, g_tg_total, g_tg_freed_n, g_tg_freed_b, g_tg_peak_all;
 uint64_t gal_cb_id(void) { return g_gfence + 1; }   // 在录（或下一个）命令缓冲提交后的栅栏值，作「本次提交」的标识
 uint64_t gal_done_fence(void) { return g_gev.signaledValue; }
+id<MTLSharedEvent> gal_commit_event(void) { return g_gev; }
 // 单测故障注入（tests/t_draw.m）：非 0 时换块路径当作建块失败（不复用旧块、不建新块）；只在换块慢路径上读，热路径零开销
 int gal_tr_test_fail;
 int gal_newbuf_test_fail;

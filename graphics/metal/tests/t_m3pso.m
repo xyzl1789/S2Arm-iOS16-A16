@@ -6,6 +6,7 @@
 //   ② NXGAL_BE=mtl3 的异步口径：gal_new_render_pso_async 走老 completionHandler，取用时照记「管线现建」（1 行，带「异步」）。
 //   ③ 不设 NXGAL_BE：pso_desc 出 Metal 4 描述（respondsToSelector 区分），特化计数增加 —— Metal 4 主路径没被改坏。
 #import "../gal_internal.h"
+#import <QuartzCore/CAMetalLayer.h>
 #import "../gal_draw_internal.h"
 #include "../gal_formats.h"
 #include "fixture.h"
@@ -240,7 +241,100 @@ static int run_direct(void) {
     return g_fail ? 1 : 0;
 }
 
-static int run_args(void) {
+// 在进程内验证 GAL 自己的离屏纹理，不挂系统显示层。
+static void check_window(uint32_t rt, const uint8_t colors[4][4]) {
+    nxgal_tex_info target = {96, 32, 1, 1, 1, 1, 1, 4, 36, 0, 1, {2,3,4,5}};
+    uint32_t dst = nxgal_tex_create(&target);
+    CHECK(dst && nxgal_window_render_to(dst) == -1, "首帧前离屏窗口应为空");
+    if (!dst) return;
+    nxgal_window_set_scaling(1, 1);
+    // 源的前三条色带，裁成 48×24，按 2:1 放至 64×32，两侧各空 16 列。
+    nxgal_crop crop = {0,48,8,32,1,0,0,2,1};
+    nxgal_present(rt, &crop);
+    uint8_t frame[24][48][4] = {0}, window[32][96][4] = {0};
+    int w = 0, h = 0;
+    int len = nxgal_screenshot(frame, sizeof frame, &w, &h);
+    CHECK(w == 48 && h == 24 && len == sizeof frame, "定格尺寸 %d×%d，长度 %d", w, h, len);
+    unsigned bad = 0;
+    for (int y = 0; y < 24; ++y) for (int x = 0; x < 48; ++x) {
+        const uint8_t *c = colors[2 - x / 16];
+        const uint8_t bgra[] = {c[2],c[1],c[0],c[3]};
+        bad += memcmp(frame[y][x], bgra, 4) != 0;
+    }
+    CHECK(!bad, "定格 1152 个像素中 %u 个不符", bad);
+    int rc = nxgal_window_render_to(dst);
+    CHECK(!rc, "离屏窗口绘制返回 %d", rc);
+    if (!rc) {
+        CHECK(nxgal_tex_get_data(dst,0,0,window,sizeof window) == sizeof window, "离屏窗口读回长度不符");
+        bad = 0;
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 96; ++x) {
+            int band = x < 16 || x >= 80 ? 3 : 2 - ((x-16)*2+1)*3/128;
+            bad += memcmp(window[y][x], colors[band], 4) != 0;
+        }
+        CHECK(!bad, "离屏窗口 3072 个像素中 %u 个不符", bad);
+    }
+    nxgal_tex_release(dst);
+}
+
+// 不挂到系统窗口。这里核对画布提交和排空，颜色由 check_window 单独读回。
+static void check_layer(uint32_t rt) {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.frame = CGRectMake(0, 0, 96, 32);
+    layer.drawableSize = CGSizeMake(96, 32);
+    nxgal_window_set_layer((__bridge void *)layer);
+    uint64_t before[4], stats[4];
+    nxgal_window_stats(before);
+    for (int i = 0; i < 2; ++i) {
+        nxgal_crop crop = {0,48,8,32,i,0,0,2,1};
+        nxgal_window_set_min_interval(i ? 1.f / 60 : 0);
+        nxgal_present(rt, &crop);
+        for (int n = 0; n < 300; ++n) {
+            nxgal_window_stats(stats);
+            if (stats[1] >= before[1] + i + 1 || stats[3] != before[3]) break;
+            usleep(10000);
+        }
+        CHECK(stats[1] == before[1] + i + 1, "第 %d 帧未交给画布，已提交 %llu 帧", i+1, (unsigned long long)(stats[1] - before[1]));
+        if (stats[1] != before[1] + i + 1) break;
+        CHECK(gal_present_drain(3000), "第 %d 帧出图队列未排空", i+1);
+    }
+    CHECK(stats[0] == before[0]+2 && stats[2] == before[2] && stats[3] == before[3], "两帧应全部定格，无顶掉或取不到画布");
+    nxgal_window_set_layer(NULL);
+}
+
+// 同进程重开，第二轮改用坐标图，避免重复使用第一轮的程序和纹理。
+static int reopen_layer(void) {
+    int rc = nxgal_init(0);
+    CHECK(!rc, "重开画布会话失败，返回 %d", rc);
+    if (rc) return 1;
+    uint64_t stats[4]; nxgal_window_stats(stats);
+    CHECK(!(stats[0] | stats[1] | stats[2] | stats[3]) && !nxgal_display_interval_us(), "重开后仍有上轮出图统计");
+    uint8_t frame[24][48][4] = {0};
+    int w = 0, h = 0;
+    CHECK(!nxgal_screenshot(frame, sizeof frame, &w, &h), "重开后仍能读到上一轮定格");
+    nxgal_tex_info ti = {48,32,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t rt = nxgal_tex_create(&ti);
+    CHECK(rt, "重开后坐标图创建失败");
+    if (rt) {
+        uint8_t input[32][48][4];
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 48; ++x) {
+            uint8_t *p = input[y][x]; p[0] = x; p[1] = y; p[2] = 173; p[3] = 0;
+        }
+        nxgal_tex_set_data(rt, 0, 0, NULL, input, sizeof input);
+        check_layer(rt);
+        nxgal_tex_release(rt);
+        CHECK(nxgal_screenshot(frame, sizeof frame, &w, &h) == sizeof frame && w == 48 && h == 24, "重开后的定格尺寸不符");
+        unsigned bad = 0;
+        for (int y = 0; y < 24; ++y) for (int x = 0; x < 48; ++x) {
+            const uint8_t expected[] = {173, y + 8, 47 - x, 255};
+            bad += memcmp(frame[y][x], expected, 4) != 0;
+        }
+        CHECK(!bad, "重开后 1152 个坐标点中 %u 个不符", bad);
+    }
+    CHECK(nxgal_shutdown_session() == 0, "第二轮画布会话未能正常退出");
+    return g_fail ? 1 : 0;
+}
+
+static int run_args(int window) {
     static gal_prog pg;
     static gal_arg args[] = {
         {GAL_ARG_UBO, 0, 3, 0, 1, (1u << 1) | (1u << 5), 0},
@@ -298,7 +392,10 @@ static int run_args(void) {
         bad[band] += memcmp(pixels[n], expected[band], 4) != 0;
     }
     for (int i = 0; i < 4; ++i) CHECK(!bad[i], "色带 %d 的 1024 个像素中 %u 个不符", i, bad[i]);
+    if (window) check_window(rt, expected);
+    if (window == 2) check_layer(rt);
     nxgal_set_program(0); nxgal_tex_release(rt);
+    if (window == 2) CHECK(nxgal_shutdown_session() == 0, "画布会话未能正常退出");
     return g_fail ? 1 : 0;
 }
 
@@ -374,7 +471,12 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3ds")) rc = run_m3_ds();
         else if (!strcmp(mode, "m3stride")) rc = run_stride();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
-        else if (!strcmp(mode, "m3args")) rc = run_args();
+        else if (!strcmp(mode, "m3args")) rc = run_args(0);
+        else if (!strcmp(mode, "m3window")) rc = run_args(1);
+        else if (!strcmp(mode, "m3layer")) {
+            rc = run_args(2);
+            if (!rc) rc = reopen_layer();
+        }
         else rc = run_m4();
     }
     printf("%s：%d / %d 项通过\n", rc ? "失败" : "通过", g_checks - g_fail, g_checks);
@@ -430,6 +532,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：步长切换与管线复用", "mtl3", "m3stride", 5, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
+    run_case("NXGAL_BE=mtl3：定格翻转和窗口缩放", "mtl3", "m3window", 8, 3, 0, 0);
     run_case("不设 NXGAL_BE：Metal 4 主路径（基础管线 + 特化）", NULL, "m4", 3, 1, 0, 0);
     printf("%s：%d / %d 项通过\n", g_fail ? "失败" : "通过", g_checks - g_fail, g_checks);
     return g_fail ? 1 : 0;

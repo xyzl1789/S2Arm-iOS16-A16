@@ -72,6 +72,7 @@ id<MTL4ComputeCommandEncoder> gal_preload_enc(void);   // 预载拷贝编码器�
 uint64_t gal_cb_id(void);
 extern uint32_t g_obj_gen;   // 对象代数（见 gal_draw_internal.h）      // 在录命令缓冲提交后的栅栏值（本次提交的标识）
 uint64_t gal_done_fence(void); // GPU 已完成的栅栏值
+id<MTLSharedEvent> gal_commit_event(void); // 只用于等待 gal_commit 返回的栅栏值
 
 // ---------- 编码器（gal_core.m）：同一时刻至多一个开着；编码器之间全序屏障 ----------
 // 渲染编码器由 gal_pass.m 按当前渲染目标开（gal_render_enc），这里只负责登记 / 屏障

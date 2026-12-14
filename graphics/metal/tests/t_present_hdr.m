@@ -111,7 +111,14 @@ static id mk_layer(void) {
     return L;
 }
 static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
-static void msleep(double ms) { struct timespec ts = {0, (long)(ms * 1e6)}; nanosleep(&ts, NULL); }
+static void msleep(double ms) {
+#if TARGET_OS_IPHONE
+    // 图层格式和尺寸由主队列异步更新，测试主线程睡眠会拦住这些更新。
+    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:ms / 1000.0]];
+#else
+    struct timespec ts = {0, (long)(ms * 1e6)}; nanosleep(&ts, NULL);
+#endif
+}
 // 出图直到层读数变化（排空 / 切回要出图线程的节流 tick 跟上：每 20ms 出一帧等 250ms 节流窗过去，墙钟上限 3 秒）
 static int present_until(uint32_t t, int (*pred)(id), id L, const char *what) {
     double t0 = now_s();
@@ -124,6 +131,23 @@ static int present_until(uint32_t t, int (*pred)(id), id L, const char *what) {
     printf("  等层%s超过 3 秒（现 pixelFormat %lu）\n", what, (unsigned long)layer_pf(L));
     return pred(L);
 }
+#if TARGET_OS_IPHONE
+// 先等本批的信箱帧全部有去向，避免上一批的迟到提交被算到下一种图层格式里。
+static int layer_batch(uint32_t tex, const nxgal_crop *crop, int count) {
+    uint64_t before[4], after[4];
+    nxgal_window_stats(before);
+    for (int k = 0; k < count; ++k) nxgal_present(tex, crop);
+    double start = now_s();
+    do {
+        msleep(10);
+        nxgal_window_stats(after);
+        if (after[3] != before[3]) return 0;
+        if (after[1] + after[2] == before[1] + before[2] + count)
+            return after[1] > before[1] && after[0] == before[0] + count;
+    } while (now_s() - start < 3.0);
+    return 0;
+}
+#endif
 static int pf_is_pq(id L) { return layer_pf(L) == MTLPixelFormatRGB10A2Unorm; }
 static int pf_is_sdr8(id L) { return layer_pf(L) == MTLPixelFormatBGRA8Unorm; }
 
@@ -455,13 +479,24 @@ int main(void) {
         nxgal_present(t_g, &c);
         check_rt_bytes("① off：BGRA8 目标", F_B8G8R8A8Unorm, MTLPixelFormatBGRA8Unorm, (const uint8_t (*)[4])gray);
         check_rt_bytes("① off：RGB10A2 目标（改前无 PQ 层逻辑——trivial 直通）", F_R10G10B10A2Unorm, MTLPixelFormatRGB10A2Unorm, (const uint8_t (*)[4])gray);
+#if TARGET_OS_IPHONE
+        // 首次取画布时异步 set_size 可能尚未执行，先给独立图层有效尺寸。
+        ((CAMetalLayer *)L).frame = CGRectMake(0, 0, N * 16, 16);
+        ((CAMetalLayer *)L).drawableSize = CGSizeMake(N * 16, 16);
+        nxgal_window_set_size(N * 16, 16);
+#else
         nxgal_window_set_size(N, 1);
+#endif
         nxgal_window_set_layer((__bridge void *)L);
+#if TARGET_OS_IPHONE
+        CHECK(layer_batch(t_g, &c, 3), "① SDR 画布没有收到本批提交或取画布失败");
+#else
         for (int k = 0; k < 3; k++) nxgal_present(t_g, &c);
         for (double t0 = now_s(); now_s() - t0 < 3.0; ) {   // 等出图线程落定（至少上一屏一帧）
             uint64_t s[4]; nxgal_window_stats(s); msleep(10);
             if (s[1] >= 1) break;
         }
+#endif
         CHECK(layer_pf(L) == MTLPixelFormatBGRA8Unorm, "① off：出图层格式应保持 BGRA8Unorm（不碰层）实得 %lu", (unsigned long)layer_pf(L));
         CHECK(layer_cs_is(L, kCGColorSpaceSRGB), "① off：出图层色彩空间应保持 sRGB tag 实得「%s」", layer_cs_name(L));
         CHECK(!layer_wants_edr(L), "① off：wantsExtendedDynamicRangeContent 应保持 NO");
@@ -477,11 +512,18 @@ int main(void) {
         hdr_snapshot s; nvn2_hdr_snapshot_probe(&s);
         CHECK(s.layer_pq == 1, "② 前置：生产存储侧预挂应置层簿记 layer_pq=1（can_settled=%d s1_ready=%d）", s.can_settled, s.s1_ready);
         nxgal_window_set_layer((__bridge void *)L);   // 创建点重入（层已在）：gal 应按快照层态应用——预挂过的层直接 PQ
+#if TARGET_OS_IPHONE
+        for (double start = now_s(); !pf_is_pq(L) && now_s() - start < 3.0;) msleep(10);
+#endif
         CHECK(layer_pf(L) == MTLPixelFormatRGB10A2Unorm, "② 出图层应切 PQ（RGB10A2Unorm）：S2A_HDR=on + 预挂后 gal 按快照层态应用 S1 配置 实得 %lu", (unsigned long)layer_pf(L));
         CHECK(layer_cs_is(L, kCGColorSpaceITUR_2100_PQ), "② 出图层色彩空间应标 BT.2100 PQ（kCGColorSpaceITUR_2100_PQ）实得「%s」", layer_cs_name(L));
         CHECK(layer_wants_edr(L), "② 出图层应开 wantsExtendedDynamicRangeContent（S1 主路径）");
+#if TARGET_OS_IPHONE
+        CHECK(layer_batch(t_g, &c, 1), "② PQ 画布没有收到切换后的新提交");
+#else
         nxgal_crop cc = crop_full(); nxgal_present(t_g, &cc);   // PQ 层上出图不崩（出图线程 / PSO 全链路）
         for (double t0 = now_s(); now_s() - t0 < 3.0; ) { uint64_t s4[4]; nxgal_window_stats(s4); msleep(10); if (s4[1] >= 2) break; }
+#endif
     }
 
     // ③ mode 2 闭环对拍：SDR 定格源 → PQ 层目标（render_to = 上屏同一段编码）

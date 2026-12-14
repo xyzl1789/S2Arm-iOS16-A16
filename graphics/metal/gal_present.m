@@ -35,7 +35,8 @@
 GAL_MTL4_ZONE_BEGIN   // Metal 4 可用性区（gal_internal.h）
 typedef struct {
     id<MTLTexture> tex, post; int w, h, aa;
-    uint64_t fence;              // 写它的那次提交之后在 g_gq 上发的 g_pev 值
+    uint64_t fence;               // 定格完成时 g_pev 的值，Metal 3 直接使用主队列提交栅栏
+    uint64_t layer_epoch;         // 出图线程取帧时一并快照
     int presenting, reading;     // 出图线程在读（直到它的命令缓冲做完）/ 截图在读
     int stretched; float ax, ay; // 这一帧的 ImageCrop 宽高比参数
     uint64_t frame, t_sig;       // 出图时间表诊断（NXGAL_PRESENT_TRACE）：定格时的帧号、渲染线程发 g_pev 的时刻（CLOCK_UPTIME_RAW 纳秒）
@@ -51,6 +52,7 @@ static id<MTLResidencySet> g_pset;                          // 定格贴图的�
 
 // 窗口设置（g_mu 护）
 static CAMetalLayer *g_layer;
+static uint64_t g_layer_epoch;  // g_mu 保护，换层后忽略前一层尚未送达的显示回调
 static int g_vsync;              // VSyncMode
 static int g_filter;             // ScalingFilter：0 Bilinear 1 Nearest 2 Fsr 3 Area
 static int g_antialiasing;       // AntiAliasing：None 0 / SMAA Low..Ultra 2..5（1 = 旧 Fxaa 值，按 SMAA Medium）；随帧冻结
@@ -346,6 +348,18 @@ static id<MTL4ArgumentTable> g_cap_t, g_rt_t;   // Gpu 线程用：定格 / rend
 
 static MTL4LibraryFunctionDescriptor *pfn(NSString *name) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = g_plib; f.name = name; return f; }
 static id<MTLRenderPipelineState> mk_pso(NSString *fs, MTLPixelFormat fmt) {
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [g_plib newFunctionWithName:@"pr_vs"];
+        rd.fragmentFunction = [g_plib newFunctionWithName:fs];
+        if (!rd.vertexFunction || !rd.fragmentFunction) { GLOG("【红】出图着色器缺少 pr_vs 或 %s", fs.UTF8String); return nil; }
+        rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        rd.colorAttachments[0].pixelFormat = fmt;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> state = gal_new_render_pso((id)rd, &err);
+        if (!state) GLOG("【红】Metal 3 出图管线 %s 编译失败：%s", fs.UTF8String, err.localizedDescription.UTF8String);
+        return state;
+    }
     MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
     d.vertexFunctionDescriptor = pfn(@"pr_vs"); d.fragmentFunctionDescriptor = pfn(fs);
     d.rasterSampleCount = 1; d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
@@ -369,16 +383,19 @@ static id<MTLSamplerState> mk_smp(MTLSamplerMinMagFilter f) {
 }
 // Gpu 线程上调（或 set_layer 前已初始化过）
 static int p_init(void) {
-    if (gal_be_kind() == GAL_BE_MTL3 && !g_gres) {
-        GRED_ONCE("无驻留集的 Metal 3 路径尚未接入完整窗口出图");
-        return 0;
-    }
     if (g_cap_pso) return 1;
     if (!g_gdev) { GRED_ONCE("出图：nxgal_init 之前调用"); return 0; }
     NSError *e = nil;
     g_plib = gal_helper_lib(GH_PRESENT, &e);
     if (!g_plib) { GLOG("【红】出图着色器编译失败：%s", e.localizedDescription.UTF8String); return 0; }
     g_smp_lin = mk_smp(MTLSamplerMinMagFilterLinear); g_smp_near = mk_smp(MTLSamplerMinMagFilterNearest);
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        // 主队列在命令缓冲末尾写入提交栅栏。定格只读取该事件，不另行递增。
+        g_pev = gal_commit_event();
+        if (!g_pev || !g_smp_lin || !g_smp_near) { GRED_ONCE("Metal 3 出图缺少共享事件或采样器"); return 0; }
+        g_cap_pso = mk_pso(@"cap_fs", MTLPixelFormatBGRA8Unorm);
+        return g_cap_pso != nil;
+    }
     g_cap_t = mk_tab(); g_rt_t = mk_tab();
     g_pth_t = mk_tab(); g_rth_t = mk_tab();   // PR7：变体参数表（建不出在用点各自回退平凡直通并已记红，不拖垮 SDR 现状路径）
     g_pev = [g_gdev newSharedEvent];
@@ -429,7 +446,7 @@ static irect dst_rect(int W, int H, int stretched, float ax, float ay) {
 }
 // 上屏编码（drawable 与 render_to 共用）：目标 W×H，信箱外清黑
 static MTL4RenderPassDescriptor *pr_pass(id<MTLTexture> dst, irect r) {
-    MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+    MTL4RenderPassDescriptor *d = gal_be_pass_desc();
     d.colorAttachments[0].texture = dst; d.colorAttachments[0].storeAction = MTLStoreActionStore;
     int full = r.x == 0 && r.y == 0 && r.w == (int)dst.width && r.h == (int)dst.height;
     d.colorAttachments[0].loadAction = full ? MTLLoadActionDontCare : MTLLoadActionClear;
@@ -439,9 +456,16 @@ static MTL4RenderPassDescriptor *pr_pass(id<MTLTexture> dst, irect r) {
 }
 static void pr_encode(id<MTL4RenderCommandEncoder> e, id<MTL4ArgumentTable> t, id<MTLRenderPipelineState> p, id<MTLTexture> src, irect r, int filter) {
     if (r.w <= 0 || r.h <= 0) return;
-    [t setTexture:src.gpuResourceID atIndex:0];
-    [t setSamplerState:(filter == 1 ? g_smp_near : g_smp_lin).gpuResourceID atIndex:0];
-    [e setArgumentTable:t atStages:MTLRenderStageFragment];
+    id<MTLSamplerState> smp = filter == 1 ? g_smp_near : g_smp_lin;
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        id<MTLRenderCommandEncoder> enc = (id)e;
+        [enc setFragmentTexture:src atIndex:0];
+        [enc setFragmentSamplerState:smp atIndex:0];
+    } else {
+        [t setTexture:src.gpuResourceID atIndex:0];
+        [t setSamplerState:smp.gpuResourceID atIndex:0];
+        [e setArgumentTable:t atStages:MTLRenderStageFragment];
+    }
     [e setRenderPipelineState:p];
     [e setViewport:(MTLViewport){r.x, r.y, r.w, r.h, 0, 1}];
     [e setScissorRect:(MTLScissorRect){(NSUInteger)r.x, (NSUInteger)r.y, (NSUInteger)r.w, (NSUInteger)r.h}];
@@ -465,7 +489,8 @@ static void pr_encode_hdr(id e, id t, id<MTLRenderPipelineState> p, id<MTLTextur
 
 // ---------- 出图线程 ----------
 static id<MTL4CommandQueue> g_pq;
-static id<MTLSharedEvent> g_pdone; static uint64_t g_pdone_n;   // 出图命令缓冲完成事件（分配器复用前等）
+static id<MTLCommandQueue> g_pq3;
+static id<MTLSharedEvent> g_pdone; static _Atomic uint64_t g_pdone_n;   // 出图命令缓冲完成事件（分配器复用前等）
 #define NPALLOC 2
 static id<MTL4CommandAllocator> g_palloc[NPALLOC]; static uint64_t g_palloc_fence[NPALLOC];
 static id<MTL4ArgumentTable> g_pt;
@@ -498,8 +523,11 @@ static int present_prep(CAMetalLayer *layer, int s, int vsync, int rw, int rh) {
     id<MTLRenderPipelineState> pso = pr_pso_get(layer.pixelFormat, 0);
     if (!pso) { GRED_ONCE("出图线程：图层格式 %lu 没有上屏管线", (unsigned long)layer.pixelFormat); slot_unpresent(s); return 0; }
     if (layer != applied) {
-        if (applied) [g_pq removeResidencySet:applied.residencySet];
-        [g_pq addResidencySet:layer.residencySet]; applied = layer; applied_vsync = -1; applied_size = (CGSize){0, 0};
+        if (g_pq) {
+            if (applied) [g_pq removeResidencySet:applied.residencySet];
+            [g_pq addResidencySet:layer.residencySet];
+        }
+        applied = layer; applied_vsync = -1; applied_size = (CGSize){0, 0};
     }
 #if TARGET_OS_OSX
     if (vsync != applied_vsync) { layer.displaySyncEnabled = vsync != 1; applied_vsync = vsync; }
@@ -521,6 +549,42 @@ static int present_prep(CAMetalLayer *layer, int s, int vsync, int rw, int rh) {
     g_applied = applied; g_applied_vsync = applied_vsync; g_applied_size = applied_size;
     return 1;
 }
+// 画布提交前完成对纹理的全部访问。出图队列的事件供后台排空，帧槽等完成回调再复用。
+static int present_m3(id<CAMetalDrawable> dr, id<MTLTexture> dst, int s, pslot sl, irect r, int filter, float mi) {
+    float hp[8];
+    int pq = present_hdr_uv(hp, dst.pixelFormat, 1) == HDR_PV_TO_PQ;
+    id<MTLRenderPipelineState> p = pq ? pr_hdr_pso_get(dst.pixelFormat, 0) : pr_pso_get(dst.pixelFormat, 0);
+    if (!p) { GRED_ONCE("Metal 3 画布格式缺少出图管线"); return 0; }
+    id<MTLCommandBuffer> cb = [g_pq3 commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:(id)pr_pass(dst, r)];
+    if (!e) { GRED_ONCE("Metal 3 画布编码器创建失败"); return 0; }
+    if (pq) [e setFragmentBytes:hp length:sizeof hp atIndex:0];
+    pr_encode((id)e, nil, p, sl.tex, r, filter);
+    [e endEncoding];
+    [cb encodeSignalEvent:g_pdone value:++g_pdone_n];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.error) gal_gpu_error_exit("上屏", done.error);
+        slot_unpresent(s);
+    }];
+    uint64_t epoch = sl.layer_epoch;
+    [dr addPresentedHandler:^(id<MTLDrawable> drawable) {
+        CFTimeInterval t = drawable.presentedTime;
+        pthread_mutex_lock(&g_mu);
+        if (!atomic_load(&g_session_stop) && epoch == g_layer_epoch && g_layer) {
+            if (t <= 0) atomic_fetch_add(&g_n_disp_drop, 1);
+            else if (t > g_disp_prev) {
+                if (g_disp_prev > 0) atomic_store(&g_disp_us, (uint64_t)((t - g_disp_prev) * 1e6));
+                g_disp_prev = t;
+            }
+        }
+        pthread_mutex_unlock(&g_mu);
+    }];
+    if (mi > 0) [cb presentDrawable:dr afterMinimumDuration:mi];
+    else [cb presentDrawable:dr];
+    [cb commit];
+    return 1;
+}
+
 static void present_one(CAMetalLayer *layer, id<CAMetalDrawable> dr, int s, pslot sl, int filter, float mi) {
     id<MTLRenderPipelineState> pso = pr_pso_get(layer.pixelFormat, 0);
     id<MTLTexture> dt = dr.texture;
@@ -537,6 +601,17 @@ static void present_one(CAMetalLayer *layer, id<CAMetalDrawable> dr, int s, pslo
     // 时刻全是 CLOCK_UPTIME_RAW 纳秒（= mach_absolute_time 基准，presentedTime 同基准换算）
     static int trace = -1; if (trace < 0) { const char *v = getenv("NXGAL_PRESENT_TRACE"); trace = v && *v == '1'; }
     uint64_t t_w0 = trace ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (g_pq3) {
+        // 先在出图线程等主队列，避免两条渲染命令在 GPU 上互等。
+        if (g_pev.signaledValue < sl.fence && ![g_pev waitUntilSignaledValue:sl.fence timeoutMS:3000]) {
+            GRED_ONCE("Metal 3 画布等待定格超时，跳过本帧");
+            slot_unpresent(s);
+        } else if (present_m3(dr, dt, s, sl, r, filter, mi)) {
+            atomic_fetch_add(&g_n_shown, 1);
+        } else slot_unpresent(s);
+        gal_gate_leave();
+        return;
+    }
     if (!gpuwait) while (g_pev.signaledValue < sl.fence && ![g_pev waitUntilSignaledValue:sl.fence timeoutMS:10000])
         GLOG("【红】出图：等定格完成 %llu 超过 10 秒（已到 %llu），继续等", (unsigned long long)sl.fence, (unsigned long long)g_pev.signaledValue);
     uint64_t t_w1 = trace ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0, sv = trace ? g_pev.signaledValue : 0;
@@ -592,7 +667,7 @@ static void *present_main(void *arg) {
             pthread_cond_timedwait(&g_cv, &g_mu, &ts);   // 空闲等新帧（1 秒醒一次，不影响语义）
         }
         int s = g_pending; g_pending = -1; g_slot[s].presenting++;
-        pslot sl = g_slot[s];
+        pslot sl = g_slot[s]; sl.layer_epoch = g_layer_epoch;
         CAMetalLayer *layer = g_layer; int vsync = g_vsync, filter = g_filter, rw = g_req_w, rh = g_req_h; float mi = g_min_interval;
         pthread_mutex_unlock(&g_mu);
 
@@ -613,7 +688,18 @@ static void *present_main(void *arg) {
     return NULL;
 }
 static int pq_start(void) {   // g_mu 下调
-    if (g_pq) return 1;
+    if (g_pq || g_pq3) return 1;
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        g_pq3 = [g_gdev newCommandQueue];
+        g_pdone = [g_gdev newSharedEvent];
+        pthread_t th;
+        if (!g_pq3 || !g_pdone || pthread_create(&th, NULL, present_main, NULL)) {
+            GLOG("【红】Metal 3 出图队列、事件或线程创建失败");
+            g_pq3 = nil; g_pdone = nil; return 0;
+        }
+        pthread_detach(th);
+        return 1;
+    }
     NSError *e = nil;
     g_pq = [g_gdev newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&e];
     if (!g_pq) { GLOG("【红】出图队列建不出：%s", e.localizedDescription.UTF8String); return 0; }
@@ -642,6 +728,8 @@ NXGAL_API void nxgal_window_set_layer(void *ca_metal_layer) { GAL_API_LOCK();
         atomic_store(&g_hdr_layer_pq_applied, -1);   // 摘层：簿记未知
     }
     g_layer = L;
+    ++g_layer_epoch;
+    if (gal_be_kind() == GAL_BE_MTL3) { g_disp_prev = 0; g_disp_us = 0; }
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
     if (L) gal_hdr_layer_apply(L);   // PR7 创建点：off ⇒ layer_pq 恒 0 与已应用态一致（零写，零变化）；on/auto + 预挂过的层直接 PQ（同直连层 front_metal_layer 取用点先例，§4 PR4 ①）
@@ -859,6 +947,10 @@ NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) { nxgal_pool_
             if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) && !waited++) GLOG("【红】出图：定格贴图 2 秒没有空闲的（上屏 / 截图占着），继续等");
         }
         int antialiasing = g_antialiasing;
+        if (antialiasing && gal_be_kind() == GAL_BE_MTL3) {
+            GRED_ONCE("Metal 3 出图尚未接入 SMAA，本帧保留原始定格图");
+            antialiasing = 0;
+        }
         pthread_mutex_unlock(&g_mu);
         pslot *sl = &g_slot[s];
         if (!sl->tex || sl->w != cw || sl->h != ch) {
@@ -885,18 +977,28 @@ NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) { nxgal_pool_
         gal_pass_clears_touch(t->root); gal_pass_close();   // 只落实出图源贴图自己的挂起清屏，别的继续挂到下一帧
         // 遍统计（NXGAL_PSTAT）：出图源按「读」记，本帧到此为界算账
         if (PSTAT_ON()) { gal_pstat_use((__bridge void *)t->root, PS_READ, 0, 0); gal_pstat_frame(); }
-        MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+        MTL4RenderPassDescriptor *d = gal_be_pass_desc();
         d.colorAttachments[0].texture = sl->tex; d.colorAttachments[0].loadAction = MTLLoadActionDontCare; d.colorAttachments[0].storeAction = MTLStoreActionStore;
         d.renderTargetWidth = cw; d.renderTargetHeight = ch;
         // 临时内存取不到（gal_transient 已报红）：本次定格跳过，在开通道之前判
-        uint64_t gpu; cap_params *p = gal_transient(sizeof *p, 16, &gpu); if (!p) return;
+        const int m3 = gal_be_kind() == GAL_BE_MTL3;
+        uint64_t gpu = 0;
+        cap_params local, *p = m3 ? &local : gal_transient(sizeof *p, 16, &gpu);
+        if (!p) return;
         id<MTL4RenderCommandEncoder> e = gal_render_begin_desc(d);
+        if (!e) { GRED_ONCE("定格渲染通道创建失败"); return; }
         // src_view 可在上次 present 已提交、当前命令缓冲尚未开始时创建。
         // 必须在此挂到当前提交的 fence；挂到上一 fence 会让连续 sRGB 帧在校验层下读成 0。
         if (src != t->tex) gal_release_later(src, 0);
         *p = (cap_params){{x0, y0}, {cw, ch}, {c.flip_x ? 1 : 0, c.flip_y ? 1 : 0}, {(int)src.width - 1, (int)src.height - 1}};
-        [g_cap_t setTexture:src.gpuResourceID atIndex:0]; [g_cap_t setAddress:gpu atIndex:0];
-        [e setArgumentTable:g_cap_t atStages:MTLRenderStageFragment];
+        if (m3) {
+            id<MTLRenderCommandEncoder> enc = (id)e;
+            [enc setFragmentTexture:src atIndex:0];
+            [enc setFragmentBytes:p length:sizeof *p atIndex:0];
+        } else {
+            [g_cap_t setTexture:src.gpuResourceID atIndex:0]; [g_cap_t setAddress:gpu atIndex:0];
+            [e setArgumentTable:g_cap_t atStages:MTLRenderStageFragment];
+        }
         [e setRenderPipelineState:g_cap_pso];
         [e setViewport:(MTLViewport){0, 0, cw, ch, 0, 1}];
         [e setScissorRect:(MTLScissorRect){0, 0, (NSUInteger)cw, (NSUInteger)ch}];
@@ -911,9 +1013,10 @@ NXGAL_API void nxgal_present(uint32_t tex, const nxgal_crop *crop) { nxgal_pool_
             static int naa; if (naa++ < 8) GLOG("【红】出图：抗锯齿编码失败（第 %d 次），这一帧不做抗锯齿上屏", naa);
         }
         { void gal_esite_frame_end(void); gal_esite_frame_end(); }   // 诊断 NXGAL_TRACE_ENC：本帧切遍多时打调用点排行
-        g_gp_commit_present = 1; gal_commit();   // 同 Vulkan 端 Present 里的 FlushAllCommands
-        gal_pso_cache_flush();   // 收管线描述 / 二进制：本帧有新管线才写（无开关时直接返回）
-        uint64_t v = ++g_pev_n; [g_gq signalEvent:g_pev value:v];
+        g_gp_commit_present = 1;
+        uint64_t v = gal_commit();
+        gal_pso_cache_flush();
+        if (!m3) { v = ++g_pev_n; [g_gq signalEvent:g_pev value:v]; }
         // 上屏管线（图层格式）在 Gpu 线程编好，出图线程只查表
         pthread_mutex_lock(&g_mu); CAMetalLayer *layer = g_layer; pthread_mutex_unlock(&g_mu);
         if (layer) {
@@ -999,10 +1102,20 @@ NXGAL_API int32_t nxgal_window_render_to(uint32_t dst) { GAL_API_LOCK();
         float hp[8];
         int pv = present_hdr_uv(hp, t->tex.pixelFormat, 0);
         if (pv != HDR_PV_TRIVIAL && pv != HDR_PV_TO_PQ) { GRED_ONCE("出图：策略给的模式 %d 不在 gal 可达域（SDR 定格源 → {直通, mode 2}）", pv); pv = HDR_PV_TRIVIAL; }
+        // Metal 3 没有 g_rth_t。和画布一样，选中 PQ 管线后直接复制 8 个片元常量。
+        int pq3 = pv == HDR_PV_TO_PQ && gal_be_kind() == GAL_BE_MTL3;
+        if (pq3) {
+            p = pr_hdr_pso_get(t->tex.pixelFormat, 1);
+            if (!p) return -1;
+        }
         irect r = dst_rect((int)t->tex.width, (int)t->tex.height, sl.stretched, sl.ax, sl.ay);
         gal_pass_clears_touch(t->root); gal_pass_close();
         id<MTL4RenderCommandEncoder> e = gal_render_begin_desc(pr_pass(t->tex, r));
-        if (pv == HDR_PV_TO_PQ) {
+        if (!e) return -1;
+        if (pq3) {
+            [(id<MTLRenderCommandEncoder>)(id)e setFragmentBytes:hp length:sizeof hp atIndex:0];
+            pr_encode(e, nil, p, sl.tex, r, filter);
+        } else if (pv == HDR_PV_TO_PQ) {
             id<MTLRenderPipelineState> ph = pr_hdr_pso_get(t->tex.pixelFormat, 1);
             uint64_t pg = 0; float *q = gal_transient((uint32_t)sizeof hp, 16, &pg);   // Gpu 线程临时池（同 cap_params）
             if (ph && g_rth_t && q) { memcpy(q, hp, sizeof hp); pr_encode_hdr(e, g_rth_t, ph, sl.aa ? sl.post : sl.tex, r, filter, pg); }
@@ -1030,7 +1143,7 @@ int gal_present_shutdown_session(void) {
         if (!busy) break;
         if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) == ETIMEDOUT) { pthread_mutex_unlock(&g_mu); return -ETIMEDOUT; }
     }
-    if (g_applied) [g_pq removeResidencySet:g_applied.residencySet];
+    if (g_pq && g_applied) [g_pq removeResidencySet:g_applied.residencySet];
     g_applied = nil; g_applied_vsync = -1; g_applied_size = (CGSize){0, 0};
     for (int i = 0; i < NSLOT; i++) {
         if (g_slot[i].tex) { gal_res_remove(g_slot[i].tex); [g_pset removeAllocation:g_slot[i].tex]; }
