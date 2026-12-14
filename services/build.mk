@@ -67,7 +67,7 @@ endif
 # 先检查脚本退出码再取最后一行，避免 tail 掩盖失败或把失败前的 stdout 当成链接参数。
 # 失败时把 stderr 里的红行（没有就末三行）带进错误行（#449）：出壳 pack/shell_build.sh 只摘 make.log 里的红行，出壳临时目录（含这份 .err）随后就删，原先报红内容是空的。
 define s2a_ios_lib
-$(eval $(1) := $(shell mkdir -p "$(BUILD)/cs" && result=$$(bash $(2) $(or $(APPLE_RID),ios-arm64) 2>"$(BUILD)/cs/$(3)_ios.err") && printf '%s\n' "$$result" | tail -1))$(if $(strip $($(1))),$($(1)),$(error $(2) 失败：$(shell { grep -a -m1 -E '🔴|【红】' "$(BUILD)/cs/$(3)_ios.err" || tail -3 "$(BUILD)/cs/$(3)_ios.err"; } | tr '\n' ' ')（全文 $(BUILD)/cs/$(3)_ios.err）))
+$(eval $(1) := $(if $(S2A_MAKE_DRY),$(BUILD)/cs/dry-run-$(3).a,$(shell mkdir -p "$(BUILD)/cs" && result=$$(S2A_IOS_COMPAT_MIN=$(if $(S2A_HOST16),16.3) bash $(2) $(or $(APPLE_RID),ios-arm64) 2>"$(BUILD)/cs/$(3)_ios.err") && printf '%s\n' "$$result" | tail -1)))$(if $(strip $($(1))),$($(1)),$(error $(2) 失败：$(shell { grep -a -m1 -E '🔴|【红】' "$(BUILD)/cs/$(3)_ios.err" || tail -3 "$(BUILD)/cs/$(3)_ios.err"; } | tr '\n' ' ')（全文 $(BUILD)/cs/$(3)_ios.err）))
 endef
 S2A_CS_IOS_LDFLAGS = $(call s2a_ios_lib,S2A_CS_IOS_LDFLAGS,services/nxaot.sh,nxaot)
 # iOS 的 libvpx 同样按 S2A_VPX_EFF（探测的是构架机）：真身或空垫片二选一——不能用 $(or …) 挑两个变量，make 的函数参数

@@ -17,8 +17,11 @@ on:
       - 'ios/app.m'
       - 'tests/ios16_catalogue.swift'
       - 'graphics/**'
-      - 'runtime/include/**'
-      - 'runtime/src/**'
+      - 'runtime/**'
+      - 'services/**'
+      - 'compat/**'
+      - 'ios/**'
+      - 'platform/**'
       - 'translator/**'
       - 'compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures/**'
       - 'tests/ios16_offline_test.py'
@@ -35,9 +38,9 @@ defaults:
 
 jobs:
   checker:
-    name: 检查壳与兼容性回归
+    name: iOS 16.3 目录、渲染库和宿主链接
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -96,19 +99,6 @@ jobs:
             -O -wmo -parse-as-library -application-extension -module-name S2ArmWidget \
             ios/widget/S2ArmWidget.swift shell/Sources/S2ArmShellHost/WidgetFeed.swift \
             -Xlinker -e -Xlinker _NSExtensionMain -o "$RUNNER_TEMP/S2ArmWidget"
-
-  renderer:
-    name: 编译 iOS 16.3 静态库 ${{ matrix.library }}
-    runs-on: macos-26
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        library: [NVN, GAL]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
       - name: 确认 SDK 包含 Metal 4 接口
         run: |
           xcodebuild -version
@@ -119,31 +109,84 @@ jobs:
             exit 1
           fi
       - name: 编译 NVN 并确认包含生产渲染文件
-        if: matrix.library == 'NVN'
         run: |
           make -C graphics/nvn ios IPHONEOS_DEPLOYMENT_TARGET=16.3 OUT="$PWD/build/nvn/ios16"
           lib=build/nvn/ios16/ios/libnvn.a
           xcrun lipo "$lib" -verify_arch arm64
           ar t "$lib" | grep -E '(^|_)nvn_mtl\.m\.o$'
       - name: 编译 GAL 并确认包含出图文件
-        if: matrix.library == 'GAL'
         run: |
           lib="$PWD/build/gal/ios16/libnxgal.a"
           make -C graphics/metal S2A_IOS_COMPAT_MIN=16.3 DEVELOPER_DIR="$(xcode-select -p)" "$lib"
           xcrun lipo "$lib" -verify_arch arm64
           ar t "$lib" | grep -E '(^|_)gal_present\.o$'
-      - name: 归档本轮静态库
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      - name: 归档 NVN 静态库
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ios16-${{ matrix.library }}
-          path: ${{ matrix.library == 'NVN' && 'build/nvn/ios16/ios/libnvn.a' || 'build/gal/ios16/libnxgal.a' }}
+          name: ios16-NVN
+          path: build/nvn/ios16/ios/libnvn.a
           if-no-files-found: error
           retention-days: 7
+      - name: 归档 GAL 静态库
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ios16-GAL
+          path: build/gal/ios16/libnxgal.a
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: compat/tree/global.json
+      - name: 准备原生依赖构建工具
+        run: |
+          brew install bash meson ninja cmake
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "DOTNET=$(command -v dotnet)" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+      - name: 编译和核对 MSL 3.0 辅助库
+        run: |
+          make -C graphics/metal ios-helpers S2A_IOS_COMPAT_MIN=16.3
+          bash pack/shell_build.sh --check-ios16-helpers
+      - name: 链接原生宿主、只读目录与 NativeAOT 服务
+        run: |
+          set -eo pipefail
+          if ! make -s ios S2A_IOS_COMPAT_MIN=16.3 S2A_CS=1 IOS_BUNDLE=com.xyzl.s2arm.host16 2>&1 | tee "$RUNNER_TEMP/host16.log"; then
+            for f in build/host16/cs/*_ios.err; do
+              if test -s "$f"; then tail -20 "$f" | tee -a "$RUNNER_TEMP/host16.log"; fi
+            done
+            grep -Ei 'error[: ]|undefined symbols|失败|not found' "$RUNNER_TEMP/host16.log" | tail -8 | cut -c1-450 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+          if grep -Ei 'built for newer|built for .+ than being linked|built for .+ which is newer' "$RUNNER_TEMP/host16.log"; then
+            echo '::error::链接输入高于兼容版本'
+            exit 1
+          fi
+      - name: 核对宿主与内嵌框架的版本、入口和离线资源
+        run: |
+          app=build/host16/ios/S2Arm.app
+          for exe in "$app/S2Arm" "$app/Frameworks/NS2Pro.framework/NS2Pro"; do
+            xcrun lipo "$exe" -verify_arch arm64
+            xcrun vtool -show-build "$exe" | tee "$RUNNER_TEMP/target.txt"
+            grep -Eq 'platform +IOS$' "$RUNNER_TEMP/target.txt"
+            grep -Eq 'minos +16\.3(\.0)?$' "$RUNNER_TEMP/target.txt"
+            test "$(/usr/bin/plutil -extract MinimumOSVersion raw -o - "$(dirname "$exe")/Info.plist")" = 16.3
+          done
+          test "$(/usr/bin/plutil -extract UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName raw -o - "$app/Info.plist")" = CompatScene
+          xcrun nm -gU "$app/S2Arm" > "$RUNNER_TEMP/host-symbols.txt"
+          for sym in s2a_compat_main s2a_shell_library_vc s2a_shell_refresh S2A_Init; do
+            grep -E " T _${sym}$" "$RUNNER_TEMP/host-symbols.txt" || { echo "::error::宿主缺少 $sym"; exit 1; }
+          done
+          test -s "$app/Probe.metallib"
+          test -s "$app/s2a_catalogue.json"
+          for lib in build/gal/ios16/gal_helpers/*.metallib; do
+            cmp "$lib" "$app/gal_helpers/${lib##*/}"
+            cmp "$lib" "$app/gal_helpers/m3/${lib##*/}"
+          done
 
   libraries:
     name: 发行实验性静态库
     if: github.event_name == 'push' && github.ref == 'refs/heads/ios16-a16' && vars.IOS16_LIBRARY_RELEASE == 'true'
-    needs: [checker, renderer]
+    needs: checker
     runs-on: ubuntu-latest
     permissions:
       contents: write

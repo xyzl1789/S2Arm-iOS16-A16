@@ -76,6 +76,10 @@ extern NSString *s2a_compat_probe(CAMetalLayer *layer);
 @end
 @implementation CompatDelegate
 @end
+#ifdef S2A_READONLY_HOST16
+int s2a_compat_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(CompatDelegate.class)); }
 }

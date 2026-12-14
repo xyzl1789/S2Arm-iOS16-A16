@@ -37,6 +37,15 @@ APPLE_PLATFORM := AppleTVOS
 APPLE_DEVICE_FAMILY := <array><integer>3</integer></array>
 else ifeq ($(S2A_APPLE_OS),ios)
 APPLE_SDK := iphoneos
+ifeq ($(_IOS_COMPAT_REQUEST):$(or $(S2A_PACK_PLAT),ios),16.3:ios)
+# 仅显式请求兼容宿主时生效，避免工具链文件的缺省值改变原版。
+S2A_HOST16 := 1
+BUILD ?= build/host16
+IPHONEOS_DEPLOYMENT_TARGET := 16.3
+ifneq ($(IPHONEOS_DEPLOYMENT_TARGET),16.3)
+$(error 兼容宿主要求 IPHONEOS_DEPLOYMENT_TARGET=16.3)
+endif
+endif
 APPLE_MIN := $(IPHONEOS_DEPLOYMENT_TARGET)
 APPLE_MINFLAG := -mios-version-min=$(IPHONEOS_DEPLOYMENT_TARGET)
 APPLE_TRIPLE := arm64-apple-ios$(IPHONEOS_DEPLOYMENT_TARGET)

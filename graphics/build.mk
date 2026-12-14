@@ -44,6 +44,8 @@ APPLE_GFX_ARGS = $(if $(APPLE_GFX_OUT),IOS_SDK=$(APPLE_SDK_PATH) "IOS_FLAGS=-arc
 METAL_SDK ?= iphoneos
 ifeq ($(METAL_SDK):$(_IOS_COMPAT_REQUEST):$(or $(S2A_APPLE_OS),ios):$(or $(S2A_PACK_PLAT),ios),iphoneos:16.3:ios:ios)
 NXGAL_IOS_A := build/gal/ios16/libnxgal.a
+# NVN、GLX、DSX 的对象依赖不跟踪部署参数，分目录避免复用默认版。
+APPLE_GFX_OUT := /ios16
 else
 NXGAL_IOS_A := build/gal$(APPLE_GFX_OUT)/ios/libnxgal.a
 endif
@@ -51,7 +53,7 @@ DSX_IOS_A := build/dsx$(APPLE_GFX_OUT)/ios/libdsx.a
 IOS_LIBS += $(NXGAL_IOS_A) -framework Metal -framework QuartzCore -lc++
 ios: $(NXGAL_IOS_A) $(DSX_IOS_A)
 $(NXGAL_IOS_A): FORCE
-	$(MAKE) -C graphics/metal ios $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/gal$(APPLE_GFX_OUT)))
+	$(MAKE) -C graphics/metal ios $(if $(S2A_HOST16),S2A_IOS_COMPAT_MIN=16.3,$(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/gal$(APPLE_GFX_OUT))))
 $(DSX_IOS_A): FORCE
 	$(MAKE) -C graphics/dsx ios $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/dsx$(APPLE_GFX_OUT)))
 # 直连图形层 iOS 静态库（graphics/nvn）
@@ -64,7 +66,7 @@ GLX_IOS_A := build/nvn$(APPLE_GFX_OUT)/ios/libglx.a
 IOS_LIBS += $(GLX_IOS_A)
 ios: $(GLX_IOS_A)
 $(GLX_IOS_A): FORCE
-	$(MAKE) -C graphics/nvn glx-ios $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))
+	$(MAKE) -C graphics/nvn glx-ios S2A_IOS_COMPAT_MIN=$(if $(S2A_HOST16),16.3) $(APPLE_GFX_ARGS) $(if $(APPLE_GFX_OUT),OUT=$(abspath build/nvn$(APPLE_GFX_OUT)))
 IOS_LIBS += $(DSX_IOS_A)   # 直连翻译库排在渲染器 / 直连图形层 / GL 层之后
 
 .PHONY: gfx-test-track gfx-test-metal FORCE

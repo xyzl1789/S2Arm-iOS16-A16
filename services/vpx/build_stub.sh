@@ -10,6 +10,7 @@ set -euo pipefail
 RID=${1:-osx-arm64}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE"); MTVOS=$(sed -n 's/^TVOS_DEPLOYMENT_TARGET=//p' "$TCE")
+if [[ $RID == ios-arm64 && ${S2A_IOS_COMPAT_MIN:-} == 16.3 ]]; then MIOS=$S2A_IOS_COMPAT_MIN; fi
 [ -n "$MMAC" ] && [ -n "$MIOS" ] && [ -n "$MTVOS" ] || { echo "🔴 vpx-stub：$TCE 里没有部署目标" >&2; exit 1; }
 ARCH=arm64; MIN=-mmacosx-version-min=$MMAC; SDK=macosx
 case $RID in

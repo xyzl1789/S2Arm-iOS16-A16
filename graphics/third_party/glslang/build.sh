@@ -12,6 +12,7 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 source "$ROOT/android/tools/fetch_source.sh"
 C=${S2A_GLSLANG_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/glslang}; mkdir -p "$C"
 TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE"); MTVOS=$(sed -n 's/^TVOS_DEPLOYMENT_TARGET=//p' "$TCE")
+if [[ $PLAT == ios-arm64 && ${S2A_IOS_COMPAT_MIN:-} == 16.3 ]]; then MIOS=$S2A_IOS_COMPAT_MIN; fi
 [ -n "$MMAC" ] && [ -n "$MIOS" ] || { echo "🔴 glslang：$TCE 里没有部署目标" >&2; exit 1; }
 case $PLAT in
   osx-arm64) SDK=macosx; SYS=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$MMAC") ;;

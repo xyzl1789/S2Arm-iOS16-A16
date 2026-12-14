@@ -1,5 +1,7 @@
-# iOS 16 独立目录与 Metal 验证，不引入游戏运行时或 NativeAOT。
+# 独立检查和只读宿主共用相同的 Swift 目录模型。
+ifndef S2A_HOST16
 include tools/toolchain.env
+endif
 IOS16_APP := build/ios16/S2ArmCheck.app
 IOS16_TARGET := -target arm64-apple-ios$(S2A_IOS_COMPAT_MIN)
 IOS16_FLAGS := $(IOS16_TARGET) -fobjc-arc -fblocks -Werror=unguarded-availability

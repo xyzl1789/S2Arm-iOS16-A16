@@ -538,6 +538,11 @@ const char *s2a_host_pre_ui_checks(void) {
 #include <stdio.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
+#if TARGET_OS_IPHONE && !TARGET_OS_TV && defined(S2A_READONLY_HOST16)
+    // 链接验证版只进入兼容目录，任何系统版本都不进入游戏运行时。
+    extern int s2a_compat_main(int, char **);
+    return s2a_compat_main(argc, argv);
+#endif
     // 先于探针、宿主初始化与游戏选择。两条渲染路径均依赖 iOS 18 的资源驻留集。
 #if TARGET_OS_IPHONE && !TARGET_OS_TV
     if (__builtin_available(iOS 18.0, *)) {} else {
