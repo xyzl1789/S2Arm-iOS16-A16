@@ -31,7 +31,7 @@ R=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'chmod -R u+w "$T" 2> 
 chk() { if [ "$2" = "$3" ]; then echo "🟢 $1"; else echo "🔴 $1：期望「$2」→ 真结果「$3」"; bad=1; fi; }
 python3 "$R/tools/quicktest/verdict.py" --selftest > "$T/st.out"; chk "① verdict 自测" 0 $?
 F=$T/repo; mkdir -p "$F/tools/quicktest" "$F/pack/stages" "$F/pack/oneclick"
-cp "$R"/tools/quicktest/*.sh "$R"/tools/quicktest/*.py "$F/tools/quicktest/"; cp "$R/pack/roots.sh" "$F/pack/"
+cp "$R"/tools/quicktest/*.sh "$R"/tools/quicktest/*.py "$F/tools/quicktest/"; cp "$R/pack/roots.sh" "$F/pack/"; mkdir -p "$F/pack/orch" && cp "$R/pack/orch/current.py" "$F/pack/orch/"
 cat > "$F/pack/stages/unpack.sh" <<'EOF'
 echo "unpack" >> "$FAKE/calls"; [ -f "$FAKE/bit32" ] && { echo "🔴 main.npdm 不是 64 位：32 位程序不支持"; exit 1; }
 [ -f "$FAKE/probefail" ] && { echo "【红】机器原因：原件探测出错（nx_unpack --nacp-only 退出 131，不是游戏的问题）：You must install .NET to run this application. （/s/g.nsp）" >&2; echo "【红】列原始包失败（/s）" >&2; exit 1; }
@@ -39,14 +39,16 @@ while [ $# -gt 0 ]; do [ "$1" = --out ] && mkdir -p "$2"; shift; done; exit 0
 EOF
 cat > "$F/pack/oneclick/oneclick.sh" <<'EOF'
 case " $* " in *" --lite "*) l=lite;; *) l=full;; esac; echo "$l ${S2A_DUAL:-unset}" >> "$FAKE/dual"
+case " $* " in *" --patches "*) echo patches >> "$FAKE/pargs";; *) echo none >> "$FAKE/pargs";; esac
 while [ $# -gt 0 ]; do [ "$1" = --out ] && O=$2; shift; done
-echo "③ 款 tstub" ; echo "① 认出 本体（1.0，程序号 0100000000ABC000）"; mkdir -p "$O/roots/tstub@现行" "$O/logs"; echo "pack" >> "$FAKE/calls"
-if [ -f "$FAKE/rostore" ]; then s=$O/roots/.romfs_store/tstub/oc-1; mkdir -p "$s/a/b"; for i in 1 2 3; do echo x > "$s/a/b/f$i"; echo y > "$s/f$i"; done; chmod -R a-w "$s"; ln -s ../.romfs_store/tstub/oc-1 "$O/roots/tstub@现行/romfs"; fi
+echo "③ 款 tstub" ; echo "① 认出 本体（1.0，程序号 0100000000ABC000）"; mkdir -p "$O/roots/tstub@v1" "$O/logs"; echo tstub@v1 > "$O/roots/tstub@现行"; echo "pack" >> "$FAKE/calls"
+if [ -f "$FAKE/rostore" ]; then s=$O/roots/.romfs_store/tstub/oc-1; mkdir -p "$s/a/b"; for i in 1 2 3; do echo x > "$s/a/b/f$i"; echo y > "$s/f$i"; done; chmod -R a-w "$s"; ln -s ../.romfs_store/tstub/oc-1 "$O/roots/tstub@v1/romfs"; fi
 [ -f "$FAKE/locked" ] && chflags uchg "$O/roots/.romfs_store/tstub/oc-1/f1"
 if [ -f "$FAKE/directgap" ]; then echo "🔴 刷新停在：【红】tstub 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款"; exit 1; fi
 if [ -f "$FAKE/packfail" ]; then mkdir -p "$O/roots/.failed"; echo "PFRW gaps=1" > "$O/roots/.failed/tstub_main.log"; echo "【红】tstub 改写 main 失败"; exit 1; fi
 EOF
-cat > "$F/tools/entry_check.sh" <<'EOF'
+mkdir -p "$F/priv"; export S2A_PRIVATE_TOOLS=$F/priv   # entry_check.sh 是维护方工具（同 tools/ab_pair.sh 的调法）
+cat > "$F/priv/entry_check.sh" <<'EOF'
 D=$3; echo "${S2A_ENTRY_GFX:-unset}" >> "$FAKE/gfx"; [ -f "$FAKE/nodirect" ] && { echo "🟡 待直连根"; exit 5; }
 [ -f "$FAKE/noslot" ] && { echo "🟡 局没起 tstub handheld：局槽排队超时"; exit 3; }
 rm -rf "$D"; mkdir -p "$D"; n=$(cat "$FAKE/runs" 2> /dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE/runs"
@@ -76,6 +78,9 @@ FAKE=$T/fake QT_NAME=t1 bash "$F/tools/quicktest/one_game.sh" "$T/x" "$T/out" > 
 chk "⑦ 解包目录入口：只出包、不解包" "pack" "$(tr '\n' ' ' < "$T/fake/calls" | sed 's/ $//')"; chk "⑦ 解包目录入口：结论" "通过" "$(tail -1 "$T/out/结果.tsv" | cut -f4)"
 rm -rf "$T/fake" "$T/out"; mkdir -p "$T/fake"; touch "$T/fake/nodirect"; FAKE=$T/fake bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
 chk "⑧ 只有直连、缺直连库不补跑（只起一局）" "unset" "$(tr '\n' ' ' < "$T/fake/gfx" | sed 's/ $//')"; chk "⑧ 结论：失败、第一失败点写明直连库没出" "失败	直连库没出（根里没有本链直连库）" "$(tail -1 "$T/out/结果.tsv" | cut -f4,5)"
+rc=$(run); chk "⑳ 出包缺省取云端种子（--patches，同玩家出包）" patches "$(cat "$T/fake/pargs")"
+rm -rf "$T/fake" "$T/out"; mkdir -p "$T/fake"; FAKE=$T/fake QT_PATCHES=0 bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
+chk "⑳ QT_PATCHES=0 不取" none "$(cat "$T/fake/pargs")"
 rc=$(run noslot); chk "⑨ 局没起：结论 / 第一失败点" "未判 局没起" "$(tail -1 "$T/out/结果.tsv" | cut -f4,5 | tr '\t' ' ')"
 rm -rf "$T/fake" "$T/out" "$T/out2"; mkdir -p "$T/fake" "$T/src"; FAKE=$T/fake QT_PACK_ONLY=1 QT_NAME=k1 bash "$F/tools/quicktest/one_game.sh" "$T/src" "$T/out" > /dev/null 2>&1
 chk "⑩ 只出包：退出 0" 0 $?; chk "⑩ 只出包：不记行" 1 "$(grep -c . "$T/out/结果.tsv")"

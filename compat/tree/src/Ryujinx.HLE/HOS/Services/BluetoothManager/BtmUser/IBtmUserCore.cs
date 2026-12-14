@@ -124,5 +124,22 @@ namespace Ryujinx.HLE.HOS.Services.BluetoothManager.BtmUser
 
             return ResultCode.Success;
         }
+
+        // 36 / 37 登记 / 撤销 GATT 数据通道（BLE 收发按 UUID 过滤）：入 PID、BleDataPath（0x18 字节）、AppletResourceUserId，无出参。
+        //   宿主不接 BLE 外设，登记了也不会有数据进来；回成功即真机「已登记、没设备」的形状。
+        //   原先回未知命令：游戏调 36 失败后，紧接着一条线程的 WaitSynchronizationN 拿到无效句柄（2001-0114）中止整局（D-H4H9，两局同序）
+        [CommandCmif(36)] // 5.0.0+
+        // RegisterBleGattDataPath(pid, nn::btm::user::BleDataPath, nn::applet::AppletResourceUserId)
+        public ResultCode RegisterBleGattDataPath(ServiceCtx context)
+        {
+            return ResultCode.Success;
+        }
+
+        [CommandCmif(37)] // 5.0.0+
+        // UnregisterBleGattDataPath(pid, nn::btm::user::BleDataPath, nn::applet::AppletResourceUserId)
+        public ResultCode UnregisterBleGattDataPath(ServiceCtx context)
+        {
+            return ResultCode.Success;
+        }
     }
 }

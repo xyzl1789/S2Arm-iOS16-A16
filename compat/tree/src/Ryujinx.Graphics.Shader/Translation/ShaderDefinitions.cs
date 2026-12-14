@@ -49,6 +49,11 @@ namespace Ryujinx.Graphics.Shader.Translation
         public bool GpPassthrough { get; }
         public bool LastInVertexPipeline { get; set; }
 
+        /// <summary>S2A：折掉「只选层」几何阶段后的片元（TranslatorContext.S2ASetLayerSelect）：层号来自上一阶段用户输出 location / 分量（平插读），
+        /// 入口处不等于特化常量 1026（当前层）就丢弃。-1 = 不折</summary>
+        public int S2ALayerSelLocation { get; set; } = -1;
+        public int S2ALayerSelComponent { get; set; }
+
         public int ThreadsPerInputPrimitive { get; private set; }
 
         public InputTopology InputTopology { get { S2ATopologyRead = true; return _graphicsState.Topology; } }

@@ -1,5 +1,5 @@
 // NSO 装载（游戏 main 模块）：解 LZ4 段 → 一块连续映像（代码 / 只读 / 数据 + bss），读 MOD0 → 动态段 → 符号表与重定位。
-// 只做跑游戏解码函数要的那部分：RELATIVE / GLOB_DAT / JUMP_SLOT / ABS64 四种重定位 + RELR 压缩相对重定位（展开成 RELATIVE，加数取槽里原值），导出符号按名字查，未定义的导入交给调用方给桩地址。
+// 只做跑游戏解码函数 / 编译器（GLSLC 模式要 main / subsdk* / sdk 一起装）要的那部分：RELATIVE / GLOB_DAT / JUMP_SLOT / ABS64 四种重定位 + RELR 压缩相对重定位（展开成 RELATIVE，加数取槽里原值），导出符号按名字查，未定义的导入交给调用方给桩地址。
 // 格式与 Python 侧 translator/uepak.py nso_image、原生层 runtime/src/loader.c 同一份公开布局（NSO0 头 0x100 字节、MOD0、Elf64_Dyn / Rela / Sym）。
 using System;
 using System.Buffers.Binary;
@@ -12,11 +12,12 @@ namespace S2Arm.GameDec
     sealed class Nso
     {
         public byte[] Image = Array.Empty<byte>();
-        public ulong TextEnd, RoOff, DataOff, Mod0, EhFrameHdr;
+        public ulong TextEnd, RoOff, DataOff, Mod0, EhFrameHdr, Init;
         public readonly Dictionary<string, ulong> Exports = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, ulong> Globals = new(StringComparer.Ordinal);   // 定义了的全局 / 弱符号（跨模块解析只认这些，同动态链接器）
         public readonly List<(ulong Off, uint Type, string Sym, bool Defined, ulong Value, long Addend)> Relocs = new();
 
-        const uint DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8, DT_STRSZ = 10, DT_SYMENT = 11, DT_JMPREL = 23, DT_RELRSZ = 35, DT_RELR = 36, DT_RELRENT = 37;
+        const uint DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_INIT = 12, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8, DT_STRSZ = 10, DT_SYMENT = 11, DT_JMPREL = 23, DT_RELRSZ = 35, DT_RELR = 36, DT_RELRENT = 37;
         public const uint R_ABS64 = 257, R_GLOB_DAT = 1025, R_JUMP_SLOT = 1026, R_RELATIVE = 1027;
 
         static uint U32(ReadOnlySpan<byte> b, ulong o) => BinaryPrimitives.ReadUInt32LittleEndian(b[(int)o..]);
@@ -81,17 +82,19 @@ namespace S2Arm.GameDec
                 {
                     case DT_RELA: rela = val; break; case DT_RELASZ: relasz = val; break; case DT_JMPREL: jmprel = val; break; case DT_PLTRELSZ: pltsz = val; break;
                     case DT_SYMTAB: symtab = val; break; case DT_STRTAB: strtab = val; break; case DT_SYMENT: syment = val; break; case DT_HASH: hash = val; break;
-                    case DT_RELR: relr = val; break; case DT_RELRSZ: relrsz = val; break; case DT_RELRENT: relrent = val; break;
+                    case DT_RELR: relr = val; break; case DT_INIT: Init = val; break; case DT_RELRSZ: relrsz = val; break; case DT_RELRENT: relrent = val; break;
                 }
             }
             ulong nsym = hash != 0 ? U32(b, hash + 4) : strtab > symtab ? (strtab - symtab) / syment : 0;
             string Name(uint off) { int s = (int)(strtab + off), e = s; while (Image[e] != 0) e++; return Encoding.UTF8.GetString(Image, s, e - s); }
             var syms = new (string Name, ushort Shndx, ulong Value)[nsym];
+            var binds = new byte[nsym];
             for (ulong i = 0; i < nsym; i++)
             {
                 ulong o = symtab + i * syment;
-                syms[i] = (Name(U32(b, o)), BinaryPrimitives.ReadUInt16LittleEndian(b[(int)(o + 6)..]), U64(b, o + 8));
+                syms[i] = (Name(U32(b, o)), BinaryPrimitives.ReadUInt16LittleEndian(b[(int)(o + 6)..]), U64(b, o + 8)); binds[i] = (byte)(b[(int)(o + 4)] >> 4);
                 if (syms[i].Shndx != 0 && syms[i].Value != 0 && syms[i].Name.Length > 0) Exports[syms[i].Name] = syms[i].Value;
+                if (syms[i].Shndx != 0 && syms[i].Name.Length > 0 && (binds[i] == 1 || binds[i] == 2)) Globals.TryAdd(syms[i].Name, syms[i].Value);
             }
             foreach (var (start, size) in new[] { (rela, relasz), (jmprel, pltsz) })
                 for (ulong o = start; o < start + size; o += 24)

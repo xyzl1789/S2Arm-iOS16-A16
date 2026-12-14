@@ -1,3 +1,4 @@
+// 系统库[nvntest]：-lcompression（贴图内容快照压缩 compression_encode_buffer / compression_decode_buffer；直连层单测链 libnvn.a 时带上）
 // 帧录放（10-31 维护者：满屏 / 画面改动不进游戏、不导航，录一帧反复回放出图）。nvn_mtl.m 末尾包含（要读回放层的静态表）。说明 graphics/nvn/docs/frame_replay.md。
 //
 // 录：S2A_FRAME_REC=<目录>，或 <出图次数>[,<出图次数>…]:<目录>。到点的那次 nvnQueuePresentTexture（hle_nvn.c 持提交锁调 nvn_frec_present）把这一帧落进 <目录>/<名>/：
@@ -16,6 +17,7 @@
 #include <sys/mman.h>
 #include <mach/mach.h>   // 用 vm_region_64：iOS SDK 不许 mach_vm.h，arm64 上 vm_address_t 本就 64 位
 void s2a_window_get(uint64_t *base, uint64_t *size) __attribute__((weak));
+int s2a_window_extend_up(uint64_t end) __attribute__((weak));   // runtime/src/vawin.c：Mac 别名区伸出段并进窗口
 void s2a_frame_replay_screen(int w, int h, int game, int layout, int full) __attribute__((weak));   // runtime/src/widen.c
 int s2a_widen_game(void) __attribute__((weak)); int s2a_widen_layout(void) __attribute__((weak)); int s2a_widen_full(void) __attribute__((weak));
 uint64_t s2a_npdm_program_id(void) __attribute__((weak));
@@ -49,7 +51,10 @@ static int fr_on(void) {
 #endif
     if ((base && *base ? strlen(base) + 1 : 0) + strlen(e) >= sizeof g_fr_dir) { MLOG("【红】 帧录：S2A_FRAME_REC 目录太长"); return 0; }
     if (base && *base) snprintf(g_fr_dir, sizeof g_fr_dir, "%s/%s", base, e); else strcpy(g_fr_dir, e);
-    mkdir(g_fr_dir, 0755);
+    // 逐级建目录（11-28：只建最后一级时，父目录不在就建不成，之后每份文件都写不进去，录出来是「游戏内存 0 MB（0 段）」、看着像录了）。建不成就不开、报红
+    { char q[sizeof g_fr_dir]; snprintf(q, sizeof q, "%s", g_fr_dir); struct stat st;
+      for (char *s = q + 1; ; s++) { int end = !*s; if (*s == '/' || end) { char c0 = *s; *s = 0; if (mkdir(q, 0755) && errno != EEXIST) break; *s = c0; } if (end) break; }
+      if (stat(g_fr_dir, &st) || !S_ISDIR(st.st_mode)) { MLOG("【红】 帧录：建不了录像目录 %s（%s），这一局不录", g_fr_dir, strerror(errno)); return 0; } }
     MLOG("帧录：开（目录 %s，%d 个定帧；实时通道 REC:<名> 录下一次出图）", g_fr_dir, g_fr_nat);
     return g_fr_on = 1;
 }
@@ -135,6 +140,53 @@ static unsigned fr_bpp(MTLPixelFormat f) {
 enum { FR_TK_PLAIN = 0, FR_TK_MS = 1 };
 typedef struct { uint32_t bw, bh, bb, opt; } fr_plane;   // 块宽 / 块高 / 每块字节 / blit 选项（MTLBlitOption）
 typedef struct { uint64_t ser; uint32_t type, fmt, w, h, depth, layers, levels, kind, samples, nplane, pad; fr_plane pl[2]; uint64_t bytes; } fr_tex_hd;
+// 贴图内容压缩（即时存档 / 帧录共用）：hd.pad = 0 → 后面原样跟 hd.bytes 字节（旧文件都是这样）；非 0 → 后面跟 hd.pad 字节的分块压缩体：
+//   u32 块数 n、u32 各块压后长度 × n、各块压缩数据（LZ4 或 LZFSE，见 fr_tex_algo）；每块原长 FR_CHUNK（最后一块可短）。分块是为了多核并行压 / 解——整张单线程压
+//   在冻结期间要 2.5 秒（大金刚 340 MB 显卡内容），分块后按核数摊开。显卡内容大片是同色 / 空白，三款实测整份 GPU 文件压到 1/20–1/30
+#include <compression.h>
+enum { FR_CHUNK = 256 << 10 };
+// 各块一律用 LZ4 压（12-11 维护方定只留一种写法，原先的 S2A_SNAP_TEX_LZFSE 写回开关已去掉）。即时存档的贴图是游戏停着时压的：iPad Pro 11 M4（8 GB）三份贴图文件 655 MB
+//   用 LZFSE 压 0.55 秒，占游戏停住 1.74 秒的三分之一；LZ4 压、解都快几倍，文件大一些（Mac 创の軌跡 375 MB：压 0.10 → 0.01 秒，文件 27.9 → 39.7 MB）。
+//   读的时候按每块开头认是哪种（系统压缩库的块头：LZ4 以「bv4」开头，LZFSE 以「bvx」开头）：两种文件都读得了，0.8.0 之前存的 LZFSE 快照照常能恢复。
+//   不带这段的旧版本读到 LZ4 块会解压失败（compression_decode_buffer 按 LZFSE 解回 0）
+static int g_fr_tex_lz4 = 1;   // 只给单测造「旧版存的 LZFSE 快照」用（t_nvn_snap_rb），产品没有入口改它
+static compression_algorithm fr_tex_algo(void) { return g_fr_tex_lz4 ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
+static compression_algorithm fr_tex_algo_of(const uint8_t *c, uint64_t n) { return n >= 3 && c[0] == 'b' && c[1] == 'v' && c[2] == '4' ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
+static int fr_w_tex(FILE *f, fr_tex_hd *hd, const void *p, uint64_t n) {
+    hd->bytes = n; hd->pad = 0;
+    uint32_t nc = n > 4096 && n < 0x7FFFFFFFull ? (uint32_t)((n + FR_CHUNK - 1) / FR_CHUNK) : 0;
+    uint8_t *c = nc ? malloc(n) : NULL; uint32_t *cl = nc ? calloc(nc, 4) : NULL; uint64_t tot = 0; int good = c && cl;
+    if (good) {
+        __block int bad = 0; compression_algorithm algo = fr_tex_algo();   // 先取好再分给各核（fr_tex_algo 第一次调要读环境变量、写静态量）
+        dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+            uint64_t o = (uint64_t)k * FR_CHUNK, m = n - o < FR_CHUNK ? n - o : FR_CHUNK;
+            size_t r = compression_encode_buffer(c + o, m, (const uint8_t *)p + o, m, NULL, algo);   // 每块写回自己那段（压后不比原长大才算）
+            if (!r || r >= m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED); else cl[k] = (uint32_t)r;
+        });
+        for (uint32_t k = 0; k < nc; k++) tot += cl[k];
+        good = !bad && 4 + 4ull * nc + tot < n;
+    }
+    if (good) hd->pad = (uint32_t)(4 + 4ull * nc + tot);
+    int ok = fr_w(f, hd, sizeof *hd);
+    if (ok && good) { ok = fr_w(f, &nc, 4) && fr_w(f, cl, 4ull * nc); for (uint32_t k = 0; ok && k < nc; k++) ok = fr_w(f, c + (uint64_t)k * FR_CHUNK, cl[k]); }
+    else if (ok) ok = fr_w(f, p, n);
+    free(c); free(cl); return ok;
+}
+static int fr_skip_tex(FILE *f, const fr_tex_hd *hd) { return fseeko(f, (off_t)(hd->pad ? hd->pad : hd->bytes), SEEK_CUR) == 0; }
+static int fr_r_tex(FILE *f, const fr_tex_hd *hd, void *dst) {
+    if (!hd->pad) return fr_r(f, dst, hd->bytes);
+    uint8_t *body = malloc(hd->pad); if (!body || !fr_r(f, body, hd->pad)) { free(body); return 0; }
+    uint32_t nc; memcpy(&nc, body, 4); uint64_t need = (hd->bytes + FR_CHUNK - 1) / FR_CHUNK;
+    if (nc != need || 4 + 4ull * nc > hd->pad) { free(body); return 0; }
+    uint64_t *off = malloc(8ull * (nc + 1)); if (!off) { free(body); return 0; }
+    off[0] = 4 + 4ull * nc; for (uint32_t k = 0; k < nc; k++) { uint32_t l; memcpy(&l, body + 4 + 4ull * k, 4); off[k + 1] = off[k] + l; }
+    __block int bad = off[nc] != hd->pad;
+    if (!bad) dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+        uint64_t o = (uint64_t)k * FR_CHUNK, m = hd->bytes - o < FR_CHUNK ? hd->bytes - o : FR_CHUNK;
+        if (compression_decode_buffer((uint8_t *)dst + o, m, body + off[k], off[k + 1] - off[k], NULL, fr_tex_algo_of(body + off[k], off[k + 1] - off[k])) != m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+    });
+    free(off); free(body); return !bad;
+}
 #define FR_GPU_MAGIC 0x32555047u   // gpu.bin 开头（「GPU2」）：旧录像没有，读到不认就整份不写回（旧录法缺这三类，要重录）
 static int fr_compressed(MTLPixelFormat f, fr_plane *p) {   // 压缩格式的块：BC / ETC2 / EAC / ASTC（LDR、sRGB、HDR）
     switch (f) {
@@ -203,14 +255,21 @@ static id<MTLLibrary> fr_ms_lib(void) {
 }
 static int fr_ms_ok(id<MTLTexture> t) { return t.textureType == MTLTextureType2DMultisample && (t.usage & MTLTextureUsageShaderRead) && fr_ms_class(t.pixelFormat) >= 0 && fr_ms_lib(); }
 static uint64_t fr_ms_bytes(id<MTLTexture> t) { return (uint64_t)t.width * t.height * t.sampleCount * (fr_ms_class(t.pixelFormat) == 3 ? 4 : 16); }
-static int fr_ms_read(id<MTLTexture> t, id<MTLBuffer> b) {
+// 即时存档读回显卡内容没读成的次数（缓冲建不出、命令缓冲报错、安全停没交）。这些贴图只在显卡上有，缺了的快照恢复后画面是错的：nvn_snap_save 开存时清零并置 g_fr_read_stop，
+//   第一次没读成后这次存档不再读回（显存已满时接着建缓冲、接着交只会更满，#327），存完判没存成、上一份原样保留。帧录不置 g_fr_read_stop，行为不变
+static int g_fr_read_lost, g_fr_read_stop;
+#define FR_READ_STOPPED (g_fr_read_stop && g_fr_read_lost)
+static void fr_read_lost(const char *why) { if (g_fr_read_stop && !g_fr_read_lost) MLOG("【红】 即时存档：读回显卡内容没读成：%s", why); g_fr_read_lost++; }
+static int fr_read_check(int ran, NSError *e) { if (!ran) fr_read_lost("GPU 已安全停，命令没交"); else if (e) fr_read_lost(e.description.UTF8String); return ran && !e; }
+static int fr_cb_read(id<MTLCommandBuffer> cb) { int ran = cb_run(cb); return fr_read_check(ran, cb.error); }
+static int fr_ms_read(id<MTLTexture> t, id<MTLBuffer> b) { @autoreleasepool {   // 自动释放池：命令缓冲逐张放，不攒到存档结束
     int c = fr_ms_class(t.pixelFormat); NSError *e = nil;
     id<MTLComputePipelineState> ps = [g_dev newComputePipelineStateWithFunction:[fr_ms_lib() newFunctionWithName:[NSString stringWithFormat:@"rd%d", c]] error:&e]; if (!ps) return 0;
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce setComputePipelineState:ps]; [ce setTexture:t atIndex:0]; [ce setBuffer:b offset:0 atIndex:0];
     [ce dispatchThreads:MTLSizeMake(t.width, t.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; [ce endEncoding];
-    return cb_run(cb) && !cb.error;   // cb_run：GPU 安全停后不交（nvn_mtl.m）
-}
+    return fr_cb_read(cb);   // cb_run：GPU 安全停后不交（nvn_mtl.m）
+} }
 static int fr_ms_write(id<MTLTexture> t, id<MTLBuffer> b) {
     int c = fr_ms_class(t.pixelFormat); NSError *e = nil;
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -230,8 +289,9 @@ static int fr_ms_write(id<MTLTexture> t, id<MTLBuffer> b) {
     return cb_run(cb) && !cb.error;
 }
 // 单采样贴图各面各级各层 ↔ 缓冲（to_buf 1 = 存，0 = 放回）
-static int fr_blit_planes(id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b, int to_buf) {
-    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder]; uint64_t off = 0;
+// 一张贴图各平面 / 层级 / 层的拷贝编进给定的拷贝编码器（不提交）：恢复时成批写回共用一条命令缓冲（nvn_snap.inc snap_put_pkg）
+static void fr_blit_planes_enc(id<MTLBlitCommandEncoder> be, id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b, int to_buf) {
+    uint64_t off = 0;
     for (uint32_t k = 0; k < hd->nplane; k++) { const fr_plane *p = &hd->pl[k];
         for (uint32_t l = 0; l < hd->levels; l++) for (uint32_t s = 0; s < hd->layers; s++) {
             NSUInteger w = MAX(1, hd->w >> l), h = MAX(1, hd->h >> l), d = MAX(1, hd->depth >> l), bpr = (w + p->bw - 1) / p->bw * p->bb, bpi = bpr * ((h + p->bh - 1) / p->bh);
@@ -239,21 +299,31 @@ static int fr_blit_planes(id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b
             else [be copyFromBuffer:b sourceOffset:off sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:MTLSizeMake(w, h, d) toTexture:t destinationSlice:s destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0) options:(MTLBlitOption)p->opt];
             off += (uint64_t)bpi * d;
         } }
-    [be endEncoding];
-    return cb_run(cb) && !cb.error;
 }
+static int fr_blit_planes(id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b, int to_buf) { @autoreleasepool {   // 同 fr_ms_read
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    fr_blit_planes_enc(be, t, hd, b, to_buf);
+    [be endEncoding];
+    return fr_cb_read(cb);
+} }
 static NSUInteger fr_slices(id<MTLTexture> t) { NSUInteger s = t.arrayLength ? t.arrayLength : 1; return t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? s * 6 : s; }
 // gpu.bin：[FR_GPU_MAGIC][fr_tex_hd, 内容]…；返回存了几张。*skipped 只剩：缓冲 / 父贴图视图之外、确实存不了的（含模板的多重采样、多重采样数组、没有 ShaderRead 的多重采样、> 256 MB、不认的格式）
+void s2a_snap_progress(const char *layer) __attribute__((weak));   // runtime/src/snapshot.c（nvn_snap.inc 同声明）
+// 即时存档存 gfx_gpu 时 nvn_snap_save_body 置 1（只存读档会写回的）/ 2（只记账，S2A_SNAP_GPU_ALL=1）；帧录、诊断重存是 0，照旧全存（nvn_snap_gpu.inc）。
+//   每线程一份：读档后的诊断重存（S2A_SNAP_REDUMP，后台线程）可能和玩家发起的存档同时跑，共用一个开关的话重存也会被挑
+static _Thread_local int g_snap_gpu_pick;
+static void snap_gpu_pick(NSMutableArray *objs, NSMutableArray<NSNumber *> *sers, int drop);
 static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
     FILE *f = fopen(path, "wb"); if (!f) return -1;
     uint32_t mg = FR_GPU_MAGIC; if (!fr_w(f, &mg, 4)) { fclose(f); return -1; }
     NSMutableArray *objs = [NSMutableArray array]; NSMutableArray<NSNumber *> *sers = [NSMutableArray array];
     pthread_mutex_lock(&g_smu);
-    for (uint32_t i = 0; i < g_by_serial.cap; i++) if (g_by_serial.vals[i]) { uint64_t s; memcpy(&s, g_by_serial.keys + (size_t)i * 8, 8); [sers addObject:@(s)]; [objs addObject:(__bridge id)g_by_serial.vals[i]]; }
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) if (nvn_hm_val_at(&g_by_serial, i)) { uint64_t s; memcpy(&s, nvn_hm_key_at_c(&g_by_serial, i), 8); [sers addObject:@(s)]; [objs addObject:(__bridge id)nvn_hm_val_at(&g_by_serial, i)]; }
     pthread_mutex_unlock(&g_smu);
+    if (g_snap_gpu_pick) snap_gpu_pick(objs, sers, g_snap_gpu_pick == 1);   // 即时存档只存读档会写回的（nvn_snap_gpu.inc）
     size_t n = objs.count;
     int saved = 0; *bytes = 0; *skipped = 0;
-    for (size_t k = 0; k < n; k++) {
+    for (size_t k = 0; k < n; k++) { @autoreleasepool {   // 每张一个自动释放池（同 nvn_snap.inc snap_dump_tex）
         id o = objs[k]; if (![o conformsToProtocol:@protocol(MTLTexture)]) continue;
         id<MTLTexture> t = o;
         if (!(t.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) || t.buffer || t.parentTexture) continue;
@@ -269,14 +339,15 @@ static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
                 tot += fr_plane_bytes(&hd.pl[q], MAX(1, t.width >> l), MAX(1, t.height >> l), MAX(1, t.depth >> l)) * hd.layers;   // 3D：每级整块 w×h×d（双人成行体积雾的历史贴图跨帧累积）
         }
         if (tot > (256ull << 20)) { (*skipped)++; continue; }
+        if (FR_READ_STOPPED) { (*skipped)++; continue; }
         id<MTLBuffer> b = [g_dev newBufferWithLength:tot options:MTLResourceStorageModeShared];
-        if (!b) { (*skipped)++; continue; }
+        if (!b) { fr_read_lost("读回缓冲建不出来"); (*skipped)++; continue; }
         int ok = hd.kind == FR_TK_MS ? fr_ms_read(t, b) : fr_blit_planes(t, &hd, b, 1);
         if (!ok) { (*skipped)++; continue; }
-        hd.bytes = tot;
-        if (!fr_w(f, &hd, sizeof hd) || !fr_w(f, b.contents, tot)) { fclose(f); return -1; }
+        if (!fr_w_tex(f, &hd, b.contents, tot)) { fclose(f); return -1; }
+        if (s2a_snap_progress) s2a_snap_progress(NULL);   // 存档看门狗心跳 + 逐层实占采样（逐张回读的长循环；帧录调到时无副作用）
         *bytes += tot; saved++;
-    }
+    } }
     return fclose(f) == 0 ? saved : -1;
 }
 
@@ -289,32 +360,44 @@ static int fr_dump_state(const char *path) {
     fr_state_hd hd = {FR_MAGIC, (uint32_t)atomic_load(&g_depth_zero), (uint32_t)atomic_load(&g_origin_ll) | (s2a_nvn_rast_flip ? 2u : 0u) | 4u, (uint32_t)g_tpool_n};   // origin_ll bit 1: the queue's front-face raster flip, bit 2: recorded (older recordings: keep the default)
     fr_pool *pools = NULL; uint64_t *live = NULL, *cpu = NULL; fr_treg *tr = NULL; fr_sreg *sr = NULL;
     pthread_mutex_lock(&g_mu);
-    pools = malloc((size_t)(g_npool + 1) * sizeof *pools);
+    pools = malloc((size_t)(g_npool + g_nbig + 1) * sizeof *pools);
     for (int i = 0; pools && i < g_npool; i++) {   // 虚拟池的段不进这张表：回放由 vpool.bin 重建时登记（s2a_hle_vpool_load）
-        if (s2a_vp_arena_has && s2a_vp_arena_has((const void *)(uintptr_t)g_pools[i].lo, g_pools[i].hi - g_pools[i].lo)) continue;
+        if (g_pools[i].vpf || (s2a_vp_arena_has && s2a_vp_arena_has((const void *)(uintptr_t)g_pools[i].lo, g_pools[i].hi - g_pools[i].lo))) continue;   // vpf：虚拟池地址上的别名 / 副本（苹果宿主）；区里的：安卓那支的宿主预留
+        // 大池（g_big，按块用到才包）在池表里只有查到过的块：照块写的话放回时每块成了一个独立的小池，整池没登记，没查到过的部分落到地址兜底的 64 KB 窗口里
+        //   （不知道长度的索引缓冲被窗口截断，真机 11-21：恢复后人物模型拉丝）。块不写，下面按大池记录写整池一条，放回时 nvn_be_pool_add 照样登记成大池
+        { int chunk = 0; for (int k = 0; k < g_nbig && !chunk; k++) chunk = g_pools[i].key == g_big[k].mem && g_pools[i].lo >= g_big[k].lo && g_pools[i].hi <= g_big[k].hi; if (chunk) continue; }
         pools[hd.npool++] = (fr_pool){g_pools[i].lo, g_pools[i].hi - g_pools[i].lo}; }
+    for (int k = 0; pools && k < g_nbig; k++) if (!g_big[k].dead) pools[hd.npool++] = (fr_pool){g_big[k].lo, g_big[k].hi - g_big[k].lo};
     pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_smu);
     live = malloc((g_tex_live.n + 1) * 8);
-    for (uint32_t i = 0; live && i < g_tex_live.cap; i++) if (g_tex_live.vals[i]) memcpy(&live[hd.nlive++], g_tex_live.keys + (size_t)i * 8, 8);
+    for (uint32_t i = 0; live && i < g_tex_live.cap; i++) if (nvn_hm_val_at(&g_tex_live, i)) memcpy(&live[hd.nlive++], nvn_hm_key_at_c(&g_tex_live, i), 8);
     // CPU 写过（按随包贴图上传）的：显式标过的 + 已经解析成随包（NvPkg）的。回放里它们要从游戏内存上传，不然按 GPU 贴图建、内容是 0
     cpu = malloc((g_by_serial.n + 1) * 8);
-    for (uint32_t i = 0; cpu && i < g_by_serial.cap; i++) if (g_by_serial.vals[i] && [(__bridge id)g_by_serial.vals[i] isKindOfClass:[NvPkg class]]) memcpy(&cpu[hd.ncpu++], g_by_serial.keys + (size_t)i * 8, 8);
+    for (uint32_t i = 0; cpu && i < g_by_serial.cap; i++) if (nvn_hm_val_at(&g_by_serial, i) && [(__bridge id)nvn_hm_val_at(&g_by_serial, i) isKindOfClass:[NvPkg class]]) memcpy(&cpu[hd.ncpu++], nvn_hm_key_at_c(&g_by_serial, i), 8);
     pthread_mutex_unlock(&g_smu);
     pthread_mutex_lock(&g_cpu_tex_mu);
-    if (g_cpu_tex.n) { uint64_t *c2 = realloc(cpu, (hd.ncpu + g_cpu_tex.n + 1) * 8); if (c2) { cpu = c2; for (uint32_t i = 0; i < g_cpu_tex.cap; i++) if (g_cpu_tex.vals[i]) memcpy(&cpu[hd.ncpu++], g_cpu_tex.keys + (size_t)i * 8, 8); } }
+    if (g_cpu_tex.n) { uint64_t *c2 = realloc(cpu, (hd.ncpu + g_cpu_tex.n + 1) * 8); if (c2) { cpu = c2; for (uint32_t i = 0; i < g_cpu_tex.cap; i++) if (nvn_hm_val_at(&g_cpu_tex, i)) memcpy(&cpu[hd.ncpu++], nvn_hm_key_at_c(&g_cpu_tex, i), 8); } }
     pthread_mutex_unlock(&g_cpu_tex_mu);
-    pthread_mutex_lock(&g_rmu);
+    rmu_lock();
     tr = malloc((size_t)(g_ntreg + 1) * sizeof *tr);
     for (int i = 0; tr && i < g_ntreg; i++) if (g_treg[i].ok) { fr_treg *e = &tr[hd.ntreg++]; memset(e, 0, sizeof *e); e->tid = i; e->t = g_treg[i].t; e->has_v = g_treg[i].has_v; if (e->has_v) e->v = g_treg[i].v; }
     sr = malloc((size_t)(g_nsreg + 1) * sizeof *sr);
     for (int i = 0; sr && i < g_nsreg; i++) if (g_sreg_ok[i]) sr[hd.nsreg++] = (fr_sreg){i, g_sreg[i]};
-    pthread_mutex_unlock(&g_rmu);
+    rmu_unlock();
     hd.nxv = (uint32_t)g_xv_npresent;
     int ok = pools && live && cpu && tr && sr && fr_w(f, &hd, sizeof hd) && fr_w(f, pools, hd.npool * sizeof *pools) && fr_w(f, live, hd.nlive * 8) && fr_w(f, cpu, hd.ncpu * 8)
              && fr_w(f, tr, hd.ntreg * sizeof *tr) && fr_w(f, sr, hd.nsreg * sizeof *sr) && fr_w(f, g_xv_present, hd.nxv * 8);
     // 末尾一节：池的 GPU 地址表（hle_nvn.c GPU 地址空间）。游戏内存里存的 GPU 地址（Deferred 缓冲范围、自存的存储缓冲地址）回放时靠它换回 CPU；旧文件没有这节，回放当空表
     if (ok) { uint64_t *gt = malloc(3 * 8 * 65536); uint32_t ng = gt ? (uint32_t)nvn_gva_snapshot(gt, 65536) : 0; ok = gt && fr_w(f, &ng, 4) && fr_w(f, gt, (size_t)ng * 24); free(gt); }
+    // 再一节：游戏手里有 GPU 地址的池范围（nvn_mtl.m g_addr，原始全局内存池表只收这些池）。缺了它回放的池表是 0 段，着色器从池表读回 0：
+    //   用两次读之差减 1 作循环次数的计算着色器下溢成上亿次循环，一帧 GPU 忙几秒后挂死安全停。旧文件没有这节，回放当空表
+    if (ok) { pthread_mutex_lock(&g_mu); uint32_t na = (uint32_t)g_naddr; ok = fr_w(f, &na, 4) && fr_w(f, g_addr, (size_t)na * sizeof *g_addr); pthread_mutex_unlock(&g_mu); }
+    // 接着一节：录的这一刻为池表驻留着的池（pool_ent.gm）。池表里没驻留的池是「冷项」，着色器读它得 0、只置访问位，下一次提交才驻留；
+    //   回放从全冷开始的话第一遍就读回 0，同样下溢。按录时的驻留状态放回，回放第一遍看到的池表与录时一致
+    if (ok) { pthread_mutex_lock(&g_mu); uint32_t nm = 0; for (int i = 0; i < g_npool; i++) nm += g_pools[i].gm && !g_pools[i].reg;
+        ok = fr_w(f, &nm, 4); for (int i = 0; ok && i < g_npool; i++) if (g_pools[i].gm && !g_pools[i].reg) { uintptr_t r[2] = {g_pools[i].lo, g_pools[i].hi}; ok = fr_w(f, r, sizeof r); }
+        pthread_mutex_unlock(&g_mu); }
     free(pools); free(live); free(cpu); free(tr); free(sr);
     return fclose(f) == 0 && ok;
 }
@@ -325,7 +408,9 @@ static void fr_capture(const char *name, const tex_t *pt, double period, const i
     if (s2a_vk_front_used && s2a_vk_front_used()) { MLOG("【红】 帧录 %s：本款走 Vulkan 前端（hle_vk.m 自己编码 Metal，不经 NVN 回放层），这一版录不到", name); return; }
     if (!s2a_window_get) { MLOG("【红】 帧录 %s：宿主没有地址窗口接口", name); return; }
     s2a_window_get(&wb, &ws);
-    { pthread_mutex_lock(&g_mu); int sparse = 0; for (int i = 0; i < g_npool; i++) sparse |= pool_host(g_pools[i].lo & ~(uintptr_t)(getpagesize() - 1), g_pools[i].hi) != (g_pools[i].lo & ~(uintptr_t)(getpagesize() - 1)); pthread_mutex_unlock(&g_mu);
+    // the pool's host bytes are elsewhere (a far-alias shadow, or one view of it: pool_host).
+    //   11-11：#450（71a0524e）把这行的注释写在了解锁前面，解锁被注释掉、g_mu 一直占着，随后 mtl_finish_gpu → nvn_be_wait 再锁 g_mu 自锁死，任何录帧都卡在出图（t_nvn_frec_tex ⑥）
+    { pthread_mutex_lock(&g_mu); int sparse = 0; for (int i = 0; i < g_npool; i++) sparse |= g_pools[i].host != g_pools[i].base; pthread_mutex_unlock(&g_mu);
       if (sparse) MLOG("【红】 帧录 %s：有内存池在远端别名区（影子另址），回放按游戏地址读不到它们的内容", name); }
     mtl_finish_gpu();   // GPU 做完这一帧之前的提交：GPU 私有贴图的内容、事件值都落定
     uint64_t mb = 0, nreg = 0, gb = 0; int skipped = 0;
@@ -354,6 +439,13 @@ static void fr_capture(const char *name, const tex_t *pt, double period, const i
     }
     MLOG("%s 帧录 %s：第 %llu 次出图，提交 %d 次；游戏内存 %llu MB（%llu 段）、GPU 私有贴图 %d 张 %llu MB（不存 %d 张：含模板的多重采样 / 多重采样数组 / 不可读的多重采样 / 过大 / 不认的格式）；%.1f 秒 → %s",
          okm && oks && ng >= 0 && okf ? "" : "【红】", name, (unsigned long long)g_fr_pres, nsub, (unsigned long long)(mb >> 20), (unsigned long long)nreg, ng, (unsigned long long)(gb >> 20), skipped, (now_ns() - t0) / 1e9, d);
+    // 收尾核（11-28：目录建不成时每份文件都写不进去，汇总照打「游戏内存 0 MB（0 段）」，看着像录了）：五份核心文件都在且非空、游戏内存有段，
+    //   否则明说没录成、删掉 manifest.tsv（tools/frame_replay.sh 按它认录像），这份不会被当成录像拿去回放
+    { static const char *const need[] = {"mem.bin", "state.bin", "gpu.bin", "subs.bin", "manifest.tsv"}; char bad[200] = ""; struct stat st;
+      for (size_t i = 0; i < sizeof need / sizeof *need; i++) { char q[1300]; snprintf(q, sizeof q, "%s/%s", d, need[i]);
+          if (stat(q, &st) || !st.st_size) { size_t l = strlen(bad); snprintf(bad + l, sizeof bad - l, "%s%s", l ? "、" : "", need[i]); } }
+      if (!nreg || !mb) { size_t l = strlen(bad); snprintf(bad + l, sizeof bad - l, "%s游戏内存 0 段", l ? "、" : ""); }
+      if (bad[0]) { char q[1300]; snprintf(q, sizeof q, "%s/manifest.tsv", d); unlink(q); MLOG("【红】 帧录 %s：没录成（缺 / 空：%s），这份不能回放（manifest.tsv 已删）", name, bad); } }
 }
 static void fr_png(const char *path, uint8_t *bgra, size_t w, size_t h, size_t row) {   // BGRA 整帧存 PNG（回放 replay.png、录时 live.png）
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -412,6 +504,21 @@ static int fr_map_mem(const char *path, uint64_t wb, uint64_t ws, uint64_t *byte
     }
     if (ok && cur_hi > cur_lo && mmap((void *)cur_lo, cur_hi - cur_lo, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) ok = 0;
     if (!ok) { MLOG("【红】 回放：映射游戏内存段失败（errno %d）", errno); fclose(f); return 0; }
+    // 补洞（11-15）：录像只记录时可读的映射段，录时没映射的地址（例：池销毁后解除映射，贴图登记里仍留着指向池对象的指针）回放时是空洞，
+    //   宿主一读就 SIGBUS（时之笛一帧：pool_tex_obj → tex_storage_live 读 p->magic 崩在 0x7447001068）。真机上游戏地址窗口一直有映射，读到的不是 POOL 就判失效。
+    //   所以窗口里没映射 / 只占了地址（PROT_NONE）的区间补成匿名零页：读到 0、判失效，和真机一致；已有映射的一律不动（同 fr_claimable）。匿名映射按需分配，不占实存
+    { uint64_t a = wb, end = wb + ws, filled = 0, nf = 0;
+      while (a < end) {
+          vm_address_t r = (vm_address_t)a; vm_size_t rs = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+          int kr = vm_region_64(mach_task_self(), &r, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS;
+          uint64_t lo = kr ? (uint64_t)r : end; if (lo > end) lo = end;
+          if (lo > a && mmap((void *)a, lo - a, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) != MAP_FAILED) { filled += lo - a; nf++; }   // 没映射的空隙
+          if (!kr || lo >= end) break;
+          uint64_t s0 = lo > a ? lo : a, hi = (uint64_t)r + rs > end ? end : (uint64_t)r + rs;
+          if (info.protection == VM_PROT_NONE && hi > s0 && mmap((void *)s0, hi - s0, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) != MAP_FAILED) { filled += hi - s0; nf++; }   // 只占了地址的
+          a = hi > a ? hi : a + (uint64_t)getpagesize();
+      }
+      if (nf) MLOG("回放：地址窗口里录时没映射的 %llu 段共 %llu MB 补成零页（读旧指针得 0、判失效，同真机）", (unsigned long long)nf, (unsigned long long)(filled >> 20)); }
     // 第二遍：内容。窗口外的（命令记录宿主块）按原地址映射，占不到原地址就报红
     fseek(f, pos, SEEK_SET);
     for (;;) {
@@ -448,6 +555,24 @@ static int fr_restore_state(const char *path, int *ntex) {
     for (uint32_t i = 0; ok && i < hd.nxv; i++) { uint64_t s; ok = fr_r(f, &s, 8); if (ok) nvn_be_xv_window_tex(s); }
     uint32_t ng = 0;   // 末尾的 GPU 地址表（见 fr_dump_state）；旧文件读不到就是 0 段
     if (ok && fr_r(f, &ng, 4) && ng) { uint64_t *gt = malloc((size_t)ng * 24); if (gt && fr_r(f, gt, (size_t)ng * 24)) nvn_gva_restore(gt, (int)ng); else ok = 0; free(gt); }
+    // 有 GPU 地址的池范围、录时为池表驻留着的池（见 fr_dump_state）：11-12 起才录。旧录像没有这两节就不放：回放的原始内存池表会是 0 段 / 全冷，
+    //   读全局内存的着色器读回 0，用读到的值当循环次数的着色器跑飞、整队列挂死——11-13 一款直连 3D 游戏 11-06 的录像在两台 Mac 上都第 7 遍稳定「卡死」，
+    //   追了一整轮才发现是录像缺表的假象（docs/坑记录.md）。报红说清楚、不放，免得下一个人再拿它找游戏的毛病；用当前宿主重录
+    uint32_t na = 0, nm = 0, nmr = 0;
+    int has_na = ok && fr_r(f, &na, 4);
+    for (uint32_t i = 0; ok && has_na && i < na; i++) { uintptr_t r[2]; ok = fr_r(f, r, sizeof r); if (ok) nvn_be_pool_addressed((const void *)r[0], r[1] - r[0]); }
+    int has_nm = ok && has_na && fr_r(f, &nm, 4);
+    if (ok && !has_nm) {
+        MLOG("【红】 回放：录像 %s 没有「有 GPU 地址的池范围 / 为池表驻留的池」两节（11-12 之前的旧录像）：放了原始内存池表是 0 段，"
+             "读全局内存的着色器读回 0、可能整帧跑飞挂死 GPU（不是游戏的问题）。不放，请用当前宿主重录", path);
+        fclose(f); return 0;
+    }
+    if (ok && nm) { pthread_mutex_lock(&g_mu);
+        for (uint32_t i = 0; ok && i < nm; i++) { uintptr_t r[2]; ok = fr_r(f, r, sizeof r); int k = ok ? pool_find(r[0], 1) : -1; if (k < 0 || g_pools[k].reg || g_pools[k].gm) continue;
+            pool_ent *p = &g_pools[k]; if (!p->res) { res_add(p->buf); p->res = 1; g_pool_res_n++; } p->gm = 1; p->gseen = mtl_present_count(); nmr++; }
+        if (nmr) { res_commit(); g_gmem_rgen++; }
+        pthread_mutex_unlock(&g_mu);
+        MLOG("回放：录时为原始内存池表驻留着的池 %u 个，放回 %u 个", nm, nmr); }
     *ntex = (int)hd.ntreg;
     fclose(f);
     return ok;
@@ -458,16 +583,17 @@ static void fr_restore_gpu(const char *path, int *put, int *miss) {
     FILE *f = fopen(path, "rb"); if (!f) return;
     uint32_t mg = 0; if (!fr_r(f, &mg, 4) || mg != FR_GPU_MAGIC) { MLOG("【红】 回放：gpu.bin 是旧录法（不存深度模板 / 多重采样 / 压缩贴图），整份不写回：用本宿主重录"); fclose(f); return; }
     fr_tex_hd hd;
-    while (fr_r(f, &hd, sizeof hd)) {
+    while (fr_r(f, &hd, sizeof hd)) { @autoreleasepool {   // 每张一个自动释放池（同 snap_put_pkg）
         id o = tex_get(hd.ser); id<MTLTexture> t = [o conformsToProtocol:@protocol(MTLTexture)] ? o : nil;
         if (!t || t.width != hd.w || t.height != hd.h || t.depth != hd.depth || (uint32_t)t.pixelFormat != hd.fmt || fr_slices(t) != hd.layers || t.mipmapLevelCount != hd.levels || t.sampleCount != hd.samples) {
             if (*miss < 32) MLOG("回放：贴图 ser=%llu 没写回：录时 %ux%ux%u 格式 %u 级 %u 层 %u 采样 %u，回放存储 %s%lux%lux%lu 格式 %lu 级 %lu", (unsigned long long)hd.ser, hd.w, hd.h, hd.depth, hd.fmt, hd.levels, hd.layers, hd.samples,
                                  t ? "" : "（没建出）", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth, (unsigned long)t.pixelFormat, (unsigned long)t.mipmapLevelCount);
-            fseeko(f, (off_t)hd.bytes, SEEK_CUR); (*miss)++; continue; }
+            fr_skip_tex(f, &hd); (*miss)++; continue; }
         id<MTLBuffer> b = [g_dev newBufferWithLength:hd.bytes options:MTLResourceStorageModeShared];
-        if (!b || !fr_r(f, b.contents, hd.bytes)) { (*miss)++; break; }
+        if (!b || !fr_r_tex(f, &hd, b.contents)) { (*miss)++; break; }
         if (hd.kind == FR_TK_MS ? fr_ms_write(t, b) : fr_blit_planes(t, &hd, b, 0)) (*put)++; else (*miss)++;
-    }
+        if (s2a_snap_progress) s2a_snap_progress(NULL);   // 恢复局：逐层实占采样（帧回放调到时无副作用）
+    } }
     fclose(f);
 }
 static const char *fr_man(const char *man, const char *key, char *out, size_t n) {   // manifest.tsv 里 key 的值
@@ -484,6 +610,9 @@ int nvn_frame_replay(const char *dir) {
     uint64_t wb = 0, ws = 0, rwb = strtoull(fr_man(man, "窗口基址", v, sizeof v) ? v : "0", NULL, 0), rws = strtoull(fr_man(man, "窗口大小", v, sizeof v) ? v : "0", NULL, 0);
     if (!s2a_window_get) { MLOG("【红】 回放：宿主没有地址窗口接口"); return 1; }
     s2a_window_get(&wb, &ws);
+    // 录时窗口比本进程大：起局时装游戏建进程布局才把别名区伸出段并进窗口（runtime/src/svc_mem.c layout_prepare → s2a_window_extend_up），
+    //   回放不装游戏走不到那一步（11-28 一款大型 3D 游戏：录像 0x1024ffc000、回放 0xe80000000，回放即退）。按录像的窗口末端照样并进来
+    if (wb == rwb && rwb + rws > wb + ws && s2a_window_extend_up && s2a_window_extend_up(rwb + rws)) s2a_window_get(&wb, &ws);
     if (wb != rwb || rwb + rws > wb + ws) { MLOG("【红】 回放：本进程地址窗口 %#llx+%#llx 与录像 %#llx+%#llx 不同，游戏内存放不回原地址", (unsigned long long)wb, (unsigned long long)ws, (unsigned long long)rwb, (unsigned long long)rws); return 1; }
     int sw = atoi(fr_man(man, "屏幕宽", v, sizeof v) ? v : "1920"), sh = atoi(fr_man(man, "屏幕高", v, sizeof v) ? v : "1080");
     int wg = atoi(fr_man(man, "宽屏_游戏出宽图", v, sizeof v) ? v : "0"), wl = atoi(fr_man(man, "宽屏_界面布局", v, sizeof v) ? v : "0"), wf = atoi(fr_man(man, "宽屏_整套放宽", v, sizeof v) ? v : "1");
@@ -537,8 +666,13 @@ int nvn_frame_replay(const char *dir) {
         uint64_t tk = nvn_be_present(pt, period, crop[2] || crop[3] ? crop : NULL);
         nvn_be_present_wait(tk); mtl_finish_gpu();
         uint64_t nd = dr1 - dr0;
-        MLOG("回放第 %d / %d 遍：%llu 遍渲染、%llu 笔绘制，提交线程 %.2f ms、%llu 条指令%s", it + 1, N, (unsigned long long)(ps1 - ps0), (unsigned long long)nd, (w1 - w0) / 1e6,
-             (unsigned long long)(c1[0] - c0[0]), nd ? [NSString stringWithFormat:@"，每笔 %.1fk 条指令", (double)(c1[0] - c0[0]) / nd / 1000].UTF8String : "");
+        // 本遍 GPU 独占时间（gpu_tag_done 按帧号累加，同局里 frames.tsv 的 gpu_us）：完成回调可能晚于 mtl_finish_gpu 返回，等本遍各份回报完（至多 200 ms）
+        uint64_t gf = base_frame + (uint64_t)it; unsigned gk = gf % GRING;
+        for (int w = 0; w < 200 && atomic_load(&g_gpu[gk].frame) == gf && atomic_load(&g_gpu[gk].pending) > 0; w++) usleep(1000);
+        double gms = atomic_load(&g_gpu[gk].frame) == gf ? atomic_load(&g_gpu[gk].ns) / 1e6 : -1;
+        // 周期数（本线程自己跑的 CPU 周期，不含被抢占、不随别的进程起伏）：tools/frame_bench.sh 拿它比编译参数，墙钟 ms 在多会话共用的机器上波动超 3%
+        MLOG("回放第 %d / %d 遍：%llu 遍渲染、%llu 笔绘制，提交线程 %.2f ms、%llu 条指令、%llu 个周期%s；GPU %.3f ms", it + 1, N, (unsigned long long)(ps1 - ps0), (unsigned long long)nd, (w1 - w0) / 1e6,
+             (unsigned long long)(c1[0] - c0[0]), (unsigned long long)(c1[1] - c0[1]), nd ? [NSString stringWithFormat:@"，每笔 %.1fk 条指令", (double)(c1[0] - c0[0]) / nd / 1000].UTF8String : "", gms);
         if (it == 0) { int put = 0, miss = 0; snprintf(p, sizeof p, "%s/gpu.bin", dir); fr_restore_gpu(p, &put, &miss); MLOG("回放：GPU 私有贴图写回 %d 张（尺寸 / 格式对不上没写 %d 张，靠重画）", put, miss); }
     }
     for (int i = 0; i < 500 && !__atomic_load_n(&grabbed, __ATOMIC_ACQUIRE); i++) usleep(10000);

@@ -52,7 +52,9 @@ internal static class HorizonStartupTests
         int total = table.GetServices(default).Count();
         var signal = typeof(ServiceTable).GetMethod("SignalServiceReady", BindingFlags.NonPublic | BindingFlags.Instance);
         void ReadyTable() { for (int i = 0; i < total; i++) signal.Invoke(table, null); }
-        void Wait() => Invoke("WaitServicesReady", table, TimeSpan.FromSeconds(3));
+        // The checked wait's own deadline outlives the 60 s guards below: cancellation / readiness must end it, never this deadline
+        // (horizon-timeout exercises the deadline with its own 20 ms wait).
+        void Wait() => Invoke("WaitServicesReady", table, TimeSpan.FromSeconds(120));
         var sentinel = new InvalidOperationException("original asynchronous service initialization failure");
         Exception observed = null;
         int callbacks = 0;
@@ -89,7 +91,7 @@ internal static class HorizonStartupTests
                 Task<Exception> waiting = Task.Run(() => Capture(Wait));
                 check(!waiting.Wait(50), "unready checked startup is actually waiting");
                 Ryujinx.Common.S2AShutdown.Request();
-                check(waiting.Wait(1000), "shutdown wakes the pending actual waiter");
+                check(waiting.Wait(60000), "shutdown wakes the pending actual waiter");   // 60 s hang guard, not a timing check
                 check(waiting.Result is OperationCanceledException, "actual shutdown produces cancellation");
             }
             check(callbacks == 0, "ordinary stop is not a service failure");
@@ -116,10 +118,10 @@ internal static class HorizonStartupTests
         {
             var legacyWait = Task.Run(table.WaitServicesReady);
             Start(table, _ => { reached.Set(); throw sentinel; });
-            check(reached.Wait(3000), "legacy actual service body reached");
+            check(reached.Wait(60000), "legacy actual service body reached");
             check(!legacyWait.Wait(100), "legacy no-argument failure behavior stays unchanged");
             ReadyTable();
-            check(legacyWait.Wait(3000), "legacy wait still completes from readiness");
+            check(legacyWait.Wait(60000), "legacy wait still completes from readiness");
             return false;
         }
         if (scenario == "horizon-two-failures")
@@ -129,16 +131,16 @@ internal static class HorizonStartupTests
             using var release = new ManualResetEventSlim();
             Start(table, _ => { try { entered.Signal(); release.Wait(); throw sentinel; } finally { completed.Signal(); } });
             Start(table, _ => { try { entered.Signal(); release.Wait(); throw new ArgumentException("second racing failure"); } finally { completed.Signal(); } });
-            check(entered.Wait(3000), "both actual service entries are running before either fails");
+            check(entered.Wait(60000), "both actual service entries are running before either fails");
             release.Set();
-            check(completed.Wait(3000), "both actual service bodies left the release barrier");
+            check(completed.Wait(60000), "both actual service bodies left the release barrier");
         }
         else
         {
             Start(table, _ => { reached.Set(); throw sentinel; });
-            check(reached.Wait(3000), "actual service entry reached");
+            check(reached.Wait(60000), "actual service entry reached");
         }
-        check(notified.Wait(3000), "original async failure reaches owner callback");
+        check(notified.Wait(60000), "original async failure reaches owner callback");
         if (scenario == "horizon-ready-failure") ReadyTable();
         Exception caught = Capture(Wait);
         check(ReferenceEquals(caught, observed), "wait rethrows the exact original asynchronous exception");

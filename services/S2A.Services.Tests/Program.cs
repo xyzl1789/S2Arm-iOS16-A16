@@ -234,7 +234,6 @@ namespace S2A.Services.Tests
                 return failures == 0 ? 0 : 1;
             }
             if (args is ["--horizon-merge-lifecycle"]) return HorizonMergeLifecycleTest();
-            if (args is ["--filesystem-restart"]) return FileSystemRestart();
             if (args is ["--apple-audio-dispose"]) return AppleAudioDispose();
             if (IFileWriteLengthTest() != 0) return 1;
             FakeNative.Install();
@@ -384,11 +383,49 @@ namespace S2A.Services.Tests
             Check("服务池耗尽", "失败、报红 +1", $"{(r == Ryujinx.Horizon.Common.Result.Success ? "成功" : "失败")}、报红 +{Red.Total - red0}");
         }
 
+        // 陀螺零偏补偿（#1935、D-BYT6）：期望值按构造手算——静置 2 秒、零偏 (−4.68, 0.30, 0.20) 度/秒、X 轴 ±0.3 交替抖动 → 学到的就是零偏，扣完只剩抖动；
+        //   绕重力轴匀速 90 度/秒（加速度不变、陀螺不抖）超过零偏上限不学；手里晃（陀螺 ±20 交替）不学
+        // 体感诊断行（#1671 DM_MOTION_LOG）：期望按构造手算——左路 1.000 秒内 201 笔（每 5 ms），加速度恒 (0.1, −0.2, 0.98)，
+        //   角速度绕 Z 交替 +10 / −30（偶数笔 101 个、奇数笔 100 个）→ 均值 (101×10 − 100×30) / 201 = −9.90、峰值 30；
+        //   前 200 笔不出行，第 201 笔（满 1 秒）出一行；右路同时间只喂 1 笔、不出行（各路分开计）
+        static void MotionDiagLogTest()
+        {
+            var log = new MotionDiagLog();
+            int nulls = 0; string line = null;
+            var bias = new System.Numerics.Vector3(0.1f, 0.2f, 0.3f);
+            for (int i = 0; i <= 200; i++)
+            {
+                string l = log.Add(0, 0, "JoyDual", new System.Numerics.Vector3(0.1f, -0.2f, 0.98f), new System.Numerics.Vector3(0, 0, i % 2 == 0 ? 10 : -30), bias, true, 5_000_000L + i * 5_000L);
+                if (l == null) nulls++; else line = l;
+            }
+            string right = log.Add(0, 1, "JoyDual", default, default, bias, false, 6_000_000L);
+            Check("体感诊断行：满 1 秒出一行、各路分开计", "200 次不出 / [体感诊断] t=1s player=0 左路 样式=JoyDual 笔数=201 加速度均值g=(0.10,-0.20,0.98) 角速度均值=(0.0,0.0,-9.9) 峰值=(0,0,30) 度/秒 零偏=(0.10,0.20,0.30) / 右路 null",
+                $"{nulls} 次不出 / {line} / 右路 {right ?? "null"}");
+        }
+
+        static void GyroZeroDriftTest()
+        {
+            var still = new System.Numerics.Vector3(0, 0, 1);
+            var bias = new System.Numerics.Vector3(-4.68f, 0.30f, 0.20f);
+            var d = new GyroZeroDrift();
+            System.Numerics.Vector3 last = default;
+            for (int i = 0; i <= 400; i++) last = d.Apply(still, bias + new System.Numerics.Vector3(i % 2 == 0 ? 0.3f : -0.3f, 0, 0), 1_000_000UL + (ulong)i * 5_000);
+            string a = $"{d.Learned} ({d.Bias.X:F2},{d.Bias.Y:F2},{d.Bias.Z:F2}) {MathF.Abs(last.X) <= 0.31f && MathF.Abs(last.Y) < 0.01f && MathF.Abs(last.Z) < 0.01f}";
+            var r = new GyroZeroDrift();
+            for (int i = 0; i <= 400; i++) r.Apply(still, new System.Numerics.Vector3(0, 0, 90), 1_000_000UL + (ulong)i * 5_000);
+            var h = new GyroZeroDrift();
+            for (int i = 0; i <= 400; i++) h.Apply(still, new System.Numerics.Vector3(i % 2 == 0 ? 20 : -20, 0, 0), 1_000_000UL + (ulong)i * 5_000);
+            Check("陀螺零偏：静置学到并扣掉 / 匀速转不学 / 晃动不学", "True (-4.68,0.30,0.20) True / False / False", $"{a} / {r.Learned} / {h.Learned}");
+        }
+
         internal static void Check(string name, object expect, object actual)
         {
             string e = Fmt(expect), a = Fmt(actual);
             _rows.Add((name, e, a, e == a));
         }
+
+        // 不随仓库分发的玩家数据（游戏 romfs、系统数据）：缺了打「未覆盖」一行、不计不符；判据不符仍走 Check
+        internal static void CheckUncovered(string name, string why) => _rows.Add((name, "未覆盖", why, true));
 
         private static string Fmt(object o) => o switch
         {
@@ -428,7 +465,7 @@ namespace S2A.Services.Tests
 
         private static int CloseOldConvention(uint h) => FakeNative.HandleClose(h) == 1 ? 0 : -1;
 
-        // 经 LibHac 挂动森设备存档读一个文件；不存在回 null
+        // 经 LibHac 挂01006F8002326000设备存档读一个文件；不存在回 null
         private static byte[] ReadDeviceSave(string path, LibHac.Fs.UserId? account = null)
         {
             LibHac.HorizonClient hc = Host.Device.System.LibHacHorizonManager.RyujinxClient;
@@ -600,10 +637,14 @@ namespace S2A.Services.Tests
         private static void Run()
         {
             TimeZoneBinaryTest.Run(Check);
+            SystemDataSynthTest.Run(Check);
+            CheatsTest.Run(Check);
+            TouchGestureTest.Run(Check);
             GuestBufferAllocatorTest.Run(Check);
             GuestMemoryFar();
             ShaderCodeTableTest.Run(Check);
             ShaderCodeTableDiffTest.Run(Check);
+            RomFsLanguagesTest.Run(Check);
             AccountLifetime();
             AudioLifetimeTest();
 
@@ -692,7 +733,7 @@ namespace S2A.Services.Tests
             Reply ior = Call(nv, ioc);
             Check("nvdrv Ioctl SYNCPT_READ(0)", "结果 0、NvResult 0、值 0", $"结果 {ior.Result}、NvResult {*(uint*)ior.Data}、值 {*(uint*)(io + 4)}");
 
-            // NVN 设备初始化（动森实跑）：ctrl-gpu Ioctl3 VsmsMapping 的内联输出缓冲末项预填哨兵 0xc0c0，必须被改写成 SM 映射 {GPC, TPC}
+            // NVN 设备初始化（01006F8002326000实跑）：ctrl-gpu Ioctl3 VsmsMapping 的内联输出缓冲末项预填哨兵 0xc0c0，必须被改写成 SM 映射 {GPC, TPC}
             byte* gpuPath = _game + 0x180;
             byte[] cg = Encoding.ASCII.GetBytes("/dev/nvhost-ctrl-gpu");
             cg.CopyTo(new Span<byte>(gpuPath, cg.Length));
@@ -737,7 +778,7 @@ namespace S2A.Services.Tests
 
             // ---- 时间：像游戏那样读时间共享内存（稳态时钟基准 + 本地系统时钟偏移），用游戏读到的计数器算当前时间 ----
             // 期望 = 宿主当前 UTC（没设 S2A_SYSTEM_TIME）；FakeNative 计数器零点在 10 小时前（同真机：宿主开机远早于进程启动），
-            // Ryujinx 若用自己的计数器写基准，这里会差出 10 小时（对拍查出动森游戏时间晚 10 小时的根因）
+            // Ryujinx 若用自己的计数器写基准，这里会差出 10 小时（对拍查出01006F8002326000游戏时间晚 10 小时的根因）
             {
                 Reply gtu = Call(sm, Msg.Cmif(1, Name8("time:u")));
                 uint timeSvc = gtu.Move.Count == 1 ? gtu.Move[0] : 0;
@@ -822,6 +863,7 @@ namespace S2A.Services.Tests
                 Check("手柄设置小程序：只收单只 Joy-Con → 配成单只（右只 JoyRight=16，只收左只时 JoyLeft=8）", "true 16 / true 16 / true 8",
                     $"{z.ToString().ToLower()} {zs} / {h.ToString().ToLower()} {hs} / {l.ToString().ToLower()} {ls}");
             }
+            ControllerAppletStalledPumpTest();   // 采样泵卡住时小程序也当场写进共享内存（11-22 根修，见 ControllerAppletStalledPumpTest.cs）
             // 游戏只声明 Player1、不含掌机格（11-02 七龙珠电光炸裂ZERO：掌机格被断开，触屏手柄全无反应）：主手柄从掌机格改到 Player1；游戏再声明掌机格时挪回
             {
                 var npads = Host.Device.Hid.Npads;
@@ -838,12 +880,61 @@ namespace S2A.Services.Tests
                 InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
                 Check("游戏只收 Player1 → 虚拟手柄离开掌机格；再收掌机格 → 挪回", "Player1 / Player1 / Handheld", $"{only1} / {again} / {back}");
             }
-            // 单只 Joy-Con 横握（11-03 Super Mario Party）：横握后看到的 ABXY / 摇杆换成物理键 / 物理方向（右只顺时针 90°：A→X、B→A、X→Y、Y→B，摇杆 (x,y)→(−y,x)；
-            //   左只逆时针 90°：A→下、B→左、X→右、Y→上，摇杆 (x,y)→(y,−x)）；竖握 / Pro 手柄不动
+            // 游戏声明的样式不收主手柄现在的样式（#359：开局「用你要用的手柄按 A」只收 掌机 / 单只 Joy-Con / 精灵球；Remap 只会 Pro ↔ 双 Joy-Con，原先直接断开）：
+            //   掌机档 → 掌机格；主机档（掌机格被 Remap 去掉）→ 单只右；游戏又收 Pro → 换回 Player1 的 Pro；只收双 Joy-Con 时 Pro 不动（Remap 自己换）
+            {
+                var npads = Host.Device.Hid.Npads;
+                var full = npads.SupportedStyleSets; bool docked0 = Host.Device.System.State.DockedMode;
+                var picky = Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld | Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconLeft | Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconRight;
+                string Run(bool docked, Ryujinx.HLE.HOS.Services.Hid.ControllerType styles)
+                {
+                    Host.Device.System.State.DockedMode = docked; npads.SupportedStyleSets = full;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Player1, Ryujinx.HLE.HOS.Services.Hid.ControllerType.ProController);
+                    npads.SupportedStyleSets = styles; InputPump.FollowSupportedStyles(Host.Device);
+                    string first = $"{InputPump.Player} {InputPump.Type}";
+                    npads.SupportedStyleSets = full; InputPump.FollowSupportedStyles(Host.Device);
+                    return first + " → " + $"{InputPump.Player} {InputPump.Type}";
+                }
+                string got = string.Join(" / ", Run(false, picky), Run(true, picky), Run(true, Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconPair));
+                Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
+                Check("游戏不收 Pro 手柄 → 换成它收的样式，再收 Pro 时换回（掌机档 / 主机档 / 只收双 Joy-Con）",
+                    "Handheld Handheld → Player1 ProController / Player1 JoyconRight → Player1 ProController / Player1 ProController → Player1 ProController", got);
+                // D-JQGC：掌机档从掌机格起，手柄选择页只收 Pro / 双 Joy-Con → Player1 双 Joy-Con；游戏又收全部样式（含掌机）→ 留在双 Joy-Con、不退回掌机格；
+                //   之后游戏只收掌机（双 Joy-Con 不收了）→ 才退回掌机格
+                Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = full;
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                npads.SupportedStyleSets = Ryujinx.HLE.HOS.Services.Hid.ControllerType.ProController | Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconPair; InputPump.FollowSupportedStyles(Host.Device);
+                string pair = $"{InputPump.Player} {InputPump.Type}";
+                npads.SupportedStyleSets = full; InputPump.FollowSupportedStyles(Host.Device);
+                string stay = $"{InputPump.Player} {InputPump.Type}";
+                npads.SupportedStyleSets = Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld; InputPump.FollowSupportedStyles(Host.Device);
+                string hh = $"{InputPump.Player} {InputPump.Type}";
+                Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
+                Check("掌机格被换成双 Joy-Con 后游戏又收掌机：留在双 Joy-Con；双 Joy-Con 不收了才退回掌机格",
+                    "Player1 JoyconPair / Player1 JoyconPair / Handheld Handheld", $"{pair} / {stay} / {hh}");
+                // D-ZT6J：游戏收 掌机 / 双 Joy-Con，掌机档起在掌机格 → 运行中切主机档（掌机格用不了）→ Player1 双 Joy-Con → 切回掌机档 → 退回掌机格
+                //   （真机 Joy-Con 插回主机即回掌机格；改前留在双 Joy-Con，D-JQGC 那条只该管游戏声明换走的情形）
+                {
+                    var hj = Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld | Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconPair;
+                    Host.Device.System.State.DockedMode = false; npads.SupportedStyleSets = hj;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                    Host.Device.System.State.DockedMode = true; InputPump.FollowSupportedStyles(Host.Device);
+                    string dk = $"{InputPump.Player} {InputPump.Type}";
+                    Host.Device.System.State.DockedMode = false; InputPump.FollowSupportedStyles(Host.Device);
+                    string un = $"{InputPump.Player} {InputPump.Type}";
+                    Host.Device.System.State.DockedMode = docked0; npads.SupportedStyleSets = full;
+                    InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);   // 还原
+                    Check("D-ZT6J 掌机格只因切主机档离开：切回掌机档退回掌机格", "Player1 JoyconPair / Handheld Handheld", $"{dk} / {un}");
+                }
+            }
+            // 单只 Joy-Con 横握（11-03 010036B0034E4000）：横握后看到的 ABXY / 摇杆换成物理键 / 物理方向（右只顺时针 90°：A→X、B→A、X→Y、Y→B，摇杆 (x,y)→(−y,x)；
+            //   左只逆时针 90°：A→下、B→左、X→右、Y→上，摇杆 (x,y)→(y,−x)）；竖握 / Pro 手柄不动。右只横握的物理摇杆是右摇杆（#592），读右摇杆槽
             {
                 var HZ = Ryujinx.HLE.HOS.Services.Hid.Types.NpadJoyHoldType.Horizontal; var VT = Ryujinx.HLE.HOS.Services.Hid.Types.NpadJoyHoldType.Vertical;
                 string R(Ryujinx.HLE.HOS.Services.Hid.ControllerType t, Ryujinx.HLE.HOS.Services.Hid.Types.NpadJoyHoldType h, Ryujinx.HLE.HOS.Services.Hid.ControllerKeys k, int x, int y)
-                { var g = new Ryujinx.HLE.HOS.Services.Hid.GamepadInput { Buttons = k }; g.LStick = new Ryujinx.HLE.HOS.Services.Hid.JoystickPosition { Dx = x, Dy = y }; InputPump.RotateSideways(ref g, t, h); return $"{g.Buttons}({g.LStick.Dx},{g.LStick.Dy})"; }
+                { var g = new Ryujinx.HLE.HOS.Services.Hid.GamepadInput { Buttons = k }; g.LStick = new Ryujinx.HLE.HOS.Services.Hid.JoystickPosition { Dx = x, Dy = y }; InputPump.RotateSideways(ref g, t, h); var st = t == Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconRight && h == HZ ? g.RStick : g.LStick; return $"{g.Buttons}({st.Dx},{st.Dy})"; }
                 string got = string.Join(" / ", R(Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconRight, HZ, Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.A, 0, 32767),
                     R(Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconRight, HZ, Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.B | Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.Plus, 32767, 0),
                     R(Ryujinx.HLE.HOS.Services.Hid.ControllerType.JoyconLeft, HZ, Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.A | Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.Y, 0, 32767),
@@ -851,6 +942,8 @@ namespace S2A.Services.Tests
                     R(Ryujinx.HLE.HOS.Services.Hid.ControllerType.ProController, HZ, Ryujinx.HLE.HOS.Services.Hid.ControllerKeys.A, 0, 32767));
                 Check("单只 Joy-Con 横握换物理键：右只 A / 上推、右只 B+ / 右推、左只 A+Y / 上推、右只竖握、Pro", "X(-32767,0) / A, Plus(0,32767) / DpadUp, DpadDown(32767,0) / A(0,32767) / A(0,32767)", got);
             }
+            GyroZeroDriftTest();
+            MotionDiagLogTest();
             StickButtonsTest();
             TwoPadsTest();
 
@@ -883,6 +976,19 @@ namespace S2A.Services.Tests
                 bool okq = got.Length == 2 && got[0].Item1 == A && got[0].Item2 == B && got[1].Item1 == C && got[1].Item2 == B;
                 Check("hid SendVibrationValues 分组入队（位置 0 A、1 B、0 C）", "结果 0、入队 2 项：(A, B)、(C, B)",
                     $"结果 {svr.Result}、入队 {got.Length} 项{(okq ? "：(A, B)、(C, B)" : "（内容不符）")}");
+                // Switch 2 的 214（程序号 0400486024DEC000 每帧调，11-10 抓到的请求：数据区 24 字节 = 2、资源号 1、0；指针缓冲 0 = 设备句柄、1 = 震动值，与 206 同形）：
+                //   同样的三个句柄 / 三个值 → 同样入队 (A, B)、(C, B)。修前 214 只回成功、不入队
+                while (q.TryDequeue(out _)) { }
+                Host.Device.Hid.Npads.LastVibrationValues.Remove(Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Player1);
+                Msg nxv = Msg.Cmif(214, Bytes(2L, 1L, 0L)); nxv.X.Add(((ulong)vh, 12)); nxv.X.Add(((ulong)vv, 48));
+                Reply nvr = Call(hid, nxv);
+                var got2 = q.ToArray();
+                bool okq2 = got2.Length == 2 && got2[0].Item1 == A && got2[0].Item2 == B && got2[1].Item1 == C && got2[1].Item2 == B;
+                Check("hid 214（Switch 2 震动，与 206 同形的两个缓冲）分组入队", "结果 0、入队 2 项：(A, B)、(C, B)",
+                    $"结果 {nvr.Result}、入队 {got2.Length} 项{(okq2 ? "：(A, B)、(C, B)" : got2.Length == 0 ? "" : "（内容不符）")}");
+                while (q.TryDequeue(out _)) { }
+                Reply nv0 = Call(hid, Msg.Cmif(214, Bytes(2L, 1L, 0L)));
+                Check("hid 214 不带缓冲", "结果 0、入队 0 项", $"结果 {nv0.Result}、入队 {q.Count} 项");
                 Host.Device.Hid.Npads.RumbleQueues.Remove(Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Player1);
             }
 
@@ -915,7 +1021,7 @@ namespace S2A.Services.Tests
                 Msg Rest(int h) { Msg m = Msg.Cmif(82, Bytes(h, 0, 0L)); m.SendPid = true; return m; }
                 Reply rp2 = Call(hid, Rest(0x0103)); uint rp2r = rp2.Result; byte rp2v = rp2.Data[0];
                 Check("六轴取玩家号：⑤ 用 Player2 的句柄 0x0103 问是否静止（Player2 转动中、Player1 没接；0 = 没静止）", "结果 0、0", $"结果 {rp2r}、{rp2v}");
-                // ⑦ 掌机句柄（11-06 密特罗德 究极 复刻版开局即退）：句柄第 2 字节是 NpadIdType，掌机 0x20；按下标取会越界、IPC 82 报参数异常、游戏 Break。
+                // ⑦ 掌机句柄（11-06 010012101468C000开局即退）：句柄第 2 字节是 NpadIdType，掌机 0x20；按下标取会越界、IPC 82 报参数异常、游戏 Break。
                 //   换成手柄下标（掌机 = 8）后：掌机没接 → 样式空 → 回「静止」（1），结果 0
                 Reply rph = Call(hid, Rest(0x2002)); uint rphr = rph.Result; byte rphv = rph.Data[0];
                 Check("六轴取玩家号：⑦ 用掌机句柄 0x2002 问是否静止（掌机没接；1 = 静止）", "结果 0、1", $"结果 {rphr}、{rphv}");
@@ -1002,7 +1108,37 @@ namespace S2A.Services.Tests
                 Ryujinx.Common.S2AInputCaps.Reset();
             }
 
-            // 每帧都调的上游桩（动森 pctl IsFreeCommunicationAvailable 每秒 25 次）：稳态零分配、汇总里次数照计
+            // #cef2ab 虚拟手柄在声明这一刻跟随：经真 IPC 调 SetSupportedNpadIdType（hid 102）只给 Player1 → 这次调用返回时主手柄已改到 Player1（不等输入泵的 250 ms 一拍）；
+            //   再声明 Player1 + 掌机格 → 返回时已挪回掌机格。期望手写（同真机：掌机里握着的 Joy-Con 在声明时就归到游戏收的手柄号）。
+            //   反证：IHidServer 里不调 NpadDevices.S2ASupportedChanged（或 InputPump.Start 不登记）→ 第一项仍是 Handheld
+            {
+                InputPump.Start(Host.Device);   // 登记回调；非主机档时主手柄在掌机格
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                var npid = (uint*)(_game + 0x3E00);
+                Msg IdType(int n) { Msg m = Msg.Cmif(102, Bytes(0L)); m.X.Add(((ulong)npid, (ulong)(n * 4))); return m; }   // SetSupportedNpadIdType(aruid, X 数组)
+                // 审计 P1-192：游戏读的是手柄共享内存，不是 InputPump 的变量。这次调用返回那一刻，共享内存里 Player1 / 掌机格的样式（StyleSet 非 0 = 已连接）
+                //   期望手写：只收 Player1 → Player1 已连、掌机格断开；再收掌机格 → 掌机格已连、Player1 断开。反证：只靠输入泵下一拍 Remap 时两次都还是调用前的连接
+                string Shm() { var n = Host.Device.Hid.SharedMemory.Npads; return $"P1={(n[(int)Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Player1].InternalState.StyleSet != 0 ? "连" : "断")} 掌机={(n[(int)Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld].InternalState.StyleSet != 0 ? "连" : "断")}"; }
+                Host.Device.Hid.Npads.S2AApplyConfiguration();   // 起点：掌机格已写进共享内存
+                string before = Shm();
+                npid[0] = 0;   // NpadIdType.Player1
+                Call(hid, IdType(1));
+                string only1 = InputPump.Player.ToString(), shm1 = Shm();
+                npid[0] = 0; npid[1] = 0x20;   // Player1 + Handheld
+                Call(hid, IdType(2));
+                string back = InputPump.Player.ToString(), shm2 = Shm();
+                Check("P1-192 声明那次 hid 调用返回时，共享内存里的连接已改（起点 / 只收 Player1 / 再收掌机格）", "P1=断 掌机=连 / P1=连 掌机=断 / P1=断 掌机=连", $"{before} / {shm1} / {shm2}");
+                var npads = Host.Device.Hid.Npads;
+                for (int i = 0; i < 9; i++) npads.SetSupportedPlayer((Ryujinx.HLE.HOS.Services.Hid.PlayerIndex)i);   // 还原成都收
+                InputPump.SetPrimary(Host.Device, Ryujinx.HLE.HOS.Services.Hid.PlayerIndex.Handheld, Ryujinx.HLE.HOS.Services.Hid.ControllerType.Handheld);
+                Check("声明手柄号的那次 hid 调用里就跟随改接（只收 Player1 → Player1；再收掌机格 → 挪回）", "Player1 / Handheld", $"{only1} / {back}");
+                // 审计 P1-192：收局摘回调（之后服务线程的声明不再改已拆掉的手柄）；再 Start 登记回去，后面的用例照旧
+                InputPump.Stop();
+                Check("P1-192 收局后声明回调已摘", "空", Ryujinx.HLE.HOS.Services.Hid.NpadDevices.S2ASupportedChanged == null ? "空" : "还挂着");
+                InputPump.Start(Host.Device);
+            }
+
+            // 每帧都调的上游桩（01006F8002326000 pctl IsFreeCommunicationAvailable 每秒 25 次）：稳态零分配、汇总里次数照计
             MeasureAlloc("hid EndPermitVibrationSession（上游桩，反复调）", hid, () => Msg.Cmif(210));
             string stubLine = Red.StubSummary();
             int at = stubLine.IndexOf("EndPermitVibrationSession: Stubbed.×", StringComparison.Ordinal);
@@ -1019,7 +1155,7 @@ namespace S2A.Services.Tests
                 Check("等已到达的围栏：不超时", "不超时", timedOut ? "超时" : "不超时");
             }
 
-            // 合成线程每圈（SurfaceFlinger.HandleComposition，10-21 动森 MARK 后每 20 秒约 100 KB 稳态分配）：发垂直同步、给没到达的围栏登记回调再由 GPU 递增触发
+            // 合成线程每圈（SurfaceFlinger.HandleComposition，10-21 01006F8002326000 MARK 后每 20 秒约 100 KB 稳态分配）：发垂直同步、给没到达的围栏登记回调再由 GPU 递增触发
             {
                 for (int i = 0; i < 100; i++) Host.Device.System.SignalVsync();
                 long v0 = GC.GetAllocatedBytesForCurrentThread();
@@ -1084,7 +1220,7 @@ namespace S2A.Services.Tests
             uint aud = ga.Move.Count == 1 ? ga.Move[0] : 0;
             Check("sm GetService(audren:u)", "结果 0、move 1 个会话句柄", $"结果 {ga.Result}、move {ga.Move.Count} 个{(FakeNative.KindOf(aud) == ObjKind.Session ? "会话" : "非会话")}句柄");
 
-            // aud:u（Switch 2 SDK 的统一音频入口，Pokopia）：命令 2 取到的渲染器管理对象与 audren:u 同一份——GetWorkBufferSize 同参数同结果；命令 0 / 1 各回一个对象
+            // aud:u（Switch 2 SDK 的统一音频入口，0400A3A01EE4C000）：命令 2 取到的渲染器管理对象与 audren:u 同一份——GetWorkBufferSize 同参数同结果；命令 0 / 1 各回一个对象
             {
                 Reply gu = Call(sm, Msg.Cmif(1, Name8("aud:u")));
                 uint audU = gu.Move.Count == 1 ? gu.Move[0] : 0;
@@ -1506,13 +1642,17 @@ namespace S2A.Services.Tests
                 }
 
                 // 苹果声音输出（产品后端）：渲染线程每轮 AppendBuffer → 会话 QueueBuffer，CoreAudio 回调线程按播放进度出队；整进程 300 轮折算。
-                // 外部依赖防线（10-21 维护者定）：真 CoreAudio 是外部服务，整段放后台线程、墙钟 30 秒；超时报红并跳过（不挂死整个单测进程），
+                // 外部依赖防线（10-21 维护者定）：真 CoreAudio 是外部服务，整段放后台线程；卡死报红并跳过（不挂死整个单测进程），
                 //   打不开设备时跳过并记一行（不判红：门禁机没有可用的输出设备不是产品缺陷；长时间行为在真机 / 诊断局测）
                 if (Ryujinx.Audio.Backends.Apple.AppleHardwareDeviceDriver.IsSupported)
                 {
                     string openErr = null;
                     double appleBest = double.NaN;   // 后台线程只写这个，主线程确认跑完后再登记（超时后晚到的线程不碰共享列表）
                     string appleSplit = "";
+                    // 卡死判据按进度、不按墙钟（11-17）：一共约 2450 轮、每轮睡 5 ms，理想 12 秒；门禁里多个钩子并行、本机负载高时 Sleep(5) 被拉长、
+                    //   AppendBuffer 等回调取走，原先的「墙钟 30 秒」连红 13 次（同两个提交本机单跑都过，回调 598 / 599 圈）。要防的是收尾 / 回调卡死（10-21 Join 卡住）：
+                    //   轮数 10 秒不动才判卡死，整体上限 180 秒
+                    int appleProg = 0;
                     var appleTh = new System.Threading.Thread(() =>
                     {
                         try
@@ -1525,6 +1665,7 @@ namespace S2A.Services.Tests
                                 for (int i = 0; i < n; i++)
                                 {
                                     appleDev.AppendBuffer(silence, 2);
+                                    System.Threading.Interlocked.Increment(ref appleProg);
                                     System.Threading.Thread.Sleep(5);
                                 }
                             }
@@ -1561,9 +1702,17 @@ namespace S2A.Services.Tests
                     }) { IsBackground = true, Name = "单测·苹果声音输出" };
                     appleTh.Start();
 
-                    if (!appleTh.Join(30000))
+                    bool appleDone = false; int appleLast = -1; var appleSw = System.Diagnostics.Stopwatch.StartNew(); var appleIdle = System.Diagnostics.Stopwatch.StartNew();
+                    while (!(appleDone = appleTh.Join(500)) && appleSw.Elapsed.TotalSeconds < 180)
                     {
-                        Check("苹果声音输出用例 30 秒内跑完（真 CoreAudio，外部依赖）", "跑完", "超时（跳过；CoreAudio 回调 / 收尾等不到，见线程栈）");
+                        int pg = System.Threading.Volatile.Read(ref appleProg);
+                        if (pg != appleLast) { appleLast = pg; appleIdle.Restart(); }
+                        else if (appleIdle.Elapsed.TotalSeconds >= 10) break;
+                    }
+                    if (!appleDone)
+                    {
+                        Check("苹果声音输出用例不卡死（真 CoreAudio，外部依赖；10 秒没有新的一轮才算卡死，整体上限 180 秒）", "跑完",
+                            $"卡住（跳过；第 {System.Threading.Volatile.Read(ref appleProg)} 轮后 {appleIdle.Elapsed.TotalSeconds:0} 秒没动、已用 {appleSw.Elapsed.TotalSeconds:0} 秒，CoreAudio 回调 / 收尾等不到，见线程栈）");
                     }
                     else if (openErr != null)
                     {
@@ -1585,7 +1734,7 @@ namespace S2A.Services.Tests
             Reply wb2 = Call(aud, Msg.Cmif(1, cfg));
             Check("audren 未实现命令 77，之后会话仍可用", $"结果 0x{Red.ResultUnknownCommand:X}、报红 +1、再调 GetWorkBufferSize 结果 0", $"结果 0x{au.Result:X}、报红 +{Red.Total - red0}、再调 GetWorkBufferSize 结果 {wb2.Result}");
 
-            // 复制句柄语义（动森 iPhone 局：关 IAudioDevice 会话时服务析构 CloseHandle 回 InvalidHandle，上游 AbortOnFailure 终止进程）：
+            // 复制句柄语义（01006F8002326000 iPhone 局：关 IAudioDevice 会话时服务析构 CloseHandle 回 InvalidHandle，上游 AbortOnFailure 终止进程）：
             // 游戏拿到的是新句柄，先关它不影响服务手里那份；之后关会话，服务析构关自己的事件句柄须成功
             red0 = Red.Total;
             Reply gd = Call(aud, Msg.Cmif(2, new byte[8]));
@@ -1602,7 +1751,7 @@ namespace S2A.Services.Tests
                 //   这里补「游戏每帧 / 每局都会调到」的取句柄类命令：它们每次都 new 一个服务子会话，
                 //   走 IpcService 构造里的反射解析与域对象表创建，这批分配正是 JIT 下量不准、必须在 NativeAOT 发布版上量的那类。
                 //   量法同上面的 MeasureAlloc：预热 100 次、量 1000 次取平均；子会话取完即关，和游戏一致。
-                //   放在 RomFS 分支外面：这些命令不吃游戏数据，没有动森数据也能量（普查表要能在任意 Mac 上复现）。
+                //   放在 RomFS 分支外面：这些命令不吃游戏数据，没有01006F8002326000数据也能量（普查表要能在任意 Mac 上复现）。
                 {
                     int census0 = _alloc.Count;
                     // time:u：三个时钟的取句柄命令。游戏每帧读一次时间，每次 new 一个 ISystemClock
@@ -1639,7 +1788,7 @@ namespace S2A.Services.Tests
             if (Directory.Exists(Path.Combine(game, "romfs")))
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                // 旧翻译器版本的着色器磁盘缓存（夹具：动森实局写出的 9370 支，头里版本 7354 ≠ 当前）：登记前放进数据根
+                // 旧翻译器版本的着色器磁盘缓存（夹具：01006F8002326000实局写出的 9370 支，头里版本 7354 ≠ 当前）：登记前放进数据根
                 string staleFixture = Path.Combine(Environment.GetEnvironmentVariable("S2A_RUN_ROOT") ?? Path.Combine(Environment.GetEnvironmentVariable("HOME"), ".s2arm/run"), "s2arm/fixtures/acnh_shader_cache_7354");
                 string shaderCacheDir = Path.Combine(Ryujinx.Common.Configuration.AppDataManager.GamesDirPath, "01006f8002326000", "cache", "shader");
                 bool haveStale = Directory.Exists(staleFixture);
@@ -1729,7 +1878,7 @@ namespace S2A.Services.Tests
                         $"长度{(szDir == szIdx ? "相同" : $" {szDir}≠{szIdx}")}、头{(head ? "相同" : "不同")}、表区{(meta ? "相同" : "不同")}、随机 300 处 4 KB 不同 {diff}");
                 }
 
-                // 显存缓冲每帧映射 / 解除映射（动森岛上每帧约 5 对；Mac 局拆账 MapBufferEx 1039 B/次、UnmapBuffer 657 B/次）：
+                // 显存缓冲每帧映射 / 解除映射（01006F8002326000岛上每帧约 5 对；Mac 局拆账 MapBufferEx 1039 B/次、UnmapBuffer 657 B/次）：
                 // nvmap 建 64 KB 缓冲挂在一块游戏内存上，nvhost-as MapBufferEx（不给固定偏移，由地址空间分配）→ UnmapBuffer 成对
                 {
                     int OpenDev(string dev)
@@ -1751,7 +1900,7 @@ namespace S2A.Services.Tests
 
                     int mapFd = OpenDev("/dev/nvmap");
                     int asFd = OpenDev("/dev/nvhost-as-gpu");
-                    // Ioctl3 GetVaRegions（10-26 普查脑锻炼：sdk NvRmGpuAddressSpaceGetInfo 从 Ioctl3 的内联输出缓冲读两个显存地址区，上游只写回参数结构、
+                    // Ioctl3 GetVaRegions（10-26 普查一款第一方益智游戏：sdk NvRmGpuAddressSpaceGetInfo 从 Ioctl3 的内联输出缓冲读两个显存地址区，上游只写回参数结构、
                     //   内联缓冲原样留 0，游戏建显存分配器失败、在自己的回收路径里崩）。期望照 nvgpu 两区手写：小页区 [4 GB, 16 GB) 页 4 KB、
                     //   大页区 [16 GB, 128 GB) 页 64 KB → 页数 0x300000 / 0x1C0000；内联缓冲先填 0xEE，写回后两区逐字段对上
                     {
@@ -1766,7 +1915,7 @@ namespace S2A.Services.Tests
                             $"NvResult {*(uint*)r3.Data}、{Reg(inl)}、{Reg(inl + 0x18)}");
                     }
                     // 开多媒体通道不建 GPU 通道（帧率能耗线 10-24）：nvhost-vic / nvhost-nvdec 走 Host1x 提交、从不用 GPU 通道，原先构造里照建一个整套 3D / 计算 / DMA 状态的 GpuChannel，
-                    //   真机马车8 每开一次托管分配 19.3 MB、全进 gen2（开 4 次 77 MB），老代变大、读盘段 gen1 / gen2 停顿跟着变长。手算期望：开 vic 的整进程托管分配 < 1 MB（原先约 19 MB）
+                    //   真机0100152000022000 每开一次托管分配 19.3 MB、全进 gen2（开 4 次 77 MB），老代变大、读盘段 gen1 / gen2 停顿跟着变长。手算期望：开 vic 的整进程托管分配 < 1 MB（原先约 19 MB）
                     {
                         long v0 = GC.GetTotalAllocatedBytes(true);
                         int vicFd = OpenDev("/dev/nvhost-vic");
@@ -1835,7 +1984,7 @@ namespace S2A.Services.Tests
                     var deferred = (System.Collections.Concurrent.ConcurrentQueue<(ulong, ulong)>)vrc.GetType().GetField("_deferredUnmaps", bf).GetValue(vrc);
                     MeasureAllocPair("nvdrv 显存 MapBufferEx + UnmapBuffer（一对）", nv, mapMsg, unmapMsg, () => { *(ulong*)um = *(ulong*)(mp + 32); FillMap(); while (deferred.TryDequeue(out _)) { } });
 
-                    // 提交命令（nvhost-gpu Ioctl2 SubmitGpfifo，动森每帧约 2 次、Mac 局拆账 600–740 B/次）：1 条命令条目、带「完成后递增围栏」；
+                    // 提交命令（nvhost-gpu Ioctl2 SubmitGpfifo，01006F8002326000每帧约 2 次、Mac 局拆账 600–740 B/次）：1 条命令条目、带「完成后递增围栏」；
                     // 单测没有渲染线程取命令，夹具在两次之间清 GPU 命令队列（不计入）
                     int gpuFd = OpenDev("/dev/nvhost-gpu");
                     byte* bind = _game + 0x2DF0;  // nvhost-as BindChannel { 通道 fd }：通道绑到这个显存地址空间（游戏建完通道即调）
@@ -1956,7 +2105,7 @@ namespace S2A.Services.Tests
                     MeasureAlloc("fs IStorage Read 0x50（旧 HLE 框架）", st, () => { Msg x = Msg.Cmif(0, Bytes(0UL, 0x50UL)); x.B.Add(((ulong)head, 0x50)); return x; });
                     Check("IStorage Read(0, 0x50) / GetSize：RomFS 头", "0、头长 0x50、镜像 > 9 GB", $"{rdr.Result}、头长 0x{*(ulong*)head:X}、镜像 {(romSize > 9L << 30 ? "> 9 GB" : romSize.ToString())}");
 
-                    // fs 读盘不互相挡（10-26 动森 Mac 满载 90 秒黑屏：fs 服务端一把锁 + LazyHostFile 全局锁都包着阻塞的 pread，一次慢读让所有 RomFS 读排队）：
+                    // fs 读盘不互相挡（10-26 01006F8002326000 Mac 满载 90 秒黑屏：fs 服务端一把锁 + LazyHostFile 全局锁都包着阻塞的 pread，一次慢读让所有 RomFS 读排队）：
                     //   RomFS 文件表里取两个不同文件 A / B；钩子让第一次进 pread 的请求停住（最多 5 秒），A 在别的线程经会话 1 读、停在 pread 里，
                     //   主线程经会话 2 读 B——期望 1 秒内返回、结果 0；放行后 A 也返回 0。旧代码 B 排在 A 的锁后面，要等满 5 秒（反例即旧行为）
                     {
@@ -2039,7 +2188,7 @@ namespace S2A.Services.Tests
                 //   设备存档里建 32 MB 文件、一次写 32 MB，服务请求本身额外分配 < 64 KB，读回一致
                 {
                     const int Big = 32 << 20;
-                    // 动森设备存档（SaveDataSpaceId.User、SaveDataAttribute：程序号 / 用户号 0 / 类型 Device=3），目录存档、写完删文件、不提交
+                    // 01006F8002326000设备存档（SaveDataSpaceId.User、SaveDataAttribute：程序号 / 用户号 0 / 类型 Device=3），目录存档、写完删文件、不提交
                     byte[] attr = new byte[0x40]; BitConverter.GetBytes(0x01006F8002326000UL).CopyTo(attr, 0); attr[0x20] = 3;
                     Reply sdr = Call(fsp, Msg.Cmif(51, Bytes(1L, attr)));
                     uint sdfs = sdr.Move.Count == 1 ? sdr.Move[0] : 0;
@@ -2076,7 +2225,8 @@ namespace S2A.Services.Tests
                     Encoding.UTF8.GetBytes("/s2a_nofile.bin\0").CopyTo(new Span<byte>(wpath, 0x301));
                     Msg on = Msg.Cmif(8, Bytes(1u)); on.X.Add(((ulong)wpath, 0x301));
                     Reply onr = Call(sdfs, on);
-                    bool noteLine = fsLines.Skip(fsAt0).Any(l => l == "[fs] 没有 IFileSystem.OpenFile：2002-0001，路径 /s2a_nofile.bin");
+                    // #2107（11-23）：行尾带上路径在哪个挂载上（开这块文件系统的命令；存档带属性）：这里是 01006F8002326000 的设备存档
+                    bool noteLine = fsLines.Skip(fsAt0).Any(l => l.StartsWith("[fs] 没有 IFileSystem.OpenFile：2002-0001，路径 /s2a_nofile.bin，挂载 存档 类型 Device、空间 User、程序号 01006F8002326000"));
                     bool noteRed = fsLines.Skip(fsAt0).Any(l => l.StartsWith("【红】"));
                     Encoding.UTF8.GetBytes("/s2a_wtest.bin\0").CopyTo(new Span<byte>(wpath, 0x301));
                     Call(sdfs, cf);
@@ -2084,8 +2234,16 @@ namespace S2A.Services.Tests
                     Msg om = Msg.Cmif(8, Bytes(0u)); om.X.Add(((ulong)wpath, 0x301));
                     Reply omr = Call(sdfs, om);
                     string redLine = fsLines.Skip(fsAt1).FirstOrDefault(l => l.StartsWith("【红】fs 失败：IFileSystem.OpenFile")) ?? "无";
-                    Check("fs 失败上报：开不存在的文件 / 打开模式 0", "结果 0x202、普通一行、不报红 / 结果非 0、【红】带路径 /s2a_wtest.bin",
-                        $"结果 0x{onr.Result:X}、{(noteLine ? "普通一行" : "没有普通行")}、{(noteRed ? "报了红" : "不报红")} / 结果{(omr.Result != 0 ? "非 0" : " 0")}、{(redLine.Contains("路径 /s2a_wtest.bin") ? "【红】带路径 /s2a_wtest.bin" : redLine)}");
+                    Check("fs 失败上报：开不存在的文件 / 打开模式 0", "结果 0x202、普通一行（带挂载：设备存档 01006F8002326000）、不报红 / 结果非 0、【红】带路径 /s2a_wtest.bin",
+                        $"结果 0x{onr.Result:X}、{(noteLine ? "普通一行（带挂载：设备存档 01006F8002326000）" : "没有带挂载的普通行：" + (fsLines.Skip(fsAt0).FirstOrDefault(l => l.Contains("/s2a_nofile.bin")) ?? "无"))}、{(noteRed ? "报了红" : "不报红")} / 结果{(omr.Result != 0 ? "非 0" : " 0")}、{(redLine.Contains("路径 /s2a_wtest.bin") ? "【红】带路径 /s2a_wtest.bin" : redLine)}");
+                    // 开存档失败要说清开的是哪个存档（11-23 D-HR6A：游戏连开 7 次存档都 2002-1002，随后崩，日志只有结果码）：
+                    //   开 01006F8002326000 的缓存存储（类型 Cache=5）序号 7，本局没建过 → 普通一行，带类型 / 空间 / 程序号 / 用户 / 序号 / 系统存档号（期望按请求字段手写）
+                    int fsAt2 = fsLines.Count;
+                    byte[] cattr = new byte[0x40]; BitConverter.GetBytes(0x01006F8002326000UL).CopyTo(cattr, 0); cattr[0x20] = 5; BitConverter.GetBytes((ushort)7).CopyTo(cattr, 0x22);
+                    Reply cmr = Call(fsp, Msg.Cmif(51, Bytes(1L, cattr)));
+                    string saveLine = fsLines.Skip(fsAt2).FirstOrDefault(l => l.StartsWith("[fs] 没有 IFileSystemProxy 命令 51")) ?? "无";
+                    Check("fs 失败上报：开不存在的存档带存档属性", "结果非 0、[fs] 没有 IFileSystemProxy 命令 51：2002-1002，存档 类型 Cache、空间 User、程序号 01006F8002326000、用户 00000000000000000000000000000000、序号 7、系统存档号 0000000000000000",
+                        $"结果{(cmr.Result != 0 ? "非 0" : " 0")}、{saveLine}");
                     Red.Log = logWas;
                     Call(sdfs, del);
 
@@ -2134,7 +2292,7 @@ namespace S2A.Services.Tests
                         Check("同一存档两次首次打开并发：真打开次数 / 共享计数 / 全关后计数", "1 / 2 / 0", $"{opens} / {shared} / {after}");
                     }
 
-                    // 存档原子提交（体系提升方案 F1，照上游参考实现 / 奥德赛 iOS）：挂载把已提交的 0 clonefile 成工作目录 1，提交把 1 克隆后 RENAME_SWAP 换进 0。
+                    // 存档原子提交（体系提升方案 F1，照上游参考实现 / 0100000000010000 iOS）：挂载把已提交的 0 clonefile 成工作目录 1，提交把 1 克隆后 RENAME_SWAP 换进 0。
                     //   期望按语义手写：写模式文件没关时提交回 WriteModeFileNotClosed（LibHac 常量）、关了提交 0；提交后 0 与 1 的文件共享 APFS 克隆号（不复制字节）；
                     //   宿主上放一个「提交到一半被杀」留下的 .s2a_new，再挂：残留清掉、读到上次提交的 AAAA、0 与 1 仍共享克隆号；改成 BBBB 不提交再挂仍是 AAAA。
                     //   旧代码（LibHac 逐字节复制）：克隆号不同、残留不清 → 判红
@@ -2271,6 +2429,9 @@ namespace S2A.Services.Tests
                     // 目录带进程号（10-24 门禁偶发红 2002-1002：几棵树的门禁同时跑、共用 TMPDIR，固定目录被别的门禁删掉重建，DLC 数据中途消失）
                     string ad = Path.Combine(Path.GetTempPath(), $"s2a_aoc_test_{Environment.ProcessId}");
                     if (Directory.Exists(ad)) Directory.Delete(ad, true);
+                    // aoc:u Count / List 按全局 DLC 目录回答：前面登记的外部游戏（S2A_TEST_GAME）若带 DLC 会算进来（#386：带 1 个 DLC 的数据 2 → 3 误红）。
+                    //   这一批只验夹具清单的两项，先清空登记再登记夹具；批次后再清掉，夹具条目不带给后面的用例（后面没有用例依赖 DLC）
+                    Aoc.Reset(); Host.Device.System.ContentManager.ClearAocData();
                     Directory.CreateDirectory(Path.Combine(ad, "aoc", "1"));
                     File.WriteAllText(Path.Combine(ad, "aoc", "1", "hello.txt"), "s2a dlc");
                     File.WriteAllText(Path.Combine(ad, "aoc.tsv"), $"idx\ttitle_id\tversion\tfiles\tbytes\n1\t{Base + 1:x16}\t0\t1\t7\n2\t{Base + 2:x16}\t0\t-1\t0\n");
@@ -2285,7 +2446,7 @@ namespace S2A.Services.Tests
                         $"{nreg} / 结果 {cnt.Result}、{*(uint*)cnt.Data} / 结果 {lsr.Result}、{*(uint*)lsr.Data} 个：{lb[0]} {lb[1]}");
                     // aoc 列表（怪猎每分钟约 37 次，原先每次把全部 DLC 编号复制成新列表 4.4 KB）：按序号读，稳态 0 字节
                     //   夹具没登记游戏进程：GetProcess 每次走「找不到 pid → 退回当前应用」并打一行 Warning（插值字符串约 500 B）；
-                    //   正式局进程找得到（10-22 怪猎 / 动森真机 host.log 这行各只 1 次），计量时关 Warning 级，量的是生产路径
+                    //   正式局进程找得到（10-22 怪猎 / 01006F8002326000真机 host.log 这行各只 1 次），计量时关 Warning 级，量的是生产路径
                     Ryujinx.Common.Logging.Logger.SetEnable(Ryujinx.Common.Logging.LogLevel.Warning, false);
                     MeasureAlloc("aoc ListAddOnContentByApplicationId（#1，2 个 DLC）", aocs, () => { Msg m = Msg.Cmif(1, Bytes(App, 0u, 8u)); m.B.Add(((ulong)lb, 32)); return m; });
                     Ryujinx.Common.Logging.Logger.SetEnable(Ryujinx.Common.Logging.LogLevel.Warning, true);
@@ -2304,9 +2465,10 @@ namespace S2A.Services.Tests
                     Check("DLC 挂载：有数据的给 RomFS（头长 0x50）、仅授权的挂不上", "结果 0、头长 0x50 / 失败",
                         $"结果 {od1.Result}、头长 0x{(dst != 0 ? *(ulong*)dlch : 0):X} / {(od2.Result != 0 && od2.Move.Count == 0 ? "失败" : $"结果 {od2.Result}、{od2.Move.Count} 个句柄")}");
                     try { Directory.Delete(ad, true); } catch (IOException) { }
+                    Aoc.Reset(); Host.Device.System.ContentManager.ClearAocData();
                 }
 
-                // appletOE 命令 10 OpenApplicationProxyWithFlags（Switch 2 SDK 起局用它替代命令 0，Pokopia）：标志 0 → 回一个 IApplicationProxy 对象，且能照常取 ICommonStateGetter（命令 0）
+                // appletOE 命令 10 OpenApplicationProxyWithFlags（Switch 2 SDK 起局用它替代命令 0，0400A3A01EE4C000）：标志 0 → 回一个 IApplicationProxy 对象，且能照常取 ICommonStateGetter（命令 0）
                 {
                     Reply goe = Call(sm, Msg.Cmif(1, Name8("appletOE")));
                     uint oe = goe.Move.Count == 1 ? goe.Move[0] : 0;
@@ -2399,7 +2561,7 @@ namespace S2A.Services.Tests
                 }
 
                 // 服务处理请求中途调别的服务（prepo 存报告时经 sm 连 arp:r 查应用实例号）：游戏线程上直调，嵌套请求走同一块消息缓冲
-                // （动森 Mac 局：「Horizon 服务在没有 TLS 的线程上发请求」→ arp 初始化 AbortOnFailure）
+                // （01006F8002326000 Mac 局：「Horizon 服务在没有 TLS 的线程上发请求」→ arp 初始化 AbortOnFailure）
                 red0 = Red.Total;
                 Reply gp = Call(sm, Msg.Cmif(1, Name8("prepo:u")));
                 uint prepo = gp.Move.Count == 1 ? gp.Move[0] : 0;
@@ -2427,7 +2589,7 @@ namespace S2A.Services.Tests
                 }
 
                 // prepo 64 KB 以内的报告不解析不排版（帧率能耗线 10-24）：原先每份报告解成 MessagePack 对象树、整份排成缩进 JSON（字节数组每字节「0x.., 」6 字符）、
-                //   经四五次整串拷贝写日志，再每份起一条线程发给没人订阅的事件。真机马车8 读盘段第 412–420 帧一批报告产 69 MB 字符串，正好夹着一次 28 ms gen1。
+                //   经四五次整串拷贝写日志，再每份起一条线程发给没人订阅的事件。真机0100152000022000 读盘段第 412–420 帧一批报告产 69 MB 字符串，正好夹着一次 28 ms gen1。
                 //   手算期望：32 KB 报告（表里一个 32 KB 字节数组）整进程额外托管分配 < 64 KB（原先约为报告的几十倍）
                 {
                     const int MidRep = 32 << 10;
@@ -2464,7 +2626,30 @@ namespace S2A.Services.Tests
                     Check("带存档起局 device/：拷入回读、重播清旧", "main.dat 30 万字节一致、子目录文件 [1,2,3]、重播后 main.dat 不在、other.dat [9]、报红 +0",
                         $"main.dat {(back != null && back.AsSpan().SequenceEqual(main) ? "30 万字节一致" : "不一致")}、子目录文件 {(back2 == null ? "缺" : "[" + string.Join(",", back2) + "]")}、重播后 main.dat {(oldGone ? "不在" : "还在")}、other.dat {(other == null ? "缺" : "[" + string.Join(",", other) + "]")}、报红 +{Red.Total - red0}");
 
-                    // 带存档起局 account/：当前用户的账号存档（10-20 塞尔达：LibHac.Fs.SaveData 收 Uid 的 MountSaveData 是 throw NotImplementedException，S2A_Init 当场失败）
+                    // 带存档起局按块拷入 + 链接拒收（审计 P2-176 / P2-194，11-09）：先播一份 250 万字节（跨 3 个 1 MB 块）→ 回读一致；
+                    //   再在种子里放一个指向种子外文件的软链重播 → Seed 抛 InvalidOperationException（本次起局失败）、链接目标没进存档、
+                    //   已提交的旧档原样（big.dat 仍一致）。旧代码：链接目标 [7,7,7] 被读进存档、不抛
+                    {
+                        byte[] big = new byte[2_500_000];
+                        new Random(13).NextBytes(big);
+                        string bigPath = Path.Combine(devDir, "big.dat"), linkPath = Path.Combine(devDir, "link.dat");
+                        string outside = Path.Combine(Path.GetTempPath(), $"s2a_seed_outside_{Environment.ProcessId}");
+                        File.WriteAllBytes(bigPath, big);
+                        string e1 = "无", e2 = "无";
+                        try { Saves.Seed(Host.Device, Application.ProgramId); } catch (Exception e) { e1 = e.GetType().Name; }
+                        byte[] bigBack = ReadDeviceSave("/big.dat");
+                        File.WriteAllBytes(outside, [7, 7, 7]);
+                        File.CreateSymbolicLink(linkPath, outside);
+                        try { Saves.Seed(Host.Device, Application.ProgramId); } catch (Exception e) { e2 = e.GetType().Name; }
+                        byte[] bigAfter = ReadDeviceSave("/big.dat");
+                        bool linkIn = ReadDeviceSave("/link.dat") != null;
+                        File.Delete(linkPath); File.Delete(outside); File.Delete(bigPath);
+                        Check("带存档起局：按块拷入、种子含软链则起局失败且已提交档不动",
+                            "首播 异常 无、big.dat 250 万字节一致；带链接重播 异常 InvalidOperationException、link.dat 不在、big.dat 仍一致",
+                            $"首播 异常 {e1}、big.dat {(bigBack != null && bigBack.AsSpan().SequenceEqual(big) ? "250 万字节一致" : bigBack == null ? "缺" : "不一致")}；带链接重播 异常 {e2}、link.dat {(linkIn ? "在" : "不在")}、big.dat {(bigAfter != null && bigAfter.AsSpan().SequenceEqual(big) ? "仍一致" : bigAfter == null ? "缺" : "不一致")}");
+                    }
+
+                    // 带存档起局 account/：当前用户的账号存档（10-20 一款第一方动作冒险游戏：LibHac.Fs.SaveData 收 Uid 的 MountSaveData 是 throw NotImplementedException，S2A_Init 当场失败）
                     {
                         var uid = Host.Device.System.AccountManager.LastOpenedUser.UserId;
                         var fu = new LibHac.Fs.UserId((ulong)uid.High, (ulong)uid.Low);
@@ -2514,7 +2699,7 @@ namespace S2A.Services.Tests
                         Directory.Delete(accDir, true);
                     }
 
-                    // 用户号：存档目录 user 文件 → 当前用户（动森岛民按建档用户号认人）；非法值报红、用户不变
+                    // 用户号：存档目录 user 文件 → 当前用户（01006F8002326000岛民按建档用户号认人）；非法值报红、用户不变
                     var accounts = Host.Device.System.AccountManager;
                     File.WriteAllText(Path.Combine(sd, "user"), "78626c000000000153574e4154495645\n");
                     long redU = Red.Total;
@@ -2530,15 +2715,182 @@ namespace S2A.Services.Tests
 
                     Environment.SetEnvironmentVariable("S2A_SAVE_DIR", null);
                     Directory.Delete(sd, true);
+
+                    // 存档位置 SaveData（11-09，SaveFolder.cs）：识别（规则同 pack/jobs/save_formats.py）、起局读入、退出写回。期望按规则手写
+                    {
+                        string pid = Application.ProgramId.ToString("x16");
+                        string t = Path.Combine(Path.GetTempPath(), $"s2a_savedata_{Environment.ProcessId}");
+                        if (Directory.Exists(t)) Directory.Delete(t, true);
+                        string D(string name, params (string rel, byte[] data)[] files)
+                        {
+                            string d = Path.Combine(t, name);
+                            foreach (var (rel, data) in files) { string f = Path.Combine(d, rel); Directory.CreateDirectory(Path.GetDirectoryName(f)); File.WriteAllBytes(f, data); }
+                            return d;
+                        }
+                        string K(string root, System.Collections.Generic.List<(string kind, string dir)> r, string why) =>
+                            r == null ? $"无（{why}）" : string.Join("+", r.Select(x => x.kind + ":" + (Path.GetRelativePath(root, x.dir) is var rel && rel == "." ? "." : rel)));
+                        var own = new System.Collections.Generic.HashSet<string> { "Saved Games" };
+                        string w;
+                        string sd_a1 = D("a", ("save/x.bin", [1]), ("save_device/y.bin", [2]));
+                        string sd_b1 = D("b", ($"0x{pid} Game/2026-01-01/x.bin", [1]), ($"0x{pid} Game/2026-02-01/x.bin", [2]));
+                        Directory.SetLastWriteTimeUtc(Path.Combine(sd_b1, $"0x{pid} Game", "2026-01-01"), new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+                        Directory.SetLastWriteTimeUtc(Path.Combine(sd_b1, $"0x{pid} Game", "2026-02-01"), new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
+                        string sd_c1 = D("c", ("JKSV/Game/P1 - 2026.01.01 @ 10.00.00/x.bin", [1]), ("JKSV/Game/P1 - 2026.02.01 @ 10.00.00/x.bin", [2]));
+                        Directory.SetLastWriteTimeUtc(Path.Combine(sd_c1, "JKSV/Game/P1 - 2026.01.01 @ 10.00.00"), new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+                        Directory.SetLastWriteTimeUtc(Path.Combine(sd_c1, "JKSV/Game/P1 - 2026.02.01 @ 10.00.00"), new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
+                        string sd_r1 = D("r", ("bis/user/save/0000000000000005/0/x.bin", [1]));
+                        byte[] meta = new byte[0x40]; BitConverter.GetBytes(Application.ProgramId).CopyTo(meta, 0); meta[0x20] = 3;
+                        File.WriteAllBytes(Path.Combine(sd_r1, "bis/user/save/0000000000000005/ExtraData0"), meta);
+                        string sd_e1 = D("e", ("0x0100000000001000 Other/2026/x.bin", [1]));
+                        string sd_f1 = D("f", ("MySave/data.bin", [1]));
+                        string sd_g1 = D("g", ("cheats/a.txt", [1]));
+                        string sd_h1 = D("h", ("Saved Games/data.bin", [1]));
+                        string got = string.Join(" / ", new[] { sd_a1, sd_b1, sd_c1, sd_r1, sd_e1, sd_f1, sd_g1, sd_h1 }.Select(d => K(d, SaveFolder.Detect(d, Application.ProgramId, own, out w), w)));
+                        Check("存档位置识别：固定结构 / Checkpoint 取最新 / JKSV 取最新 / Ryujinx / 别款 / 外面套一层 / 金手指 / 游戏自己的顶层目录",
+                            $"save:save+device:save_device / save:0x{pid} Game/2026-02-01 / save:JKSV/Game/P1 - 2026.02.01 @ 10.00.00 / device:bis/user/save/0000000000000005/0 / 无（这是另一款游戏的存档（程序号 0100000000001000）） / save:MySave / 无（放进来的是金手指（cheats），不是存档） / save:.",
+                            got);
+
+                        // 起局读入 → 退出写回：放 save/（账号）+ save_device/（设备）→ 读入后两份存档是放进来的内容；写回后存档位置是固定结构、内容一致；
+                        //   再起局（摘要和写回时一样）不读（当前存档改成 [9] 后仍是 [9]）；局内玩家动过存档位置 → 退出不写回（玩家放的文件还在）
+                        string folder = Path.Combine(t, "SaveData");
+                        string state = Path.Combine(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath, SaveFolder.StateFile);
+                        File.Delete(state);
+                        Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", folder);
+                        var uidF = Host.Device.System.AccountManager.LastOpenedUser.UserId;
+                        var fuF = new LibHac.Fs.UserId((ulong)uidF.High, (ulong)uidF.Low);
+                        byte[] prog = new byte[3000]; new Random(5).NextBytes(prog);
+                        D("SaveData", ("save/0/progress.sav", prog), ("save_device/dev.dat", [5, 6]));
+                        long redF = Red.Total;
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        byte[] accIn = ReadDeviceSave("/0/progress.sav", fuF), devIn = ReadDeviceSave("/dev.dat");
+                        SaveFolder.WriteBack(Host.Device);
+                        byte[] accOut = File.Exists(Path.Combine(folder, "save/0/progress.sav")) ? File.ReadAllBytes(Path.Combine(folder, "save/0/progress.sav")) : null;
+                        byte[] devOut = File.Exists(Path.Combine(folder, "save_device/dev.dat")) ? File.ReadAllBytes(Path.Combine(folder, "save_device/dev.dat")) : null;
+                        string nine = D("nine", ("dev.dat", [9]));
+                        Saves.SeedFrom(Host.Device, Application.ProgramId, [("device", nine)]);
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        byte[] devKept = ReadDeviceSave("/dev.dat");
+                        File.WriteAllBytes(Path.Combine(folder, "player.bin"), [7]);   // 局内玩家往存档位置里放了东西
+                        SaveFolder.WriteBack(Host.Device);
+                        bool playerKept = File.Exists(Path.Combine(folder, "player.bin"));
+                        byte[] devStill = File.Exists(Path.Combine(folder, "save_device/dev.dat")) ? File.ReadAllBytes(Path.Combine(folder, "save_device/dev.dat")) : null;
+                        Check("存档位置：起局读入 / 退出写回 / 没动不读 / 局内动过不写回",
+                            "账号 3000 字节一致、设备 [5,6]；写回 save/0/progress.sav 一致、save_device/dev.dat [5,6]；再起局设备仍 [9]；玩家文件在、save_device/dev.dat 仍 [5,6]、报红 +0",
+                            $"账号 {(accIn != null && accIn.AsSpan().SequenceEqual(prog) ? "3000 字节一致" : accIn == null ? "缺" : "不一致")}、设备 {(devIn == null ? "缺" : "[" + string.Join(",", devIn) + "]")}；" +
+                            $"写回 save/0/progress.sav {(accOut != null && accOut.AsSpan().SequenceEqual(prog) ? "一致" : accOut == null ? "缺" : "不一致")}、save_device/dev.dat {(devOut == null ? "缺" : "[" + string.Join(",", devOut) + "]")}；" +
+                            $"再起局设备仍 {(devKept == null ? "缺" : "[" + string.Join(",", devKept) + "]")}；玩家文件{(playerKept ? "在" : "不在")}、save_device/dev.dat 仍 {(devStill == null ? "缺" : "[" + string.Join(",", devStill) + "]")}、报红 +{Red.Total - redF}");
+                        // 放进来的认不出（只有金手指）：不读、写原因；退出不写回，玩家放的原样留着（11-09 Mac 实测发现：原先退出时被当前存档盖掉）
+                        Directory.Delete(folder, true);
+                        D("SaveData", ("cheats/a.txt", [1]));
+                        long redK = Red.Total;
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        string problem = File.Exists(Path.Combine(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath, SaveFolder.ProblemFile)) ? File.ReadAllText(Path.Combine(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath, SaveFolder.ProblemFile)) : "无";
+                        SaveFolder.WriteBack(Host.Device);
+                        Check("存档位置：认不出 → 不读、写原因、退出不写回", "原因 放进来的是金手指（cheats），不是存档、cheats/a.txt 还在、没有 save/、报红 +1",
+                            $"原因 {problem}、cheats/a.txt {(File.Exists(Path.Combine(folder, "cheats/a.txt")) ? "还在" : "没了")}、{(Directory.Exists(Path.Combine(folder, "save")) ? "有" : "没有")} save/、报红 +{Red.Total - redK}");
+                        File.Delete(Path.Combine(Ryujinx.Common.Configuration.AppDataManager.BaseDirPath, SaveFolder.ProblemFile));
+
+                        // 审计 P1-161：第一次放进来（游戏还没有存档、ownTop 空）不剥游戏自己的单层目录；游戏自己的十六进制顶层名也不剥（原先两种都剥）
+                        var none = new System.Collections.Generic.HashSet<string>();
+                        string sd_p1 = D("p1", ("slot0/data.bin", [1])), sd_p2 = D("p2", ("0123456789abcdef/data.bin", [1])), sd_p3 = D("p3", ("JKSV/Game/P1 - 2026.01.01 @ 10.00.00/x.bin", [1]));
+                        var hexOwn = new System.Collections.Generic.HashSet<string> { "0123456789abcdef" };
+                        // 余项：首次放入（ownTop 空）的单层 16 / 32 位十六进制目录也不剥——十六进制编号层只在已认出的 Ryujinx / yuzu 结构里剥（上面 ② ③）
+                        string sd_p4 = D("p4", ("0123456789abcdef/data.bin", [1])), sd_p5 = D("p5", ("0123456789abcdef0123456789abcdef/data.bin", [1]));
+                        Check("存档位置识别（P1-161）：首次放入单层目录不剥 / 游戏自己的十六进制顶层不剥 / 首次 JKSV 照剥 / 首次放入单层十六进制目录不剥（16 / 32 位）",
+                            "save:. / save:. / save:JKSV/Game/P1 - 2026.01.01 @ 10.00.00 / save:. / save:.",
+                            $"{K(sd_p1, SaveFolder.Detect(sd_p1, Application.ProgramId, none, out w), w)} / {K(sd_p2, SaveFolder.Detect(sd_p2, Application.ProgramId, hexOwn, out w), w)} / {K(sd_p3, SaveFolder.Detect(sd_p3, Application.ProgramId, none, out w), w)}"
+                            + $" / {K(sd_p4, SaveFolder.Detect(sd_p4, Application.ProgramId, none, out w), w)} / {K(sd_p5, SaveFolder.Detect(sd_p5, Application.ProgramId, none, out w), w)}");
+
+                        // 审计 P1-178：恢复只含部分本地玩家的备份时，目标里有、备份里没有的玩家 = 要清掉「上次读写摘要」的人；手写期望：
+                        //   目标 账号组 {U1, U2} + 设备组 {全 0}，备份 账号组 {U1} → {U2}；备份里有、目标没有的 U3 不算；全 0 不算；完全相同 → 空
+                        {
+                            string p178_u1 = "0123456789abcdef0123456789abcdef", p178_u2 = "1111111111111111aaaaaaaaaaaaaaaa", p178_u3 = "2222222222222222bbbbbbbbbbbbbbbb", p178_z = new string('0', 32);
+                            var p178_tgt = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>> {
+                                ["0100000000001000/account"] = new() { p178_u1, p178_u2 }, ["0100000000001000/device"] = new() { p178_z } };
+                            var p178_bak = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>> {
+                                ["0100000000001000/account"] = new() { p178_u1, p178_u3 }, ["0100000000001000/device"] = new() { p178_z } };
+                            string p178_d1 = string.Join(",", SaveTransfer.DroppedUsers(p178_tgt, p178_bak).Order());
+                            string p178_d2 = string.Join(",", SaveTransfer.DroppedUsers(p178_tgt, p178_tgt).Order());
+                            Check("存档恢复（P1-178）：备份里没有的本地玩家 / 两边相同", $"{p178_u2} / （空）", $"{p178_d1} / {(p178_d2.Length == 0 ? "（空）" : p178_d2)}");
+                            // 余项：要删的摘要文件名。拿掉 U2、第一个玩家是 U2 → 带后缀那份 + 无后缀那份；第一个玩家是 U1（在备份里）→ 只删 U2 带后缀那份；认不出第一个玩家（null）→ 也只删带后缀那份
+                            string p178_n1 = string.Join(",", SaveTransfer.StateFilesToDrop(new[] { p178_u2 }, p178_u2.ToUpperInvariant()));
+                            string p178_n2 = string.Join(",", SaveTransfer.StateFilesToDrop(new[] { p178_u2 }, p178_u1));
+                            string p178_n3 = string.Join(",", SaveTransfer.StateFilesToDrop(new[] { p178_u2 }, null));
+                            Check("存档恢复（P1-178 余项）：第一个玩家被拿掉 / 没被拿掉 / 认不出", $"savedata-state-{p178_u2}.txt,savedata-state.txt / savedata-state-{p178_u2}.txt / savedata-state-{p178_u2}.txt",
+                                  $"{p178_n1} / {p178_n2} / {p178_n3}");
+                        }
+
+                        // 审计 P1-163：摘要按内容。同路径同大小同修改时间、内容不同 → 摘要不同；只改修改时间 → 摘要不变（原先两向都错）
+                        string dg = D("dg", ("save/slot.bin", [1, 2, 3, 4]));
+                        string slot = Path.Combine(dg, "save/slot.bin"); var keepT = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                        File.SetLastWriteTimeUtc(slot, keepT); string d0 = SaveFolder.Digest(dg);
+                        File.WriteAllBytes(slot, [9, 9, 9, 9]); File.SetLastWriteTimeUtc(slot, keepT); string d1 = SaveFolder.Digest(dg);
+                        File.SetLastWriteTimeUtc(slot, keepT.AddDays(3)); string d2 = SaveFolder.Digest(dg);
+                        Check("存档位置摘要（P1-163）：保留时间的同大小替换看得出 / 只动修改时间不算换过", "换了内容：不同；只改时间：相同",
+                            $"换了内容：{(d0 != d1 ? "不同" : "相同")}；只改时间：{(d1 == d2 ? "相同" : "不同")}");
+
+                        // #755：0.2.5 及更早写的记录（按修改时间算的旧摘要）。升级后第一次起局：存档位置自旧版写回后没动过 → 不读入、沿用当前进度、记录改成新摘要；
+                        //   旧记录之后玩家真换了文件 → 照常读入。期望按规则手写（原先两种都读入：当前进度被换成旧版写回的那份）
+                        if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                        D("SaveData", ("save_device/dev.dat", [5, 6]));
+                        string nine755 = D("nine755", ("dev.dat", [9]));
+                        Saves.SeedFrom(Host.Device, Application.ProgramId, [("device", nine755)]);
+                        File.WriteAllText(state, SaveFolder.LegacyDigest(folder));
+                        long red755 = Red.Total;
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        byte[] kept755 = ReadDeviceSave("/dev.dat");
+                        bool rec755 = File.ReadAllText(state).Trim() == SaveFolder.Digest(folder);
+                        File.WriteAllText(state, SaveFolder.LegacyDigest(folder));
+                        string dev755 = Path.Combine(folder, "save_device/dev.dat");
+                        File.WriteAllBytes(dev755, [7, 7]); File.SetLastWriteTimeUtc(dev755, DateTime.UtcNow.AddDays(1));
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        byte[] read755 = ReadDeviceSave("/dev.dat");
+                        Check("存档位置（#755）：旧版记录、没动过 → 沿用当前进度并升级记录 / 旧版记录之后换了 → 读入",
+                            "设备仍 [9]、记录改成新摘要；换了之后设备 [7,7]、报红 +0",
+                            $"设备仍 {(kept755 == null ? "缺" : "[" + string.Join(",", kept755) + "]")}、记录{(rec755 ? "改成新摘要" : "没改")}；换了之后设备 {(read755 == null ? "缺" : "[" + string.Join(",", read755) + "]")}、报红 +{Red.Total - red755}");
+
+                        // 审计 P1-162：写回带上用户号；存档位置里的 user 文件 / Ryujinx 导出 ExtraData0 偏移 0x8 的用户号都认得出
+                        if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                        File.Delete(state);
+                        D("SaveData", ("save_device/dev.dat", [4]));
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        SaveFolder.WriteBack(Host.Device);
+                        string wantUser = Host.Device.System.AccountManager.LastOpenedUser.UserId.ToString();
+                        string userFile = Path.Combine(folder, "user");
+                        string sd_u = D("u", ("bis/user/save/0000000000000007/0/x.bin", [1]));
+                        byte[] metaU = new byte[0x40]; BitConverter.GetBytes(Application.ProgramId).CopyTo(metaU, 0); metaU[0x20] = 1;
+                        BitConverter.GetBytes(0x1122334455667788L).CopyTo(metaU, 0x8); BitConverter.GetBytes(0x0102030405060708L).CopyTo(metaU, 0x10);
+                        File.WriteAllBytes(Path.Combine(sd_u, "bis/user/save/0000000000000007/ExtraData0"), metaU);
+                        Check("存档位置用户号（P1-162）：写回带 user / 读 user 文件 / 读 Ryujinx 导出",
+                            $"user={wantUser} / {wantUser} / 11223344556677880102030405060708",
+                            $"user={(File.Exists(userFile) ? File.ReadAllText(userFile).Trim() : "缺")} / {SaveFolder.FolderUser(folder, Application.ProgramId) ?? "无"} / {SaveFolder.FolderUser(sd_u, Application.ProgramId) ?? "无"}");
+
+                        // 审计 P2-267：写回换到一半断了（现目录已改名 .old、.next 还没改回来）→ 起局放回写全了的 .next，不放 .old（放 .old 会把旧档当新放的、盖掉进度）
+                        Directory.Delete(folder, true);
+                        D("SaveData.next", ("save_device/dev.dat", [8]));
+                        D("SaveData.old", ("save_device/dev.dat", [1]));
+                        SaveFolder.ReadIn(Host.Device, Application.ProgramId);
+                        string rec = File.Exists(Path.Combine(folder, "save_device/dev.dat")) ? "[" + string.Join(",", File.ReadAllBytes(Path.Combine(folder, "save_device/dev.dat"))) + "]" : "缺";
+                        Check("存档位置（P2-267）：写回中断后起局放回本局进度", "现目录 [8]、.next 没了、.old 没了",
+                            $"现目录 {rec}、.next {(Directory.Exists(folder + ".next") ? "还在" : "没了")}、.old {(Directory.Exists(folder + ".old") ? "还在" : "没了")}");
+                        Environment.SetEnvironmentVariable("S2A_SAVE_FOLDER", null);
+                        File.Delete(state);
+                        Directory.Delete(t, true);
+                    }
                 }
             }
             else
             {
-                Check("动森登记 + fs 读 RomFS", "已测", $"未测（没有 {game}/romfs）");
+                if (Environment.GetEnvironmentVariable("S2A_TEST_GAME") != null)   // gate sets it: data missing must fail loudly, not pass as uncovered
+                    Check("动森登记 + fs 读 RomFS", "有测试数据", $"缺测试数据：{game}/romfs");
+                else
+                    CheckUncovered("动森登记 + fs 读 RomFS", $"未覆盖（没有 {game}/romfs，玩家自己的游戏数据）");
             }
 
-            // ---- 系统数据按号（fsp-srv OpenDataStorageByDataId）：马车8 产物根的 0100000000000802 Mii 资源 ----
-            string sysRoot = Environment.GetEnvironmentVariable("S2A_TEST_SYSTEMDATA") ?? Path.Combine(Environment.GetEnvironmentVariable("S2A_RUN_ROOT") ?? Path.Combine(Environment.GetEnvironmentVariable("HOME"), ".s2arm/run"), "s2arm/roots/mk8d@现行/systemdata");
+            // ---- 系统数据按号（fsp-srv OpenDataStorageByDataId）：0100152000022000 产物根的 0100000000000802 Mii 资源 ----
+            string runRoots = Path.Combine(Environment.GetEnvironmentVariable("S2A_RUN_ROOT") ?? Path.Combine(Environment.GetEnvironmentVariable("HOME"), ".s2arm/run"), "s2arm/roots");
+            string mk8dPtr = Path.Combine(runRoots, "mk8d@现行");   // 现行是指针文件，内容 = 版本目录名（pack/orch/current.py）；没有 = 下面按无数据跳过
+            string sysRoot = Environment.GetEnvironmentVariable("S2A_TEST_SYSTEMDATA") ?? Path.Combine(runRoots, File.Exists(mk8dPtr) ? File.ReadAllText(mk8dPtr).Trim() : "mk8d@无现行", "systemdata");
 
             if (Directory.Exists(Path.Combine(sysRoot, "0100000000000802")))
             {
@@ -2562,7 +2914,10 @@ namespace S2A.Services.Tests
             }
             else
             {
-                Check("系统数据按号", "已测", $"未测（没有 {sysRoot}/0100000000000802）");
+                if (Environment.GetEnvironmentVariable("S2A_TEST_SYSTEMDATA") != null)
+                    Check("系统数据按号", "有测试数据", $"缺测试数据：{sysRoot}/0100000000000802");
+                else
+                    CheckUncovered("系统数据按号", $"未覆盖（没有 {sysRoot}/0100000000000802，玩家自己的游戏数据）");
             }
 
             // ---- 共享字体（pl:u）：本机旧库字体数据（S2A_SHARED_FONT_DIR，不进仓库；没有就记未测）----
@@ -2747,7 +3102,7 @@ namespace S2A.Services.Tests
                 MeasureAlloc("vi TransactParcel GetBufferHistory（巫师3 直连每帧一次）", hos, () => hist);
             }
 
-            // ---- 域（nifm:u）：动森在 CreateGeneralService 之后崩；按 Horizon 域协议逐字节核 ----
+            // ---- 域（nifm:u）：01006F8002326000在 CreateGeneralService 之后崩；按 Horizon 域协议逐字节核 ----
             Reply gn = Call(sm, Msg.Cmif(1, Name8("nifm:u")));
             uint nif = gn.Move.Count == 1 ? gn.Move[0] : 0;
             Msg qp = Msg.Cmif(3); qp.Type = 5;
@@ -2841,17 +3196,59 @@ namespace S2A.Services.Tests
                 Ryujinx.HLE.HOS.SystemState.SystemLanguage a = SystemLocale.FromPreferred(new[] { "xx-YY", "zh-Hant-HK", "en-US" }, out _), b = SystemLocale.FromPreferred(Array.Empty<string>(), out _);
                 Check("系统语言：跳过认不出的取下一个 / 列表空回美式英语", "TraditionalChinese / AmericanEnglish", $"{a} / {b}");
                 string env = Environment.GetEnvironmentVariable("S2A_SYSTEM_LANGUAGE");
-                Check("系统语言：显式 S2A_SYSTEM_LANGUAGE 优先，否则跟本机首选", string.IsNullOrEmpty(env) ? SystemLocale.FromPreferred(SystemLocale.Preferred(), out _).ToString() : env, Host.Language.ToString());
-                // 游戏不支持系统语言时的退路（11-03 GB4 / FFR / JUMP FORCE 亚洲版只收韩 / 繁 / 简，上游取第一个 = 韩语）：系统首选依次 → 简中 → 繁中 → 英语，都不支持才取游戏首选
+                Check("系统语言：显式 S2A_SYSTEM_LANGUAGE 优先，否则本机首选（不看界面语言 S2A_UI_LANGUAGE）", string.IsNullOrEmpty(env) ? SystemLocale.FromPreferred(SystemLocale.Preferred(), out _).ToString() : env, Host.Language.ToString());
+                // 游戏不支持主语言时的退路（维护者 11-13：落英语，英语也没有用游戏自己的缺省；简繁不互相落）：① 主语言 → ② 美式 / 英式英语 → ③ 支持表第一项
                 var TL = typeof(Ryujinx.HLE.HOS.SystemState.TitleLanguage);
-                string fb = string.Join(",", SystemLocale.TitleFallback(new[] { "en-US", "ja-JP", "xx-YY" }));
-                Check("语言退路列表：en-US, ja-JP, 认不出的 → 首选依次 + 简中 / 繁中 / 英式英语（去重）", "AmericanEnglish,Japanese,SimplifiedChinese,TraditionalChinese,BritishEnglish", fb);
-                int asia = (1 << 12) | (1 << 13) | (1 << 14), jpKo = (1 << 2) | (1 << 12), deOnly = 1 << 4;   // 韩 / 繁 / 简；日 / 韩；只有德语
-                var pick = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.PickFallbackLanguage;
-                var list = SystemLocale.TitleFallback(new[] { "en-US" });
-                Check("语言退路：亚洲版（韩 / 繁 / 简）→ 简中；日 / 韩 + 首选含日语 → 日语；只有德语 → 德语；不给退路 = 上游取第一个（韩）",
-                    "SimplifiedChinese / Japanese / German / Korean",
-                    $"{Enum.GetName(TL, pick(asia, list))} / {Enum.GetName(TL, pick(jpKo, SystemLocale.TitleFallback(new[] { "en-US", "ja-JP" })))} / {Enum.GetName(TL, pick(deOnly, list))} / {Enum.GetName(TL, pick(asia, null))}");
+                var SL = Ryujinx.HLE.HOS.SystemState.SystemLanguage.SimplifiedChinese;
+                Check("语言退路列表：宿主简中 / 繁中 / 美式英语 / 英式英语 / 日语",
+                    "SimplifiedChinese,AmericanEnglish,BritishEnglish / TraditionalChinese,AmericanEnglish,BritishEnglish / AmericanEnglish,BritishEnglish / BritishEnglish,AmericanEnglish / Japanese,AmericanEnglish,BritishEnglish",
+                    string.Join(" / ", Array.ConvertAll(new[] { SL, Ryujinx.HLE.HOS.SystemState.SystemLanguage.TraditionalChinese, Ryujinx.HLE.HOS.SystemState.SystemLanguage.AmericanEnglish,
+                        Ryujinx.HLE.HOS.SystemState.SystemLanguage.BritishEnglish, Ryujinx.HLE.HOS.SystemState.SystemLanguage.Japanese },
+                        l => string.Join(",", SystemLocale.TitleFallback(l)))));
+                // 支持位按 TitleLanguage：美式英语 0、日 2、德 4、韩 12、繁 13、简 14。#445 那款声明 0x3005 = 美 / 日 / 韩 / 繁
+                var pick = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.PickDesiredLanguage;
+                var step = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.LanguageStep;
+                string Sel(Ryujinx.HLE.HOS.SystemState.SystemLanguage host, int supported)
+                {
+                    var hostT = Enum.Parse<Ryujinx.HLE.HOS.SystemState.TitleLanguage>(host.ToString());
+                    var fb = SystemLocale.TitleFallback(host);
+                    int p = pick(hostT, supported, fb);
+                    return $"{Enum.GetName(TL, p)}（{step(hostT, p, fb)}）";
+                }
+                int g445 = 0x3005, jaEn = (1 << 2) | (1 << 0), enHant = (1 << 0) | (1 << 13), koOnly = (1 << 12) | (1 << 2), asia = (1 << 12) | (1 << 13) | (1 << 14);
+                Check("语言选择：宿主简中 + 美 / 日 / 韩 / 繁 → 英语（不落繁中）；宿主简中 + 日 / 英 → 英语；宿主日语 + 英 / 繁 → 英语；宿主简中 + 简 → 简中；宿主德语 + 日 / 韩 → 日语（支持表第一项）；宿主美式英语 + 韩 / 繁 / 简 → 韩语（支持表第一项）",
+                    "AmericanEnglish（第 3 步：英语） / AmericanEnglish（第 3 步：英语） / AmericanEnglish（第 3 步：英语） / SimplifiedChinese（第 1 步：宿主主语言） / Japanese（第 5 步：游戏支持表第一项） / Korean（第 5 步：游戏支持表第一项）",
+                    $"{Sel(SL, g445)} / {Sel(SL, jaEn)} / {Sel(Ryujinx.HLE.HOS.SystemState.SystemLanguage.Japanese, enHant)} / {Sel(SL, 1 << 14)} / {Sel(Ryujinx.HLE.HOS.SystemState.SystemLanguage.German, koOnly)} / {Sel(Ryujinx.HLE.HOS.SystemState.SystemLanguage.AmericanEnglish, asia)}");
+                // 维护者 11-13 矩阵：设备语言（简中 / 繁中 / 英 / 日）× 游戏支持 / 不支持它。语言标签映射成主语言，再按五步选；期望按规则手写：
+                //   支持 → 就是它；不支持、有英语 → 美式英语；不支持、也没英语 → 支持表第一项。三种游戏：全语言（日 2 英 0 繁 13 简 14 都有）、只有英 + 德（0、4）、只有法 + 德（3、4；TitleLanguage 1 是英式英语）
+                int all = (1 << 0) | (1 << 2) | (1 << 13) | (1 << 14), enDe = (1 << 0) | (1 << 4), frDe = (1 << 3) | (1 << 4);
+                string Ui(string tag, int supported) => Enum.GetName(TL, pick(Enum.Parse<Ryujinx.HLE.HOS.SystemState.TitleLanguage>(SystemLocale.FromPreferred(new[] { tag }, out _).ToString()), supported,
+                    SystemLocale.TitleFallback(SystemLocale.FromPreferred(new[] { tag }, out _))));
+                string[] uis = { "zh-Hans", "zh-Hant", "en", "ja" };
+                Check("界面语言 × 游戏支持：全语言款", "SimplifiedChinese,TraditionalChinese,AmericanEnglish,Japanese", string.Join(",", Array.ConvertAll(uis, u => Ui(u, all))));
+                Check("界面语言 × 游戏不支持（有英语）：英 + 德款", "AmericanEnglish,AmericanEnglish,AmericanEnglish,AmericanEnglish", string.Join(",", Array.ConvertAll(uis, u => Ui(u, enDe))));
+                Check("界面语言 × 游戏不支持（也没英语）：法 + 德款 → 支持表第一项法语", "French,French,French,French", string.Join(",", Array.ConvertAll(uis, u => Ui(u, frDe))));
+                Check("简繁不互相落：繁中界面 + 只有简中的游戏 → 简中是支持表第一项才用（没英语）；简中界面 + 只有繁中 + 英 → 英语",
+                    "SimplifiedChinese / AmericanEnglish", $"{Ui("zh-Hant", 1 << 14)} / {Ui("zh-Hans", (1 << 13) | (1 << 0))}");
+                // #465：Switch 2 合成件（导出没有控制分区，显示版本 "?"、只声明英语）→ 直接回宿主主语言；Switch 1 合成件（#401 NUP）不走这条，照旧英语退路；真游戏走五步
+                var s2u = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.Switch2LanguagesUnknown;
+                Check("Switch 2 语言未知判定：04 款合成件（只声明英语、版本 ?）/ 04 款位为 0 / 01 款合成件（#401）/ 04 款真 NACP 0x3005 版本 1.0.2", "True / True / False / False",
+                    $"{s2u(0x0400486024DEC000, 1, "?")} / {s2u(0x0400486024DEC000, 0, "")} / {s2u(0x0100E95004038000, 1, "?")} / {s2u(0x0400486024DEC000, 0x3005, "1.0.2")}");
+                // 审计 P2-275：已知语言是第 0–17 位（16 波兰语、17 泰语）；只支持波兰语 / 泰语不能当「没有语言」，未定义的位不算
+                var noLang = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.NoKnownLanguages;
+                Check("支持语言判定：无位 / 只有波兰语 / 只有泰语 / 只有第 18 位（未定义）/ 04 款只声明波兰语、版本 1.0.0 算未知？",
+                    "True / False / False / True / False",
+                    $"{noLang(0)} / {noLang(1 << 16)} / {noLang(1 << 17)} / {noLang(1 << 18)} / {s2u(0x0400486024DEC000, 1 << 16, "1.0.0")}");
+                // 01 款合成件 + 宿主简中：不进 Switch 2 那条，按五步走 → 只声明英语 → 美式英语（不回退 #401）
+                Check("Switch 1 合成件（只声明英语）+ 宿主简中 → 美式英语（#401 不回退）", "AmericanEnglish（第 3 步：英语）", Sel(SL, 1));
+                // #617：01 开头（Switch 2 本体 + 升级包）的合成件 + 玩家显式指定游戏语言 → 占位支持表（缺省只声明美式英语）不作数，按宿主主语言回；
+                //   没显式指定时占位表照旧作数（上面那条 #401 护栏不动）；真 NACP（显示版本不会是 ?）与旧版无 ? 标记的合成件即使显式指定也不放行
+                var synthEx = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.SynthTableHonorsExplicitLanguage;
+                Check("合成件 + 显式语言放行判定：合成件 + 显式 / 合成件 + 没显式 / 真 NACP + 显式 / 无 ? 标记 + 显式", "True / False / False / False",
+                    $"{synthEx("?", true)} / {synthEx("?", false)} / {synthEx("1.0.2", true)} / {synthEx("", true)}");
+                // 支持语言位为 0（合成的 control.nacp）：缺省回美式英语（#401）；玩家显式指定系统语言时回它。语言码 = ASCII 小端："ja" = 0x616A、"en-US" = 0x53552D6E65
+                var zero = Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.IApplicationFunctions.ZeroSupportedLanguageCode;
+                Check("支持语言位为 0：系统日语、没显式指定 → en-US；显式指定日语 → ja", "0x53552D6E65 / 0x616A", $"0x{zero(0x616A, false):X} / 0x{zero(0x616A, true):X}");
             }
 
             // ---- 主机 / 掌机档（维护者 10-20 晚改回缺省掌机）：apm GetPerformanceMode 由 Ryujinx 按 DockedMode 回答，掌机档 = 0（Normal）、主机档 = 1（Boost）----
@@ -2920,7 +3317,7 @@ namespace S2A.Services.Tests
                 Check("GPU 写回副本区域：写回前游戏内存不变 / 嵌套 乱序 跨线程归还后 +0x100 +0x200 +0x300 / 写回经代写（flush）", "0 / A1 B2 C3 / 3 次 True",
                     $"{before:X} / {wp[0x100]:X} {wp[0x200]:X} {wp[0x300]:X} / {_untracked.Count} 次 {_untracked.TrueForAll(w => w.Flush)}");
 
-                // 并发借还（10-21 动森 Mac 局：前一版池在锁外按下标写槽，与扩容换数组交错，副本指针丢成空、Horizon 各服务线程起局即挂）：
+                // 并发借还（10-21 01006F8002326000 Mac 局：前一版池在锁外按下标写槽，与扩容换数组交错，副本指针丢成空、Horizon 各服务线程起局即挂）：
                 // 32 条线程同时起跑、每条同时借 48 块（池扩容与别的线程取槽交错），写各自的值、倒序归还、核内容
                 int bad = 0, exc = 0;
                 const int nt = 32, per = 48;
@@ -3177,7 +3574,7 @@ namespace S2A.Services.Tests
                     Check($"声音输出 ③ 苹果会话：渲染器式排队累计 32 MB 不消费，额外托管分配 < 512 KB（{a >> 10} KB）", "是", a < 512 << 10 ? "是" : "否");
                 }
 
-                // ④ 只交一块就等它播完（10-24 #164 动森开场视频：AudioOut 交一块 1024 帧 = 21 ms < 预充下限 64 ms，等这块播完才交下一块）：
+                // ④ 只交一块就等它播完（10-24 #164 01006F8002326000开场视频：AudioOut 交一块 1024 帧 = 21 ms < 预充下限 64 ms，等这块播完才交下一块）：
                 //   2 秒内设备必须开播并播完这 1024 帧（兜底 100 ms + 看门狗 ≤ 250 ms + 播放 21 ms）；修前没人再查兜底，永不开播、播完 0 帧。
                 //   真 CoreAudio：打不开设备就跳过（同上面苹果声音输出用例）
                 {
@@ -3284,6 +3681,27 @@ namespace S2A.Services.Tests
                 Check("声音输出样本：拷入 10000 B、上限 4096 B", "长度 10000、前 4096 B 一致、其余静音", ok && len0 == 10000 ? "长度 10000、前 4096 B 一致、其余静音" : $"长度 {len0} / 读出 {got.Length}、不符");
             }
 
+            // #2505 丢积压（Skip）：拷入 A 3000 B、B 2000 B，再排游戏缓冲 C 1500 B；丢 3500 B → 读出 = B 后 1500 B + C 全部（3000 B）。
+            //   再丢 10000 B 只丢得掉剩下的 0 B（读空后）；之后拷入 D 1000 B 读出 = D（环形缓冲头尾仍对齐）。期望按字节拼接手算
+            {
+                var cs = new CaptureSession(mem, pcm16, 2, 1 << 16);
+                byte[] a = Guest(100000, 3000), bb = Guest(110000, 2000), d = Guest(120000, 1000);
+                cs.QueueBuffer(new Ryujinx.Audio.Common.AudioBuffer { Data = a, DataSize = 3000 });
+                cs.QueueBuffer(new Ryujinx.Audio.Common.AudioBuffer { Data = bb, DataSize = 2000 });
+                var c = new Ryujinx.Audio.Common.AudioBuffer { DataPointer = (ulong)(g + 130000), DataSize = 1500 };
+                cs.RegisterBuffer(c);
+                cs.QueueBuffer(c);
+                long dropped = cs.Q.Skip(3500);
+                byte[] got = Drain(cs.Q, 700);
+                byte[] expect = [.. bb.AsSpan(500).ToArray(), .. Guest(130000, 1500)];
+                long dropped2 = cs.Q.Skip(10000);
+                cs.QueueBuffer(new Ryujinx.Audio.Common.AudioBuffer { Data = d, DataSize = 1000 });
+                byte[] gotD = Drain(cs.Q, 300);
+                bool ok = dropped == 3500 && got.AsSpan().SequenceEqual(expect) && dropped2 == 0 && gotD.AsSpan().SequenceEqual(d);
+                Check("声音输出样本：丢积压 3500 B 后读出 / 读空后再丢 / 再拷入 1000 B 读出", "丢 3500、3000 B 一致、丢 0、1000 B 一致",
+                    ok ? "丢 3500、3000 B 一致、丢 0、1000 B 一致" : $"丢 {dropped}、读出 {got.Length} B {(got.AsSpan().SequenceEqual(expect) ? "一致" : "不一致")}、丢 {dropped2}、{(gotD.AsSpan().SequenceEqual(d) ? "D 一致" : "D 不一致")}");
+            }
+
             // 兼容层：降混 6 → 2 / 6 → 1 / 2 → 1、格式转换 PCM16 → Float / Int32 / Int24 / Int8（含降混 + 转换），两块不齐的缓冲按 1001 B 读
             (uint User, uint Real, Ryujinx.Audio.Common.SampleFormat Fmt)[] cases =
             [
@@ -3321,6 +3739,65 @@ namespace S2A.Services.Tests
             }
 
             Check($"声音输出样本：兼容层 {cases.Length} 种降混 / 转换组合，两块不齐的缓冲按 1001 B 读", "全部逐字节一致、DataSize = 输出字节数", bad.Count == 0 ? "全部逐字节一致、DataSize = 输出字节数" : string.Join("；", bad));
+
+            // 兼容层收别的游戏格式（audsmx 外部流可开 PcmInt8 / PcmInt32 / PcmFloat，#b36edb 格式 5）：设备不认就先解成 PCM16（取高 16 位；浮点 × 32767 截断、饱和），
+            //   再降混 / 转设备格式。游戏样本与解出的 PCM16 手写：
+            //   Float 0.5 → 16383（16383.5 截断）、−0.5 → −16383、1 → 32767、−1 → −32767、2 → 32767（饱和）、−2 → −32768、0.25 → 8191、0 → 0
+            //   Int32 0x12345678 → 0x1234 = 4660、−0x12345678 → −4661（算术右移向下取整）、int.Max → 32767、int.Min → −32768
+            //   Int8 0x40 → 16384、−0x40 → −16384、127 → 32512、−128 → −32768
+            {
+                var f32 = Ryujinx.Audio.Common.SampleFormat.PcmFloat;
+                var i32 = Ryujinx.Audio.Common.SampleFormat.PcmInt32;
+                var i8 = Ryujinx.Audio.Common.SampleFormat.PcmInt8;
+                float[] fIn = [0.5f, -0.5f, 1f, -1f, 2f, -2f, 0.25f, 0f];
+                short[] fOut = [16383, -16383, 32767, -32767, 32767, -32768, 8191, 0];
+                int[] iIn = [0x12345678, -0x12345678, int.MaxValue, int.MinValue];
+                short[] iOut = [4660, -4661, 32767, -32768];
+                sbyte[] bIn = [0x40, -0x40, 127, -128];
+                short[] bOut = [16384, -16384, 32512, -32768];
+                // 6 声道浮点两帧：第 1 帧只有左前 1.0、第 2 帧只有右前 0.5 → PCM16 后按旧降混公式（OldCompat）折成立体声
+                float[] sIn = [1f, 0, 0, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0];
+                short[] sOut = [32767, 0, 0, 0, 0, 0, 0, 16383, 0, 0, 0, 0];
+
+                byte[] Bytes16(short[] v) { byte[] b = new byte[v.Length * 2]; Buffer.BlockCopy(v, 0, b, 0, b.Length); return b; }
+                byte[] Raw<T>(T[] v) where T : unmanaged => System.Runtime.InteropServices.MemoryMarshal.AsBytes(v.AsSpan()).ToArray();
+
+                // 游戏格式、声道；设备只认的声道、格式；游戏内存里的样本；期望设备拿到的字节
+                (Ryujinx.Audio.Common.SampleFormat User, uint UserCh, uint Real, Ryujinx.Audio.Common.SampleFormat Fmt, byte[] In, byte[] Expect)[] gcases =
+                [
+                    (f32, 2, 2, pcm16, Raw(fIn), Bytes16(fOut)),
+                    (i32, 2, 2, pcm16, Raw(iIn), Bytes16(iOut)),
+                    (i8, 2, 2, pcm16, Raw(bIn), Bytes16(bOut)),
+                    (f32, 6, 2, pcm16, Raw(sIn), OldCompat(Bytes16(sOut), 6, 2, pcm16)),
+                    (f32, 2, 2, i32, Raw(fIn), OldCompat(Bytes16(fOut), 2, 2, i32)),   // 设备连 PCM16 也不认：经 PCM16 再转 Int32（同 PCM16 游戏的回落链）
+                ];
+                var gbad = new List<string>();
+
+                foreach (var c in gcases)
+                {
+                    int off = 100000;
+                    c.In.CopyTo(new Span<byte>(g + off, c.In.Length));
+                    var drvC = new CaptureDriver(mem, c.Real, c.Fmt);
+                    var compat = new Ryujinx.Audio.Backends.CompatLayer.CompatLayerHardwareDeviceDriver(drvC);
+                    var s = compat.OpenDeviceSession(Ryujinx.Audio.Integration.IHardwareDeviceDriver.Direction.Output, mem, c.User, 48000, c.UserCh);
+                    var b = new Ryujinx.Audio.Common.AudioBuffer { DataPointer = (ulong)(g + off), DataSize = (ulong)c.In.Length };
+                    s.RegisterBuffer(b);
+                    s.QueueBuffer(b);
+                    byte[] got = Drain(drvC.Last.Q, 3);
+
+                    if (!got.AsSpan().SequenceEqual(c.Expect) || b.DataSize != (ulong)c.Expect.Length)
+                    {
+                        gbad.Add($"{c.User} {c.UserCh} 声道 → {c.Real} 声道 {c.Fmt}：读出 {got.Length} / 期望 {c.Expect.Length} B、DataSize {b.DataSize}、{(got.AsSpan().SequenceEqual(c.Expect) ? "内容一致" : "内容不一致")}");
+                    }
+                }
+
+                Check($"声音输出样本：兼容层收游戏 Float / Int32 / Int8（{gcases.Length} 种组合，按 3 B 读）", "全部逐字节一致、DataSize = 输出字节数", gbad.Count == 0 ? "全部逐字节一致、DataSize = 输出字节数" : string.Join("；", gbad));
+
+                // 设备直接认游戏格式：不包兼容层，原样交给设备会话
+                var direct = new Ryujinx.Audio.Backends.CompatLayer.CompatLayerHardwareDeviceDriver(new CaptureDriver(mem, 2, f32))
+                    .OpenDeviceSession(Ryujinx.Audio.Integration.IHardwareDeviceDriver.Direction.Output, mem, f32, 48000, 2);
+                Check("声音输出样本：设备认 Float 时游戏 Float 立体声的会话（直交设备、不包兼容层）", "CaptureSession", direct.GetType().Name);
+            }
         }
 
         // 旧兼容层的语义（改前 CompatLayerHardwareDeviceSession + Downmixing 整块做法，按公式重写）：PCM16 降混（6 → 2 → 1 / 2 → 1），再转格式
@@ -3644,9 +4121,20 @@ namespace S2A.Services.Tests
         }
 
         // 存档提交并发用例用：只记建文件次数的假存档文件系统（其余操作一律成功、什么也不做）
+        private sealed class FakeFile : LibHac.Fs.Fsa.IFile
+        {
+            protected override LibHac.Result DoRead(out long bytesRead, long offset, Span<byte> destination, in LibHac.Fs.ReadOption option) { bytesRead = 0; return LibHac.Result.Success; }
+            protected override LibHac.Result DoWrite(long offset, ReadOnlySpan<byte> source, in LibHac.Fs.WriteOption option) => LibHac.Result.Success;
+            protected override LibHac.Result DoFlush() => LibHac.Result.Success;
+            protected override LibHac.Result DoSetSize(long size) => LibHac.Result.Success;
+            protected override LibHac.Result DoGetSize(out long size) { size = 0; return LibHac.Result.Success; }
+            protected override LibHac.Result DoOperateRange(Span<byte> outBuffer, LibHac.Fs.OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => LibHac.Result.Success;
+        }
+
         private sealed class FakeSaveFs : LibHac.FsSystem.ISaveDataFileSystem
         {
             public int Creates;
+            public Func<LibHac.Fs.Fsa.IFile> File;   // 打开文件给什么；缺省给空文件
             protected override LibHac.Result DoCreateFile(ref readonly LibHac.Fs.Path path, long size, LibHac.Fs.Fsa.CreateFileOptions option) { System.Threading.Interlocked.Increment(ref Creates); return LibHac.Result.Success; }
             protected override LibHac.Result DoCleanDirectoryRecursively(ref readonly LibHac.Fs.Path path) => LibHac.Result.Success;
             protected override LibHac.Result DoCommit() => LibHac.Result.Success;
@@ -3656,7 +4144,7 @@ namespace S2A.Services.Tests
             protected override LibHac.Result DoDeleteFile(ref readonly LibHac.Fs.Path path) => LibHac.Result.Success;
             protected override LibHac.Result DoGetEntryType(out LibHac.Fs.DirectoryEntryType entryType, ref readonly LibHac.Fs.Path path) { entryType = default; return LibHac.Result.Success; }
             protected override LibHac.Result DoOpenDirectory(ref LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IDirectory> outDirectory, ref readonly LibHac.Fs.Path path, LibHac.Fs.Fsa.OpenDirectoryMode mode) => LibHac.Result.Success;
-            protected override LibHac.Result DoOpenFile(ref LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> outFile, ref readonly LibHac.Fs.Path path, LibHac.Fs.OpenMode mode) => LibHac.Result.Success;
+            protected override LibHac.Result DoOpenFile(ref LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> outFile, ref readonly LibHac.Fs.Path path, LibHac.Fs.OpenMode mode) { if (File != null) outFile.Reset(File()); return LibHac.Result.Success; }
             protected override LibHac.Result DoRenameDirectory(ref readonly LibHac.Fs.Path currentPath, ref readonly LibHac.Fs.Path newPath) => LibHac.Result.Success;
             protected override LibHac.Result DoRenameFile(ref readonly LibHac.Fs.Path currentPath, ref readonly LibHac.Fs.Path newPath) => LibHac.Result.Success;
             public override LibHac.Result CommitExtraData(bool updateTimeStamp) => LibHac.Result.Success;

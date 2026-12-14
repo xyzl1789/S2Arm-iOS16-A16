@@ -5,28 +5,42 @@
 //   游戏线程、宿主线程都能走（影子页本身可读写，不要别名槽）。同时记下每个访存点（模块 + 偏移、次数、类别）——出包期静态改写的依据。
 #include "native.h"
 #include "s2a_emul_st.h"
+#include "far_slow.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <TargetConditionals.h>
 
 #define FPG 0x4000ull                 // 宿主页
 #define CHUNK (2ull << 20)            // 影子块
 #define NDIR (1u << (S2A_FAR_SPAN_BITS - 21))   // 改写器跳板判「是不是远端」只要一次右移 36 位
 static uint64_t g_lo, g_hi;           // 远端 [lo, hi)
 static uint64_t g_sh_lo, g_sh_hi, g_sh_used;   // 影子区 = 堆区 [lo, hi)：影子块从 hi 往下分（已分 g_sh_used），堆从 lo 往上长（layout.c 乙）
+static uint64_t g_lin;   // 线性影子基址（0 = 分块）：影子 = g_lin + (游戏 − g_lo)，整个远端一次预留地址（不可访问、不占内存），用到才放开。#419
 static uint64_t g_ov_used;   // 堆区装不下后从宿主任意空闲地址分的影子（目录存的是每块差值，影子块放哪都成立；不占堆区，不影响 s2a_far_floor）
 __attribute__((weak)) uint64_t s2a_mem_heap_end(void) { return 0; }   // svc_mem.c；只链本文件的单测没有堆
+__attribute__((weak)) int s2a_guest_map_fixed(uint64_t a, uint64_t len) { (void)a; (void)len; return 1; }   // vawin.c：线性影子块走文件后备（1 = 没开文件后备）
+__attribute__((weak)) void s2a_guest_commit(uint64_t a, uint64_t len) { (void)a; (void)len; }   // vawin.c：堆区影子在窗口里，放开前按块定后备（文件后备溢出模式）；窗口外的不管
 // 每 2 MiB 游戏块一项「影子 − 游戏」的差值：0 = 没分块（影子在窗口前段、远端在窗口之外，差值不可能为 0）。
 //   改写器的翻译跳板（runtime/rewriter，S2A_FAR_TSV 列的点）与缺页代执行查同一张表：s2a_far_desc = {远端起点, 目录}
 static _Atomic int64_t *g_dir;
 struct { uint64_t lo; _Atomic int64_t *dir; } s2a_far_desc;
 // C# 宿主侧翻译（GuestMemory，接口 v2.13）取同一张表：回 &s2a_far_desc（地址定值；dir 为空 = 远端没开）
 const void *s2a_far_desc_get(void) { return &s2a_far_desc; }
-uint64_t s2a_far_floor(void) { return g_dir ? g_sh_hi - g_sh_used : UINT64_MAX; }
+uint64_t s2a_far_floor(void) { return g_dir ? (g_lin ? g_sh_hi : g_sh_hi - g_sh_used) : UINT64_MAX; }   // 线性影子不占堆区
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+// 影子页的可访问性：远端每 16 KB 页一字节（位 0 可读、位 1 可写），给页置读写、还页清零、快照恢复按原权限设。
+//   缺页代执行前先查：影子页不可访问时在信号处理里代执行会再缺页，同号信号此时被屏蔽，线程挂死（Horizon 上碰没映射 / 没权限的页是崩溃）。
+//   查不过就不代执行、走崩溃老路（带 pc 报红）
+static _Atomic uint8_t *g_pa;
+static void pa_set(uint64_t a, uint64_t n, uint8_t v) {
+    if (!g_pa || !n) return;
+    for (uint64_t p = a & ~(FPG - 1); p < a + n && p < g_hi; p += FPG) if (p >= g_lo) atomic_store_explicit(&g_pa[(p - g_lo) / FPG], v, memory_order_release);
+}
+static int pa_ok(uint64_t p, int w) { return g_pa && p >= g_lo && p < g_hi && (atomic_load_explicit(&g_pa[(p - g_lo) / FPG], memory_order_acquire) & (w ? 2 : 1)); }
 int s2a_far_has(uint64_t a, uint64_t n) { return g_dir && a >= g_lo && a + n <= g_hi && a + n >= a; }
 // 远端的游戏地址必须一碰就缺页：空洞全占成不可访问的保留（不带 MAP_FIXED、核对落点，不盖别人）；已有宿主可访问的映射 = 远端访问会静默读写宿主内存，
 //   报红并回段数（地址上限之外的部分本来就不可访问，不用占）
@@ -44,6 +58,7 @@ static int fence_far(uint64_t lo, uint64_t hi, uint64_t *fenced) {
     }
     return clash;
 }
+static void far_tick_start(void);
 void s2a_far_set(uint64_t lo, uint64_t hi, uint64_t sh_lo, uint64_t sh_hi) {
     if (hi <= lo || sh_hi <= sh_lo) return;
     if (hi - lo > S2A_FAR_SPAN) hi = lo + S2A_FAR_SPAN;
@@ -52,9 +67,32 @@ void s2a_far_set(uint64_t lo, uint64_t hi, uint64_t sh_lo, uint64_t sh_hi) {
     uint64_t fenced; int clash = fence_far(lo, hi, &fenced);
     // 与宿主可访问的映射重叠（11-01 审计 P1-12）：远端地址碰到那里会静默读写宿主内存，不开远端（目录留空）。伸出窗口的物理映射照旧回内存不足（svc_mem.c va_short）
     if (clash) { free(dir); LOG("【红】远端：远端 %#llx +%llu MB 与宿主可访问的映射重叠 %d 段，不开远端（伸出窗口的映射回内存不足）", (unsigned long long)lo, (unsigned long long)((hi - lo) >> 20), clash); return; }
+    if (g_lin) { munmap((void *)(uintptr_t)g_lin, g_hi - g_lo); g_lin = 0; }   // 再次开远端（单测）：上一份线性预留按旧跨度退
+    _Atomic uint8_t *pa = calloc((hi - lo) / FPG, 1);
+    if (!pa) { free(dir); LOG("【红】远端：页表分配失败，远端照旧回内存不足"); return; }
+    free((void *)g_pa); g_pa = pa;
     g_lo = lo; g_hi = hi; g_sh_lo = sh_lo; g_sh_hi = sh_hi & ~(CHUNK - 1); g_dir = dir; s2a_far_desc.lo = lo; s2a_far_desc.dir = dir;
+    // #419：分块影子从堆区顶往下切，后一次映射请求拿到更低的地址——游戏地址相邻、分两次映射的两块在影子里倒过来不相邻，显存池正好跨这两次映射时
+    //   零拷贝缓冲建不起来（nvn_mtl.m pool_host「far shadow is not contiguous」，Mac 约 21 分钟 abort）。Mac 地址空间够：整个远端一次预留线性影子，
+    //   任何游戏相邻的地址影子都相邻，与分几次请求无关。iOS 地址紧（免费签名大地址档上限 63 GiB），照旧分块；S2A_FAR_LINEAR=0 强制分块（单测用）
+#if TARGET_OS_OSX
+    const char *le = getenv("S2A_FAR_LINEAR");
+    if (!le || strcmp(le, "0")) {
+        void *p = mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, S2A_VMTAG_FD(S2A_VMTAG_FAR), 0);
+        if (p != MAP_FAILED && !((uint64_t)(uintptr_t)p & (CHUNK - 1))) g_lin = (uint64_t)(uintptr_t)p;
+        else if (p != MAP_FAILED) {   // 内核给的不按 2 MiB 对齐：多占 2 MiB 再对齐（影子块与游戏块同对齐，块内偏移一致）
+            munmap(p, hi - lo); p = mmap(NULL, hi - lo + CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p != MAP_FAILED) { uint64_t b = ((uint64_t)(uintptr_t)p + CHUNK - 1) & ~(CHUNK - 1), e = (uint64_t)(uintptr_t)p + hi - lo + CHUNK;
+                if (b > (uint64_t)(uintptr_t)p) munmap(p, b - (uint64_t)(uintptr_t)p);
+                if (e > b + (hi - lo)) munmap((void *)(uintptr_t)(b + (hi - lo)), e - b - (hi - lo));
+                g_lin = b; }
+        }
+        if (!g_lin) LOG("远端：线性影子预留 %llu MB 失败（errno=%d），照旧分块（跨两次映射的显存池可能建不起零拷贝缓冲）", (unsigned long long)((hi - lo) >> 20), errno);
+    }
+#endif
     LOG("远端：开，远端 %#llx +%llu MB 的内容放影子区（与堆共用 %#llx +%llu MB，影子从顶往下 2 MiB 一块），游戏一碰远端地址即缺页代执行并记点；远端空洞占住 %llu MB、与宿主映射重叠 %d 段",
         (unsigned long long)lo, (unsigned long long)((hi - lo) >> 20), (unsigned long long)sh_lo, (unsigned long long)((sh_hi - sh_lo) >> 20), (unsigned long long)(fenced >> 20), clash);
+    far_tick_start();
 }
 // 游戏地址 → 影子地址；没分块回 NULL。[*gbeg, *gend) 回差值相同的连续游戏地址（本块向前后各并一块）：代执行允许的访存范围。
 //   跨块且两块影子不相邻的访存（巫师3 sdk+0x58763c 的 16 字节 stp 正好跨块界）走 s2a_far_fault 里的两页并排槽
@@ -67,6 +105,56 @@ static uint8_t *g2h(uint64_t a, uint64_t *gbeg, uint64_t *gend) {
     return (uint8_t *)(uintptr_t)(a + (uint64_t)d);
 }
 uint8_t *s2a_far_g2h(uint64_t a) { return g2h(a, NULL, NULL); }
+
+// ---------- 即时存档：远端按游戏地址存 / 取 ----------
+// 远端的内容在影子块里，影子块的宿主地址每个进程不同（堆区顶往下切、溢出时宿主任意地址、Mac 线性预留），目录存的是「影子 − 游戏」差值。
+//   存：逐个已分块的游戏 2 MiB 块，逐页记「游戏地址、当前权限、内容（全零不存）」——只有游戏地址，不含任何宿主地址；
+//   取：按游戏地址用本进程的分配器重新分影子（s2a_far_map）、写回内容、还原权限，目录随之重建。快照格式与宿主地址、分配方式无关，跨版本同样成立
+#include "snapfmt.h"
+// 窗口内堆区里的影子块范围（内存导出要跳过：那里的字节归远端管，按游戏地址另存）；没开远端 / 线性影子回 0
+int s2a_far_shadow_in_window(uint64_t *lo, uint64_t *hi) { if (!g_dir || g_lin || !g_sh_used) return 0; *lo = g_sh_hi - g_sh_used; *hi = g_sh_hi; return 1; }
+int s2a_snap_far_save(FILE *f) {
+    sfw w; sfw_sec(&w, f, "far", 1);
+    sfw_rec(&w); sfw_u64(&w, 1, g_dir ? g_lo : 0); sfw_u64(&w, 2, g_dir ? g_hi : 0); sfw_end_rec(&w);
+    uint64_t np = 0, nz = 0; static uint8_t zero[FPG];
+    for (uint64_t i = 0; g_dir && g_lo + i * CHUNK < g_hi; i++) {
+        int64_t d = atomic_load(&g_dir[i]); if (!d) continue;
+        for (uint64_t off = 0; off < CHUNK; off += FPG) {
+            uint64_t ga = g_lo + i * CHUNK + off; if (ga >= g_hi) break;
+            uint8_t *h = (uint8_t *)(uintptr_t)(ga + (uint64_t)d);
+            vm_address_t ra = (vm_address_t)(uintptr_t)h; vm_size_t rs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t ob;
+            if (vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &ob) != KERN_SUCCESS || ra > (vm_address_t)(uintptr_t)h) continue;
+            if (!(bi.protection & VM_PROT_READ)) continue;   // 没给过游戏的页（块内只放开了请求覆盖的那些）
+            sfw_rec(&w); sfw_u64(&w, 50, 1); sfw_u64(&w, 1, ga); sfw_u64(&w, 2, (uint64_t)bi.protection);
+            if (memcmp(h, zero, FPG)) sfw_blob(&w, 3, h, FPG); else nz++;
+            sfw_end_rec(&w); np++;
+        }
+    }
+    LOG("即时存档：远端 %s，已给游戏的页 %llu 个（全零 %llu）", g_dir ? "开" : "没开", (unsigned long long)np, (unsigned long long)nz);
+    return sfw_end(&w);
+}
+int s2a_snap_far_load(FILE *f) {
+    sfr r; int rc = sfr_sec(&r, f, "far", 1);
+    if (rc || sfr_rec(&r) != 1) { LOG("【红】即时存档恢复：远端段读不了%s", rc == -2 ? "（格式比本版新）" : ""); sfr_done(&r); return -1; }
+    uint64_t lo = sfr_u64(&r, 1, 0), hi = sfr_u64(&r, 2, 0), np = 0, bad = 0;
+    if (lo && (!g_dir || lo != g_lo || hi != g_hi)) { LOG("【红】即时存档恢复：远端范围与快照时不同（快照 %#llx–%#llx，本局 %#llx–%#llx）", (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)g_lo, (unsigned long long)g_hi); sfr_done(&r); return -1; }
+    for (;;) {
+        int t = sfr_rec(&r); if (t == 0) break; if (t < 0) { bad++; break; }
+        if (sfr_u64(&r, 50, 0) != 1) continue;
+        uint64_t ga = sfr_u64(&r, 1, 0); uint32_t prot = (uint32_t)sfr_u64(&r, 2, VM_PROT_READ | VM_PROT_WRITE);
+        if (ga < g_lo || ga + FPG > g_hi || s2a_far_map(ga, FPG)) { LOG("【红】即时存档恢复：远端页 %#llx 分不到影子", (unsigned long long)ga); bad++; break; }
+        uint8_t *h = g2h(ga, NULL, NULL); if (!h) { bad++; break; }
+        uint32_t n = 0; const void *c = sfr_get(&r, 3, &n);
+        if (c && n == FPG) memcpy(h, c, FPG); else memset(h, 0, FPG);
+        int pp = (prot & VM_PROT_READ ? PROT_READ : 0) | (prot & VM_PROT_WRITE ? PROT_WRITE : 0);
+        if (pp != (PROT_READ | PROT_WRITE) && mprotect(h, FPG, pp)) { bad++; break; }
+        pa_set(ga, FPG, (uint8_t)((pp & PROT_READ ? 1 : 0) | (pp & PROT_WRITE ? 2 : 0)));
+        np++;
+    }
+    sfr_done(&r);
+    LOG("%s即时存档恢复：远端页 %llu 个按游戏地址放回（本进程重新分影子、重建目录）", bad ? "【红】" : "", (unsigned long long)np);
+    return bad ? -1 : 0;
+}
 // 已分块里 [a, a+n) 的影子页：改保护前按宿主映射项（vm_region，项内保护一致）切段、记下各段原保护，放不开时逐段退回（P2-19 后续）。
 //   影子页原保护只有两种来源——给过（读写）、没给 / 还回（不可访问），但一次请求里两种可以交错，只能逐段取。持 g_mu
 typedef struct { uint64_t h, n; int prot; } far_run;
@@ -103,17 +191,32 @@ int s2a_far_map(uint64_t a, uint64_t n) {
     far_run *rv = NULL; int rm = 0;   // 已分块里的页：先记原保护，再逐段放开；中途放不开退回已改的段
     if (old_runs(a, n, &rv, &rm)) { pthread_mutex_unlock(&g_mu); LOG("【红】远端：取不到已分块影子页的原保护（游戏 %#llx +%#llx），不改", (unsigned long long)a, (unsigned long long)n); return -1; }
     for (int r = 0; r < rm; r++) {
+        if (rv[r].prot != (PROT_READ | PROT_WRITE)) s2a_guest_commit(rv[r].h, rv[r].n);   // 还回过的影子页（窗口里的块多半已定，不加锁直接回）
         if (rv[r].prot == (PROT_READ | PROT_WRITE) || !mprotect((void *)(uintptr_t)rv[r].h, rv[r].n, PROT_READ | PROT_WRITE)) continue;
         int e = errno; runs_undo(rv, r); free(rv); pthread_mutex_unlock(&g_mu);
         LOG("【红】远端：已分块影子页放不开（游戏 %#llx +%#llx，errno=%d），已改的 %d 段退回原保护", (unsigned long long)a, (unsigned long long)n, e, r);
         return -1;
     }
-    if (k) {
+    if (k && g_lin) {   // 线性影子：块位置由游戏地址定，不分配不记账；文件后备时先把块映射成文件（同分块时的规则），再放开请求覆盖的页
+        for (uint64_t i = i0; i <= i1; i++) {
+            if (atomic_load(&g_dir[i])) continue;
+            uint64_t cb = g_lo + i * CHUNK, cs = g_lin + i * CHUNK, lo = a > cb ? a : cb, hi = a + n < cb + CHUNK ? a + n : cb + CHUNK;
+            if (s2a_guest_map_fixed(cs, CHUNK) < 0 || mprotect((void *)(uintptr_t)(cs + (lo - cb)), hi - lo, PROT_READ | PROT_WRITE)) {
+                int e = errno;
+                for (uint64_t u = i0; u <= i; u++) if (!atomic_load(&g_dir[u])) mmap((void *)(uintptr_t)(g_lin + u * CHUNK), CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);   // 盖回预留；没发布过、游戏碰不到
+                runs_undo(rv, rm); free(rv); pthread_mutex_unlock(&g_mu);
+                LOG("【红】远端：线性影子页放不开（游戏 %#llx +%#llx，errno=%d），目录不发布", (unsigned long long)a, (unsigned long long)n, e);
+                return -1;
+            }
+        }
+        for (uint64_t i = i0; i <= i1; i++)
+            if (!atomic_load(&g_dir[i])) atomic_store_explicit(&g_dir[i], (int64_t)(g_lin - g_lo), memory_order_release);
+    } else if (k) {
         int ov = 0;
         uint64_t at = g_sh_hi - g_sh_used - k * CHUNK, he = s2a_mem_heap_end();
         if (g_sh_used + k * CHUNK <= g_sh_hi - g_sh_lo && at >= he) g_sh_used += k * CHUNK;
         else {
-            void *p = s2a_guest_map_any(k * CHUNK); if (p == MAP_FAILED) p = mmap(NULL, k * CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);   // 客体内存文件后备时影子块也走文件（vawin.c）
+            void *p = s2a_guest_map_any(k * CHUNK); if (p == MAP_FAILED) p = mmap(NULL, k * CHUNK, PROT_NONE, MAP_PRIVATE | MAP_ANON, S2A_VMTAG_FD(S2A_VMTAG_FAR), 0);   // 客体内存文件后备时影子块也走文件（vawin.c）
             if (p == MAP_FAILED) { int e0 = errno; runs_undo(rv, rm); free(rv); pthread_mutex_unlock(&g_mu); LOG("【红】远端：影子区与堆撞上且宿主地址也占不到（堆顶 %#llx，堆区影子 %llu MB、堆区外 %llu MB，本次要 %llu MB，errno=%d）", (unsigned long long)he, (unsigned long long)(g_sh_used >> 20), (unsigned long long)(g_ov_used >> 20), (unsigned long long)(k * CHUNK >> 20), e0); return -1; }
             if (!g_ov_used) LOG("远端：堆区影子余量用完（堆顶 %#llx，堆区影子 %llu MB），影子块改从宿主任意空闲地址分", (unsigned long long)he, (unsigned long long)(g_sh_used >> 20));
             at = (uint64_t)(uintptr_t)p; g_ov_used += k * CHUNK; ov = 1;
@@ -121,6 +224,7 @@ int s2a_far_map(uint64_t a, uint64_t n) {
         for (uint64_t i = i0, j = 0; i <= i1; i++) {   // 新块里请求覆盖的页（块内连续）
             if (atomic_load(&g_dir[i])) continue;
             uint64_t cb = g_lo + i * CHUNK, lo = a > cb ? a : cb, hi = a + n < cb + CHUNK ? a + n : cb + CHUNK;
+            if (!ov) s2a_guest_commit(at + j * CHUNK + (lo - cb), hi - lo);   // 堆区影子在窗口里（宿主任意地址分的那种已按文件后备映射，见上）
             if (mprotect((void *)(uintptr_t)(at + j++ * CHUNK + (lo - cb)), hi - lo, PROT_READ | PROT_WRITE)) {
                 int e = errno;
                 if (ov) { munmap((void *)(uintptr_t)at, k * CHUNK); g_ov_used -= k * CHUNK; }
@@ -133,11 +237,13 @@ int s2a_far_map(uint64_t a, uint64_t n) {
         for (uint64_t i = i0, j = 0; i <= i1; i++)
             if (!atomic_load(&g_dir[i])) atomic_store_explicit(&g_dir[i], (int64_t)(at + j++ * CHUNK - (g_lo + i * CHUNK)), memory_order_release);
     }
+    pa_set(a, n, 3);   // 请求覆盖的页影子已放开读写
     free(rv); pthread_mutex_unlock(&g_mu);
     return 0;
 }
 // 还页：影子页换成新的不可访问占位（物理页当场归还，再给出去是零页；同 svc_mem.c pages_release）
 void s2a_far_release(uint64_t a, uint64_t n) {
+    pa_set(a, n, 0);
     for (uint64_t p = a; p < a + n; p += FPG) { uint8_t *h = g2h(p, NULL, NULL); if (h && !s2a_guest_zero((uint64_t)(uintptr_t)h, FPG) && mmap(h, FPG, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) die("远端还页 errno=%d", errno); }
 }
 
@@ -146,6 +252,46 @@ void s2a_far_release(uint64_t a, uint64_t n) {
 typedef struct { _Atomic uint64_t pc; _Atomic uint64_t n; _Atomic uint32_t cls; _Atomic uint32_t fail; } site_t;
 static site_t g_site[NSLOT];
 static _Atomic uint64_t g_faults, g_emul, g_skip, g_nsite, g_full, g_fail, g_cls_fail[10];
+uint64_t s2a_far_faults_total(void) { return atomic_load(&g_faults); }
+// 快照区让掉的那段窗口（vawin.c 构造期定：[窗口末, 窗口末 + 让掉的长度)）里的缺页另数一份（快照被关根修 ⑥，11-24）：不让窗口的话这些访问都在窗口里，
+//   它 > 0 = 这款在这台设备上要整个窗口（vawin.c s2a_snap_needwin_hit 记下，下一局快照区不再从窗口里让）。再往外的缺页不让也有，不算
+static uint64_t g_sq_lo, g_sq_hi; static _Atomic uint64_t g_sq_faults;
+void s2a_far_squeeze_band(uint64_t lo, uint64_t hi); uint64_t s2a_far_squeeze_faults(void);
+void s2a_far_squeeze_band(uint64_t lo, uint64_t hi) { g_sq_lo = lo; g_sq_hi = hi; }
+uint64_t s2a_far_squeeze_faults(void) { return atomic_load(&g_sq_faults); }
+// 逐秒账（#442 / D-DX74：Mac 大款玩久了内存池落进远端后掉到个位数帧，「慢在缺页代执行」要有直接读数）：远端开着就每秒醒一次，
+//   这一秒有缺页才打一行（游戏没碰远端时不出行，日志不涨）；和 [longframe] / 心跳同在一份日志里按时间对齐看。S2A_FAR_TICK=0 关
+// 逐秒账已结算到的累计缺页数（每秒醒来记账后存）：单测读口，等它追上 s2a_far_faults_total 再判，不按墙钟对齐秒边界（11-19：原先静 1.2 秒 / 等 2.2 秒，
+//   负载高时醒得晚、前面的缺页混进来或 5 次读跨两秒 → 行数不对 → 假红）。只读，行为不变
+static _Atomic uint64_t g_tick_seen, g_tick_n;   // g_tick_n：醒了几次（每秒一次，有没有缺页都算）
+uint64_t s2a_far_tick_seen(void); uint64_t s2a_far_faults_total(void); uint64_t s2a_far_tick_n(void);
+uint64_t s2a_far_tick_seen(void) { return atomic_load(&g_tick_seen); }
+uint64_t s2a_far_tick_n(void) { return atomic_load(&g_tick_n); }
+static void *far_tick(void *arg) {
+    (void)arg; pthread_setname_np("s2a-far-tick");
+    uint64_t pf = 0, pe = 0, ps = 0, pfl = 0, pn = 0, sec = 0; int streak = 0, said = 0;
+    for (;;) {
+        sleep(1); sec++;
+        uint64_t f = atomic_load(&g_faults), e = atomic_load(&g_emul), s = atomic_load(&g_skip), fl = atomic_load(&g_fail), n = atomic_load(&g_nsite);
+        if (f != pf)
+            LOG("远端每秒 第 %llu 秒：缺页 %llu、代执行 %llu、跳过 %llu、失败 %llu、新访存点 %llu（累计缺页 %llu、访存点 %llu）", (unsigned long long)sec,
+                (unsigned long long)(f - pf), (unsigned long long)(e - pe), (unsigned long long)(s - ps), (unsigned long long)(fl - pfl), (unsigned long long)(n - pn), (unsigned long long)f, (unsigned long long)n);
+#if TARGET_OS_OSX   // Mac 的「地址空间不够这款」提示条：远端缺页持续偏高才出（svc_mem.c s2a_addr_short_far_slow 打那条黄行，启动器认它）；iOS 起局时就弹确认页，不走这里
+        if (!said && s2a_far_slow_step(&streak, f - pf)) { said = 1;
+            void (*slow)(uint64_t, uint64_t) = (void (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_addr_short_far_slow"); if (slow) slow(sec, f - pf); }
+#endif
+        pf = f; pe = e; ps = s; pfl = fl; pn = n; atomic_store(&g_tick_seen, f); atomic_fetch_add(&g_tick_n, 1);
+    }
+    return NULL;
+}
+static void far_tick_start(void) {
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    const char *e = getenv("S2A_FAR_TICK");
+    if ((e && !strcmp(e, "0")) || atomic_flag_test_and_set(&once)) return;
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, far_tick, NULL)) LOG("【黄】远端：逐秒账线程起不来（errno=%d），只在收局 / 崩溃时打总账", errno);
+    pthread_attr_destroy(&a);
+}
 static site_t *site_get(uint64_t pc) {
     uint32_t i = (uint32_t)((pc >> 2) * 0x9E3779B97F4A7C15ull >> 48) & (NSLOT - 1);
     for (uint32_t k = 0; k < NSLOT; k++, i = (i + 1) & (NSLOT - 1)) {
@@ -201,7 +347,7 @@ static int far_atomic(_STRUCT_ARM_THREAD_STATE64 *ss, uint32_t i, uint64_t delta
             uint64_t e = (uint64_t)g_mon[k].val; int ok = g_mon[k].len == n && g_mon[k].addr == ea && cas_n(h, n, &e, rx(ss, Rt));
             g_mon[k].len = 0; wx(ss, Rs, ok ? 0 : 1); return 1;
         }
-        if (!o2 && o1 && Rt2 != 31 && size >= 2) {   // LDXP / LDAXP / STXP / STLXP（每个寄存器 4 / 8 字节）
+        if (!o2 && o1 && size >= 2) {   // LDXP / LDAXP / STXP / STLXP（每个寄存器 4 / 8 字节）；第二个寄存器可以是 xzr（写 0）。与 CASP 的区分靠位 31（CASP 恒 0、独占对恒 1），不靠 Rt2
             int k = mon_slot((uintptr_t)pthread_self()); unsigned e1 = size == 3 ? 8 : 4; if (k < 0) return 0;
             if (L) { unsigned __int128 v = size == 3 ? __atomic_load_n((unsigned __int128 *)h, __ATOMIC_SEQ_CST) : __atomic_load_n((uint64_t *)h, __ATOMIC_SEQ_CST);
                 g_mon[k].addr = ea; g_mon[k].len = 2 * e1; g_mon[k].val = v;
@@ -243,7 +389,7 @@ static uint8_t *pair_slot(const uint8_t *p1, const uint8_t *p2) {
     for (k = 0; k < NXS; k++, i = (i + 1) % NXS) { uintptr_t z = 0, cur = atomic_load(&g_xs[i].tid);
         if (cur == tid || (!cur && atomic_compare_exchange_strong(&g_xs[i].tid, &z, tid)) || z == tid) break; }
     if (k == NXS) return NULL;
-    if (!g_xs[i].p) { void *m = mmap(NULL, 2 * FPG, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); if (m == MAP_FAILED) return NULL; g_xs[i].p = m; }
+    if (!g_xs[i].p) { void *m = mmap(NULL, 2 * FPG, PROT_NONE, MAP_PRIVATE | MAP_ANON, S2A_VMTAG_FD(S2A_VMTAG_FAR), 0); if (m == MAP_FAILED) return NULL; g_xs[i].p = m; }
     for (int j = 0; j < 2; j++) {
         vm_address_t a = (vm_address_t)(g_xs[i].p + j * FPG); vm_prot_t cur, max;
         if (vm_remap(mach_task_self(), &a, FPG, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)(j ? p2 : p1), FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS
@@ -258,10 +404,16 @@ int s2a_far_fault(void *ctx, uint64_t fa, int w) {
     ucontext_t *uc = ctx; _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss; _STRUCT_ARM_NEON_STATE64 *ns = &uc->uc_mcontext->__ns;
     uint64_t pc = ss->__pc, lo, hi; uint32_t insn = *(const uint32_t *)(uintptr_t)pc; int cls = s2a_emul_class(insn);
     atomic_fetch_add(&g_faults, 1);
+    if (fa >= g_sq_lo && fa < g_sq_hi) atomic_fetch_add(&g_sq_faults, 1);
     site_t *s = site_get(pc);
     if (s) { atomic_fetch_add(&s->n, 1); atomic_store(&s->cls, (uint32_t)cls); }
     if (skippable(insn)) { atomic_fetch_add(&g_skip, 1); ss->__pc += 4; return 1; }
     uint8_t *h = g2h(fa, &lo, &hi);
+    if (h) {   // 影子页可访问性（见 g_pa）：本页不行就不代执行；允许范围收到本页 ± 一页（单条访存最多 64 字节，跨页只跨一页），相邻页不行就不含它
+        uint64_t pg = fa & ~(FPG - 1);
+        if (!pa_ok(pg, w)) h = NULL;
+        else { uint64_t l = pa_ok(pg - FPG, w) ? pg - FPG : pg, e = pa_ok(pg + FPG, w) ? pg + 2 * FPG : pg + FPG; if (l > lo) lo = l; if (e < hi) hi = e; }
+    }
     if (h && (insn & 0xFFFFFFE0u) == 0xD50B7420u) { memset((void *)((uintptr_t)h & ~63ull), 0, 64); ss->__pc += 4; atomic_fetch_add(&g_emul, 1); return 1; }   // DC ZVA：清 64 字节（苹果芯片 DCZID = 64 B）
     if (h) {
         s2a_regs r;
@@ -272,7 +424,11 @@ int s2a_far_fault(void *ctx, uint64_t fa, int w) {
         uint64_t ea = 0, len = 0;
         int ok = w ? s2a_emul_store_regs(insn, &r, delta, lo, hi, NULL, &ea, &len) : s2a_emul_load_regs(insn, &r, delta, lo, hi, NULL, &ea, &len);
         if (!ok && len && len <= FPG && (ea & ~(FPG - 1)) != ((ea + len - 1) & ~(FPG - 1))) {   // 跨页：两页影子并排进槽再试
-            uint64_t pg = ea & ~(FPG - 1); uint8_t *p1 = g2h(pg, NULL, NULL), *p2 = g2h(pg + FPG, NULL, NULL), *sl = p1 && p2 ? pair_slot(p1, p2) : NULL;
+            uint64_t pg = ea & ~(FPG - 1); uint8_t *p1 = pa_ok(pg, w) ? g2h(pg, NULL, NULL) : NULL, *p2 = pa_ok(pg + FPG, w) ? g2h(pg + FPG, NULL, NULL) : NULL;
+            // 前一页是窗口的最后一页（远端紧接窗口末尾）：窗口里游戏地址就是宿主地址，拿它本身和远端首页的影子并排。
+            //   11-14 D-52P7：LDR X8,[X10,X11] 读窗口末尾前 4 字节起的 8 字节，后半落进远端首页，原先这一页取不到影子 → 代执行不了 → SIGSEGV（玩 87 分钟后）
+            if (!p1 && p2 && pg + FPG == g_lo) p1 = (uint8_t *)(uintptr_t)pg;
+            uint8_t *sl = p1 && p2 ? pair_slot(p1, p2) : NULL;
             if (sl) { delta = (uint64_t)(uintptr_t)sl - pg; lo = pg; hi = pg + 2 * FPG;
                 ok = w ? s2a_emul_store_regs(insn, &r, delta, lo, hi, NULL, NULL, NULL) : s2a_emul_load_regs(insn, &r, delta, lo, hi, NULL, NULL, NULL); }
         }
@@ -287,7 +443,7 @@ int s2a_far_fault(void *ctx, uint64_t fa, int w) {
     // 代执行不了（没分块 = 游戏碰了没映射的远端地址；独占 / 原子 / 跨影子块 / 不认识）：记账、走老路（崩溃报告带 pc）
     if (s) atomic_fetch_add(&s->fail, 1);
     atomic_fetch_add(&g_cls_fail[cls >= 0 && cls < 9 ? cls : 9], 1); atomic_fetch_add(&g_fail, 1);
-    LOG("【红】远端：%s 代执行不了 pc %p 指令 %#010x 类别 %d 地址 %#llx%s", w ? "写" : "读", (void *)pc, insn, cls, (unsigned long long)fa, h ? "" : "（没映射）");
+    LOG("【红】远端：%s 代执行不了 pc %p 指令 %#010x 类别 %d 地址 %#llx%s", w ? "写" : "读", (void *)pc, insn, cls, (unsigned long long)fa, h ? "" : "（没映射或没这权限）");
     return 0;
 }
 
@@ -358,6 +514,7 @@ void s2a_far_report(const char *when) {
     LOG("远端 [%s]：影子区用 %llu MB（堆区外 %llu MB）；缺页 %llu 次、代执行 %llu 次、跳过（缓存维护 / 预取）%llu 次、失败 %llu 次%s；游戏代码访存点 %llu 个（触发 %llu 次）、宿主代码点 %llu 个（触发 %llu 次）；点表满 %llu；点表 %s",
         when, (unsigned long long)((g_sh_used + g_ov_used) >> 20), (unsigned long long)(g_ov_used >> 20), (unsigned long long)atomic_load(&g_faults), (unsigned long long)atomic_load(&g_emul), (unsigned long long)atomic_load(&g_skip),
         (unsigned long long)atomic_load(&g_fail), k ? cf : "", (unsigned long long)ng, (unsigned long long)dg, (unsigned long long)nh, (unsigned long long)dh, (unsigned long long)atomic_load(&g_full), f ? out : "（写不出）");
+    if (g_sq_hi > g_sq_lo) LOG("远端 [%s]：快照区让掉的那段窗口 %#llx +%llu MB 被碰 %llu 次（不让的话都在窗口里）", when, (unsigned long long)g_sq_lo, (unsigned long long)((g_sq_hi - g_sq_lo) >> 20), (unsigned long long)atomic_load(&g_sq_faults));
 }
 
 // 所有 guest/fault、服务与 renderer 读者已退出。窗口内影子由 window reset
@@ -369,7 +526,8 @@ int s2a_far_session_reset(void) {
         }
         g_xs[i].p = NULL; atomic_store(&g_xs[i].tid, 0);
     }
-    if (g_dir) for (uint64_t i = 0; i < NDIR; i++) {
+    if (g_lin) { if (munmap((void *)(uintptr_t)g_lin, g_hi - g_lo)) { LOG("【红】远端线性影子释放失败 errno=%d", errno); return -1; } g_lin = 0; }
+    else if (g_dir) for (uint64_t i = 0; i < NDIR; i++) {
         int64_t delta = atomic_load(&g_dir[i]);
         if (!delta) continue;
         uint64_t shadow = g_lo + i * CHUNK + (uint64_t)delta;
@@ -383,7 +541,7 @@ int s2a_far_session_reset(void) {
     free(g_dir); g_dir = NULL;
     g_lo = g_hi = g_sh_lo = g_sh_hi = g_sh_used = g_ov_used = g_flush_orig = 0;
     memset(g_mon, 0, sizeof g_mon); memset(g_site, 0, sizeof g_site);
-    atomic_store(&g_faults, 0); atomic_store(&g_emul, 0); atomic_store(&g_skip, 0);
+    atomic_store(&g_faults, 0); atomic_store(&g_emul, 0); atomic_store(&g_skip, 0); atomic_store(&g_sq_faults, 0);
     atomic_store(&g_nsite, 0); atomic_store(&g_full, 0); atomic_store(&g_fail, 0);
     for (unsigned i = 0; i < 10; i++) atomic_store(&g_cls_fail[i], 0);
     return 0;

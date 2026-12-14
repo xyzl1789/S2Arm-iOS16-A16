@@ -48,12 +48,20 @@ typedef struct s2a_layout {
 uint64_t s2a_program_id(void);
 uint64_t s2a_process_id(void);
 const s2a_layout *s2a_layout_get(void);
+uint64_t s2a_main_base(void);          // 主程序模块装载基址（未装载 = 0）：金手指 main 区
+uint64_t s2a_ap_frames(void);          // 本局已上屏帧数（runtime/src/ap_host.c；进程内重建开新一局清零）：金手指首帧后才执行（Cheats.cs）
+uint64_t s2a_main_region_va(uint64_t off);   // 金手指 main 区偏移按 Horizon 模块排布换成真实地址（超出起局模块 = 0）：Cheats.cs
+const char *s2a_main_build_id(void);   // 主程序构建号（十六进制串，没有 = 空串）
+void s2a_cheats_host_enable(void);     // 宿主有金手指界面（ios/vpad_cheats.m）时装载期登记
+const char *s2a_cheats_dir(void);      // 金手指目录 <文档根>/cheats；宿主没登记 = 空串（C# 不起金手指线程）
 
 // ---------- §4.2 句柄表 ----------
 enum { S2A_OBJ_NONE, S2A_OBJ_THREAD, S2A_OBJ_EVENT_R, S2A_OBJ_EVENT_W, S2A_OBJ_SESSION,
-       S2A_OBJ_SHMEM, S2A_OBJ_TMEM, S2A_OBJ_PORT, S2A_OBJ_CS_OTHER, S2A_OBJ_PROCESS };   // PROCESS：只由 s2a_handle_get(0xFFFF8001) 回，表里不存
+       S2A_OBJ_SHMEM, S2A_OBJ_TMEM, S2A_OBJ_PORT, S2A_OBJ_CS_OTHER, S2A_OBJ_PROCESS };   // PROCESS：客体自身，cookie 为客体进程号
 #define S2A_H_CUR_THREAD  0xFFFF8000u
 #define S2A_H_CUR_PROCESS 0xFFFF8001u
+uint32_t s2a_process_handle_new(void);  // 建可关闭的当前客体进程句柄
+int      s2a_process_handle_is(uint32_t h);  // 认当前客体进程的真句柄和伪句柄
 
 // 返回值约定（全表）：返回句柄 / 事件号的，0 = 失败；返回 int 的「查 / 关」类，1 = 成功、0 = 无此对象；例外：s2a_register_cs 0 = 成功、s2a_mem_query 恒回 0（结果在出参）
 uint32_t s2a_handle_new(uint32_t kind, uint64_t cookie);              // 只许 C# 种类：SESSION / PORT / CS_OTHER
@@ -139,6 +147,9 @@ void s2a_console_mode_set(int docked);  // 平台壳：运行中切掌机 / 主�
 int  s2a_console_mode(void);            // 服务层：-1 没设过、0 掌机、1 主机；变了调 ChangeDockedModeState
 void s2a_host_sleep_set(int sleeping);  // 平台壳：iOS 进后台 / Mac 系统睡眠 = 1（切窗口不算）
 int  s2a_host_sleeping(void);           // 服务层：变了就向 psc 模块发休眠 / 唤醒请求
+// 接口 v2.18：系统小程序（键盘 / 错误弹窗 / 手柄设置等）开着的个数。服务层写、停帧看门读（开着期间不计停帧）
+void s2a_applet_open_add(int d);        // 服务层：小程序拉起 +1、结束 -1（不会减到负）
+int  s2a_applet_open(void);             // 停帧看门：> 0 = 有小程序开着
 // 接口 v2.17：客机冻结状态（Mac 失焦暂停 / iOS 后台 / 重启屏障）。服务层据此暂停或恢复声音渲染。
 int  s2a_guest_frozen(void);            // runtime/src/thread.c；0 运行、非 0 冻结
 

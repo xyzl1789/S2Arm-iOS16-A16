@@ -1,5 +1,21 @@
 # Android host bring-up
 
+## Supported devices / 支持的设备
+
+| Tier / 档 | Devices / 设备 |
+| --- | --- |
+| Guaranteed / 保证 | Snapdragon 8 Gen 2 and newer (Adreno 740+); Dimensity 9000 and newer (Mali-G710 / Immortalis). Stock vendor driver, 64-bit (`arm64-v8a`), Vulkan 1.1+, Android 14+.<br>骁龙 8 Gen 2 及以上（Adreno 740 起）；天玑 9000 及以上（Mali-G710 / Immortalis）。原厂驱动、64 位（`arm64-v8a`）、Vulkan 1.1+、Android 14+。 |
+| Best effort / 尽力 | Adreno 6xx–7xx, Dimensity 8000 series, Turnip (Mesa driver for Adreno), Samsung Xclipse.<br>Adreno 6xx–7xx、天玑 8000 系、Turnip（Adreno 的 Mesa 开源驱动）、三星 Xclipse。 |
+| Separate track / 单独跑道 | Kirin with Maleoon GPU (HarmonyOS): served by the HarmonyOS port (`ohos/` and its integration branch), not by this APK.<br>麒麟 Maleoon GPU（鸿蒙）：走鸿蒙移植（`ohos/` 及其集成分支），不走本 APK。 |
+| Not supported / 不支持 | GPUs that only expose Vulkan 1.0; 32-bit devices or systems.<br>只支持 Vulkan 1.0 的 GPU；32 位设备或系统。 |
+
+- The package floor is Android 11 (minSdk 30); Android 14+ is guaranteed. Native code is still built for API 34 (`-DANDROID_PLATFORM=android-34`).
+  最低支持 Android 11（minSdk 30），保证支持 Android 14+。原生库仍按 API 34 编译（`-DANDROID_PLATFORM=android-34`）。
+- Dimensity (Mali / Immortalis) devices are verified by the community on real hardware.
+  天玑（Mali / Immortalis）机型由社区真机验证。
+- A GPU that only supports Vulkan 1.0 is rejected when the Vulkan device is created (`android/native/direct/vk_device.c`), and the player sees a readable reason on the failed start. Nothing is checked before the start.
+  只支持 Vulkan 1.0 的 GPU 在建 Vulkan 设备时具名拒绝（`android/native/direct/vk_device.c`），玩家在启动失败时看到看得懂的原因；启动前不做检查。
+
 This directory follows the multi-platform plan.
 It builds an ARM64 diagnostic APK with Activity / SurfaceView lifecycle, JNI,
 memory and rewrite probes, a Vulkan test presenter, and a gamepad snapshot using
@@ -8,34 +24,124 @@ and the AAudio backend are described below. The integration branch also supplies
 a per-game runtime; device compatibility and complete game behavior require
 validation for each final build and device.
 
-## Android implementation documents
+This README records the implemented bring-up and its verification scope.
 
-- Android 快速通用模式：目标与实现方案: the single Android
-  product and implementation plan; start here for goals, architecture, shaders, delivery order and acceptance.
-- 直连历史证据归档: old candidate identities,
-  measurements and counterexamples; evidence only, not active implementation instructions.
-- Android 端实施方案: integration contracts, dependencies and
-  acceptance criteria.
-- 里程碑 ChangeLog: verified milestones, rollbacks and changes to milestone acceptance conclusions; not a development diary.
-- Android 开发总览: current A0–A8 / AN status, evidence and open work.
-- GPU 兼容性与优化说明: shared Vulkan code, capability
-  checks, driver differences and extension points for device-specific optimization.
-- 着色器与管线缓存实施方案: iOS / D2R reference, general/direct
-  graphics separation, offline preparation, Vulkan caches, warm-up and staged acceptance.
-- 直连实施契约 v1: concrete ABI, shader inputs/bindings,
-  HLE/video, WSI/IME, packaging, failure recovery and delivery gates; design baseline, not implemented runtime.
-- D2R 直连经验清单: 29 source-backed adoption decisions,
-  executable NVN ABI comparison and the scope of the checks actually run.
-- Android 系统输入法方案: shared generic/direct keyboard,
-  Chinese IME composition, Unicode, session cancellation and device acceptance.
-- E04 Xiaomi 13 首轮诊断: sanitized
-  device observations, limitations, and an opt-in manual rerun tool; not an automated gate.
+Android community patches follow the same policy as Apple: the export job calls
+`patches.prepare` (target `android`, same mobile filter as iOS) and every patch
+found for the build enters `modules/cpatch.tsv` unless the S-grade option is
+unchecked (`S2A_CPATCH=none`); without `S2A_CPATCH_ON` each patch uses the
+table's default, `S2A_CPATCH_ON=<ids>` enables only those ids and `none`
+disables all. The runtime feeds the real screen aspect to the patch module at
+load, decides "patch first" from the same table read through the APK source,
+and the presenter stretches the picture to the patch's aspect.
 
-This README records the implemented bring-up and its verification scope. The
-implementation plan describes the remaining work under the multi-platform plan.
+The game library's More panel shows "Community patches…" when the selected
+game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
+with the iOS grouping, titles and strings (`CommunityPatches`, same rules as
+`ios/cpatch_model.m`), except that every `gfx:` patch is listed (the maintainer
+chose not to block quality-raising ones on Android) and `fps:` / `wsauto:` /
+`cheat:` / `mod:` rows are not (they follow their own switches). The panel also has a
+"Full screen" switch for every game (#2921, same wording, default and rules as
+iOS): not chosen means on for games whose pack has an adaptive full-screen
+(`wsauto:`) patch and off otherwise. On lets the patch fill the screen, or for
+games without one launches with `S2A_WIDESCREEN=1 S2A_WIDEN_VERIFIED=1` (our
+generic full screen). Off drops the `wsauto:` families from the patch list and
+launches with `S2A_WIDESCREEN=0`, so the game keeps its original ratio with
+black bars. A capabilities list (`s2a_caps.tsv`) that marks full screen as
+broken on a strong signal shows the switch off and locked. Each game keeps its own choice in the `cpatch`
+preferences: not chosen (no `S2A_CPATCH_ON`, the runtime uses its defaults),
+only these ids, or `none`. The library puts the choice into the launch intent
+and the `:game` process sets `S2A_CPATCH_ON` once before the host starts; the
+debug environment channel is applied afterwards and can still override it.
+Changes take effect at the next launch. Whether a toggled patch really applies
+in a game has not been verified on a device.
 
-Android community patches default to off; an explicitly configured `S2A_CPATCH_ON`
-may enable them. This source-level policy has not been verified on a device.
+The same panel has "Game language" for the selected game, as on iOS: "Same as
+system" plus the languages the pack's `ctl/control.nacp` declares (all of them
+when the flags are unknown: missing, zero, or a synthesized control file),
+keeping the current choice even if the game lacks it. Each game keeps its choice
+in the `game_language` preferences (no key = same as system). The library puts
+it into the launch intent; the `:game` process replaces the BootSpec language
+tag with the chosen language's tag (`GameLanguages.tag`, which the services map
+back with `SystemLocale.Map`) and sets `S2A_SYSTEM_LANGUAGE` to the language's
+host name, which on Android only marks the choice as explicit (see
+`core-runtime/README.md`). "Same as system" sets neither. When the wanted
+language is not in the game's list, a line says which one the game starts in
+(same fallback as the host: wanted, then English, then the game's first
+language). Takes effect at the next launch; not verified on a device.
+
+"Sound" sets the game's own volume, 0–100, per game, as on iOS (#1186); the
+phone's system volume and other apps are not touched. The library panel has a
+slider for the selected game (applies at the next launch); the in-game
+four-finger menu has five steps (Mute, 25, 50, 75, 100) that apply at once. The
+value lives in `game_volume/<title id>` in the app's private files (no file =
+100), because the library and the `:game` process both change it and
+preferences do not refresh across processes. At launch the `:game` process sets
+`S2A_AUDIO_VOLUME` when the value is not 100; the in-game menu calls
+`S2A_AudioSetVolume` through JNI. Both go to the shared
+`runtime/src/game_volume.c`, which the single library links, and the AAudio
+session (`android/cs/audio/AAudioHardwareDeviceSession.cs`) multiplies by it
+before every write to the ring. 100 is a factor of exactly 1, so output is
+unchanged when it was never set. Not verified on a device.
+
+"Interface language" in the library panel's App section sets the app's own
+language, as on iOS (`S2AUILanguageKey`): Same as system, 简体中文, 繁體中文,
+English, 日本語, Español, Français, in the iOS order. **It takes effect after the
+app is closed and reopened**; the row says so, and so does a prompt after a
+change. The choice lives in `ui_language` in the app's private files (no file =
+same as system). Each process applies it once at start-up: `S2ArmApplication`
+and every activity and service wrap their base context with a configuration
+that only sets the locale, and the process default locale is set to it, so a
+game whose language is "Same as system" follows the interface language too
+(same as iOS). The system per-app language (`LocaleManager`, `localeConfig`) is
+not used: it switches live and would recreate the running game's activities,
+whose `configChanges` do not include `locale`. Not verified on a device.
+
+"Rumble strength" sets how strongly the game's rumble drives the motors, per
+game, as on iOS (`S2ARumbleLevel`): six levels from Weakest to Max blast, with
+the gains of the shared settings table (`launchers/shared/game_settings.v1.json`
+`rumbleLevel.scale`: 0.35 / 0.7 / 1 / 1.4 / 1.8 / 5), default Standard (×1, so
+nothing changes until a player picks another level). The in-game four-finger
+menu is the only entry; picking a level applies at once and gives a 0.3 s test
+buzz. The row is greyed out when neither the phone motor nor a controller motor
+can rumble. The level lives in `game_rumble/<title id>` (no file = Standard), is
+handed to the native side with `NativeBridge.setRumbleLevel` at launch and on
+change, and `android/native/phone_feedback_policy.h` multiplies each amplitude by
+it before the "≤ 0.01 means stop" check and the 255 cap, for the phone motor and
+both controller motors alike. The iOS feel curve (`s2a_hp_feel`) is not applied
+on Android. Not verified on a device.
+
+Cheats work as on iOS, from the in-game four-finger menu ("Cheats"); the library
+has no cheats entry (the maintainers keep the game page to Update and Export).
+Before the host starts, the `:game` process registers as a cheats host
+(`NativeBridge.configureCheats` → `s2a_cheats_host_enable`) and sets
+`S2A_CHEATS_DIR` to `cheats/` in this game's state directory, next to `mods/`;
+only then does the shared engine (`services/S2A.Services/Cheats.cs`) start its
+thread. The panel (`CheatsPanel`, logic in `Cheats`) only handles files: it
+imports `.txt` files as they are (system file picker, several at once), switches
+entries on and off in `enabled.txt` (applied in about a second, no restart),
+shows the engine's `status.txt` once a second, and deletes whole files. Entry
+splitting matches `Cheats.cs Parse`, and the version check is the engine's own
+(`Cheats.cs` `BuildMatches` and `HeaderMatches`, as `Load` combines them): a file
+whose name without its last extension is exactly 16 hex digits must start the
+running build ID; the first `BID=` on the first line (any case, hex right after
+`=`) with 16 or more digits must too; files without entries skip the first-line
+check; an unknown build ID fails any check that applies. Like the Mac launcher
+(#2489), files whose `sources.json` source is the public library
+(`from == "library"`) and that fail the check are not listed. A file the player
+imported for another build is listed but cannot be switched on. Cheat files a
+pack carries are seeded into the same directory at startup, as on iOS: packs
+built with community patches (`S2A_COMMUNITY_PATCHES=1` for now) put the
+`cheat-src.*` files the cpatch plan writes into `modules/` with a
+`cheat-src.list` (name, SHA-256, size; the Android reader cannot list a
+directory), the reader serves `cheat-src.list` and `cheat-src.<name>` under the
+module directory (`native/game_asset_names.h`, verified against the package index
+like every other pack file), and
+`runtime/src/cpatch.c` copies them with the iOS rules: a file the player put
+there is never overwritten, one the player deleted is not put back
+(`.packed` / `.deleted`), and unchanged content keeps its timestamp. Not done
+here: sharing uploads and building code-changing cheats into packs.
+Not verified on a device.
 
 Shared shader-cache location, reset, write and periodic counter diagnostics are
 off by default on every platform. Set `S2A_SHADER_CACHE_DIAG=1` in the host
@@ -53,6 +159,116 @@ presenter draws clear colours and orientation markers; it is not connected to
 Ryujinx game rendering. No game-specific
 addresses, assets, firmware, keys, storage permissions, or network permission
 are included.
+
+## Local wireless (LDN) settings
+
+The release game library settings panel includes **Local wireless (LDN)**.
+Automatic is the default and writes no environment variables, preserving the
+existing LAN behavior. Manual host uses `S2A_LDN_SERVER=127.0.0.1`,
+`S2A_LDN_RELAY=1`, and `S2A_LDN_LISTEN=0.0.0.0`. Manual client uses the entered
+reachable IPv4 as `S2A_LDN_SERVER` and `S2A_LDN_RELAY=0`. Manual mode performs
+no automatic discovery or relay election. The port is fixed at TCP 30456.
+Saving a client requires four dotted ASCII decimal octets (0–255, no leading
+zeroes, hostname, IPv6 or port suffix). Empty/invalid input stays in the dialog
+with a specific field error and does not update preferences. The environment
+policy retains the empty-client `0.0.0.0` fallback only for legacy/Intent input,
+so it cannot silently re-enable discovery.
+
+**Test connection** optionally connects to the entered IPv4 on TCP 30456 on a
+background thread with a 3-second timeout, then closes without sending payload.
+This checks the actual relay port rather than ICMP ping. A successful connection
+only proves that a TCP listener accepted it, not LDN protocol/game compatibility.
+Failure is advisory: saving remains available when the relay/VPN is not up yet.
+The result names its target, is cleared after edits, and cannot update a closed
+dialog or a destroyed Activity.
+
+All players must use the same relay; keep the relay app in the foreground.
+Use reachable public or LAN addresses or an externally configured VPN; the app includes
+no VPN SDK. Hosting listens on all network interfaces, exposing TCP 30456 to
+reachable peers (including other interfaces); use trusted networks only.
+Ensure TCP 30456 can reach the relay. Fully exit the app and reopen
+after changing settings. Returning through the app icon or resuming a running
+game retains its existing process settings.
+
+Preferences persist per app package. `GameActivity.launch` copies them into a
+cold launch Intent so the separate game process receives the library's current
+snapshot without relying on cross-process SharedPreferences cache refresh.
+The production startup applies it through Android `Os.setenv` before Host
+creation, without `DebugEnvironment` or debug build flags. A nonempty existing
+`S2A_LDN_SERVER` preserves all externally supplied LDN environment settings as a
+unit. Direct cold starts without a snapshot read persisted settings.
+
+Once-per-process application matches the supported game lifecycle:
+`MainActivity.stopGame` admits native stop, `bridge.cpp` transfers to shared
+`s2a_host_shutdown`, and `runtime/src/lifecycle.c` terminates with `_exit` (the
+Android watchdog also exits on timeout). The library waits for the old game PID
+to disappear before switching games. Activity recreation/resume is not a new
+configuration window: shared `Host.LdnServer` is cached statically. The Java
+10-second task-finish fallback alone does not prove process death; device
+lifecycle validation remains required.
+
+`python3 android/tests/ldn_settings_test.py` covers policy mapping, external
+precedence, empty-client fallback, strict IPv4 validation, offline injected TCP
+success/failure and port/timeout contracts, release wiring and negative controls.
+`python3 android/tests/ldn_dialog_test.py` compiles the real settings dialog with
+Android stubs and an offline connector: invalid input stays open, failed tests
+allow saving, late callbacks respect dialog/Activity lifetime, and an ignored
+address-error negative control fails. Java policy tests compile the real policy
+with `javac`; Android wiring checks inspect the source. These do not replace APK
+or device validation. Device
+acceptance still needs a Release APK, a full restart, host/client environment
+receipts, and two peers on a reachable relay.
+
+## FPS overlay
+
+In the game library, **Show FPS and memory (FPS = successful frame submissions)** controls the
+game overlay for this app package. It is off by default and persists across
+launches. The existing `s2arm.fps=on|off` Intent override writes the same
+`display` / `fps` preference; returning to the library refreshes its checkbox.
+**Overlay position** (below the checkbox) docks it top center (default), top left,
+top right, bottom left or bottom right (`display` / `fps_pos` 0–4; Intent override
+`s2arm.fps_pos=0..4` on the launch intent; a running game picks up a change at its next start). The second line shows the
+battery temperature (sticky battery broadcast, tenths of a degree) and the system
+heat level (`PowerManager.getCurrentThermalStatus`, 0–6); either reads `—` when
+unavailable. CPU / GPU temperature, load and per-part power are not shown: an
+ordinary app cannot read those sysfs nodes on Android 12+ on most devices.
+The library does not load the native runtime or start an overlay timer.
+
+The overlay refreshes once per second. NVN direct sessions read the atomic
+successful-present counter through `s2a_android_nvn_present_count`; Vulkan
+guest-direct sessions and the legacy counter retain their existing sources.
+Missing windows, acquire timeouts and failed presents do not add NVN samples.
+This is a submission rate, not the screen refresh rate or GPU completion rate.
+
+The overlay is one line, `NN FPS · X.X GB` (Chinese UI: `NN 帧 · X.X GB`), the same
+wording as the iOS / Mac brief overlay (`s2a_hud_brief`, `runtime/src/hud.c`;
+strings verbatim from `S2A_UI_HUD_BRIEF(_EN)`). The frame count is rounded to a
+whole number. Every five seconds in the foreground, the overlay adds anonymous resident memory
+(`RssAnon` in KiB from `/proc/self/status`) and the guest memfd's allocated
+bytes (`st_blocks × 512`). Shared aliases count once. Sparse holes consume no
+blocks, and larger backing pages count at their allocated size. Allocated blocks
+can include swapped pages. File-backed RSS and separate GPU/dma-buf allocations
+are outside this estimate. If either input is unavailable the overlay shows `—`;
+the first sample and a paused/stopping session show `— FPS · —`; a valid sample
+with no new submissions shows `0 FPS · …`. Memory does not include driver-side
+GPU allocations accounted outside the process mappings.
+
+Host coverage: `bash android/core-runtime/fps-tests/test.sh`,
+`python3 android/tests/nvn_present_count_test.py` and `PerfBriefTest` (in `android/test.sh`). Diagnostic UI coverage uses
+`-Ps2arm.testRunner=org.s2arm.android.FpsOverlayInstrumentation`; add the existing
+debug-only `-Ps2arm.testAppIdSuffix=.w2` for an isolated install when needed.
+The runner restores only the original FPS preference. Diagnostic samples are
+unavailable and do not certify real NVN game frame rates.
+
+The separate `android_fps_table` CTest exercises the 60 FPS patch table, not
+the overlay sampler. Its enabled scenario explicitly sets `S2A_FPS60=1`;
+leaving the variable unset preserves the game's native frame-rate policy.
+
+The protected device runner requires a POSIX host (`fcntl`, `fork`, and
+process-exit monitoring); native Windows Python cannot provide this lock.
+Its `getprop` preflight accepts multiline property values, including boot
+history, while still rejecting malformed, duplicate, or incomplete records.
+This does not bypass debug-property admission or installation-state protection.
 
 ## Which build path to use
 
@@ -81,8 +297,8 @@ AOT hosts). The sections below keep the Docker recipe for Linux / WSL hosts.
 ## Build with Docker (Linux / WSL hosts)
 
 Pinned tools: JDK 17, Gradle 9.8.1, Android Gradle Plugin 9.4.1, SDK / target 36,
-build-tools 36.0.0, NDK 29.0.14206865, CMake 3.31.6. Minimum OS is Android 10
-(API 29); only `arm64-v8a` is packaged. Native code queries the actual host page
+build-tools 36.0.0, NDK 29.0.14206865, CMake 3.31.6. The current package declares
+minSdk 30 (Android 11, see "Supported devices" above); native code is built for API 34. Only `arm64-v8a` is packaged. Native code queries the actual host page
 size, and the library / APK are built with 16 KB alignment.
 
 From the repository root:
@@ -100,7 +316,7 @@ the image tag exists; it does not validate the recipe label.
 The image build was verified on 2026-10-22 (about 6 minutes in WSL). Before
 Gradle, the build runs `cs/build.sh` (.NET SDK and NativeAOT libraries) and
 `openssl/build.sh` (OpenSSL 3.5.9 for .NET's crypto); in the single-library
-build `cs/build.sh` also runs `codecs/build.sh` (libopus and libvpx). All of them
+build `cs/build.sh` also runs `codecs/build.sh` (libopus, libvpx, dav1d and libavc; dav1d needs `meson` and `ninja`). All of them
 download pinned, checksum-verified sources on first use and then reuse the cache
 volume, so the first build needs network access. `openssl/build.sh` needs the full Perl that
 this image installs. The `dm-android-build:1` image from `xbl-android` has the
@@ -411,35 +627,53 @@ also has one more platform signal handler without `SA_ONSTACK` (45) than Android
 
 ## Physical gamepad mapping
 
-Physical controllers use `position` mapping by default. Use `s2arm.gamemap=label`
-to match the A/B/X/Y labels reported by an Xbox-layout controller:
+The face-button layout is the same `padFace` choice as iOS and Mac (`runtime/src/pad.c`):
+`auto` (default) follows the printed letters, `switch` puts Switch A on the right button,
+`xbox` puts it on the bottom button. Android key codes are positional on every controller
+(AOSP key layouts send `BUTTON_A` for a Nintendo pad's bottom "B"), so `auto` is the Switch
+layout on Nintendo pads (vendor `057e`, or a name with Nintendo / Switch / Joy-Con) and the
+Xbox layout on everything else (PlayStation: × confirms). Pick it in the in-game four-finger
+menu ("Controller button layout", shown while a controller is attached) or with an intent:
 
-| Android button | `position` (default) | `label` |
+| Android button (position) | `switch` | `xbox` |
 |---|---|---|
-| A | Switch B (`0x0002`) | Switch A (`0x0001`) |
-| B | Switch A (`0x0001`) | Switch B (`0x0002`) |
-| X | Switch Y (`0x0008`) | Switch X (`0x0004`) |
-| Y | Switch X (`0x0004`) | Switch Y (`0x0008`) |
+| A (bottom) | Switch B (`0x0002`) | Switch A (`0x0001`) |
+| B (right) | Switch A (`0x0001`) | Switch B (`0x0002`) |
+| X (left) | Switch Y (`0x0008`) | Switch X (`0x0004`) |
+| Y (top) | Switch X (`0x0004`) | Switch Y (`0x0008`) |
 
 ```sh
-adb shell am start -n org.s2arm.android/.MainActivity --es s2arm.gamemap label --es s2arm.touchlog on
-adb shell am start -n org.s2arm.android/.MainActivity --es s2arm.gamemap position
+adb shell am start -n org.s2arm.android/.MainActivity --es s2arm.gamemap xbox --es s2arm.touchlog on
+adb shell am start -n org.s2arm.android/.MainActivity --es s2arm.gamemap auto
 ```
 
-For a per-game APK, use its application ID with the same `org.s2arm.android.MainActivity`
-class. The option applies to physical face buttons only. Sticks, the D-pad, shoulder
-buttons and the on-screen pad keep their existing mappings. Unknown modes are rejected.
+The older values still work: `position` = `switch`, `label` = `xbox` (a saved
+`gamepadMapping` from before carries over). For a per-game APK, use its application ID with
+the same `org.s2arm.android.MainActivity` class. The option applies to physical face buttons
+only. Sticks, the D-pad, shoulder buttons and the on-screen pad keep their existing mappings.
 
-A new intent with this extra changes the current Activity's mode immediately and saves
-it in app-private preferences. An intent without it keeps the current mode; a later
-launch restores the saved mode. The first launch defaults to `position`. Unknown modes
-are rejected with an error message before they are saved; the previous saved mode remains
-active. The option is also a running-session control when a development runtime is loaded.
-Focus loss clears input but keeps the mode.
+A new intent with this extra changes the current Activity's layout immediately and saves
+it in app-private preferences (`padFace`). An intent without it keeps the current layout; a
+later launch restores the saved one. Unknown values are rejected with an error message before
+they are saved; the previous layout remains active. The option is also a running-session
+control when a development runtime is loaded. Focus loss clears input but keeps the layout.
 
-`GamepadStateTest` covers both mappings, release after switching while held, reset,
-and independent hat/trigger input. These are host tests of the production state
-implementation; physical-controller validation of `label` mode is still pending.
+Custom layouts (#528 item 10, same model as the Mac "Button layout" editor): the layout is a
+permutation byte from the shared `runtime/include/s2a_pad_face.h` (`PadFace`), one for
+Switch Pro / Joy-Con pads and one for every other pad (`padFaceMap` / `padFaceMapNintendo`
+in the same preferences; before either is saved, the `padFace` preset applies to both). The
+four-finger menu's "Controller button layout" shows the group of the pad in hand: Automatic,
+the other common layout (Switch layout for other pads, Xbox layout for Nintendo pads), or
+"Customize…", which lists the four physical buttons ("A (bottom) → Switch A") and lets each
+pick the Switch button it presses; picking one swaps it with the button that pressed it, so
+all four stay usable. Changes apply at once and are saved for that group only. The adb extra
+above still sets a preset for both groups. The Mac's in-game L3 + R3 overlay is not done here.
+Only host tests cover this; it has not been tried with a physical controller.
+
+`GamepadStateTest` covers all three layouts on Nintendo and other pads, the older values,
+kind detection, release after switching while held, reset, and independent hat/trigger input.
+These are host tests of the production state implementation; physical-controller validation
+is still pending.
 
 The diagnostic APK also has an SDK-only instrumentation runner (no third-party test dependency):
 
@@ -449,12 +683,32 @@ The diagnostic APK also has an SDK-only instrumentation runner (no third-party t
 adb shell am instrument -w org.s2arm.android.test/org.s2arm.android.GamepadMappingInstrumentation
 ```
 
-A successful run reports `passed=true`. It checks the real Activity, preferences, both face-button
-mappings, held-button switching/release, invalid values and Activity recreation, then restores the
-original mapping preference. It uses software KeyEvents; cold process restart and physical input
-are separate checks. `label` follows Android's reported A/B/X/Y key codes. A controller whose
-Android key layout reports a different X/Y code must still be checked against its printed labels;
-no controller-model override is applied.
+A successful run reports `passed=true`. It checks the real Activity, preferences, the default
+(`auto`, which software events without a device read as the Xbox layout), `switch`, the older
+`position` / `label` values, held-button switching/release, invalid values and Activity recreation,
+then restores the original preferences. It uses software KeyEvents; cold process restart and
+physical input are separate checks. A controller whose Android key layout reports a different X/Y
+code must still be checked against its printed labels; no controller-model override is applied.
+
+## Controller rumble and six-axis
+
+Player 1's controller is the one that last sent input (else the first attached gamepad).
+`PadFeedback.java` gives native (`native/phone_feedback.c`) its motors and sensors:
+
+- Rumble: a controller with a motor rumbles instead of the phone (four-finger menu
+  "Controller rumble", on by default). Two motors (API 31 `InputDevice.getVibratorManager`,
+  id 0 left / strong, id 1 right / weak) get the left and right HD Rumble sides; one motor
+  (or Android 10/11 `InputDevice.getVibrator`) gets the stronger side. Same 1 s lease as the
+  phone motor.
+- Six-axis (API 31 `InputDevice.getSensorManager`, only while the game wants six-axis): a
+  controller with samples wins over the phone (`runtime/src/motion_pick.c`); switching drops
+  one frame, and the phone sensors rest after the controller has supplied samples for 2 s.
+  Android keeps each driver's axes, so the conversion is per vendor: PlayStation (DS4,
+  DualSense: x right, y face normal, z toward the player) and Nintendo (Pro, Joy-Con: x top,
+  y left, z face normal). Other vendors' sensors are not used (the phone gyro stays on).
+
+`phone_feedback_test` checks the axis conversion by pose (plus SDL's Nintendo-to-PlayStation
+shuffle as a cross-check), the per-side motor levels and the source routing.
 
 ## On-screen gamepad
 
@@ -468,7 +722,18 @@ no controller-model override is applied.
   between face buttons.
 - **D-pad:** 8 sectors with a centre dead zone, so diagonals press two directions.
 - **Layout:** fills the area inside the system bars and cutouts in landscape; in
-  portrait it sits in a landscape-shaped box at the bottom.
+  portrait it sits in a landscape-shaped box at the bottom. Geometry is an F01
+  layout (`TouchLayout`, the iOS `ios/layouts/layout.schema.json` format)
+  projected into that box: the built-in one is `TouchLayout.androidDefault`, and
+  the four direction keys form one D-pad disc. Unlike iOS, Android sticks are
+  fixed at the centre of their activation region.
+- **Touch menu (no adb):** hold four fingers for 1.5 s. *Edit button positions*
+  dims the game and lets every key, the D-pad and both sticks be dragged; *Save*
+  writes the player's layout for this game to `files/touch-layouts/<title id>.json`
+  (the diagnostic app uses `app.json`), *Default* deletes it. *Touch passthrough*
+  sends touches that miss the controls to the game, and is remembered per game;
+  it is listed only in builds with `-Ps2arm.experimentalTouch=true` (the native
+  transport is off by default).
 
 The Activity merges the pad with a physical controller before publishing through
 `s2a_vpad_read`: buttons are OR'ed, and each stick comes from whichever is
@@ -477,6 +742,8 @@ connected. Focus loss, pause and device changes release it.
 
 Debug extras: `--es s2arm.touchpad on|off|auto`, and `--es s2arm.touchlog on`,
 which logs the layout and every change of the published input.
+`--ez s2arm.experimental_touch true|false` still switches passthrough for one run
+without changing the remembered choice.
 
 Checked on the Redmi K50 Ultra (landscape, 2026-10-22) with injected touches
 (`input motionevent`, sent only while this app was in front):
@@ -532,8 +799,10 @@ All of it is listed in one index.
   and the shared address-requirement collector; the Python backend needs the
   pinned Capstone/LZ4 modules. Android defaults are `spin=0`, `sdk_addr_cut=1`;
   explicit `S2A_REWRITE_SPIN` / `S2A_SDK_ADDR_CUT` settings are preserved.
-  Incomplete output, wrong target/ABI, rewrite gaps and nonzero `LOAD_BIAS`
-  are rejected before replacing an old package. The v2 address table is bound
+  Incomplete output, wrong target/ABI, rewrite gaps and an invalid `LOAD_BIAS`
+  are rejected before replacing an old package. A module whose data shares the
+  last text page carries `LOAD_BIAS` (as on Apple): the mapper places
+  `base + DATA_OFF` on a 16 KiB host page, so that page stays writable. The v2 address table is bound
   to the original NSO/NPDM and indexed beside both `exefs/main.npdm` and
   `modules/main.npdm`; changing it changes `contentRoot`.
   This is a development/test adapter for the unified Android target: the
@@ -586,19 +855,18 @@ All of it is listed in one index.
     5. `current.json` is switched by a flushed temp file and a rename, recording
        `previousContentRoot`.
 
-    Any failure, or a killed process, leaves the previous version active. Stale
-    `.staging` folders are removed at startup.
-  - **Versions share storage.** Each file is stored once, under its SHA-256, in
-    `objects/<aa>/<sha256>`: checked, then read-only. A revision's files are hard
-    links to those objects: a hard link is an ordinary directory entry, not a
-    symbolic link, so package readers that reject links (the offline shader pack
-    validator) see regular files. An update stores only the files it changes.
-    The previous version is kept for rollback at the cost of the files that
-    differ. Objects no revision uses are deleted. If a hard link is refused for
-    one path, the stored object is copied into the revision instead; if hard
-    links are refused entirely, every file is copied into the revision and no
-    store is kept, so no file is ever stored twice. A file already stored is not
-    read from the package again.
+    A managed revision syncs its file data and directories before activation.
+    Recovery keeps the old revision when the pointer was not switched, or
+    retains the complete new revision after activation. Staging folders and
+    interrupted replacements are recovered under the game lock.
+  - **Versions share storage.** Managed private revisions store checked,
+    read-only files in `objects/<aa>/<sha256>` and expose them through relative
+    file links. A delta reuses an unchanged object when the previous index and
+    its verified file stamp agree. A missing or stale stamp requires a hash
+    check. The previous revision continues to reference its objects for
+    rollback. Generic offline shader packs require regular files and use hard
+    links or checked copies. A delta from a legacy plain revision uses checked
+    copies until that revision is migrated.
   - Game files are only read. Rewritten modules are copied into anonymous memory
     by `native/module.c`, never mapped executable from storage.
 - **Load check:** the panel lists installed games, and maps each module through
@@ -638,7 +906,15 @@ python3 android/tools/game_apk.py --resources build/pack/<game> \
   android/app/build/outputs/apk/debug/app-debug.apk build/pack/<game>-res   # what that app installs
 ```
 
+出包链路（`pack/targets/android/package.py`）给 `--resources` 加 `--reuse-from <上一个已发布 release 的 resources/>`：上一包自己的 index 里与新包同路径、同大小、同 SHA-256 的**只读**文件改成硬链接，不再各写一份（ext4 没有 reflink，以前每个 release 的 `resources/` 都是一整份 RomFS）。链接后仍逐个核新包的 index；上一包不可用（读不出、与输出或输入重叠）、跨盘、链接被拒、文件可写或字节已变的，一律退回复制。所以同一台机器上相邻 release 的只读文件共享同一个 inode：别原地改 release 里的文件（先改权限再写会同时改到两个包），删哪个 release 都不影响另一个。
+
 构建后的设备部署统一用 `python3 android/tools/deploy_game.py --pack <完整源包> --apk <最终签名APK> --serial <设备> --mode direct`。
+
+要在正式包恢复已有进度，先关闭游戏，在游戏库选中目标游戏，打开设置面板的「导入存档备份」，用系统文件选择器选择 Mac 或 iPhone 导出的 `.s2asave`。核对检查结果再确认恢复，现有存档会先备份。
+
+QA 可在设备租约内给同一部署命令加 `--save-archive <备份.s2asave> --no-start`。应用完成恢复后，部署回执的 `saveImport` 包含标题号、恢复的文件数和字节数、以及相对于应用私有文件目录的备份位置。无旧存档时位置为空。确认回执后在游戏内选择继续，并验证预期的检查点场景。
+
+导出存档（#528 第 12 项）：同样在游戏库选中游戏、打开设置面板，点「导出当前存档…」或「导出恢复前备份…」（文案同 iOS 存档页）。游戏正在运行时也能导出（维护方定）：这一款的存储锁在游戏进程手里时，库页不拿锁，请求带 `hostRunning=true`，共用存档服务只放只读操作、不跑恢复；导当前存档时提示「游戏正在运行：导出的是最近一次存盘的存档。」。服务导出前后各算一次存档指纹，赶上游戏存盘报 `save_changed`，库页隔 1 秒重试、共 3 次，还不行就提示「游戏正在存盘，请稍后再导出。」。这一款正在安装或处理存档（锁在库页自己手里）时提示稍后再导。当前存档由共用存档服务的 `export` 写成 `.s2asave`（先放在应用缓存 `save-exports/`，拷出后删除；每次导出前清掉上次留下的临时副本和服务没收尾的 `.partial`）；恢复前备份是上次恢复时服务留下的 `before-restore.s2asave`，原样拷出、不删。两者都经系统「保存到文件」交给玩家选位置；拷失败会删掉那个没写完的文件。没有存档 / 没有恢复前备份时只提示一句，不生成文件。逻辑在 `SaveExport`（宿主单测 `SaveExportTest`）。
 脚本冻结 APK、生成配套资源绑定、安装、导入并核对设备 APK 哈希，避免重编后反复出现 `artifact.apk.sha256` 不匹配。
 同资源版本仅更新 APK 时加 `--refresh-existing`，通过正常安装事务刷新绑定，无须重传 RomFS。
 已绑定的资源目录可改用 `--resources <目录>`；默认导入后启动并等待接受，`--no-start` 只导入。导入仅指定本次暂存目录。
@@ -718,7 +994,7 @@ Checked on the Redmi K50 Ultra (2026-10-23, synthetic package, versionCode 3):
   artifact is for versionCode 99, this app is 3";
 - the app was uninstalled afterwards.
 
-### Distribution constraints (2026-10-28 research, `docs/研究/情报/20261028_安卓16KB页与鸿蒙可执行内存.md`, `20261028_方向三四增量跟踪.md`)
+### Distribution constraints (2026-10-28 research)
 
 Per-game APKs are built by the player and sideloaded; they are never published
 through Google Play. Google's developer verification changes what sideloading
@@ -834,7 +1110,7 @@ are; the replacement is bound to that exact installed APK.
     extra the running Activity does not handle (cold-start extras such as
     `s2arm.console_mode`), or carries none at all (a plain `am start -n`).
   - A control intent carries only the extras the running Activity handles
-    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.orientation`,
+    (`MainActivity.CONTROL_EXTRAS`: `s2arm.finish`, `s2arm.fps`, `s2arm.fps_pos`, `s2arm.orientation`,
     `s2arm.panel`, `s2arm.touchpad`, `s2arm.touchlog`, `s2arm.experimental_touch`,
     `s2arm.release_stall_ms`, `s2arm.stop_stall_ms`, `s2arm.request_stop`). It steers the
     running session whatever library it runs.
@@ -918,7 +1194,7 @@ Microsoft's release metadata. It then publishes NativeAOT shared libraries for
   - **Opus and VP8 decoding** (implementation plan §6.2 / §6.3). The service layer
     binds `s2a_opus` (Horizon's `HardwareOpusDecoder`) and `s2a_vpx` (Nvdec's
     `VpxVp8Decoder`), C shims in `services/opus` and `services/vpx` that Apple links
-    statically. `codecs/build.sh` builds the same libraries for the NDK (API 29),
+    statically. `codecs/build.sh` builds the same libraries for the NDK (API 34),
     with the version, source SHA-256 and configure options read from
     `services/*/build.sh`. It also builds each shim into one archive with its
     library. `cs/build.sh` appends both archives to `link.txt`, and the AOT project
@@ -990,10 +1266,11 @@ Packaged in the APK, in the same form as the root README's
 
 | Dependency | Version | License | Use |
 |---|---|---|---|
-| [OpenSSL](https://www.openssl.org) | 3.5.9 (`openssl-3.5.9.tar.gz`, sha256 `603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a`; the GitHub release and openssl.org agree) | Apache-2.0 | `libssl.so` / `libcrypto.so` for .NET's crypto on Android, which aborts the process without a loadable libssl. Built by `openssl/build.sh` with the NDK (`android-arm64`, API 29) from the pinned source, not stored in the repository |
+| [OpenSSL](https://www.openssl.org) | 3.5.9 (`openssl-3.5.9.tar.gz`, sha256 `603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a`; the GitHub release and openssl.org agree) | Apache-2.0 | `libssl.so` / `libcrypto.so` for .NET's crypto on Android, which aborts the process without a loadable libssl. Built by `openssl/build.sh` with the NDK (`android-arm64`, API 34) from the pinned source, not stored in the repository |
 | [.NET runtime](https://github.com/dotnet/runtime) (NativeAOT runtime pack `linux-bionic-arm64`) | 10.0.14 (SDK 10.0.403, `compat/tree/global.json`) | MIT (third-party components such as LLVM libunwind under the notices in that package) | The C# service layer's runtime, linked from nuget.org's runtime pack by `cs/build.sh`, either into its own `.so` or into `libs2arm_android.so` (single-library build) |
 | [libopus](https://opus-codec.org) | 1.6.1 (pin and options from `services/opus/build.sh`) | BSD-3-Clause (with patent license notices) | Horizon's hardware Opus decoder (hwopus), linked into `libs2arm_android.so` by the single-library build. Built by `codecs/build.sh` with the NDK, not stored in the repository |
-| [libvpx](https://chromium.googlesource.com/webm/libvpx) | 1.15.0 (pin and options from `services/vpx/build.sh`; VP8 decoder only) | BSD-3-Clause plus patent grant (`PATENTS`) | Nvdec's VP8 video, linked into `libs2arm_android.so` by the single-library build. Built by `codecs/build.sh` with the NDK, not stored in the repository |
+| [libvpx](https://chromium.googlesource.com/webm/libvpx) | 1.17.0 (pin and options from `services/vpx/build.sh`; VP8 and VP9 decoders, with S2Arm's NVDEC hook patch `services/vpx/patches/`) | BSD-3-Clause plus patent grant (`PATENTS`) | Nvdec's VP8 video, and Nvdec's VP9 video by default (NVDEC jobs through the hook; the managed decoder takes any job libvpx cannot represent exactly; `S2A_NVDEC_VP9=managed` in debuggable builds turns it off), linked into `libs2arm_android.so` by the single-library build. Built by `codecs/build.sh` with the NDK, not stored in the repository |
+| [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.4 (pin and options from `services/dav1d/build.sh`; 8 / 16-bit, arm64 assembly) | BSD-2-Clause (`assets/licenses/dav1d-COPYING.txt`) | AV1 software decoding for the direct-mode video decoder (`graphics/nvn/gfx/nvn/nvn2_codec.c`, shim `services/dav1d/s2a_av1.c`), linked into `libs2arm_android.so` by the single-library build; CMake forces the weakly referenced shim in with `-u s2a_av1_open` (`core-link/CodecArchives.cmake`). Built by `codecs/build.sh` (`codecs/dav1d-build.sh`, meson + ninja) with the NDK, not stored in the repository |
 
 `verify-apk.py` requires each component's license files in `assets/licenses/`
 when its marker string appears in a packaged library. Matching by content rather
@@ -1112,21 +1389,15 @@ game compatibility.
 复用目录、离线限制及 Apple Silicon/Linux x64 支持矩阵见 [doctor 说明](doctor/README.md)。
 环境、编译、签名、安装与游戏验收分开报告；本入口不调用 Gradle、构建或部署。
 
-### Experimental in-process preparation (T05)
+### 运行时现场改写 NRO
 
-The opt-in [standalone JNI rewriter](rewriter/README.md) exposes `NativeRewriter`
-for private frozen NSO/table inputs and isolated staging outputs. It uses the shared
-C API with explicit Android options and serializes entries in its loaded library.
-`S2ARM_ANDROID_REWRITER=1` (or `-Ps2arm.rewriter=1`) enables its Gradle/CMake target
-and generated Capstone/LZ4 license assets; it is disabled by default. It does not
-change the game-launch bridge or the installer's activation authority.
-
-The Java-only gate compiles this facade. The actual host-JNI suite is run directly
-with `python3 android/tests/native_rewriter_test.py` and by the platform
-gate through `test.sh`, using JDK17, CMake and pinned offline C dependencies.
-The gate also executes the native ZIP admission tests in explicit format-fixture
-mode; supplying real NDK libraries remains a separate packaging check. Host
-JVM/NDK and native ZIP checks have separate evidence from APK/App UID/device checks.
+游戏库（`libs2arm_android.so`，game 模式）静态链入共享 C 改写器（`runtime/rewriter`，钉版 Capstone / LZ4；
+`core-link/Runtime.cmake` 的 `s2a_android_link_rewriter`，依赖目录按 `pack/rewriter.py` 同一顺序找，构建不下载）。
+nn::ro `LoadNro` 遇到包里没有的 NRO（游戏把它藏在自有加密归档里，出包时认不出）时，ro 服务把游戏已解开、
+已核过 NRR 登记哈希的字节交 `s2a_nro_keep`，`android/native/nro_rewrite.c` 当场转 NSO（`nro_nso.c`）、改写、
+产物进 `files/nro_rewrite/<ABI>-<改写器指纹>/<SHA-256>/` 缓存，ro 服务再调 `s2a_nro_map` 映射；以后起局直接命中缓存。
+缓存准入口径见 `../runtime/include/s2a_nro_rt.h`。Capstone / LZ4 许可随包（`assets/licenses/`，`verify-apk.py` 按库里的标记逐字节核）。
+原先另编的独立 JNI 改写库（`NativeRewriter`，缺省不编、App 里无人调用）已删，改写器在 App 里只有这一份。
 
 ## Game/static screenshot JPEG provider
 

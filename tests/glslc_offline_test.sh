@@ -8,7 +8,7 @@
 #   ③ 阶段：写 gl_Position → 顶点在前；EmitVertex → 几何在前；local_size_x → 计算在前；其余 → 片元在前；候选总含顶点 / 片元 / 几何
 #   ④ 键一致：三支源码（顶点 / 片元 / 编不过）经 build() 给假宿主编（2 路）→ .glslc → shader_split.glslc_shaders 出的键与阶段，
 #      等于按「游戏运行时」的读法（段头 +0x94 段数据、+0xc0 控制段 / +0xc4 代码区偏移、+0xc8 / +0xcc 长度，即 DxLib 交给 nvnProgramSetShaders 的两块）
-#      对控制段前 0x880 字节 + 代码区算的 sha256 前 16 位（宿主 hle_nvn.c keys_hash 的口径）；编不过的一支不出文件内容、计数 1
+#      对控制段前 0x880 字节（第 2 代：[0x790, 0x798) 与 [0x7d0, 0x7e8) 置零）+ 代码区算的 sha256 前 16 位（宿主 hle_nvn.c keys_hash / nvn_key.h 的口径）；编不过的一支不出文件内容、计数 1
 #   ⑤ 宿主崩 / 卡住（到墙钟上限）→ build() 报 [RED] 退 1、留那路宿主日志，不出半份当成功；⑥ need()：没有 GLSL 源码的真 NSO（shader_split_reuse 的自编夹具）→ 不需要
 #   ⑦ 源码在 RomFS 的 NRO 里：按 NRO0 认模块（不认普通文件）、跨模块去重、need() 把 NRO 源码算进「有没有源码」
 #   ⑧ 截断的 GLSLC 输出（魔数贴文件尾 / 控制段贴输出尾）跳过、不越界抛异常（审计 P2-45）
@@ -83,7 +83,11 @@ def runtime_key(o):   # 游戏运行时交给 nvnProgramSetShaders 的控制段 
     data = struct.unpack_from('<I', o, 0x94)[0]; co, ko, kn, cn = struct.unpack_from('<4I', o, 0xc0)
     ctl, code = o[data + co:data + co + cn], o[data + ko:data + ko + kn]
     own = struct.unpack_from('<I', ctl, 0x20)[0]
-    return hashlib.sha256(ctl[:own if 0x760 <= own < 0x880 else 0x880] + code).hexdigest()[:16]
+    n = own if 0x760 <= own < 0x880 else 0x880
+    k = bytearray(ctl[:n])
+    for a, b in ((0x790, 0x798), (0x7d0, 0x7e8)):   # 第 2 代键：两段易变字段在 n 之内的部分置零（宿主 nvn_key.h），这里照规格手写、不调被测实现
+        k[a:min(b, n)] = bytes(max(0, min(b, n) - a))
+    return hashlib.sha256(bytes(k) + code).hexdigest()[:16]
 sys.path.insert(0, os.path.join(H, "tests")); import fake_glslc_host as F
 want = {(runtime_key(F.output(vs, 0)), 'vs'), (runtime_key(F.output(fs, 1)), 'ps')}
 have = set()
@@ -135,6 +139,15 @@ ck([s for _, s in got] == [cs], f'⑨ 注释开头的源码整段认出（实 {[
 # ⑩ 只有版本头的格式串（GRID："#version %u es\n" 等，运行时拼源码用）、#version 前是代码而不是注释：都不算源码
 got = G.sources(b'\x01' * 8 + b'\0#version %u es\n\0#version %u core\n\0int x;\n' + vs + b'\0')
 ck(got == [], f'⑩ 版本头片段 / #version 前有代码 → 0 支（实 {[s[:30] for _, s in got]}）')
+# ⑩b 走真加载器（nso_syms.load 从 NSO 文件读；单测别处都直接喂 bytes，它返回 bytearray 时曾整单出包中断）：照样认得出、跨模块去重，源码是 bytes
+body = b'\x01' * 8 + b'\0' + vs + b'\0' + cs + b'\0'; h = bytearray(0x100); h[0:4] = b'NSO0'   # 三段都不压缩，内容全放第 0 段
+for i, (mo, n) in enumerate(((0, len(body)), (0x1000, 0), (0x2000, 0))):
+    struct.pack_into('<III', h, 0x10 + 0x10 * i, 0x100 + (len(body) if i else 0), mo, n); struct.pack_into('<I', h, 0x60 + 4 * i, n)
+with tempfile.TemporaryDirectory() as td:
+    p10 = os.path.join(td, 'main'); open(p10, 'wb').write(bytes(h) + body); img10 = G.nso_syms.load(p10)
+try: got = G.all_sources(img10, [('m.nro', b'\x02\0' + vs + b'\0')])
+except TypeError as e: got = [('抛', repr(e))]
+ck([s for _, s in got] == [vs, cs] and all(type(s) is bytes for _, s in got), f'⑩b 真加载器的映像（{type(img10).__name__}）→ 2 支、去重、bytes（实 {[(l, s[:30]) for l, s in got]}）')
 # ⑪ 要编（导入 glslcCompile、有模块带编译器）但认不出整段源码：打黄行、退出 0（交运行时现编），不报红停
 sv = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv)
 G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: []; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
@@ -144,6 +157,37 @@ try:
 except SystemExit as ex: code = ex.code
 G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv = sv
 ck(code in (0, None) and '【黄】' in out.getvalue() and '[RED]' not in out.getvalue(), f'⑪ 认不出源码 → 黄行、退出 0（实 退出 {code}：{out.getvalue()[:80]!r}）')
+# ⑫ ExeFS 里带 NSO 魔数却解析不了的模块（审计 P2-209）→ [RED] 退 1，不答「不需要」；不是 NSO 的旁路文件照旧跳过
+ex12 = os.path.join(T, 'exefs12'); os.makedirs(ex12)
+open(os.path.join(ex12, 'subsdk1'), 'wb').write(b'NSO0' + b'\0' * 12)          # NSO 魔数、头截断：load 必抛
+open(os.path.join(ex12, 'datafile'), 'wb').write(b'not an nso at all')           # 旁路数据文件
+main12 = b'#version 450\nvoid main(){}'
+sv12 = G.nso_syms.dynsyms
+G.nso_syms.dynsyms = lambda img: [('glslcCompile', False, 0)] if img == main12 else sv12(img)   # main 导入 glslcCompile（夹具不造整个 NSO）
+out = io.StringIO(); code = 0
+try:
+    with contextlib.redirect_stdout(out): r12 = G.need(ex12, main12)
+except SystemExit as ex: code = ex.code; r12 = None
+ck(code == 1 and '[RED]' in out.getvalue() and 'subsdk1' in out.getvalue(), f'⑫ NSO 魔数却解析不了 → [RED] 退 1（实 退出 {code}、返回 {r12!r}：{out.getvalue()[:90]!r}）')
+os.remove(os.path.join(ex12, 'subsdk1')); out = io.StringIO(); code = 0
+try:
+    with contextlib.redirect_stdout(out): r12 = G.need(ex12, main12)
+except SystemExit as ex: code = ex.code; r12 = None
+ck(code in (0, None) and r12 is not None and r12[0] is None and '定义它' in r12[1], f'⑫ 只剩非 NSO 的旁路文件 → 跳过、答没有模块定义它（实 {r12!r}）')
+G.nso_syms.dynsyms = sv12
+# ⑬ 产物根还没改写（没有 main.fixups.tsv，Windows / Linux 首次出包抽取排在改写前面）：gamedec 执行原样 exefs/main → 照编；Mac 宿主要装改写后的模块 → [RED]
+r13 = os.path.join(T, 'r13'); os.makedirs(r13); sv13 = (G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv, os.environ.get('DM_GLSLC_HOST'))
+G.need = lambda *a: ('subsdk1', ''); G.all_sources = lambda *a: [('main@0', vs)]; G.romfs_nros = lambda r: []; G.nso_syms.load = lambda p: b''
+for nm, rc13, mark in (('gamedec.exe', 0, '编成 1 支'), ('s2arm-host', 1, '先跑改写阶段')):
+    h13 = os.path.join(r13, nm); shutil.copy(host, h13); os.environ['DM_GLSLC_HOST'] = h13
+    sys.argv = ['glslc_offline.py', r13, os.path.join(r13, 'o_' + nm)]; out = io.StringIO(); code = 0
+    try:
+        with contextlib.redirect_stdout(out): G.main()
+    except SystemExit as ex: code = ex.code or 0
+    ck(code == rc13 and mark in out.getvalue(), f'⑬ 没改写的根、宿主 {nm} → 退 {rc13}、「{mark}」（实 退出 {code}：{out.getvalue()[:110]!r}）')
+G.need, G.all_sources, G.romfs_nros, G.nso_syms.load, sys.argv = sv13[:5]
+if sv13[5] is None: del os.environ['DM_GLSLC_HOST']
+else: os.environ['DM_GLSLC_HOST'] = sv13[5]
 shutil.rmtree(T)
 print('GLSLC 离线编单测：' + ('全通' if not bad else f'{bad} 项不通'))
 sys.exit(1 if bad else 0)

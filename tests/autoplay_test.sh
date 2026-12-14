@@ -1,16 +1,17 @@
 #!/bin/bash
-# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 4 倍速）：bash tests/autoplay_test.sh
+# 自动玩家「AI 看屏驾驶」单测（假宿主 t_autoplay.c + 假驾驶员 fake_vision.sh，判据时钟 8 倍速：12-13 由 4 倍速提上来，门禁机实测 3 遍全绿、94 → 65 秒；16 倍速多红 5 条，余量一倍）：bash tests/autoplay_test.sh
 # 期望全部按规格手推（体验线_AI驾驶重构规格.md 单测清单），不跑被测实现也算得出：
 #   ① 菜单按 A 变页  ② 没变化的键进 tried 并传给驾驶员  ③ 可玩但读数没到不打 MARK  ④ 双证打 MARK（字面、ap_mark.png、小结字段）
 #   ⑤ 低帧（一帧 100 ms）放行仍对  ⑥ 步数上限 → 导航卡住 + ap_stuck.png  ⑦ 学路线第二局回放导航不问模型、到学过的进局页只问一次确认可操控  ⑧ 回放对不上交回 AI
 set -u; H=$(cd "$(dirname "$0")" && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
+[ "$(uname -s)" = Darwin ] && command -v xcrun > /dev/null || { echo "autoplay：假宿主要 CoreGraphics / ImageIO 框架 + iOS SDK 语法编译，要 macOS + Xcode，本机 $(uname -s) 没跑（环境未就绪）"; exit 75; }
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 read -r -a WEAK <<< "$(python3 "$H/../tools/weak_link_decl.py" flags autoplay)"   # 放行参数按 autoplay.c 的「弱链接[autoplay]」登记生成
 clang -O1 -Wall -Werror -o $T/t_autoplay $H/autoplay/autoplay.c $H/autoplay/t_autoplay.c -framework CoreGraphics -framework ImageIO -framework CoreFoundation \
   "${WEAK[@]}" 2> $T/cc.log || { cat $T/cc.log; echo "不通 编译"; exit 1; }
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fsyntax-only -Wall -Werror $H/autoplay/autoplay.c 2> $T/ios.log
 ck "编译（-Wall -Werror）+ iOS SDK 语法编译$( [ -s $T/ios.log ] && head -2 $T/ios.log | tr '\n' ' ')" '[ ! -s $T/ios.log ]'
-export S2A_AP_TIMESCALE=4 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
+export S2A_AP_TIMESCALE=8 S2A_VISION_SH=$H/autoplay/fake_vision.sh S2A_AP_LOOP_S=4 S2A_AP_LEARN_DIR=$T/learn_none
 run() { local d=$T/$1; shift; mkdir -p $d; env "$@" timeout 150 $T/t_autoplay $d "${SCN}" > /dev/null 2>&1; echo $? > $d/rc; }
 MAP_OK='TITLE=A;MENU=A;GAME=LS_RIGHT:play'
 SCN=ok      run ok      FAKE_MAP=$MAP_OK &
@@ -19,6 +20,7 @@ SCN=lowdraw run low     FAKE_MAP=$MAP_OK S2A_AP_MAX_STEPS=6 &
 SCN=lowdraw run lowesc  FAKE_MAP='TITLE=A;MENU=A;GAME=LS_RIGHT:play55' FAKE_ESC_PLAY=1 S2A_AP_MAX_STEPS=8 &
 SCN=lowdraw run lowno   FAKE_MAP='TITLE=A;MENU=A;GAME=LS_RIGHT:play55' S2A_AP_MAX_STEPS=6 &
 SCN=stuck   run stuck   FAKE_MAP='TITLE=A/B/X/Y' S2A_AP_MAX_STEPS=4 &
+SCN=noshot  run noshot  FAKE_MAP=$MAP_OK S2A_SNAP_RESTORE=/nonexistent S2A_AP_NOSHOT_S=2 &   # 即时存档恢复局：出帧在涨、截图一直拿不到
 SCN=titlex  run tx      FAKE_MAP='TITLE=A/X;MENU=A;GAME=LS_RIGHT:play' S2A_AP_LEARN_DIR=$T/learn_x S2A_AP_PROGRAM_ID=0100000000ab0002 &
 SCN=ok      run learn1  FAKE_MAP=$MAP_OK S2A_AP_LEARN_DIR=$T/learn S2A_AP_PROGRAM_ID=0100000000ab0001 &
 SCN=pingpong run pp    FAKE_MAP='TITLE=A;MENU=B/X;GAME=LS_RIGHT:play' &
@@ -74,7 +76,18 @@ SCN=coop    run coop    FAKE_MAP='TITLE=A/2:A/A;MENU=A;GAME=LS_RIGHT:play' &
 SCN=pflash  run pflash  FAKE_MAP='TITLE=PLUS/A;MENU=A;GAME=LS_RIGHT:play;PAUSE=PLUS' S2A_AP_MAX_STEPS=16 &
 SCN=pmenu   run pmenu   FAKE_MAP='TITLE=PLUS/A;MENU=PLUS/A;GAME=LS_RIGHT:play' S2A_AP_MAX_STEPS=16 &
 SCN=cstay   run cstay   FAKE_MAP='TITLE=A;MENU=A;GAME=LS_RIGHT:play' FAKE_ESC_MAP='TITLE=X' S2A_AP_MAX_STEPS=12 &
-SCN=ok      run nokey   FAKE_MAP=$MAP_OK S2A_VISION_SH= HOME=$T/nohome &
+SCN=ok      run nokey   FAKE_MAP=$MAP_OK S2A_VISION_SH= S2A_VISION_BACKEND=or HOME=$T/nohome &
+# ⑨b 显式 cli 后端（本机 claude CLI）：PATH 上没有 claude（只放 timeout）→ 起步报红、不问；⑨c 驾驶员回「不可用」（退出 3 + unavailable）→ 红停、只问 1 次、收局理由带原因
+mkdir -p $T/nocli_bin; ln -sf "$(command -v timeout)" $T/nocli_bin/timeout
+cat > $T/unavail_vision.sh << 'SHEOF'
+#!/bin/bash
+echo 1 >> "$(dirname "$1")/../unavail_calls"
+echo '{"keys": [], "playable": false, "why": "本机 claude CLI 没登录（假）", "unavailable": true}' > "$2"
+exit 3
+SHEOF
+SCN=ok      run nocli   FAKE_MAP=$MAP_OK S2A_VISION_SH= S2A_VISION_BACKEND=cli PATH=$T/nocli_bin:/usr/bin:/bin HOME=$T/nohome_c &
+SCN=ok      run norelay FAKE_MAP=$MAP_OK S2A_VISION_SH= HOME=$T/nohome_d PATH=$T/nocli_bin:/usr/bin:/bin &
+SCN=ok      run unavail FAKE_MAP=$MAP_OK S2A_VISION_SH=$T/unavail_vision.sh &
 SCN=ok      run hold    FAKE_MAP=$MAP_OK S2A_AP_HOLD=A &
 # ㉟ 局内段回放真机 padrec（S2A_AP_PADREC=<录像>@<起始帧>）：起始帧前一行（B，开放时先按住）、存档行跳过；之后 5 行、长 52 帧，A 从第 0 帧按到第 40 帧
 printf '# 构建号 x\n90\t0x2\t0\t0\t0\t0\t0\n100\t0x1\t0\t0\t0\t0\t10\n120\t0x1\t-30000\t0\t0\t0\t20\n140\t0\t0\t0\t0\t0\t30\n145\t存档\t1\t40\n150\t0x2\t0\t0\t0\t0\t50\n152\t0\t0\t0\t0\t0\t60\n' > $T/pad.tsv
@@ -83,6 +96,11 @@ SCN=ok      run padrec  FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/pad.tsv@100 &
 mkdir -p $T/padrel/padrec; cp $T/pad.tsv $T/padrel/padrec/pad.tsv
 SCN=ok      run padrel  FAKE_MAP=$MAP_OK S2A_AP_PADREC=padrec/pad.tsv@100 &
 SCN=ok      run padbad  FAKE_MAP=$MAP_OK S2A_AP_PADREC=/nonexistent/pad.tsv@100 &
+# ㊿c 局时按录像长度定（12-09：录像比局时长，放到一半记成「导航卡住」）：录像自第 100 帧起、最后一次变化在第 400 帧（300 帧长），末行 99999 不改状态不算长度；
+#   假宿主标称 30 帧 → 放完要 300 ÷ 30 × 1.15 + 10 = 21.5 ≈ 22 秒 > 局时 20 秒：有顺延上限就顺延、放完；没有就当场报红、给出要设的局秒数
+printf '90\t0x2\t0\t0\t0\t0\t0\n100\t0x1\t0\t0\t0\t0\t0\n250\t0\t0\t0\t0\t0\t0\n400\t0x2\t0\t0\t0\t0\t0\n99999\t0x2\t0\t0\t0\t0\t0\n' > $T/padlong.tsv
+SCN=ok      run padext   FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_RUN_EXTEND_MAX=300 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
+SCN=ok      run padshort FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
 # ㉗ 远程信箱（iOS 真机局：Mac 侧 tools/vision_bridge.sh 经 devicectl 答）：本机没有脚本也没有密钥；假桥只答本会话的请求、写 done；
 #   开局前放一份上一局残留（v01.done 旧会话 + v01.json 答 B），自动玩家要清掉、不认
 mkdir -p $T/remote/vision; echo old-1 > $T/remote/vision/v01.done; echo '{"keys": ["B"], "playable": false, "why": "残留"}' > $T/remote/vision/v01.json
@@ -117,6 +135,7 @@ ck "④ 局内段截图请求 0 次、导航期 > 0（实为 总 / 局内段 = $
 # ⑤
 ck "⑤ 低帧（一帧 100 ms）：仍按 A A 进局打 MARK、翻页 2（实为 $(J slow presses_changed)）" 'L slow | grep -q "S2A 标记 MARK" && [ "$(J slow presses_changed)" = 2 ]'
 # ⑥
+ck "⑥b 恢复局出帧在涨、截图一直拿不到：2 秒报红收局，结论「出图在涨、截图拿不到」（旧：首帧兜底 900 秒，比局时长，整局不报）" 'L noshot | grep -q "【红】自动玩家：出图帧数在涨" && L noshot | grep -q "^自动玩家结论：没到 MARK；出图在涨、截图拿不到（2 秒）"'
 ck "⑥ 步数上限 4：结论「导航卡住（步数上限 4 步）」、ap_stuck.png、marked=False" 'L stuck | grep -q "^自动玩家结论：没到 MARK；导航卡住（步数上限 4 步）" && [ -s $T/stuck/ap_stuck.png ] && [ "$(J stuck marked)" = False ]'
 # ⑦
 lf=$T/learn/0100000000ab0001.tsv
@@ -125,12 +144,17 @@ ck "⑦ 第二局回放：导航 0 问、进局页确认 1 问（实为 $(calls 
 # ⑧
 ck "⑧ 回放对不上（学的是标题按 X，本局标题只认 A）：记「回放对不上」、交回 AI 问 1 次 + 进局页确认 1 次（实为 $(calls mism)）、打 MARK、路线重写成 A A MARK（实为 $(grep -v '^#' $T/learn_x/0100000000ab0002.tsv | cut -f2 | tr '\n' ' ')）" \
   'L mism | grep -q "回放对不上" && [ "$(calls mism)" = 2 ] && L mism | grep -q "S2A 标记 MARK" && [ "$(grep -v "^#" $T/learn_x/0100000000ab0002.tsv | cut -f2 | tr "\n" " ")" = "A A MARK " ]'
-ck "⑨ 缺省脚本没有 OpenRouter 密钥：报红「视觉测试员不可用」（判定脚本据此记未判）、没到 MARK、0 按键" 'L nokey | grep -q "【红】自动玩家：视觉测试员不可用（没有 .*openrouter.key）" && [ "$(J nokey marked)" = False ] && [ "$(J nokey presses)" = 0 ]'
+ck "⑨ 显式 OpenRouter 后端没有密钥：报红「视觉测试员不可用」（判定脚本据此记未判）、没到 MARK、0 按键" 'L nokey | grep -q "【红】自动玩家：视觉测试员不可用（S2A_VISION_BACKEND=or 要 OpenRouter 钥匙，没有 .*openrouter.key）" && [ "$(J nokey marked)" = False ] && [ "$(J nokey presses)" = 0 ]'
+ck "⑨d 不设后端（自动选）：没有中转站钥匙和地址、PATH 上也没有 claude → 起步报红、没到 MARK、0 按键" 'L norelay | grep -q "【红】自动玩家：视觉测试员不可用（没有中转站钥匙和地址" && L norelay | grep -q "本机也没有 claude CLI" && [ "$(J norelay marked)" != true ]' 
+ck "⑨b 显式 cli 后端（本机 claude CLI）PATH 上没有 claude：起步报红「本机没有 claude CLI」、没到 MARK、0 按键" 'L nocli | grep -q "【红】自动玩家：视觉测试员不可用（本机没有 claude CLI" && [ "$(J nocli marked)" = False ] && [ "$(J nocli presses)" = 0 ]'
+ck "⑨c 驾驶员回「不可用」：红停（不当成没答连问 3 次；实问 $(wc -l < $T/unavail/unavail_calls 2> /dev/null | tr -d ' ') 次）、收局理由带原因（$(J unavail why | cut -c1-80)）" \
+  'L unavail | grep -q "【红】自动玩家：驾驶员 #1 看屏驾驶员不可用：本机 claude CLI 没登录（假）" && [ "$(wc -l < $T/unavail/unavail_calls | tr -d " ")" = 1 ] && [ "$(J unavail marked)" = False ] && J unavail why | grep -q "导航卡住（看屏驾驶员不可用：本机 claude CLI 没登录（假））"'
 ck "⑩ 回到问过的页带上答过的键：菜单答 B 退回标题、再到菜单时 S2A_VISION_TRIED 含 B、改答 X 进局打 MARK（实为：$(grep '^MENU' $T/pp/vision_calls.log 2> /dev/null | tr '\n' '|')）" 'grep -q "^MENU X B" $T/pp/vision_calls.log && L pp | grep -q "S2A 标记 MARK"'
 ck "⑪ 点触第一下只选中、页面没换：自动补第二下进菜单，不多问模型（标题问 $(grep -c '^TITLE' $T/tap2/vision_calls.log 2> /dev/null) 次，要 1）、打 MARK、点触没反应 0 次" 'L tap2 | grep -q "点触（第二下）" && [ "$(grep -c "^TITLE" $T/tap2/vision_calls.log)" = 1 ] && L tap2 | grep -q "S2A 标记 MARK" && L tap2 | grep -q "点触没反应 0 次"'
 ck "⑫ 页面刚出来不收键（菜单 1.5 秒）：A 第一次没反应 → 隔 2 秒再按进局、A 不进试过没用、打 MARK" 'L lag | grep -q "A 第一次没反应，隔 2 秒再按一次" && ! L lag | grep -q "试过没用的键 A" && L lag | grep -q "S2A 标记 MARK"'
 ck "⑫ 出帧很慢（一帧 400 ms、4 倍速下真 100 ms，仿 gate-host 并发负载下出帧线程被挤）+ 不收键 75 帧：隔 2 秒且等够 2 秒的帧（60 帧）再按，A 不进试过没用、打 MARK" 'L lagslow | grep -q "A 第一次没反应，隔 2 秒再按一次" && ! L lagslow | grep -q "试过没用的键 A" && L lagslow | grep -q "S2A 标记 MARK"'
-ck "⑬ MARK 延后读数：日志「MARK 延后 N 秒」、小结 mark_delay_s 在 0–5.5（实为 $(J ok mark_delay_s)）" 'L ok | grep -q "^自动玩家：MARK 延后 [0-9.]* 秒" && python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 <= v <= 5.5 else 1)" "$(J ok mark_delay_s)"'
+#   上限只判「没无限等」（≤ 15 秒）：settle 自己 5 秒封顶是真墙钟，进程在封顶那刻被停一下读数就过 5.5，原判 ≤ 5.5 余量 0.5 秒（12-07 墙钟判据清单第 12 项）
+ck "⑬ MARK 延后读数：日志「MARK 延后 N 秒」、小结 mark_delay_s 在 0–15（实为 $(J ok mark_delay_s)）" 'L ok | grep -q "^自动玩家：MARK 延后 [0-9.]* 秒" && python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 0 <= v <= 15 else 1)" "$(J ok mark_delay_s)"'
 ck "⑬ 局内画面一直在动：等稳定撞 5 秒上限照记 MARK，mark_delay_s 在 4.5–5.5（实为 $(J anim mark_delay_s)）" 'L anim | grep -q "S2A 标记 MARK" && python3 -c "import sys; v=float(sys.argv[1]); sys.exit(0 if 4.5 <= v <= 5.5 else 1)" "$(J anim mark_delay_s)"'
 ck "⑭ 同一页问过 1 次再问仍走 Jev、问过 ≥ 2 次且上一问 Jev 没推进才升级、升级后下一问回 Jev（四问升级标记 实为 $(cut -d' ' -f2 $T/esc/vision_env.log 2> /dev/null | tr '\n' ' ')，要 0 0 1 0）" '[ "$(cut -d" " -f2 $T/esc/vision_env.log | tr "\n" " ")" = "0 0 1 0 " ]'
 lf2=$T/learn_f/0100000000ab0003.tsv
@@ -151,88 +175,102 @@ ck "㉑ 实时通道：起局前写的 REC:x、局中追加的 REC:y 各落一�
 ck "㉑b 自动玩家没开、只开实时通道：通道照起（相对路径按输出目录）、KEY:A 按进菜单、认不得的键串记红、PASS:q 落图；自动玩家没起（无小结、无 MARK）" 'L liveoff | grep -q "实时通道 .*liveoff/lo.txt" && L liveoff | grep -q "\[游戏\] 进 MENU" && L liveoff | grep -q "KEY:BOGUS 认不得" && [ -s $T/liveoff/q.png ] && [ ! -e $T/liveoff/ap_summary.json ] && ! L liveoff | grep -q "S2A 标记 MARK"'
 # ㉒ vision.sh 试过没用过滤（按完整动作比）：拷进临时目录，升级后端换成打印固定答案的桩（不发网络），S2A_VISION_ESCALATE=1 跳过 Jev
 mkdir -p $T/vf; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vf/; python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*64 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",64,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/s.png
-vf() { printf 'import sys; print(%s)\n' "'$2'" > $T/vf/vision_or.py; S2A_VISION_ESCALATE=1 S2A_VISION_TRIED="$1" bash $T/vf/vision.sh $T/vf/s.png $T/vf/o.json > /dev/null 2>&1; echo "$? $(cat $T/vf/o.json 2> /dev/null | python3 -c 'import json,sys; d = json.load(sys.stdin); print("+".join(d["keys"]) or d.get("empty", ""))' 2> /dev/null)"; rm -f $T/vf/o.json*; }
-r1=$(vf "DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
+vf() { printf 'import sys; print(%s)\n' "'$2'" > $T/vf/vision_or.py; S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 S2A_VISION_TRIED="$1" bash $T/vf/vision.sh $T/vf/s.png $T/vf/o.json > /dev/null 2>&1; echo "$? $(cat $T/vf/o.json 2> /dev/null | python3 -c 'import json,sys; d = json.load(sys.stdin); print("+".join(d["keys"]) or d.get("empty", ""))' 2> /dev/null)"; rm -f $T/vf/o.json*; }
+r1=$(vf "DOWN,LS_DOWN,A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}'); r2=$(vf "A" '{"keys":["A:2"],"playable":false,"why":"x"}')
 r3=$(vf "LS_RIGHT" '{"keys":["LS_RIGHT"],"playable":true,"why":"x"}'); r4=$(vf "DOWN+A" '{"keys":["DOWN","A"],"playable":false,"why":"x"}')
 ck "㉒ 试过没用按完整动作比：DOWN、A 各自试过答 DOWN+A 照用（实为 ${r1}）、A 试过答长按 A:2 照用（${r2}）、说可操控不滤（${r3}）、整组 DOWN+A 试过才滤空（${r4}，11-03 起滤空不算失败：退出 0、keys 空、带 "empty": "tried" 交自动玩家兜底）" '[ "$r1" = "0 DOWN+A" ] && [ "$r2" = "0 A:2" ] && [ "$r3" = "0 LS_RIGHT" ] && [ "$r4" = "0 tried" ]'
+# ㉒c 十字键按过没反应 → 同方向左摇杆（规则，不问模型）：桩答 A。期望手写：DOWN 试过 → LS_DOWN（不调桩）；DOWN、LS_DOWN 都试过、UP 试过 → LS_UP；
+#   四个方向的左摇杆都试过 / 没试过十字键 → 照常问模型（答 A）
+c1=$(vf "A,DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c2=$(vf "DOWN,LS_DOWN,UP" '{"keys":["A"],"playable":false,"why":"x"}')
+c3=$(vf "UP,DOWN,LS_UP,LS_DOWN" '{"keys":["A"],"playable":false,"why":"x"}'); c4=$(vf "B" '{"keys":["A"],"playable":false,"why":"x"}')
+ck "㉒c 十字键没反应改左摇杆：DOWN 试过答 LS_DOWN（实为 ${c1}）、再试过 LS_DOWN 和 UP 答 LS_UP（${c2}）、同方向摇杆都试过问模型（${c3}）、没试过十字键问模型（${c4}）" '[ "$c1" = "0 LS_DOWN" ] && [ "$c2" = "0 LS_UP" ] && [ "$c3" = "0 A" ] && [ "$c4" = "0 A" ]'
 # ㉒b 点触换算画布：78×36 截图（比 16:9 宽）答 TOUCH:39,18（正中）——给 S2A_VISION_TOUCH_W=1280（游戏不知道宽屏）x 按 1280 宽缩成 640；不给（游戏自己出宽图）宽随比例 780
 python3 -c 'import zlib,struct,sys; r=b"".join(b"\0"+b"\0"*3*78 for _ in range(36)); c=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",78,36,8,2,0,0,0))+c(b"IDAT",zlib.compress(r))+c(b"IEND",b""))' $T/vf/w.png
-vw() { printf 'import sys; print(%s)\n' "'{\"keys\":[\"TOUCH:39,18\"],\"playable\":false,\"why\":\"x\"}'" > $T/vf/vision_or.py; env S2A_VISION_ESCALATE=1 "$@" bash $T/vf/vision.sh $T/vf/w.png $T/vf/o.json > /dev/null 2>&1; python3 -c 'import json,sys; print("+".join(json.load(sys.stdin)["keys"]))' < $T/vf/o.json 2> /dev/null; rm -f $T/vf/o.json*; }
+vw() { printf 'import sys; print(%s)\n' "'{\"keys\":[\"TOUCH:39,18\"],\"playable\":false,\"why\":\"x\"}'" > $T/vf/vision_or.py; env S2A_VISION_BACKEND=or S2A_VISION_ESCALATE=1 "$@" bash $T/vf/vision.sh $T/vf/w.png $T/vf/o.json > /dev/null 2>&1; python3 -c 'import json,sys; print("+".join(json.load(sys.stdin)["keys"]))' < $T/vf/o.json 2> /dev/null; rm -f $T/vf/o.json*; }
 t1=$(vw S2A_VISION_TOUCH_W=1280); t2=$(vw S2A_VISION_TOUCH_W=0)
 ck "㉒b 点触画布：给 1280 换成 TOUCH:640,360（实为 ${t1}）、给 0 宽随画面比例 TOUCH:780,360（${t2}）" '[ "$t1" = "TOUCH:640,360" ] && [ "$t2" = "TOUCH:780,360" ]'
 ck "㉓ 答 LEFT+A、LEFT 没动：A 不按（不选中指针下的空档），记 LEFT+A 试过没用、改答点触进菜单打 MARK" 'L navfail | grep -q "LEFT 按了没动，这组后面的键不按" && ! L navfail | grep -q "\[游戏\] 进 PAUSE" && L navfail | grep -q "S2A 标记 MARK"'
-# ㉔ vision_or.py 唯一顺序与 403 跳过（不联网）：临时家目录放假钥匙，拦 urllib 的请求按主机回假结果——OpenRouter sonnet 403、中转站答 A（VO_RELAY_FAIL=1 时中转站 500）
-#   11-02 维护者：中转站做主力。期望——中转站通：只问中转站 claude-sonnet-5 一次；中转站 500：再问 OpenRouter sonnet（403，记下）→ kimi 答出；再一问跳过 sonnet 直接 kimi
-mkdir -p $T/vo/home/.s2arm/.secrets $T/vo/site; echo k > $T/vo/home/.s2arm/.secrets/openrouter.key; echo k > $T/vo/home/.s2arm/.secrets/relay.key
-cat > $T/vo/site/vo_fakenet.py << 'PYEOF'
+# ㉔ vision_or.py（S2A_VISION_BACKEND=or，11-12 起只剩 OpenRouter）顺序与 403 跳过（不联网）：临时家目录放假钥匙，拦 urllib 的请求按主机回假结果——
+#   OpenRouter sonnet 403、kimi 答 A。期望：第一问 sonnet 403（记下）→ kimi 答出；再一问跳过 sonnet 直接 kimi；没钥匙 → 「不可用」退出 3
+mkdir -p $T/vo/home/.s2arm/.secrets $T/vo/site $T/vo/nokey; echo k > $T/vo/home/.s2arm/.secrets/openrouter.key
+cat > $T/vo/site/vo_fakenet.py << 'PYEOF2'
 import io, json, os, urllib.error, urllib.request
 def fake_open(self, req, data=None, timeout=None):
     url = req.full_url if hasattr(req, "full_url") else req; body = json.loads(req.data) if getattr(req, "data", None) else {}
     open(os.environ["VO_LOG"], "a").write(f"{url.split('/')[2]} {body.get('model')}\n")
     if "openrouter" in url and body.get("model", "").startswith("anthropic/"): raise urllib.error.HTTPError(url, 403, "forbidden", {}, io.BytesIO(b""))
-    if "relay.example" in url and os.environ.get("VO_RELAY_FAIL"): raise urllib.error.HTTPError(url, 500, "relay down", {}, io.BytesIO(b""))
-    return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"keys":["A"],"playable":false,"why":"x"}'}}], "usage": {}}).encode())
+    auth = (req.headers.get("Authorization") or "") if hasattr(req, "headers") else ""
+    if "relay.test" in url: open(os.environ["VO_LOG"], "a").write(f"钥匙对 {auth == 'Bearer rk'}\n")
+    u = {"prompt_tokens": int(os.environ.get("VO_PT", "5000"))} if "relay.test" in url else {}   # 中转站：输入 token 少于带图估计 = 丢图
+    return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"keys":["A"],"playable":false,"why":"x"}'}}], "usage": u}).encode())
 urllib.request.OpenerDirector.open = fake_open
 _eu = os.path.expanduser   # 钥匙 / 缓存路径的「~」映射到临时家目录（不改 HOME：PIL 等装在用户 site-packages 里，换 HOME 就找不到）
 os.path.expanduser = lambda p: os.environ["VO_HOME"] + p[1:] if p.startswith("~/") else _eu(p)
-PYEOF
+PYEOF2
 # 拦截写成普通模块、包装命令先导入再 runpy 跑 vision_or.py（不用 sitecustomize：本机 Python 靠自己的 sitecustomize 挂 PIL 等目录，同名会顶掉它）
-vo() { S2A_VISION_RELAY_URL=https://relay.example/v1/chat/completions VO_HOME=$T/vo/home VO_LOG=$T/vo/$1.log python3 -c 'import sys, runpy; sys.path.insert(0, sys.argv[1]); import vo_fakenet; sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name="__main__")' $T/vo/site $H/autoplay/vision_or.py $T/vf/s.png 题 > $T/vo/$1.out 2> $T/vo/$1.err; }
-vo r0; VO_RELAY_FAIL=1 vo r1; VO_RELAY_FAIL=1 vo r2
-ck "㉔ 驾驶员后端唯一顺序：中转站通 → 只问中转站（$(tr '\n' ' ' < $T/vo/r0.log)）；中转站 500 → OpenRouter sonnet 403 记下 → kimi 答出（$(tr '\n' ' ' < $T/vo/r1.log)）；再一问跳过 sonnet（$(tr '\n' ' ' < $T/vo/r2.log)）" \
-  'grep -q "\"A\"" $T/vo/r0.out && [ "$(cat $T/vo/r0.log)" = "relay.example claude-sonnet-5" ] && grep -q "\"A\"" $T/vo/r1.out && [ "$(tr "\n" " " < $T/vo/r1.log)" = "relay.example claude-sonnet-5 openrouter.ai anthropic/claude-sonnet-5.5 openrouter.ai moonshotai/kimi-k3 " ] && [ "$(tr "\n" " " < $T/vo/r2.log)" = "relay.example claude-sonnet-5 openrouter.ai moonshotai/kimi-k3 " ] && grep -q "or:anthropic/claude-sonnet-5.5" $T/vo/home/.cache/s2a/vision_or_403'
-# ㉔b 中转站丢图（11-02 OpenRouter 402 期间全线退到中转站，整段题面时中转站大多只计约 1400 个输入 token、模型回「未收到截图」）：
-#   假网络——OpenRouter 一律 402；中转站前 VO_DROP 次回 prompt_tokens=10（丢图）、之后回 99999。期望：每次请求体都带 data:image/jpeg 截图；
-#   丢 1 次 → 第 2 次答出；一直丢（VO_DROP=9）→ 问满 2 次、OpenRouter 只撞 1 次 402（记标记、不再问 kimi）、退出非零（vision.sh 据此退本机 claude CLI）；
-#   标记 1 小时内新 → 下一问不再碰 OpenRouter
-cat > $T/vo/site/vo_fakenet2.py << 'PYEOF'
-import io, json, os, urllib.error, urllib.request
-def fake_open(self, req, data=None, timeout=None):
-    url = req.full_url if hasattr(req, "full_url") else req; body = json.loads(req.data) if getattr(req, "data", None) else {}
-    parts = (body.get("messages") or [{}])[-1].get("content") or []; im = any(isinstance(x, dict) and x.get("type") == "image_url" and str(x.get("image_url", {}).get("url", "")).startswith("data:image/jpeg;base64,") for x in parts)
-    open(os.environ["VO_LOG"], "a").write(f"{url.split('/')[2]} 带图={int(im)}\n")
-    if "openrouter" in url: raise urllib.error.HTTPError(url, 402, "no credits", {}, io.BytesIO(b""))
-    n = sum(1 for l in open(os.environ["VO_LOG"]) if "openrouter" not in l)
-    pt = 10 if n <= int(os.environ["VO_DROP"]) else 99999
-    if n == 1 and os.environ.get("VO_SLOW1"): import time; time.sleep(float(os.environ["VO_SLOW1"]))   # ㉔e：第一份请求慢回（中转站长尾）
-    return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"keys":["A"],"playable":false,"why":"x"}'}}], "usage": {"prompt_tokens": pt}}).encode())
-urllib.request.OpenerDirector.open = fake_open
-_eu = os.path.expanduser
-os.path.expanduser = lambda p: os.environ["VO_HOME"] + p[1:] if p.startswith("~/") else _eu(p)
-PYEOF
-vo2() { VO_DROP=$2 VO_HOME=$T/vo/home VO_LOG=$T/vo/$1.log python3 -c 'import sys, runpy; sys.path.insert(0, sys.argv[1]); import vo_fakenet2; sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name="__main__")' $T/vo/site $H/autoplay/vision_or.py $T/vf/s.png 题 > $T/vo/$1.out 2> $T/vo/$1.err; echo $?; }
-d2=$(vo2 d2 1); d9=$(vo2 d9 9); d9b=$(vo2 d9b 9)
-h0=$SECONDS; hd=$(VO_SLOW1=4 S2A_VISION_RELAY_HEDGE=0.5 vo2 hd 0); hs=$((SECONDS - h0))
-ck "㉔b 中转站丢图：每次请求都带截图（中转站请求 $(grep -vc openrouter $T/vo/d2.log) 次、带图 $(grep -v openrouter $T/vo/d2.log | grep -c '带图=1') 次）；丢 1 次后第 2 次答出（退出 ${d2}、判丢图 $(grep -c 判丢图 $T/vo/d2.err) 次）；一直丢 → 退出非零（${d9}），OpenRouter 只撞 $(grep -c openrouter $T/vo/d9.log) 次 402、下一问 $(grep -c openrouter $T/vo/d9b.log) 次" \
-  '[ "$d2" = 0 ] && grep -q "\"A\"" $T/vo/d2.out && [ "$(grep -c 判丢图 $T/vo/d2.err)" = 1 ] && [ "$(grep -vc openrouter $T/vo/d2.log)" = "$(grep -v openrouter $T/vo/d2.log | grep -c 带图=1)" ] && [ "$d9" != 0 ] && [ "$(grep -c openrouter $T/vo/d9.log)" = 1 ] && [ -f $T/vo/home/.cache/s2a/openrouter_402 ] && [ "$d9b" != 0 ] && [ "$(grep -c openrouter $T/vo/d9b.log)" = 0 ]'
-ck "㉔e 中转站长尾（11-03 普查：19:30–21:20 13% 的问 ≥ 30 秒）：第一份 4 秒才回、0.5 秒没回就同题再发一份，先回的那份答出、不等慢的（退出 ${hd}、中转站请求 $(grep -vc openrouter $T/vo/hd.log 2> /dev/null) 次、用时 ${hs} 秒）" \
-  '[ "$hd" = 0 ] && grep -q "\"A\"" $T/vo/hd.out && grep -q "同题再发一份" $T/vo/hd.err && [ "$(grep -vc openrouter $T/vo/hd.log)" = 2 ] && [ "$hs" -lt 3 ]'
-# ㉔c vision.sh（11-02）：402 标记 1 小时内新 → 不调 Jev；没有中转站钥匙时升级后端全失败退本机 claude CLI，假 CLI 超时退出 124 → 日志记「超时」与 rc=124（修前管道末段 python 吞成 rc=0）
-# ㉔d 有中转站钥匙：升级后端全失败不退 CLI（维护者：我方 CLI 走同一个中转站），假 CLI 没被调、退出非零
-mkdir -p $T/vc/bin; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vc/; printf 'import sys; sys.exit(1)\n' > $T/vc/vision_or.py; printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vc/vision_jev.py
+vo() { S2A_VISION_BACKEND=${VOB:-or} VO_HOME=$2 VO_LOG=$T/vo/$1.log python3 -c 'import sys, runpy; sys.path.insert(0, sys.argv[1]); import vo_fakenet; sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name="__main__")' $T/vo/site $H/autoplay/vision_or.py $T/vf/s.png 题 > $T/vo/$1.out 2> $T/vo/$1.err; echo $?; }
+r1=$(vo r1 $T/vo/home); r2=$(vo r2 $T/vo/home); rn=$(vo rn $T/vo/nokey)
+ck "㉔ OpenRouter 后端：sonnet 403 记下 → kimi 答出（$(tr '\n' ' ' < $T/vo/r1.log)）；再一问跳过 sonnet（$(tr '\n' ' ' < $T/vo/r2.log)）；没钥匙 → 不可用、退出 3（${rn}）、不发请求" \
+  '[ "$r1" = 0 ] && grep -q "\"A\"" $T/vo/r1.out && [ "$(tr "\n" " " < $T/vo/r1.log)" = "openrouter.ai anthropic/claude-sonnet-5.5 openrouter.ai moonshotai/kimi-k3 " ] && [ "$r2" = 0 ] && [ "$(tr "\n" " " < $T/vo/r2.log)" = "openrouter.ai moonshotai/kimi-k3 " ] && [ "$rn" = 3 ] && grep -q "不可用" $T/vo/rn.err && [ ! -s $T/vo/rn.log ]'
+# ㉔r 中转站（S2A_VISION_BACKEND=relay，11-13 起缺省）：钥匙 relay.key + 地址 relay.url 在临时家目录 → 只发中转站一次（模型 claude-sonnet-5、请求头带钥匙）答出 A，不碰 OpenRouter；
+#   回的输入 token 少于带图估计（丢图）→ 加请求号再问，2 次都丢图 → 这一问没答出、退出 1；没钥匙 / 没地址 → 「不可用」退出 3、不发请求
+mkdir -p $T/vr/home/.s2arm/.secrets $T/vr/nourl/.s2arm/.secrets $T/vr/nokey; echo rk > $T/vr/home/.s2arm/.secrets/relay.key; echo https://relay.test/v1/chat/completions > $T/vr/home/.s2arm/.secrets/relay.url; echo rk > $T/vr/nourl/.s2arm/.secrets/relay.key
+q1=$(VOB=relay vo q1 $T/vr/home); q2=$(VOB=relay VO_PT=10 vo q2 $T/vr/home); q3=$(VOB=relay vo q3 $T/vr/nokey); q4=$(VOB=relay vo q4 $T/vr/nourl)
+ck "㉔r 中转站后端：答出（$(tr '\n' ' ' < $T/vo/q1.log)）、退出 0（${q1}）；丢图 2 次 → 退出 1（${q2}；请求 $(grep -c relay.test $T/vo/q2.log) 次）；没钥匙 → 退出 3（${q3}）；没地址 → 退出 3（${q4}）、都不发请求" \
+  '[ "$q1" = 0 ] && grep -q "\"A\"" $T/vo/q1.out && [ "$(tr "\n" " " < $T/vo/q1.log)" = "relay.test claude-sonnet-5 钥匙对 True " ] && grep -q "模型 中转站/claude-sonnet-5" $T/vo/q1.err && [ "$q2" = 1 ] && [ "$(grep -c relay.test $T/vo/q2.log)" = 2 ] && grep -q "判丢图" $T/vo/q2.err && [ "$q3" = 3 ] && grep -q "中转站后端不可用：没有钥匙" $T/vo/q3.err && [ ! -s $T/vo/q3.log ] && [ "$q4" = 3 ] && grep -q "中转站后端不可用：没有地址" $T/vo/q4.err && [ ! -s $T/vo/q4.log ]'
+# ㉔c vision.sh：402 标记在 → 显式 Jev 后端也跳过 Jev；问 CLI，假 CLI 超时退出 124 → 日志记「超时」与 rc=124（修前管道末段 python 吞成 rc=0）、退出 1（偶发失败，不是不可用）
+mkdir -p $T/vc/bin; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vc/; printf 'import sys; open(sys.argv[0] + ".called", "w").close(); sys.exit(1)\n' > $T/vc/vision_or.py; printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vc/vision_jev.py
 printf '#!/bin/sh\ncat > /dev/null; exit 124\n' > $T/vc/bin/claude; chmod +x $T/vc/bin/claude; cp $H/autoplay/or402.py $T/vc/
-#   402 标记 11-04 起是永久的、内容 = OpenRouter 钥匙指纹（or402.py；空标记算旧格式不生效）；缺省后端改中转站后 Jev 只在显式 S2A_VISION_BACKEND=jev 时才问，这里显式选 Jev 守「标记在 → 不白撞 402」
+#   402 标记 11-04 起是永久的、内容 = OpenRouter 钥匙指纹（or402.py；空标记算旧格式不生效）
 printf 'fake-or-key\n' > $T/vc/ork; python3 -c 'import hashlib,sys; print(hashlib.sha256(b"fake-or-key").hexdigest()[:16])' > $T/vc/m402
-PATH=$T/vc/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vc/ork S2A_OR_402_MARK=$T/vc/m402 S2A_VISION_RELAY_KEY=$T/vc/无钥匙 bash $T/vc/vision.sh $T/vf/s.png $T/vc/o.json > /dev/null 2>&1; vcrc=$?
-printf '#!/bin/sh\ncat > /dev/null; : > %s/vc/cli_called; exit 0\n' $T > $T/vc/bin/claude; : > $T/vc/rk
-PATH=$T/vc/bin:$PATH S2A_OR_402_MARK=$T/vc/m402 S2A_VISION_RELAY_KEY=$T/vc/rk bash $T/vc/vision.sh $T/vf/s.png $T/vc/p.json > /dev/null 2>&1; vdrc=$?
-ck "㉔c 402 标记新 → 跳过 Jev（Jev 调了：$([ -f $T/vc/o.json.jev ] && echo 是 || echo 否)）；CLI 超时 → 记超时、rc=124、退出非零（${vcrc}；日志：$(tr '\n' ' ' < $T/vc/o.json.log | cut -c1-160)）" \
-  '[ ! -f $T/vc/o.json.jev ] && grep -q "跳过 Jev" $T/vc/o.json.log && grep -q "claude CLI 超时" $T/vc/o.json.log && grep -q "升级后端失败 rc=124" $T/vc/o.json.log && [ "$vcrc" != 0 ]'
-ck "㉔d 有中转站钥匙 → 不退 CLI（CLI 调了：$([ -f $T/vc/cli_called ] && echo 是 || echo 否)）、退出非零（${vdrc}）" '[ ! -f $T/vc/cli_called ] && grep -q "不退 CLI" $T/vc/p.json.log && [ "$vdrc" != 0 ]'
-# ㉔f（11-04 驾驶员提速）缺省后端 = 中转站快档：有中转站钥匙、快档答出且把握 ≥ 0.6 → 用快档答案，不问升级后端（sonnet）、不碰 Jev
-mkdir -p $T/vf2; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $H/autoplay/or402.py $T/vf2/; : > $T/vf2/rk
-printf 'import os, sys\nfast = os.environ.get("S2A_VISION_RELAY_MODEL") == os.environ.get("FAKE_FAST")\nopen(os.path.join(os.path.dirname(sys.argv[0]), "fast_called" if fast else "slow_called"), "a").close()\nprint("{\\"keys\\": [\\"%%s\\"], \\"conf\\": 0.9, \\"why\\": \\"t\\"}" %% ("A" if fast else "B"))\n' > $T/vf2/vision_or.py
-printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vf2/vision_jev.py
-FAKE_FAST=fastm S2A_VISION_FAST_MODEL=fastm S2A_VISION_RELAY_KEY=$T/vf2/rk bash $T/vf2/vision.sh $T/vf/s.png $T/vf2/o.json > /dev/null 2>&1; vfrc=$?
-ck "㉔f 缺省后端中转站快档：快档把握 0.9 → 用快档答案 A（实为 $(tr -d '\n' < $T/vf2/o.json 2> /dev/null | cut -c1-60)）、没问升级后端（$([ -f $T/vf2/slow_called ] && echo 问了 || echo 没问)）、没碰 Jev、退出 0（${vfrc}）" \
-  '[ "$vfrc" = 0 ] && [ -f $T/vf2/fast_called ] && [ ! -f $T/vf2/slow_called ] && [ ! -f $T/vf2/o.json.jev ] && grep -q "\"A\"" $T/vf2/o.json && grep -q "快档 中转站/fastm" $T/vf2/o.json.log'
+PATH=$T/vc/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vc/ork S2A_OR_402_MARK=$T/vc/m402 bash $T/vc/vision.sh $T/vf/s.png $T/vc/o.json > /dev/null 2>&1; vcrc=$?
+ck "㉔c 402 标记新 → 跳过 Jev（Jev 调了：$([ -f $T/vc/o.json.jev ] && echo 是 || echo 否)）；CLI 超时 → 记超时、rc=124、退出 1（${vcrc}；日志：$(tr '\n' ' ' < $T/vc/o.json.log | cut -c1-160)）" \
+  '[ ! -f $T/vc/o.json.jev ] && grep -q "跳过 Jev" $T/vc/o.json.log && grep -q "claude CLI 超时" $T/vc/o.json.log && grep -q "升级后端失败 rc=124" $T/vc/o.json.log && [ "$vcrc" = 1 ]'
+# ㉔d 显式 cli 后端 = 本机 claude CLI 直连（#788）：
+#   假 CLI 按 stream-json 回结果行 → 用它的答案 A、退出 0、没碰 OpenRouter 脚本；
+#   PATH 上没有 claude / CLI 报没登录 → 【红】「看屏驾驶员不可用」、答案 JSON 带 unavailable、退出 3
+mkdir -p $T/vd/bin $T/vd/nocli; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $H/autoplay/or402.py $T/vd/; printf 'import sys; open(sys.argv[0] + ".called", "w").close(); sys.exit(1)\n' > $T/vd/vision_or.py
+cat > $T/vd/bin/claude << 'SHEOF'
+#!/bin/sh
+cat > /dev/null
+echo '{"type":"result","result":"{\"keys\":[\"A\"],\"playable\":false,\"why\":\"t\"}"}'
+SHEOF
+chmod +x $T/vd/bin/claude; ln -sf "$(command -v timeout)" $T/vd/nocli/timeout; PY3=$(command -v python3)
+S2A_VISION_BACKEND=cli PATH=$T/vd/bin:$PATH bash $T/vd/vision.sh $T/vf/s.png $T/vd/a.json > /dev/null 2>&1; vda=$?
+S2A_VISION_BACKEND=cli S2A_PY=$PY3 PATH=$T/vd/nocli:/usr/bin:/bin bash $T/vd/vision.sh $T/vf/s.png $T/vd/b.json > /dev/null 2> $T/vd/b.stderr; vdb=$?
+printf '#!/bin/sh\ncat > /dev/null; echo "Not logged in · Please run /login" >&2; exit 1\n' > $T/vd/bin/claude
+S2A_VISION_BACKEND=cli PATH=$T/vd/bin:$PATH bash $T/vd/vision.sh $T/vf/s.png $T/vd/c.json > /dev/null 2>&1; vdc=$?
+ck "㉔d 显式 cli 后端本机 CLI：答出 A、退出 0（${vda}；$(tr -d '\n' < $T/vd/a.json 2> /dev/null | cut -c1-50)）、没碰 OpenRouter（$([ -f $T/vd/vision_or.py.called ] && echo 碰了 || echo 没碰)）；没有 CLI → 退出 3（${vdb}）带 unavailable；没登录 → 退出 3（${vdc}）" \
+  '[ "$vda" = 0 ] && grep -q "\"A\"" $T/vd/a.json && [ ! -f $T/vd/vision_or.py.called ] && grep -q "升级后端 claude CLI" $T/vd/a.json.log && [ "$vdb" = 3 ] && grep -q "\"unavailable\": true" $T/vd/b.json && grep -q "【红】看屏驾驶员不可用：本机没有 claude CLI" $T/vd/b.json.log && grep -q "【红】看屏驾驶员不可用" $T/vd/b.stderr && [ "$vdc" = 3 ] && grep -q "\"unavailable\": true" $T/vd/c.json && grep -q "没登录" $T/vd/c.json.log'
+# ㉔e 不设后端 = 自动选（11-13：外部贡献者没有中转站钥匙，缺省不该一上来就红停）：
+#   有中转站钥匙和地址 → 走中转站（问 vision_or.py 且带 S2A_VISION_BACKEND=relay、不碰 CLI），日志写「后端自动选：relay」；
+#   没有中转站钥匙 → 走本机 CLI（不碰 vision_or.py），日志写「后端自动选：cli」；选上中转站但 vision_or.py 报不可用（退出 3）→ 【红】不可用、退出 3，不静默落到 CLI
+mkdir -p $T/ve/bin; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $H/autoplay/or402.py $T/ve/; echo rk > $T/ve/rk
+cat > $T/ve/vision_or.py << 'PYEOF3'
+import os, sys
+open(sys.argv[0] + ".env", "w").write(os.environ.get("S2A_VISION_BACKEND", ""))
+print('{"keys":["B"],"playable":false,"why":"r"}'); print("模型 中转站/claude-sonnet-5", file=sys.stderr)
+PYEOF3
+cat > $T/ve/bin/claude << 'SHEOF'
+#!/bin/sh
+cat > /dev/null; touch "$0.called"
+echo '{"type":"result","result":"{\"keys\":[\"X\"],\"playable\":false,\"why\":\"c\"}"}'
+SHEOF
+chmod +x $T/ve/bin/claude
+env -u S2A_VISION_BACKEND S2A_VISION_RELAY_KEY=$T/ve/rk S2A_VISION_RELAY_URL=https://relay.test/x PATH=$T/ve/bin:$PATH bash $T/ve/vision.sh $T/vf/s.png $T/ve/a.json > /dev/null 2>&1; vea=$?
+vea_cli=$([ -f $T/ve/bin/claude.called ] && echo 碰了 || echo 没碰); vea_env=$(cat $T/ve/vision_or.py.env 2> /dev/null); rm -f $T/ve/vision_or.py.env
+env -u S2A_VISION_BACKEND S2A_VISION_RELAY_KEY=$T/ve/none S2A_VISION_RELAY_URL=https://relay.test/x PATH=$T/ve/bin:$PATH bash $T/ve/vision.sh $T/vf/s.png $T/ve/c.json > /dev/null 2>&1; vec=$?
+printf 'import sys; print("中转站后端不可用：没有钥匙（x）", file=sys.stderr); sys.exit(3)\n' > $T/ve/vision_or.py
+env -u S2A_VISION_BACKEND S2A_VISION_RELAY_KEY=$T/ve/rk S2A_VISION_RELAY_URL=https://relay.test/x PATH=$T/ve/bin:$PATH bash $T/ve/vision.sh $T/vf/s.png $T/ve/b.json > /dev/null 2>&1; veb=$?
+ck "㉔e 不设后端自动选：有中转站 → relay（后端变量 ${vea_env}）答出 B、退出 0（${vea}）、没碰 CLI（${vea_cli}）；没中转站钥匙 → cli 答出 X、退出 0（${vec}）、没碰 vision_or.py；中转站不可用 → 退出 3（${veb}）" \
+  '[ "$vea" = 0 ] && grep -q "\"B\"" $T/ve/a.json && [ "$vea_env" = relay ] && [ "$vea_cli" = 没碰 ] && grep -q "后端自动选：relay" $T/ve/a.json.log && grep -q "升级后端 中转站" $T/ve/a.json.log && [ "$vec" = 0 ] && grep -q "\"X\"" $T/ve/c.json && grep -q "后端自动选：cli" $T/ve/c.json.log && [ ! -f $T/ve/vision_or.py.env ] && [ "$veb" = 3 ] && grep -q "\"unavailable\": true" $T/ve/b.json && grep -q "【红】看屏驾驶员不可用：中转站后端不可用" $T/ve/b.json.log'
 # ㉔g 402 标记永久有效（11-04）：指纹对得上的标记过了 2 小时仍跳过 Jev；指纹对不上（换了钥匙）→ 不算，照问 Jev
 mkdir -p $T/vg; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $H/autoplay/or402.py $T/vg/; printf 'import sys; sys.exit(1)\n' > $T/vg/vision_or.py
 printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vg/vision_jev.py; mkdir -p $T/vg/bin; printf '#!/bin/sh\ncat > /dev/null; exit 1\n' > $T/vg/bin/claude; chmod +x $T/vg/bin/claude
 printf 'k1\n' > $T/vg/ork; python3 -c 'import hashlib; print(hashlib.sha256(b"k1").hexdigest()[:16])' > $T/vg/m402; touch -t "$(date -v-2H +%Y%m%d%H%M)" $T/vg/m402
-PATH=$T/vg/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vg/ork S2A_OR_402_MARK=$T/vg/m402 S2A_VISION_RELAY_KEY=$T/vg/无钥匙 bash $T/vg/vision.sh $T/vf/s.png $T/vg/a.json > /dev/null 2>&1
+PATH=$T/vg/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vg/ork S2A_OR_402_MARK=$T/vg/m402 bash $T/vg/vision.sh $T/vf/s.png $T/vg/a.json > /dev/null 2>&1
 printf 'k2\n' > $T/vg/ork
-PATH=$T/vg/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vg/ork S2A_OR_402_MARK=$T/vg/m402 S2A_VISION_RELAY_KEY=$T/vg/无钥匙 bash $T/vg/vision.sh $T/vf/s.png $T/vg/b.json > /dev/null 2>&1
+PATH=$T/vg/bin:$PATH S2A_VISION_BACKEND=jev S2A_VISION_OR_KEY=$T/vg/ork S2A_OR_402_MARK=$T/vg/m402 bash $T/vg/vision.sh $T/vf/s.png $T/vg/b.json > /dev/null 2>&1
 ck "㉔g 402 标记永久：2 小时前的标记仍跳过 Jev（Jev 调了：$([ -f $T/vg/a.json.jev ] && echo 是 || echo 否)）；换钥匙后标记不算、照问 Jev（$([ -f $T/vg/b.json.jev ] && echo 问了 || echo 没问)）" \
   '[ ! -f $T/vg/a.json.jev ] && grep -q "跳过 Jev" $T/vg/a.json.log && [ -f $T/vg/b.json.jev ]'
 ck "㉕ 低绘制游戏（局内绘制 30 < 3×20）：Jev 低把握、升级后端连续 2 问确认可操控 + 绘制不低于基线 → 打 MARK；升级后端说不是 → 不打" 'L lowesc | grep -q "升级后端连续 2 问确认可操控" && L lowesc | grep -q "S2A 标记 MARK" && ! L lowno | grep -q "S2A 标记 MARK"'
@@ -264,8 +302,8 @@ ck "㊸ 弹窗唯一出口第一次回到更早的页不拉黑（11-03 归族 C�
 ck "㊹ 单只 Joy-Con 横握页要 SL+SR 同按（11-03 归族 E：Super Mario Party）：驾驶员答 SL|SR 认得、同按进菜单、打 MARK" \
   'L sideways | grep -q "按键 \[SL|SR\]" && [ "$(J sideways marked)" = True ]'
 px=$($T/t_autoplay $T pixmove 2> /dev/null | tr '\n' ' ')
-ck "㊺ 浅色细焦点框挪动（11-03 归族 F：泡姆泡姆条款页 DOWN 实际挪了焦点、细节摘要最大 4.3 < 6 判没变）：逐像素判据认得出、细节摘要认不出；同帧、只闪一个小点都不算变（实为 ${px}）" \
-  '[ "$px" = "挪框 逐像素 1 细节摘要 0 同帧 逐像素 0 细节摘要 0 小点 逐像素 0 细节摘要 0 " ]'
+ck "㊺ 浅色细焦点框挪动（11-03 归族 F：泡姆泡姆条款页 DOWN 实际挪了焦点、细节摘要最大 4.3 < 6 判没变）：逐像素判据认得出、细节摘要认不出；同帧、只闪一个小点都不算变；箭头光标在上下相邻两格间挪动算变（12-09 横版清版游戏标题菜单），同样一块跨两格亮起不算（实为 ${px}）" \
+  '[ "${px%% 光标*}" = "挪框 逐像素 1 细节摘要 0 同帧 逐像素 0 细节摘要 0 小点 逐像素 0 细节摘要 0" ] && echo "$px" | grep -q "光标 逐像素 1 " && echo "$px" | grep -q "亮起 逐像素 0 "'
 st=$($T/t_autoplay $T stseen 2>/dev/null | tr '\n' ' ')
 ck "㊼ 同版式弹窗连弹只换标题字（11-04 归族 B：真女神转生V / 数码宝贝）：页内状态逐像素第三道认得出换字、同帧仍判见过；旧两道摘要判同（实为 ${st}）" \
   '[ "$st" = "首帧 见过 0 同帧 见过 1 换字 见过 0 旧两道判同 1 " ]'
@@ -286,6 +324,8 @@ pa=$(L padrec | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([
 ck "㉟ 局内段回放 padrec：自第 100 帧起 5 行（录像 52 帧长）、放完，A 连按 ≥ 35 帧（局内帧 / A 最长连按 = ${pa:-无}；不回放时 ${oa:-无}）" \
   'L padrec | grep -q "回放手柄 .*自第 100 帧起 5 行（录像 52 帧长）" && L padrec | grep -q "手柄回放放完" && [ "${pa#* }" -ge 35 ] && [ "$(J padrec marked)" = True ]'
 pr=$(L padrel | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p'); pb=$(L padbad | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p')
+ck "㊿c 局时按录像长度定：末行不改状态不算长度（300 帧长、3 行）；要 22 秒 > 局时 20 秒，有顺延上限就顺延并放完，没有就当场报红给要设的局秒数" \
+  'L padext | grep -q "自第 100 帧起 3 行（录像 300 帧长）" && L padext | grep -q "手柄录像放完要 22 秒，局时只剩 .* 秒：局时顺延" && L padext | grep -q "手柄回放放完" && L padshort | grep -q "【红】自动玩家：手柄录像放完要 22 秒.*起局把局时设到 ≥"'
 ck "㊱ 相对路径 padrec/pad.tsv 按输出目录解析：放完、A 连按 ≥ 35 帧（实为 ${pr:-无}）" \
   'L padrel | grep -q "回放手柄 $T/padrel/padrec/pad.tsv 自第 100 帧起 5 行" && L padrel | grep -q "手柄回放放完" && [ "${pr#* }" -ge 35 ]'
 # ㊲ 局内有键帧数判 ≤ 5：菜单里进局那一下 A 的尾巴会落进局内头几帧；随机动作局几乎每帧都按着键（几十到上百帧）
@@ -313,8 +353,21 @@ vw='0 判不出 （原生 60：关段已 ≥ 55 帧，开关不改帧率）
 5 红 （按帧推进，开 60 帧游戏变快）
 6 绿 （逻辑按真实时间推进）
 7 红 （按帧推进，开 60 帧游戏变快）
-8 红 （按帧推进，开 60 帧游戏变快）'
+8 红 （按帧推进，开 60 帧游戏变快）
+9 红 （按帧推进，开 60 帧游戏变快）
+10 判不出 （快过帧率倍数：ρ 超过 q × 1.5，开关两段量的不是同一种运动）
+11 判不出 （快过帧率倍数：ρ 超过 q × 1.5，开关两段量的不是同一种运动）'
 ck "㊳ 判据纯函数：原生 60 / 帧率没涨 / 量不出 / 场景不一致判不出，帧率涨了按 min(1.25, √q) 分绿红（不符行：$(diff <(echo "$vw") $T/verdict.txt | grep '^>' | head -2 | tr '\n' ' ')）" '[ "$(cat $T/verdict.txt)" = "$vw" ]'
+# ㊳b 同局 A/B 合并（sp_ab_decide），喂 11-23 两款真实读数，期望按规则手算：
+#   款 0（01007EF00011E000）：开②转镜头出图 33 < 60 × 0.8 → 该段作废，转镜头只用开①：ρ = 121.4 / 80.9 = 1.50、q = 60 / 30 = 2.00 > min(1.25, √2) → 红；
+#     走：ρ = (112.8 + 116.1) / 2 / 52.5 = 2.18 ≤ 2 × 1.5 → 红；合起来红、定于走（项 1）
+#   款 1（0100F2C0115B6000）：走 ρ = (84.3 + 64.1) / 2 / 17.8 = 4.17 > 2 × 1.5 → 判不出（快过帧率倍数）；转镜头 ρ = 111.35 / 124.9 = 0.89 ≥ 0.8、≤ 1.25 → 绿；
+#     一项绿一项判不出 → 合起来判不出（不是红）
+#   反证：去掉 SP_RHO_MAX 那行 → 款 1 判红；去掉段作废 → 款 0 转镜头 q 1.55、ρ 1.29
+$T/t_autoplay $T abdecide > $T/abdecide.txt 2>&1
+ad='0 红 定于项1｜走 红 ρ 2.18 q 2.00｜转 红 ρ 1.50 q 2.00
+1 判不出 定于项1｜走 判不出 ρ 4.17 q 2.00｜转 绿 ρ 0.89 q 2.00'
+ck "㊳b 同局 A/B 合并：真实读数两款（实得：$(tr '\n' ' ' < $T/abdecide.txt)）" '[ "$(cat $T/abdecide.txt)" = "$ad" ]'
 # ㊴ 第一轮量不出就重测（abkick：MARK 后局内完全静止直到第一轮 A/B 测完，之后每 2 帧移 1 像素按帧推进）。期望手算：第一轮开段 60 帧、关段 30 帧（q≈2 ≥ 1.15）、
 #   画面 0 像素/秒 → 判不出「量不出」并要求重测；局内段 20 秒后重测：同 ㉞ abfix 每 2 帧 1 像素 → 开 30 / 关 15 假宿主像素/秒，ρ≈2 > min(1.25, √2) → 红；最后一行是红
 ck "㊴ 第一轮量不出（$(L ab_k | grep -E -o '逻辑速度同局 A/B：(绿|红|判不出)：[^（]*' | head -1)）→ 局内跑 20 秒重测（$(L ab_k | grep -E -o '逻辑速度同局 A/B：(绿|红|判不出)：[^（]*' | tail -1)）" \

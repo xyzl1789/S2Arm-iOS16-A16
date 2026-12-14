@@ -1,4 +1,5 @@
 import XCTest
+import TestPixels
 import AppKit
 import SwiftUI
 @testable import S2ArmLauncher
@@ -27,13 +28,13 @@ import SwiftUI
         for size in [32.0,48.0,104.0] {
             let renderer = ImageRenderer(content:BrandIcon(image:image,size:size))
             renderer.scale = 1
-            let bitmap = NSBitmapImageRep(cgImage:try XCTUnwrap(renderer.cgImage))
-            let last = bitmap.pixelsWide - 1
+            let bitmap = try XCTUnwrap(TestPixels(try XCTUnwrap(renderer.cgImage)))
+            let last = bitmap.width - 1
             for (x,y) in [(0,0),(last,0),(0,last),(last,last)] {
-                XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x:x,y:y)).alphaComponent,0.01)
+                XCTAssertLessThan(try XCTUnwrap(bitmap[x,y]).alpha,0.01)
             }
-            XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x:last/2,y:last/2)).alphaComponent,0.99)
-            XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x:last/2,y:0)).alphaComponent,0.95)
+            XCTAssertGreaterThan(try XCTUnwrap(bitmap[last/2,last/2]).alpha,0.99)
+            XCTAssertGreaterThan(try XCTUnwrap(bitmap[last/2,0]).alpha,0.95)
         }
     }
 

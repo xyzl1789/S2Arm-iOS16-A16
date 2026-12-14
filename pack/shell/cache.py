@@ -42,7 +42,7 @@ def default_cache_dir():
     if explicit:
         return Path(explicit).expanduser()
     run = Path(os.environ.get("S2A_RUN_ROOT", "~/.s2arm/run")).expanduser()
-    return run / "s2arm/cache/shell"   # 与 pack/ipa.sh、tools/gc.sh、tools/shared_paths.tsv 同一个目录
+    return run / "s2arm/cache/shell"   # 与 pack/ipa.sh、tools/shared_paths.tsv 同一个目录（维护方内部清扫器也按它清）
 
 
 def _base_url(value):
@@ -113,7 +113,7 @@ def _tree(root):
 
 def _checked(entry, shell_id, hit):
     _plain(entry, True)
-    if {p.name for p in entry.iterdir()} != {"root", "manifest.json"}:
+    if {p.name for p in entry.iterdir() if not p.name.startswith("._")} != {"root", "manifest.json"}:   # ._：exFAT 上 macOS 配的 AppleDouble 附属文件，不算多出来的项
         raise CacheError("缓存版本目录必须且只能含 root/ 和 manifest.json")
     root, ledger = entry / "root", entry / "manifest.json"
     _plain(ledger, False)

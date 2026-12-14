@@ -22,7 +22,7 @@ slot_run() { local n=$1 c=$2; shift 3; if [ -n "${S2A_PRIVATE_TOOLS:-}" ]; then 
 # 起局按产品条件（包内预编着色器照开）；回放时 galplay 用 S2A_SHADER_PACK=<产物根>/shaders 开同一份离线库（不开则包内程序建不出、绘制不执行，量出来是假的），回放里「离线库未命中」须为 0。
 # 档位（10-20 维护者：缺省主机 1080p，掌机 720p 留作低性能手机可选）：S2A_LOOP_MODE=docked|handheld（必给）。游戏按档位分支写两组尺寸，
 #   每档位各一张表，装载器按 S2A_DOCKED 只读当前档位那张（10-21 起不再合并两档：塞尔达主机档的 main:0xb4e7d8 在掌机档也执行，并集把没验过的点带进掌机档）。
-# --write：全过时把这一档位验过的点集写到本树 ${S2A_WIDEN_DIR:-gfx/widen/tables}/<款>_<main 构建号>/widen_enable.<档位>.tsv（提交进仓库、走列车；候选取产物根 widen_sites.tsv）；
+# --write：全过时把这一档位验过的点集写到本树 ${S2A_WIDEN_DIR:-graphics/widen/tables}/<款>_<main 构建号>/widen_enable.<档位>.tsv（提交进仓库、走列车；候选取产物根 widen_sites.tsv）；
 #   来源.txt 追加一行读数（带档位）；提交合入后 pack/refresh.sh 改写阶段按构建号从仓库拷进产物根（旧表看 git 历史，不再留 .prev 副本）。
 # 单局时限：S2A_LOOP_CAP 秒（缺省 295；10-24 维护者 只给 xc3 放到 600：S2A_LOOP_CAP=595 S2A_LOOP_SEC=560），局长 S2A_LOOP_SEC（缺省 260）。
 # 起局缺省不刷产物根（直接用共享现行）；S2A_LOOP_REFRESH=1 才刷，刷时分支树刷不了共享根，S2A_RUN_TREE=<干净 origin/main 树> 指定起局用的树（缺省本树）。
@@ -33,7 +33,7 @@ G=${1:?款}; D=${2:?局目录}; SITES=${3:?点集}; FR=${4:?录像帧 a-b 或 ma
 #   10-25 动森 3.0.3：探测局 MARK 在 1800、闭环局在 1579，按探测局定死的 1950-1953 录到的不是场景，⑤ 退到截图口径判不过）
 case $FR in mark+*:*) NFR=${FR##*:};; *-*) NFR=$(( ${FR#*-} - ${FR%-*} + 1 ));; *) echo "🔴 录像帧 $FR 不认（a-b 或 mark+K:N）"; exit 2;; esac
 MODE=${S2A_LOOP_MODE:?S2A_LOOP_MODE=docked|handheld（产品档位；起局设服务层 S2A_DOCKED=1/0，服务接入线 95710dc）}; case $MODE in docked|handheld) ;; *) echo "🔴 S2A_LOOP_MODE 只认 docked / handheld"; exit 2;; esac
-H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/../../.." && pwd); T=${S2A_RUN_TREE:-$R}; W=${S2A_SCREEN_W:-2346}; PY=/usr/bin/python3
+H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/../../.." && pwd); source "$R/pack/roots.sh"; T=${S2A_RUN_TREE:-$R}; W=${S2A_SCREEN_W:-2346}; PY=/usr/bin/python3
 PYS=${S2A_PYTHON:-${S2A_PY:-$(bash "$R/tools/machine.sh" get S2A_PY 2> /dev/null)}}; PYS=${PYS:-$(command -v python3)}   # 读原版 NSO 要 lz4（widen_sig.py），同 pack/stage_rewrite.sh 口径
 PYA=$(command -v python3); "$PYA" -c "import numpy, PIL" 2>/dev/null || { echo "🔴 $PYA 缺 numpy / PIL（tests/visual 量具要用）"; exit 75; }
 mkdir -p "$D"; : > "$D/verdict.tsv"
@@ -41,12 +41,12 @@ export COST_LINE=${COST_LINE:-画幅} COST_WHY=${COST_WHY:-"宽屏第二层闭�
 REJ=0; [ "$WRITE" = --rejudge-write ] && REJ=1
 if [ "$WRITE" = --rejudge-write ]; then   # 离线重判：局目录里必须有上次起局留下的 host.log / 录像 / 候选表 / 构建号
   [ -s "$D/host.log" ] && [ -s "$D/widen_sites.tsv" ] && [ -s "$D/bid" ] || { echo "🔴 $D 不是跑完的闭环局目录（缺 host.log / widen_sites.tsv / bid）"; exit 75; }
-  src=$(cd -P "${S2A_ROOTS:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/roots}/$G@现行" && pwd); BID=$(cat "$D/bid"); rc=$(cat "$D/rc" 2>/dev/null || echo 0); WRITE=--write
+  src=$(root_cur_in "$S2A_ROOTS" "$G"); BID=$(cat "$D/bid"); rc=$(cat "$D/rc" 2>/dev/null || echo 0); WRITE=--write
   [ "$(xxd -s 0x40 -l 16 -p "$src/exefs/main")" = "$BID" ] || { echo "🔴 现行产物根 main 构建号与局目录不同，不能重判"; exit 75; }
 else
 # 不刷产物根（10-24 维护者 整改：Mac 局复用共享根现有产物，缺的着色器运行时现编；只有改了着色器翻译 / 烘焙才重烘）。S2A_LOOP_REFRESH=1 才刷
 if [ "${S2A_LOOP_REFRESH:-0}" = 1 ]; then bash "$T/pack/refresh.sh" "$G" > "$D/refresh.log" 2>&1 || { echo "🔴 $G 产物根刷新红：$(tail -1 "$D/refresh.log")"; exit 75; }; fi
-src=$(cd -P "${S2A_ROOTS:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/roots}/$G@现行" && pwd); sn=$D/in_snap; rm -rf "$sn"
+src=$(root_cur_in "$S2A_ROOTS" "$G"); sn=$D/in_snap; rm -rf "$sn"
 # 产物根快照只在本脚本跑着时有效（10-29 出包线：局在远端被超时杀掉时第 66 行的删快照没走到，维护方工具 --pull 用 rsync 把整个局目录拉回本机，
 #   克隆变成实拷贝——wire-c/fullbg 6 份 in_snap 每份 26.5 GB、共 159 GB）：任何方式退出都删本局的快照
 trap 'rm -rf "$D/in_snap" "$D"/*/in_snap' EXIT
@@ -54,7 +54,7 @@ $PY "$T/tools/clonedir.py" "$src" "$sn" || { echo "🔴 快照失败"; exit 75; 
 BID=$(xxd -s 0x40 -l 16 -p "$sn/exefs/main")
 SA=$(bash "$H/save_pick.sh" "$G" "$BID" "$sn")   # 同构建号 > 同构建号带后缀 > 同款别的构建号（存档是只读种子）
 # 图形模式（11-01 满屏线：闭环原先写死通用；通用冻结后马车8 卡标题、怒之铁拳4 探测局崩、胡闹宇航员进不了局，主力直连从没被验）：
-#   与 tools/entry_check.sh 同口径：根里没有本链号直连库（NVN b-<链>/lib.idx，或 Vulkan vk/ / OpenGL gl/）就不起局、未判退出（原先退回通用局；11-07 拆通用模式）
+#   与 维护方 entry_check.sh 同口径：根里没有本链号直连库（NVN b-<链>/lib.idx，或 Vulkan vk/ / OpenGL gl/）就不起局、未判退出（原先退回通用局；11-07 拆通用模式）
 CH=$(sed -n 's/^#define DMSH_CHAIN "\([0-9a-f]*\)".*/\1/p' "$T/graphics/nvn/gfx/nvn/dmsh_chain.h" 2> /dev/null)
 GFX=direct
 { { [ -n "$CH" ] && [ -f "$sn/shaders/direct/b-$CH/lib.idx" ]; } || [ -d "$sn/shaders/direct/vk" ] || [ -d "$sn/shaders/direct/gl" ]; } || { echo "🔴 $G 根里没有本链号直连库（${CH:-链号读不到}）：不起局"; exit 75; }
@@ -106,7 +106,7 @@ row "③b上屏满屏" "${hl%%	*}" "${hl#*	}"
 bc=$("$PYA" - "$R/tools" "$D" <<'BCEOF'
 import os, sys; sys.path.insert(0, sys.argv[1]); import widen_accept as wa; wa.ensure_deps()
 from PIL import Image
-bad, rd = [], []
+bad, rd, wide = [], [], 0
 for f in ('ap_mark.png', 'ap_end.png'):
     p = os.path.join(sys.argv[2], f)
     if not os.path.exists(p): continue
@@ -118,8 +118,9 @@ for f in ('ap_mark.png', 'ap_end.png'):
             keep = [s for s, n in (('left', '左'), ('right', '右')) if h[s] is not None and h[s] >= wa.HOLE_EXCESS and h[s] >= (1.0 if hb[s] is None else hb[s])]   # 对照局这侧量不出（纯黑，按 16:9 剔除的典型样子）按最坏 1.0 算
             b = [x for x in b if '扩展带空洞' not in x or any(x.startswith(n) for s, n in (('left', '左'), ('right', '右')) if s in keep)]
             r += '，对照局空洞 ' + ' / '.join('—' if hb[k] is None else f'{hb[k]:+.2f}' for k in ('left', 'right'))
-    bad += [f'{f}：{x}' for x in b]; rd.append(f'{f} {r}')
-print(('不过\t' + '；'.join(bad)) if bad else ('过\t' + '；'.join(rd)) if rd else '未验\t没有 ap_mark / ap_end 截图')
+    bad += [f'{f}：{x}' for x in b]; rd.append(f'{f} {r}'); wide += not r.startswith('不是加宽图')
+# 截图不是加宽图（11-09 哈迪斯 II：Mac 窗口 16:9、2.17:1 画面上下加黑边塞进截图，band_checks 不量）原先记「过」，量都没量 → 未验
+print(('不过\t' + '；'.join(bad)) if bad else ('过\t' + '；'.join(rd)) if wide else ('未验\t截图都不是加宽图，两侧没量：' + '；'.join(rd)) if rd else '未验\t没有 ap_mark / ap_end 截图')
 BCEOF
 )
 row "③c截图两侧画面" "${bc%%	*}" "${bc#*	}"
@@ -145,7 +146,7 @@ elif [ -s "$D/rec/gal.rec" ]; then
     else row "④3D 镜头比" 不过 "投影认不出，场景目标 ${sw:-?}×${sh:-?} 不是屏幕比"; fi
   else row "④3D 镜头比" 不过 "$(tail -1 "$D/proj.txt")"; fi
   P=$D/play; if [ ! -x "$P/bin/galplay" ]; then   # 回放器：同 tests/visual/gate.sh 编法，私有目录
-    make -C "$R/graphics/metal" OUT="$P/gal" "$P/gal/libnxgal.dylib" -j8 > "$P.make.log" 2>&1 && timeout 400 dotnet build -c Release --artifacts-path "$P/art" -p:OutDir="$P/bin/" "$R/tests/visual/galplay" > "$P.build.log" 2>&1 && cp "$P/gal/libnxgal.dylib" "$P/bin/"; fi
+    make -C "$R/graphics/metal" OUT="$P/gal" "$P/gal/libnxgal.dylib" -j8 > "$P.make.log" 2>&1 && env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$P/art" -p:OutDir="$P/bin/" "$R/tests/visual/galplay" > "$P.build.log" 2>&1 && cp "$P/gal/libnxgal.dylib" "$P/bin/"; fi
   hp=; how=   # 录像里的上屏序号从 1 起（共 NFR 次）；逐帧找第一张有效场景深度（有绘制、不全是清屏值：游戏 30 帧上屏 60 次时隔一次才画）
   for k in $(seq 1 "$NFR"); do
     S2A_SHADER_PACK="$src/shaders" timeout 200 "$P/bin/galplay" "$D/rec/gal.rec" "$D/replay$k" --depth "$k" --frames "$k" > "$D/replay$k.log" 2>&1

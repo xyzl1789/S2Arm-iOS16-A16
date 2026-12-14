@@ -7,7 +7,7 @@
 //     下一局同一页（结构相关 ≥ 0.9）照做不问模型，回放到进局页且读数到场景量级就打 MARK（双证：上一局 AI 判过可操控 + 本局读数）；对不上交回 AI。
 // 宿主接口见 autoplay_host.h；只用系统层看得见的共同信号，不按游戏分支（不许出现游戏名 / 标题号 / 游戏专用地址）。
 // 必须原样保留的下游字面：「S2A 标记 MARK：帧 N」、「自动玩家结论：到 MARK / 没到 MARK；…；按键 N 下（翻页 M）…点触没反应 K 次…；小结 <路径>」、
-//   ap_mark.png（原尺寸）/ ap_mid.png / ap_end.png / ap_stuck.png、vision/vNN.png、ap_summary.json 字段（见 finish）。
+//   ap_mark.png（原尺寸）/ ap_mid.png / ap_end.png / ap_stuck.png / ap_route_end.png（S2A_AP_SPEED=route 录完路线当场）、vision/vNN.png、ap_summary.json 字段（见 finish）。
 #include "autoplay_host.h"
 #include "ap_default.h"
 #include "../../runtime/include/s2a_docs.h"   // 文档根唯一取法
@@ -31,8 +31,14 @@
 // 弱链接[autoplay]：s2a_ap_passes（渲染器提供；没登记时进局读数只用绘制数）
 // 弱链接[autoplay]：s2a_ap_audio_mark（声音层提供；没登记时 MARK 处报红）
 // 弱链接[autoplay]：s2a_thread_dump（原生层 thread.c 提供；单测假宿主 / 真值垫片没有）
+// 弱链接[autoplay]：s2a_snap_ap_hold（即时存档 snapshot.c 提供；没有 = 不停手，同原行为）
+// 弱链接[autoplay]：s2a_snap_ap_gen（即时存档 snapshot.c 提供；没有 = 不作废）
 // 弱链接[autoplay]：s2a_dump_threads（渲染器 gal_core.m 提供；同上）
 // 弱链接[autoplay]：s2a_widen_game（runtime/src/widen.c 提供：游戏自己出宽图 = 第二层；没登记按游戏不知道宽屏、触点画布 1280×720）
+// 弱链接[autoplay]：s2a_fps_hold（runtime/src/fps.c 提供：对照局 S2A_AP_ROUTE_HOLD 录前切回原帧率；没有时报红不切）
+// 弱链接[autoplay]：s2a_guest_f32（runtime/src/fps.c 提供：对照局 S2A_AP_ROUTE_F32 逐张读游戏 f32；没有时不读）
+// 弱链接[autoplay]：s2a_snap_request_save（即时存档提供：对照局 S2A_AP_ROUTE_SNAP 存起点；没有时报红「未实现」）
+// 弱链接[autoplay]：s2a_snap_exists（即时存档提供：同上，等起点快照存完）
 #pragma weak s2a_ap_passes       // 没登记（老宿主 / 单测假宿主 / 通用模式）：进局读数只用绘制数这一路
 #pragma weak s2a_ap_audio_mark   // 声音层没登记时不挡链接：MARK 时报红
 // 原生层现场导出（runtime/include/s2a_native.h）：没进可玩就收局时打一份。弱引用：单测假宿主没有
@@ -55,10 +61,11 @@ static void ap_sleep_us(double us) { usleep((useconds_t)(us / tscale())); }
 static uint64_t g_t0;   // 自动玩家起点（判据时钟）
 // 局时预算：S2A_RUN_S（run_mac.sh 设的局秒数，宿主到点收局）给了时，离收局不足 S2A_AP_VIS_LEFT_S（缺省 45）秒不再问模型（一问 5–90 秒），
 //   不足 S2A_AP_END_LEFT_S（缺省 20）秒还没进局就主动收尾写结论
-static double g_vis_s;
-static double run_left_s(void) {   // 宿主开了局时顺延（S2A_RUN_EXTEND_MAX）就把等模型的秒数（封顶）加回来，与 host_main.c run_timer 同口径
+static double g_vis_s, g_rec_s;   // 局时顺延的两份来源：等视觉模型的真秒；手柄录像按长度要补的秒数（padrec_play 开放时算）
+static double run_left_s(void) {   // 宿主开了局时顺延（S2A_RUN_EXTEND_MAX）就把要顺延的秒数（封顶）加回来，与 host_main.c run_timer 同口径
     static double rs = -1, ext = -1; if (rs < 0) { rs = envd("S2A_RUN_S", 0); ext = envd("S2A_RUN_EXTEND_MAX", 0); }
-    return rs > 0 ? rs + (g_vis_s < ext ? g_vis_s : ext) - (double)(now_ns() - g_t0) / 1e9 / tscale() : 1e9; }
+    if (getenv("S2A_SNAP_RESTORE")) return 1e9;   // 即时存档恢复局：局时从恢复完成起由宿主计（host_main.c），自动玩家不按进程起点算剩余
+    double w = g_vis_s + g_rec_s; return rs > 0 ? rs + (w < ext ? w : ext) - (double)(now_ns() - g_t0) / 1e9 / tscale() : 1e9; }
 // ---- MARK 后段登记（autoplay_host.h s2a_ap_seg_open；11-04 普查提前收局）：段表只增不删，销号记结束时刻；收局判据只看「还有没有没销号的段」----
 enum { SEG_MAX = 16 };
 static struct { char name[48]; int open, perturb; } g_seg[SEG_MAX]; static int g_seg_n; static uint64_t g_seg_perturb_end;   // 最后一个改出帧状态的段销号时刻（判据时钟）
@@ -289,8 +296,68 @@ static double sp_push(uint32_t key, int *samples) {
 static int speed_probe_once(void); static void settle(double wait_real_s);
 static int speed_ab(void);
 static int g_ab_retry;   // 1 = 第一轮同局 A/B 帧率涨了却量不出画面运动，局内段跑一阵后再测一轮（见 speed_ab 末尾）
+// 固定路线录像（S2A_AP_SPEED=route，11-24 #2201 测法根修；判据 tools/route_speed.py）：两局从同一份即时存档恢复（S2A_SNAP_RESTORE），
+//   一局原帧率、一局 60 帧，MARK 后各自稳 2 秒、推住左摇杆向前 S2A_AP_ROUTE_S（缺省 8）秒，按真实时间每 100 ms 存一张 SPW×SPH 亮度缩略图到
+//   S2A_AP_ROUTE_OUT（S2RT 格式：'S2RT' + u16 宽 + u16 高，每张 u64 推杆起算纳秒 + 宽×高字节）。比的是「走到同一处的现实时刻」，
+//   景深与构图两局一样、一起约掉——画面平均位移按景深差几倍（#2201 被推翻的 ρ 测法），这里不量位移。录完照常往下跑
+#pragma weak s2a_guest_f32
+#pragma weak s2a_fps_hold
+void s2a_fps_hold(int hold);
+float s2a_guest_f32(const char *mod, uint64_t off);
+static void route_record(void) {
+    const char *out = getenv("S2A_AP_ROUTE_OUT"), *se = getenv("S2A_AP_ROUTE_S");
+    if (!out || !*out) { LOG("固定路线录像：没给 S2A_AP_ROUTE_OUT，不录"); return; }
+    double secs = se && *se ? atof(se) : 8.0; if (secs < 2 || secs > 60) secs = 8.0;
+    FILE *f = fopen(out, "wb"); if (!f) { LOG("【红】固定路线录像：写不开 %s", out); return; }
+    uint16_t wh[2] = {SPW, SPH}; fwrite("S2RT", 1, 4, f); fwrite(wh, 2, 2, f);
+    // S2A_AP_ROUTE_HOLD=1：录之前局内实时把 60 帧切到原帧率（档位梯子 s2a_fps_hold，与设置页切换同一条 apply 路径），等 5 秒再录——
+    //   验「局中开 → 关游戏自己能不能适应」（快照开存关恢复半速的对照，11-24）
+    { const char *h = getenv("S2A_AP_ROUTE_HOLD"); if (h && *h == '1') { if (s2a_fps_hold) { s2a_fps_hold(1); LOG("固定路线录像：局内实时切到原帧率（档位梯子），等 5 秒再录"); settle(5.0); } else LOG("【红】固定路线录像：没有 s2a_fps_hold"); } }
+    // S2A_AP_ROUTE_WAIT60=<最多等的真秒>：录之前等标称帧率到 60（游戏把自设交换间隔改成 1）。有的帧率补丁要游戏先测到一次慢帧才生效，
+    //   开局后什么时候升到 60 不定（11-25 一款开放世界游戏三局 85 / 127 / 218 秒）；等不到照录，等了多久、到没到记进日志，判据照常按录像期间出图帧率算 q
+    { const char *w = getenv("S2A_AP_ROUTE_WAIT60"); double mx = w && *w ? atof(w) : 0;
+      if (mx > 0) { uint64_t w0 = real_ns(); while (s2a_ap_nominal_fps() < 60 && real_ns() - w0 < (uint64_t)(mx * 1e9)) usleep(100000);
+        LOG("固定路线录像：等标称 60 帧 %.1f 秒（%s，帧 %llu）", (real_ns() - w0) / 1e9, s2a_ap_nominal_fps() >= 60 ? "到了" : "没等到，照录", (unsigned long long)s2a_ap_frames()); } }
+    settle(2.0);
+    static float lum[SPW * SPH]; static uint8_t b8[SPW * SPH]; int n = 0, miss = 0;
+    // S2A_AP_ROUTE_F32=<main 偏移，十六进制>：每张同时读游戏里这个 f32（如 FPSLocker 的游戏步长：60 帧正常应 ≈0.5、没生效恒 1.0），录完记均值 / 范围
+    const char *ge = getenv("S2A_AP_ROUTE_F32"); uint64_t gs_off = ge && *ge && s2a_guest_f32 ? strtoull(ge, NULL, 16) : 0; double gs_sum = 0; int gs_n = 0; float gs_lo = 1e9f, gs_hi = -1e9f;
+    uint64_t f0 = s2a_ap_frames(), t0 = real_ns(); atomic_store(&g_mask, S2A_AP_LS_UP);
+    for (int i = 0; ; i++) {
+        uint64_t due = t0 + (uint64_t)i * 100000000ull; if (due > t0 + (uint64_t)(secs * 1e9)) break;
+        while (real_ns() < due) usleep(1000);
+        if (!grab()) { miss++; continue; }
+        uint64_t t = real_ns() - t0; sp_luma(lum);
+        if (gs_off) { float v = s2a_guest_f32("main", gs_off); gs_sum += v; gs_n++; if (v < gs_lo) gs_lo = v; if (v > gs_hi) gs_hi = v; }
+        for (int k = 0; k < SPW * SPH; k++) b8[k] = (uint8_t)(lum[k] < 0 ? 0 : lum[k] > 255 ? 255 : lum[k]);
+        fwrite(&t, 8, 1, f); fwrite(b8, 1, sizeof b8, f); n++;
+    }
+    atomic_store(&g_mask, 0); fclose(f);
+    double fps = (s2a_ap_frames() - f0) / ((real_ns() - t0) / 1e9);
+    LOG("固定路线录像：推左摇杆向前 %.1f 秒，存 %d 张（拍空 %d），录像期间出图 %.1f 帧/秒 → %s", secs, n, miss, fps, out);
+    if (gs_n) LOG("固定路线录像：main+0x%llx（f32）%d 次读数 均值 %.3f、范围 %.3f–%.3f", (unsigned long long)gs_off, gs_n, gs_sum / gs_n, gs_lo, gs_hi);
+}
+// 固定路线的起点快照（S2A_AP_ROUTE_SNAP=<目录>）：画面稳了原地存一份即时存档、等存完，之后的对照局都从它恢复——
+//   非恢复局（after_replay 0）：MARK 后存，起点就是自动玩家判过可操控的游戏场景，不靠起局后定时（MARK 早晚每局差几十秒）；
+//   恢复局（after_replay 1，docs/对照局模板.md「挪起点」）：从旧起点恢复、手柄录像放完后在走到的地方存新起点（旧起点不合适时：社区存档只有一份、落在水面上之类）。
+//   存了回 1（这局不录），没设回 0
+#pragma weak s2a_snap_request_save
+#pragma weak s2a_snap_exists
+int s2a_snap_request_save(const char *dir); int s2a_snap_exists(const char *dir);
+static int route_snap_save(int after_replay) {
+    const char *d = getenv("S2A_AP_ROUTE_SNAP"); if (!d || !*d || (getenv("S2A_SNAP_RESTORE") && !after_replay)) return 0;
+    if (!s2a_snap_request_save || !s2a_snap_exists) { LOG("【红】未实现：固定路线起点快照（宿主没有即时存档接口）"); return 1; }
+    settle(2.0); int rc = s2a_snap_request_save(d); uint64_t t0 = real_ns();
+    if (rc) { LOG("【红】固定路线起点快照：请求被拒 %d → %s", rc, d); return 1; }
+    while (!s2a_snap_exists(d) && (real_ns() - t0) / 1e9 < 300) usleep(200000);
+    LOG("%s固定路线起点快照：%s（%.1f 秒）→ %s", s2a_snap_exists(d) ? "" : "【红】", s2a_snap_exists(d) ? "存好" : "300 秒没存完", (real_ns() - t0) / 1e9, d);
+    return 1;
+}
+static void save_png(const char *name);
 static void speed_probe(void) {
     const char *e = getenv("S2A_AP_SPEED"); if (!e) return;
+    // 路线录完当场截 ap_route_end.png（11-28：冷启动对照局录完路线后还接着随机玩、到宿主局时长被收，走不到 finish 的 ap_end.png，「MARK 后 20 秒」那张一直缺）
+    if (!strcmp(e, "route")) { int sg = s2a_ap_seg_open("固定路线录像", 1); if (!route_snap_save(0)) { route_record(); save_png("ap_route_end.png"); } s2a_ap_seg_close(sg); return; }
     if (!strcmp(e, "ab")) { int sg = s2a_ap_seg_open("逻辑速度同局 A/B", 1); g_ab_retry = speed_ab(); s2a_ap_seg_close(sg); return; }
     if (strcmp(e, "1")) return;
     if (speed_probe_once()) return;
@@ -338,6 +405,8 @@ static int speed_probe_once(void) {   // 1 = 有一根摇杆推得动画面（�
 #define AB_DT_US 200000   // 两张之间的游戏时间（真宿主即真实时间；负载下按墙钟等，假宿主游戏只走了几十毫秒、位移不到 1 像素全是量化误差）：长一点位移大、整像素量化误差小（100 ms 时低速款只移 1–2 格，ρ 在量化上飘）
 #define AB_N 15
 #define AB_MIN 2.0
+#define SP_RHO_MAX 1.5   // 一项的 ρ 超过 q × 它：快过帧率倍数——按帧推进最多快 q 倍，再快只能是开 / 关两段量的不是同一种运动（11-23 一款攀爬中量「走」，ρ 4.16、q 2）
+#define SP_SEG_MIN 0.8   // 一段一项的出图帧率低于同类段目标（开段取各项开段最高、关段取各项关段最高）的这个比例：这段作废重测（11-23 一款开②转镜头只有 33 帧）
 #define AB_RETRY_S 20.0   // 第一轮量不出时，局内段随机动作跑多久再测（足球小将开球后 20 秒内已在踢）
 // 判一项：fon / foff 开 / 关段出图帧率、ρ 速度比、moff 关段速度 → "绿" / "红" / "判不出"，*why 是括号里的说明（同 tools/fps_speed_judge.py sp_verdict）
 const char *sp_verdict(double foff, double q, double rho, double moff, const char **why) {   // 不 static：假宿主 t_autoplay verdict 场景直接测
@@ -345,6 +414,7 @@ const char *sp_verdict(double foff, double q, double rho, double moff, const cha
     if (q < SP_QMIN) { *why = "（开 60 帧帧率没涨：q < 1.15，无倍速风险）"; return "判不出"; }
     if (moff < AB_MIN) { *why = "（画面几乎不动，量不出）"; return "判不出"; }
     if (rho < 1 / SP_BAND) { *why = "（开段反而变慢，两段场景不一致）"; return "判不出"; }
+    if (rho > q * SP_RHO_MAX) { *why = "（快过帧率倍数：ρ 超过 q × 1.5，开关两段量的不是同一种运动）"; return "判不出"; }
     double top = sqrt(q) < SP_BAND ? sqrt(q) : SP_BAND;
     if (rho <= top) { *why = "（逻辑按真实时间推进）"; return "绿"; }
     *why = "（按帧推进，开 60 帧游戏变快）"; return "红";
@@ -390,6 +460,30 @@ static int motion_probe(const char *tag, int kind, double *speed, double *fps) {
 //   开①段先各推一次，画面动得起来（≥ AB_MIN）的那几种在三段都量；都推不动才量不按键。每种各自出 ρ / q 判红 / 绿 / 判不出，
 //   合起来：任一种红 → 红；量得到的全绿 → 绿；其余判不出。末行按决定结论的那一种报数（普查 census.py 按末行入账）
 // 返回 1 = 帧率涨了（q ≥ SP_QMIN）却量不出 / 拍不到画面运动：MARK 那刻画面静止（开球等待、对话），局内段跑一阵再测更可能量得到
+// 一段一项的出图帧率够不够：低于同类段目标的 SP_SEG_MIN 就作废（掉帧段里量的速度不代表那一档，11-23 开②转镜头 33 帧）。不 static：t_autoplay 测
+int sp_seg_ok(double fps, double target) { return target > 0 && fps >= SP_SEG_MIN * target; }
+// 同局 A/B 合并（纯函数，t_autoplay abdecide 用今天的真实读数测）：m / f / ok 是 [段：0 关、1 开①、2 开②][项] 的速度、出图帧率、拍到没有；use 是量了哪几项。
+//   先按段作废：开段目标 = 各项两段开段出图最高，关段目标 = 各项关段出图最高，低于目标 SP_SEG_MIN 的那段那项当没拍到；
+//   再每项出 ρ / q 判（sp_verdict，含快过帧率倍数判不出）；合起来：任一项红 → 红，量到的全绿 → 绿，其余判不出（同原规则，异度3 那种走绿镜头红照判红）。
+//   回结论，*kk 是决定结论的那一项；rho / q / mon / fon / vk / why 按项填出（调用方打日志用）
+const char *sp_ab_decide(double m[3][K_N], double f[3][K_N], int ok[3][K_N], const int use[K_N], int *kk,
+                         double rho[K_N], double q[K_N], double mon[K_N], double fon[K_N], const char *vk[K_N], const char *why[K_N]) {
+    double ton = 0, toff = 0;
+    for (int k = 0; k < K_N; k++) if (use[k]) { for (int p = 1; p <= 2; p++) if (ok[p][k] && f[p][k] > ton) ton = f[p][k]; if (ok[0][k] && f[0][k] > toff) toff = f[0][k]; }
+    for (int k = 0; k < K_N; k++) if (use[k]) { if (ok[0][k] && !sp_seg_ok(f[0][k], toff)) ok[0][k] = 0; for (int p = 1; p <= 2; p++) if (ok[p][k] && !sp_seg_ok(f[p][k], ton)) ok[p][k] = 0; }
+    int red = -1, green = -1, ngreen = 0, first = -1, nuse = 0;
+    for (int k = 0; k < K_N; k++) {
+        rho[k] = q[k] = mon[k] = fon[k] = 0; vk[k] = why[k] = NULL;
+        if (!use[k]) continue; nuse++; if (first < 0) first = k;
+        if (!ok[0][k] || !(ok[1][k] || ok[2][k])) { vk[k] = "判不出"; why[k] = "（拍不到足够的画面，或这段出图掉帧作废）"; continue; }
+        mon[k] = ok[1][k] && ok[2][k] ? (m[1][k] + m[2][k]) / 2 : ok[1][k] ? m[1][k] : m[2][k]; fon[k] = ok[1][k] && ok[2][k] ? (f[1][k] + f[2][k]) / 2 : ok[1][k] ? f[1][k] : f[2][k];
+        q[k] = f[0][k] > 0 ? fon[k] / f[0][k] : 0; rho[k] = m[0][k] > 0 ? mon[k] / m[0][k] : 0;
+        vk[k] = sp_verdict(f[0][k], q[k], rho[k], m[0][k], &why[k]);
+        if (!strcmp(vk[k], "红") && red < 0) red = k; if (!strcmp(vk[k], "绿")) { ngreen++; if (green < 0) green = k; }
+    }
+    *kk = red >= 0 ? red : ngreen == nuse ? green : first;
+    return red >= 0 ? "红" : ngreen == nuse ? "绿" : "判不出";
+}
 static int speed_ab(void) {
     void (*ab)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_fps_ab_set");
     if (!ab) { LOG("逻辑速度同局 A/B：判不出：宿主没有 s2a_fps_ab_set（旧宿主）"); return 0; }
@@ -401,18 +495,19 @@ static int speed_ab(void) {
     if (!nuse) { ab(0); LOG("逻辑速度同局 A/B：判不出：拍不到足够的画面"); return 1; }
     ab(1); settle(2.0); for (int k = 0; k < K_N; k++) if (use[k]) ok[0][k] = motion_probe("（A/B 关）", k, &m[0][k], &f[0][k]);
     ab(2); settle(2.0); for (int k = 0; k < K_N; k++) if (use[k]) ok[2][k] = motion_probe("（A/B 开②）", k, &m[2][k], &f[2][k]);
-    ab(0);
-    int red = -1, green = -1, ngreen = 0, first = -1; double rho[K_N] = {0}, q[K_N] = {0}, mon[K_N] = {0}, fon[K_N] = {0}; const char *vk[K_N] = {0}, *why[K_N] = {0};
-    for (int k = 0; k < K_N; k++) {
-        if (!use[k]) continue; if (first < 0) first = k;
-        if (!ok[0][k] || !(ok[1][k] || ok[2][k])) { vk[k] = "判不出"; why[k] = "（拍不到足够的画面）"; LOG("逻辑速度分项（%s）：判不出：拍不到足够的画面", k_name[k]); continue; }
-        mon[k] = ok[1][k] && ok[2][k] ? (m[1][k] + m[2][k]) / 2 : ok[1][k] ? m[1][k] : m[2][k]; fon[k] = ok[1][k] && ok[2][k] ? (f[1][k] + f[2][k]) / 2 : ok[1][k] ? f[1][k] : f[2][k];
-        q[k] = f[0][k] > 0 ? fon[k] / f[0][k] : 0; rho[k] = m[0][k] > 0 ? mon[k] / m[0][k] : 0;
-        vk[k] = sp_verdict(f[0][k], q[k], rho[k], m[0][k], &why[k]);
-        LOG("逻辑速度分项（%s）：%s：关 %.1f → 开 %.1f 像素/秒、出图 %.1f → %.1f 帧/秒，ρ = %.2f、q = %.2f%s", k_name[k], vk[k], m[0][k], mon[k], f[0][k], fon[k], rho[k], q[k], why[k]);
-        if (!strcmp(vk[k], "红") && red < 0) red = k; if (!strcmp(vk[k], "绿")) { ngreen++; if (green < 0) green = k; }
+    {   // 掉帧段重测一次（同 sp_ab_decide 的段目标）：开段那项低于目标 SP_SEG_MIN 就在开档再量一次，关段同理在关档再量
+        double ton = 0, toff = 0;
+        for (int k = 0; k < K_N; k++) if (use[k]) { for (int p = 1; p <= 2; p++) if (ok[p][k] && f[p][k] > ton) ton = f[p][k]; if (ok[0][k] && f[0][k] > toff) toff = f[0][k]; }
+        for (int k = 0; k < K_N; k++) if (use[k]) for (int p = 2; p >= 0; p--) if (ok[p][k] && !sp_seg_ok(f[p][k], p ? ton : toff)) {
+            LOG("逻辑速度同局 A/B：%s %s段出图 %.1f 帧/秒低于目标 %.1f 的 %.0f%%，作废重测一次", k_name[k], p == 0 ? "关" : p == 1 ? "开①" : "开②", f[p][k], p ? ton : toff, SP_SEG_MIN * 100);
+            ab(p ? 2 : 1); settle(2.0); ok[p][k] = motion_probe(p == 0 ? "（A/B 关·重测）" : p == 1 ? "（A/B 开①·重测）" : "（A/B 开②·重测）", k, &m[p][k], &f[p][k]); }
     }
-    int k = red >= 0 ? red : ngreen == nuse ? green : first; const char *v = red >= 0 ? "红" : ngreen == nuse ? "绿" : "判不出";
+    ab(0);
+    int k; double rho[K_N], q[K_N], mon[K_N], fon[K_N]; const char *vk[K_N], *why[K_N];
+    const char *v = sp_ab_decide(m, f, ok, use, &k, rho, q, mon, fon, vk, why);
+    for (int j = 0; j < K_N; j++) if (use[j]) {
+        if (!mon[j]) LOG("逻辑速度分项（%s）：%s%s", k_name[j], vk[j], why[j] ? why[j] : "");
+        else LOG("逻辑速度分项（%s）：%s：关 %.1f → 开 %.1f 像素/秒、出图 %.1f → %.1f 帧/秒，ρ = %.2f、q = %.2f%s", k_name[j], vk[j], m[0][j], mon[j], f[0][j], fon[j], rho[j], q[j], why[j]); }
     LOG("逻辑速度同局 A/B：%s：%s画面运动 关 %.1f → 开 %.1f 像素/秒、出图 %.1f → %.1f 帧/秒，ρ = %.2f、q = %.2f%s", v, k_name[k], m[0][k], mon[k], f[0][k], fon[k], rho[k], q[k],
         !strcmp(v, vk[k] ? vk[k] : "") && why[k] ? why[k] : "（各项不一致：有的绿、有的判不出）");
     return !strcmp(v, "判不出") && why[k] && (strstr(why[k], "拍不到") || (q[k] >= SP_QMIN && strstr(why[k], "量不出")));
@@ -634,27 +729,37 @@ static void pix_snap(void) {
 }
 static int pix_moved(void) {
     if (!g_pre_w || g_cur_lw != g_pre_w || g_cur_lh != g_pre_h) return 0;
-    int cnt[NG] = {0}, tot = 0;
+    int cnt[NG] = {0}, up[NG] = {0}, tot = 0;
     for (int y = 0; y < g_pre_h; y++) { int gy = y * GH / g_pre_h;
         for (int x = 0; x < g_pre_w; x++) { int c = gy * GW + x * GW / g_pre_w; if (g_mm[c] || g_me[c]) continue;
-            int d = (int)g_cur_lum[(size_t)y * g_pre_w + x] - g_pre_lum[(size_t)y * g_pre_w + x]; if (d >= 24 || d <= -24) { cnt[c]++; tot++; } } }
-    int cells = 0; for (int i = 0; i < NG; i++) cells += cnt[i] >= 8;
-    return tot >= 60 && cells >= 3;
+            int d = (int)g_cur_lum[(size_t)y * g_pre_w + x] - g_pre_lum[(size_t)y * g_pre_w + x]; if (d >= 24 || d <= -24) { cnt[c]++; up[c] += d > 0; tot++; } } }
+    // 只落在 2 格（12-09 一款横版清版游戏的标题菜单：14×18 的箭头光标从 STORY 挪到 2P DUEL，150 点全在上下相邻两格，原先要 ≥ 3 格判「没变」，
+    //   方向键实际挪了光标被拉黑）：一格变暗（光标离开）、另一格变亮（光标到达）才算挪动；同向（原地闪烁 / 一块亮起）照旧不算
+    int cells = 0, brighter = 0, darker = 0;
+    for (int i = 0; i < NG; i++) if (cnt[i] >= 8) { cells++; brighter += up[i] * 4 >= cnt[i] * 3; darker += up[i] * 4 <= cnt[i]; }
+    return tot >= 60 && (cells >= 3 || (cells == 2 && brighter && darker));
 }
 // 单测入口（t_autoplay pixmove）：1280×720 浅灰底上一个亮度差 30、2 像素宽的焦点框从 y 302 挪到 403（仿泡姆泡姆条款页）、同帧再给一次、底上只闪一个 3×3 小点；
-//   打印「逐像素 / 细节摘要」两种判据各自的结论（期望：挪框 逐像素 1、细节摘要 0；同帧 0 / 0；小点 0 / 0）
+//   黑底上 14×18 的亮箭头光标从 y 377 挪到 417（仿横版清版游戏标题菜单，落在上下相邻两格）、黑底上同样一块在 y 393 跨两格亮起（同向，不是挪动）；
+//   打印「逐像素 / 细节摘要」两种判据各自的结论（期望：挪框 逐像素 1、细节摘要 0；同帧 0 / 0；小点 0 / 0；光标 逐像素 1；亮起 逐像素 0）
 static void selftest_frame(uint8_t *f, int w, int h, int fy, int dot) {
     for (int i = 0; i < w * h; i++) { f[4 * i] = f[4 * i + 1] = f[4 * i + 2] = 200; f[4 * i + 3] = 255; }
     for (int y = fy; y < fy + 120; y++) for (int x = 420; x < 832; x++) if (y < fy + 2 || y >= fy + 118 || x < 422 || x >= 830) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 230; }
     if (dot) for (int y = 600; y < 603; y++) for (int x = 100; x < 103; x++) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 120; }
 }
+static void selftest_cursor(uint8_t *f, int w, int h, int cy) {   // cy < 0 = 不画光标
+    for (int i = 0; i < w * h; i++) { f[4 * i] = f[4 * i + 1] = f[4 * i + 2] = 0; f[4 * i + 3] = 255; }
+    if (cy >= 0) for (int y = cy; y < cy + 18; y++) for (int x = 487; x < 501; x++) { uint8_t *p = f + ((size_t)y * w + x) * 4; p[0] = p[1] = p[2] = 230; }
+}
 void s2a_ap_pix_selftest(void);
 void s2a_ap_pix_selftest(void) {
     const int w = 1280, h = 720; uint8_t *a = malloc((size_t)w * h * 4), *b = malloc((size_t)w * h * 4); if (!a || !b) return;
     float ea[NG], eb[NG];
-    const char *nm[] = {"挪框", "同帧", "小点"}; int fy2[] = {403, 302, 302}, dot2[] = {0, 0, 1};
-    for (int t = 0; t < 3; t++) {
-        selftest_frame(a, w, h, 302, 0); selftest_frame(b, w, h, fy2[t], dot2[t]); memset(g_mm, 0, sizeof g_mm); memset(g_me, 0, sizeof g_me);
+    const char *nm[] = {"挪框", "同帧", "小点", "光标", "亮起"}; int fy2[] = {403, 302, 302}, dot2[] = {0, 0, 1}, ca[] = {377, -1}, cb[] = {417, 393};
+    for (int t = 0; t < 5; t++) {
+        if (t < 3) { selftest_frame(a, w, h, 302, 0); selftest_frame(b, w, h, fy2[t], dot2[t]); }
+        else { selftest_cursor(a, w, h, ca[t - 3]); selftest_cursor(b, w, h, cb[t - 3]); }
+        memset(g_mm, 0, sizeof g_mm); memset(g_me, 0, sizeof g_me);
         lum_buf(a, w, h); lum_publish(); lum_take(); pix_snap(); edge_buf(a, w, h, ea);
         lum_buf(b, w, h); lum_publish(); lum_take(); edge_buf(b, w, h, eb);
         printf("%s 逐像素 %d 细节摘要 %d\n", nm[t], pix_moved(), edge_moved(eb, ea)); }
@@ -666,7 +771,22 @@ static void settle(double wait_real_s) {
     while (real_ns() < dl) { if (!poll_digest(0.3)) continue; st = ddiff(g_cur, last) < STAB ? st + 1 : 0; memcpy(last, g_cur, sizeof last); if (st >= 3) return; }
 }
 // 按一键：按住到「新出 ≥ 2 帧且 ≥ hold 秒」再松；松开等新出 2 帧；之后每新帧比按前摘要：变了且连续 3 帧稳定 → 1；连续 30 新帧没变 → 0。墙钟上限 15 真秒
+// 即时存档恢复闸（11-25）：runtime/src/snapshot.c 恢复开始置 hold、验证截图（b_after_01s…60s）存完清掉；gen 每次恢复 +1。
+//   按键前：hold 着就等（不写死秒数，看截图存完；最多 300 秒防卡死）；gen 变过 = 这一下是恢复前定的（进程内重建不重置自动玩家），作废不按、交回去重新看画面
+extern volatile int s2a_snap_ap_hold __attribute__((weak)), s2a_snap_ap_gen __attribute__((weak));
+static int g_snap_gen_seen;
+static int snap_gate(const vkey *k) {   // 1 = 这一下作废
+    if (!&s2a_snap_ap_hold || !&s2a_snap_ap_gen) return 0;
+    if (s2a_snap_ap_hold) {
+        LOG("自动玩家：即时存档恢复中，等验证截图存完再按（%s）", k->n); uint64_t t = real_ns();
+        while (s2a_snap_ap_hold && real_ns() - t < 300000000000ull) usleep(100000);
+        LOG("自动玩家：%s（等了 %.1f 秒）", s2a_snap_ap_hold ? "【黄】等验证截图超过 300 秒，照常往下" : "验证截图已存，放开", (real_ns() - t) / 1e9); }
+    if (s2a_snap_ap_gen != g_snap_gen_seen) { g_snap_gen_seen = s2a_snap_ap_gen;
+        LOG("自动玩家：即时存档恢复过（第 %d 次），恢复前定的这一下 %s 作废，重新看画面", g_snap_gen_seen, k->n); return 1; }
+    return 0;
+}
 static int inject(const vkey *k, float pre[NG], float *pre_e_out) {   // pre_e_out（可空）= 按前那一刻的细节摘要
+    if (snap_gate(k)) { memcpy(pre, g_cur, sizeof g_cur); if (pre_e_out) memcpy(pre_e_out, g_cur_e, sizeof g_cur_e); return 0; }
     // 按前先刷一张：过场在问模型那几秒还在播，「按前画面」要是按键那一刻的
     poll_digest(0.1); pix_snap(); memcpy(pre, g_cur, sizeof g_cur); float pre_e[NG]; memcpy(pre_e, g_cur_e, sizeof pre_e); if (pre_e_out) memcpy(pre_e_out, pre_e, sizeof pre_e); const uint64_t cap_ns = 15000000000ull; uint64_t t0 = real_ns(), f0 = s2a_ap_frames(); g_presses++;
     if (k->tx >= 0) { tc_set(k->tx, k->ty, 8); while (atomic_load(&g_tc_st) != TC_IDLE && real_ns() - t0 < cap_ns) usleep(5000); }
@@ -742,8 +862,9 @@ static void lrn_save(const float *mark_pg) {   // mark_pg = NULL：没到 MARK�
 // ---- 视觉驾驶员：截图 → vision.sh → keys / playable / why ----
 static double g_last_p_play;   // 最近一问「可操控」的概率（Jev 给；升级后端答是 = 1）
 static int g_vis_n;   // 问了几次、累计等模型真秒
-// 宿主局时顺延（runtime/src/host_main.c run_timer，S2A_RUN_EXTEND_MAX > 0 时）：到点后按这个数顺延收局，模型等待不占游戏局时
-__attribute__((visibility("default"), used)) double s2a_autoplay_wait_s(void) { return g_vis_s; }
+// 宿主局时顺延（runtime/src/host_main.c run_timer，S2A_RUN_EXTEND_MAX > 0 时）：到点后按这个数顺延收局，模型等待不占游戏局时；
+//   手柄录像比剩余局时长时补的秒数也算进来（局时按录像长度定，12-09 一款录像 31000 帧、局时 1000 秒只放到 925 / 1202 行）
+__attribute__((visibility("default"), used)) double s2a_autoplay_wait_s(void) { return g_vis_s + g_rec_s; }
 // 两种问法，同一份截图 / 题面 / 答案格式（vision.sh 写的 JSON：keys / playable / p_play / why）：
 //   本机：起 bash vision.sh <png> <json>（Mac 局）。
 //   远程信箱（S2A_VISION_REMOTE=1，iOS 真机局由 tools/dev_run.sh 起、Mac 侧 tools/vision_bridge.sh 接）：真机上没有脚本也没有密钥，
@@ -761,20 +882,45 @@ static void vision_remote_open(void) {   // 自动玩家开局调一次：清上
     snprintf(p, sizeof p, "%s/session", vd); FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%s\n", g_vis_sess); fclose(f); }
     LOG("自动玩家：驾驶员走远程信箱（%s，会话 %s；Mac 侧 tools/vision_bridge.sh 经 devicectl 答）", vd, g_vis_sess);
 }
+// 驾驶员一问回「后端不可用」（vision.sh 退出 3 / 答案带 "unavailable"）后记下原因：之后不再问、收局理由带上它（11-12：中转站停用后每问 0.3 秒退 1，被当成「这一问没答」静默重试）
+static char g_vis_unavail[600];
 #if TARGET_OS_IPHONE
-static const char *vision_missing(void) { return vision_remote() ? NULL : "iOS 上不带视觉脚本，起局没带 S2A_VISION_REMOTE=1（Mac 侧信箱桥）"; }
+static const char *vision_missing(void) { return g_vis_unavail[0] ? g_vis_unavail : vision_remote() ? NULL : "iOS 上不带视觉脚本，起局没带 S2A_VISION_REMOTE=1（Mac 侧信箱桥）"; }
 #else
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
 static const char *vision_sh(void) { const char *sh = getenv("S2A_VISION_SH"); return sh && *sh ? sh : "tests/autoplay/vision.sh"; }
-// 可用 = 远程信箱，或脚本在且走缺省脚本 + Jev 后端时有 OpenRouter 密钥（单测的假脚本 / claude CLI 后端不要密钥）
+// PATH 上有没有可执行的 name（缺省后端 = 本机 claude CLI 直连）
+static int on_path(const char *name) {
+    const char *pa = getenv("PATH"); if (!pa) return 0;
+    for (const char *p = pa; *p;) { const char *e = strchr(p, ':'); size_t n = e ? (size_t)(e - p) : strlen(p); char f[1200];
+        if (n && n < sizeof f - 64) { snprintf(f, sizeof f, "%.*s/%s", (int)n, p, name); if (access(f, X_OK) == 0) return 1; }
+        if (!e) break; p = e + 1; }
+    return 0;
+}
+// 可用 = 远程信箱，或脚本在、且缺省脚本的后端在本机起得来：不设后端 = 自动选（中转站钥匙 + 地址齐了走中转站，否则要 PATH 上有 claude）；relay 要中转站钥匙 + 地址；
+//   cli 要 PATH 上有 claude；jev / or 要 OpenRouter 钥匙（单测的假脚本不查）
 static const char *vision_missing(void) {
+    static char why[1200];
+    if (g_vis_unavail[0]) { snprintf(why, sizeof why, "%s", g_vis_unavail); return why; }
     if (vision_remote()) return NULL;
-    static char why[1200]; if (access(vision_sh(), R_OK) != 0) { snprintf(why, sizeof why, "没有 %s", vision_sh()); return why; }
+    if (access(vision_sh(), R_OK) != 0) { snprintf(why, sizeof why, "没有 %s", vision_sh()); return why; }
     const char *vsh = getenv("S2A_VISION_SH"), *vbk = getenv("S2A_VISION_BACKEND");
-    if ((!vsh || !*vsh) && (!vbk || !*vbk || !strcmp(vbk, "jev"))) { char k[1100]; snprintf(k, sizeof k, "%s/.s2arm/.secrets/openrouter.key", getenv("HOME") ? getenv("HOME") : ".");
-        if (access(k, R_OK) != 0) { snprintf(why, sizeof why, "没有 %s", k); return why; } }
+    if (vsh && *vsh) return NULL;
+    const char *home = getenv("HOME") ? getenv("HOME") : ".";
+    char k[1100], u[1100]; const char *ue = getenv("S2A_VISION_RELAY_URL"), *ke = getenv("S2A_VISION_RELAY_KEY");
+    snprintf(k, sizeof k, "%s", ke && *ke ? ke : ""); if (!k[0]) snprintf(k, sizeof k, "%s/.s2arm/.secrets/relay.key", home);
+    snprintf(u, sizeof u, "%s/.s2arm/.secrets/relay.url", home);
+    int relay_ok = access(k, R_OK) == 0 && ((ue && *ue) || access(u, R_OK) == 0);
+    if (!vbk || !*vbk) {   // 不设 = 自动选（同 vision.sh）：有中转站钥匙和地址走中转站，没有退本机 claude CLI；两样都没有才红停
+        if (!relay_ok && !on_path("claude")) { snprintf(why, sizeof why, "没有中转站钥匙和地址（%s / S2A_VISION_RELAY_URL 或 %s），本机也没有 claude CLI（装 Claude Code 并登录）", k, u); return why; } }
+    else if (!strcmp(vbk, "relay")) {
+        if (access(k, R_OK) != 0) { snprintf(why, sizeof why, "S2A_VISION_BACKEND=relay 没有中转站钥匙 %s", k); return why; }
+        if (!relay_ok) { snprintf(why, sizeof why, "S2A_VISION_BACKEND=relay 没有中转站地址（设 S2A_VISION_RELAY_URL，或写进 %s）", u); return why; } }
+    else if (!strcmp(vbk, "cli")) { if (!on_path("claude")) { snprintf(why, sizeof why, "本机没有 claude CLI（S2A_VISION_BACKEND=cli 走本机 claude CLI 直连；装 Claude Code 并登录，或不设后端让它自动选）"); return why; } }
+    else { char k[1100]; snprintf(k, sizeof k, "%s/.s2arm/.secrets/openrouter.key", home);
+        if (access(k, R_OK) != 0) { snprintf(why, sizeof why, "S2A_VISION_BACKEND=%s 要 OpenRouter 钥匙，没有 %s", vbk, k); return why; } }
     return NULL;
 }
 // 本机：起脚本等它退出；返回退出状态（-1 = 起不来）
@@ -829,6 +975,11 @@ static int vision_ask(const char *tried, int again, vkey *out, int cap, int *pla
     { char *pp = strstr(buf, "\"p_play\""); g_last_p_play = pp && strchr(pp, ':') ? atof(strchr(pp, ':') + 1) : (*playable ? 1.0 : 0.0); }   // Jev 带概率；升级后端只给是 / 否
     { char *em = strstr(buf, "\"empty\""); g_vis_empty = !em ? 0 : strstr(em, "\"tried\"") ? 2 : 1; }
     char *w = strstr(buf, "\"why\""); if (w) { w = strchr(w + 5, '"'); if (w) { snprintf(why, wcap, "%s", w + 1); char *z = strchr(why, '"'); if (z) *z = 0; } }
+    if (rc == 3 || strstr(buf, "\"unavailable\"")) {   // 后端起不来（没有 CLI / 没登录 / 没钥匙）：不是这一问没答，红停
+        snprintf(g_vis_unavail, sizeof g_vis_unavail, "看屏驾驶员不可用：%s", *why ? why : "vision.sh 退出 3（原因见局目录 vision/*.json.log）");
+        LOG("【红】自动玩家：驾驶员 #%d %s", g_vis_n, g_vis_unavail);
+        return -2;
+    }
     int n = 0; char got[256] = "", drop[128] = "";
     char *k = strstr(buf, "\"keys\""), *e = k ? strchr(k, ']') : NULL;
     for (char *q = k ? strchr(k, '[') : NULL; q && e && q < e && n < cap;) {
@@ -970,8 +1121,19 @@ static int padrec_play(const char *spec, uint64_t t_end) {
     }
     fclose(f);
     if (!nr) { LOG("【红】自动玩家：S2A_AP_PADREC %s 第 %ld 帧之后没有手柄行", path, s0); return 0; }
+    // 录像长度 = 最后一次按键状态变化的帧：末尾不改状态的行（录像收尾常写一行远处的全松开，如 99999）不算长度、不等它
+    while (nr > 1 && row[nr - 1].m == row[nr - 2].m) nr--;
     uint64_t b = s2a_ap_frames(); atomic_store(&g_mask, m0);
     LOG("自动玩家：局内段回放手柄 %s 自第 %ld 帧起 %d 行（录像 %ld 帧长），起点上屏帧 %llu", path, s0, nr, row[nr - 1].f, (unsigned long long)b);
+    // 局时按录像长度定：录像按上屏帧对齐，放完要 帧数 ÷ 标称帧率 秒，留 15% + 10 秒余量；本段截止或局时不够就顺延，
+    //   局时顺延上限（S2A_RUN_EXTEND_MAX，外层墙钟按它放宽）补不够时当场报红、给出要设的局秒数，不再放到一半记成「导航卡住」
+    { int nf = s2a_ap_nominal_fps(); double need = row[nr - 1].f / (double)(nf > 0 ? nf : 30) * 1.15 + 10, left = run_left_s(), now = (double)now_ns() / 1e9;
+      if (now + need > (double)t_end / 1e9) t_end = now_ns() + (uint64_t)(need * 1e9);
+      if (need > left && left < 1e8) {
+          double ext = envd("S2A_RUN_EXTEND_MAX", 0); g_rec_s += need - left;
+          if (g_vis_s + g_rec_s > ext) LOG("【红】自动玩家：手柄录像放完要 %.0f 秒，局时只剩 %.0f 秒、局时顺延上限 S2A_RUN_EXTEND_MAX=%.0f 秒补不够：起局把局时设到 ≥ %.0f 秒或放宽顺延上限",
+                                         need, left, ext, envd("S2A_RUN_S", 0) + g_vis_s + g_rec_s);
+          else LOG("自动玩家：手柄录像放完要 %.0f 秒，局时只剩 %.0f 秒：局时顺延 %.0f 秒", need, left, need - left); } }
     for (int i = 0; i < nr; i++) {
         while (s2a_ap_frames() - b < (uint64_t)row[i].f) {
             if (now_ns() >= t_end || (real_ns() - g_last_new_f_t) / 1e9 > 60) { atomic_store(&g_mask, 0); LOG("【红】自动玩家：手柄回放第 %d / %d 行没放完就到点或出图停了", i, nr); return 1; }
@@ -1000,9 +1162,30 @@ static void *ap_main(void *a) {
     const char *stage = "等首帧"; char fin_why[400] = ""; int marked = 0, steps = 0, replayed = 0; uint64_t t_first = 0, t_mark = 0, f_mark = 0;
     // 等首帧（首帧前按键会把游戏弄卡）：出图停 / 墙钟按 run_left 兜底
     g_last_new_f_t = real_ns();
-    while (!poll_digest(0.5)) { if (run_left_s() < end_left) { snprintf(fin_why, sizeof fin_why, "导航卡住（离收局只剩 %.0f 秒还没出首帧）", run_left_s()); goto finish; }
-        if ((real_ns() - g_last_new_f_t) / 1e9 > 120) { snprintf(fin_why, sizeof fin_why, "120 秒没出首帧"); goto finish; } }
+    // 出图帧数在涨、截图却一直拿不到（11-26：上屏取图请求被别的请求盖掉后再也不来，游戏照常出帧、自动玩家永远等首帧；即时存档恢复局的首帧兜底是 900 秒，
+    //   比局时还长，整局连红都不报）：宿主已出 ≥ 30 帧、S2A_AP_NOSHOT_S（缺省 30）真秒一张截图都没拿到，当场报红收局
+    const uint64_t f_wait0 = s2a_ap_frames(); const char *nse = getenv("S2A_AP_NOSHOT_S"); const double noshot_s = nse && atof(nse) > 0 ? atof(nse) : 30;
+    while (!poll_digest(0.5)) {
+        if (s2a_ap_frames() - f_wait0 >= 30 && (real_ns() - g_last_new_f_t) / 1e9 > noshot_s) {
+            LOG("【红】自动玩家：出图帧数在涨（等首帧期间出了 %llu 帧）、截图 %.0f 秒一张没拿到", (unsigned long long)(s2a_ap_frames() - f_wait0), noshot_s);
+            snprintf(fin_why, sizeof fin_why, "出图在涨、截图拿不到（%.0f 秒）", noshot_s); goto finish; }
+        if (run_left_s() < end_left) { snprintf(fin_why, sizeof fin_why, "导航卡住（离收局只剩 %.0f 秒还没出首帧）", run_left_s()); goto finish; }
+        { const int lim = getenv("S2A_SNAP_RESTORE") ? 900 : 120; if ((real_ns() - g_last_new_f_t) / 1e9 > lim) { snprintf(fin_why, sizeof fin_why, "%d 秒没出首帧", lim); goto finish; } } }   // 即时存档恢复局：进程要先排显卡局槽，首帧可能很晚
     t_first = now_ns(); LOG("自动玩家：首帧（帧 %llu，%.1f 秒）", (unsigned long long)g_cur_f, secs(t_first));
+    // 对照局（docs/对照局模板.md）：从同一份即时存档恢复（S2A_SNAP_RESTORE）的局恢复完就在局内、各局起点同一刻，不走导航、不问视觉模型
+    //   （导航 / 学过的路线回放会把人挪走，起点就不同了）。首帧后等画面稳 5 秒记 MARK，然后按下面两种之一喂固定输入，喂完收局（按进度结束，不按墙钟）：
+    //   S2A_AP_SPEED=route：推住左摇杆向前、按真实时间存路线缩略图（route_record，判据 tools/route_speed.py：两局走到同一处的现实时刻比 = 游戏速度比）
+    //   S2A_AP_PADREC=<录手柄 tsv>@<起始帧>：按 MARK 后的上屏帧数逐行重放（padrec_play）——同一段输入、同样多的游戏帧，性能 / 内存对照比的是同一段游戏过程
+    if (getenv("S2A_SNAP_RESTORE") && ((getenv("S2A_AP_SPEED") && !strcmp(getenv("S2A_AP_SPEED"), "route")) || (getenv("S2A_AP_PADREC") && *getenv("S2A_AP_PADREC")))) {
+        int route = getenv("S2A_AP_SPEED") && !strcmp(getenv("S2A_AP_SPEED"), "route");
+        settle(5.0); marked = 1; stage = "局内段"; t_mark = now_ns(); f_mark = s2a_ap_frames();
+        LOG("S2A 标记 MARK：帧 %llu", (unsigned long long)f_mark);
+        int sg = s2a_ap_seg_open(route ? "固定路线录像" : "固定输入回放", 1);
+        int played = route ? (route_record(), 1) : padrec_play(getenv("S2A_AP_PADREC"), now_ns() + 3600ull * 1000000000ull);
+        uint64_t f_end = s2a_ap_frames(); s2a_ap_seg_close(sg);
+        if (!route && played) route_snap_save(1);   // 挪起点：放完手柄录像、原地存新起点（没设 S2A_AP_ROUTE_SNAP 时不存）
+        LOG("对照局：%s段 帧 %llu–%llu（%llu 帧）%s", route ? "路线录像" : "固定输入回放", (unsigned long long)f_mark, (unsigned long long)f_end, (unsigned long long)(f_end - f_mark), played ? "" : "；【红】回放没放成");
+        snprintf(fin_why, sizeof fin_why, "对照局（即时存档恢复）：%s", played ? "固定输入喂完" : "回放没放成"); goto finish; }
     // 基线：首帧后 3 秒、每秒一窗
     { uint32_t d[3], p[3]; for (int i = 0; i < 3; i++) window_med(&d[i], &p[i]); qsort(d, 3, sizeof *d, cmpu); qsort(p, 3, sizeof *p, cmpu); g_base_d = d[1]; g_base_p = p[1];
       LOG("自动玩家：开局基线 每帧绘制 %u、渲染遍数 %u（进局要 绘制 ≥ %u 或 遍数 ≥ %u）", g_base_d, g_base_p, 3 * (g_base_d > 8 ? g_base_d : 8), 2 * (g_base_p > 2 ? g_base_p : 2)); }
@@ -1065,7 +1248,8 @@ static void *ap_main(void *a) {
             asked_esc = again >= 2 && (g_pages[pi].jev_miss || g_pages[pi].fast_stay >= 3);
             if (asked_esc && !g_pages[pi].jev_miss) LOG("自动玩家：快档在这页连续 %d 问都只到页内新状态、没离开这页，这一问升级", g_pages[pi].fast_stay);
             int r = vision_ask(tried, asked_esc, ks, 8, &playable, why, sizeof why);
-            if (r == -2) { snprintf(fin_why, sizeof fin_why, "导航卡住（没有视觉驾驶员；回放到第 %d 步对不上）", g_lrn_cur + 1); break; }
+            if (r == -2) { if (g_vis_unavail[0]) snprintf(fin_why, sizeof fin_why, "导航卡住（%s）", g_vis_unavail);
+                else snprintf(fin_why, sizeof fin_why, "导航卡住（没有视觉驾驶员；回放到第 %d 步对不上）", g_lrn_cur + 1); break; }
             if (r == -3) { ap_sleep_us(2e6); poll_digest(0.5); continue; }   // 截图没写成：过会儿再截，不算驾驶员失败（11-03 归族 A：Overcooked 截图写盘卡住 3 次收局）
             if (r < 0) { if (++vis_fail >= 3) { snprintf(fin_why, sizeof fin_why, "导航卡住（驾驶员连续 3 次没给出回答）"); break; } ap_sleep_us(2e6); poll_digest(0.5); continue; }
             nk = r;

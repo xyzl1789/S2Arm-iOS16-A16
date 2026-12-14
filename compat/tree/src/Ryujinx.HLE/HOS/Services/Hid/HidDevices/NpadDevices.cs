@@ -14,6 +14,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
     public class NpadDevices : BaseDevice
     {
         private const int NoMatchNotifyFrequencyMs = 2000;
+        private const ulong SixAxisSamplePeriodNs = 5_000_000;
         private int _activeCount;
         private long _lastNotifyTimestamp;
 
@@ -33,6 +34,20 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         private readonly HashSet<(long UserId, int Handle)> _sixAxisSensors = new();
         public bool SixAxisActive { get { lock (_sixAxisSensors) return _sixAxisSensors.Count != 0; } }
 
+        // S2Arm：Switch 2 Npad IMU 缓冲（hid 320 / 321，见 NpadImu.cs）；读数与六轴同源，由宿主的体感读取一并写入
+        public readonly NpadImu Imu = new();
+
+        // S2Arm：Joy-Con 2 光学鼠标传感器缓冲（hid 3110–3113，见 NpadJcms.cs）；由宿主的 Joy-Con 2 鼠标读取写入
+        public readonly NpadJcms Jcms = new();
+
+        // sensor：双 Joy-Con 左右各有读数时 0 = 左只、1 = 右只；-1 = 单一体感源（NpadImu.Push）
+        public void PushImu(PlayerIndex player, System.Numerics.Vector3 accelerationG, System.Numerics.Vector3 angularVelocityDegrees, ulong timestampUs, int sensor = -1)
+        {
+            NpadStyleTag style = player <= PlayerIndex.Handheld ? Base(_device.Hid.SharedMemory.Npads[(int)player].InternalState.StyleSet) : NpadStyleTag.None;
+
+            Imu.Push(player, style, accelerationG, angularVelocityDegrees, timestampUs, sensor);
+        }
+
         public void SetSixAxisActive(long userId, int handle, bool active)
         {
             lock (_sixAxisSensors)
@@ -41,7 +56,63 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                 else _sixAxisSensors.Remove((userId, handle));
             }
         }
-        internal ControllerType SupportedStyleSets { get; set; }
+        // 游戏声明收哪些样式（SetSupportedNpadStyleSet）。S2Arm：连着 Joy-Con 2 时，声明里 Joy-Con 2 位的有无一变就重配一遍，
+        //   让刚声明只收 Joy-Con 2 的游戏拿到 Joy-Con 2 位（样式值只在游戏声明了这几位时才带，见 Joycon2StyleFor）
+        internal ControllerType SupportedStyleSets
+        {
+            get => _supportedStyleSets;
+            set
+            {
+                bool before = ((uint)_supportedStyleSets & (uint)Joycon2Bits) != 0, after = ((uint)value & (uint)Joycon2Bits) != 0;
+                _supportedStyleSets = value;
+                if (Joycon2 && before != after) Remap();
+            }
+        }
+        private ControllerType _supportedStyleSets;
+
+        // S2Arm：Joy-Con 2 的样式位。随游戏 SDK 的手柄分派（读 GetNpadStyleSet）把 bit 12 / 13 / 14 当成 JoyDual / JoyLeft / JoyRight 一样读，
+        //   即 Joy-Con 2 的一对 / 左只 / 右只；只收 Joy-Con 2 的场景游戏只声明这几位（例：掌机 | bit 12），一代样式的手柄就被提示「请重新连接 Joy-Con 2」。
+        //   连着的实体手柄是 Joy-Con 2 时（宿主报的型号，见 SetJoycon2），样式在一代位之外再加对应的 Joy-Con 2 位；内部按一代位走（Base）
+        internal const NpadStyleTag JoyDual2 = (NpadStyleTag)(1 << 12), JoyLeft2 = (NpadStyleTag)(1 << 13), JoyRight2 = (NpadStyleTag)(1 << 14);
+        private const NpadStyleTag Joycon2Bits = JoyDual2 | JoyLeft2 | JoyRight2;
+        public bool Joycon2 { get; private set; }
+
+        // 这一格现在的样式（共享内存里的值，含 Joy-Con 2 位）
+        internal NpadStyleTag StyleOf(PlayerIndex player) => _device.Hid.SharedMemory.Npads[(int)player].InternalState.StyleSet;
+
+        // 去掉 Joy-Con 2 位（只剩一代样式），供内部按样式分派
+        internal static NpadStyleTag Base(NpadStyleTag style) => style & ~Joycon2Bits;
+
+        // 一代样式对应的 Joy-Con 2 位（不是 Joy-Con 2 / 不是 Joy-Con 样式时 None）
+        internal NpadStyleTag Joycon2Style(ControllerType type) => !Joycon2 ? NpadStyleTag.None : type switch
+        {
+            ControllerType.JoyconPair => JoyDual2,
+            ControllerType.JoyconLeft => JoyLeft2,
+            ControllerType.JoyconRight => JoyRight2,
+            _ => NpadStyleTag.None,
+        };
+
+        // 共享内存里样式值要带的 Joy-Con 2 位：只给声明了 Joy-Con 2 位的游戏。没声明的（Switch 1 游戏）样式值保持一代原样——
+        //   按整值比较样式的老游戏不会把 JoyDual 加一个它不认识的位当成别的手柄（合入时补，同真机：应用只看到自己声明过的样式）
+        internal NpadStyleTag Joycon2StyleFor(ControllerType type) =>
+            ((uint)SupportedStyleSets & (uint)Joycon2Bits) != 0 ? Joycon2Style(type) : NpadStyleTag.None;
+
+        // 游戏声明收不收这一样式：一代位，或（连着 Joy-Con 2 时）对应的 Joy-Con 2 位
+        public bool StyleSupported(ControllerType type, ControllerType supported) =>
+            (type & supported) != 0 || ((uint)Joycon2Style(type) & (uint)supported) != 0;
+
+        // 宿主报连着的实体手柄是不是 Joy-Con 2；变了就重新配一遍（样式位跟着变，游戏收到样式更新事件）
+        public void SetJoycon2(bool joycon2)
+        {
+            if (Joycon2 == joycon2)
+            {
+                return;
+            }
+
+            Joycon2 = joycon2;
+            Logger.Info?.Print(LogClass.Hid, $"Joy-Con 2 style bits {(joycon2 ? "on" : "off")}");
+            Remap();
+        }
 
         public Dictionary<PlayerIndex, ConcurrentQueue<(VibrationValue, VibrationValue)>> RumbleQueues = new();
         public Dictionary<PlayerIndex, (VibrationValue, VibrationValue)> LastVibrationValues = new();
@@ -121,6 +192,14 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         }
 
         // S2A：输入泵每 250 ms 查游戏收不收掌机格 / Player1（不分配，GetSupportedPlayers 是迭代器）
+        // S2A：游戏声明收哪些手柄号 / 样式之后、这次服务调用返回之前回调（IHidServer SetSupportedNpadIdType / SetSupportedNpadStyleSet）：
+        //   宿主虚拟手柄跟随游戏声明改接（掌机格 → Player1 Pro 等）在声明这一刻同步做完，同真机——掌机里握着的 Joy-Con 在声明时就归到它收的手柄号，
+        //   游戏之后 ActivateNpad、建自己的手柄对象时看到的已是改好的连接。原先只靠输入泵 250 ms 轮询，改接落在游戏初始化中途任意时刻
+        public static System.Action<Switch> S2ASupportedChanged;
+        // S2A（审计 P1-192）：Configure 只记配置，写进共享内存（SetupNpad）原先只在输入泵的 Update → Remap 里做，声明那次服务调用返回时游戏读到的仍是旧连接。
+        //   S2AApplyConfiguration 在调用线程上立刻 Remap 一次；它与输入泵的 Update 用同一把锁，两条线程不会同时写手柄共享内存
+        private readonly object _s2aUpdateLock = new();
+        public void S2AApplyConfiguration() { lock (_s2aUpdateLock) Remap(); }
         internal bool IsSupportedPlayer(PlayerIndex player) => (uint)player < (uint)_supportedPlayers.Length && _supportedPlayers[(int)player];
 
         internal IEnumerable<PlayerIndex> GetSupportedPlayers()
@@ -150,9 +229,12 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                     continue;
                 }
 
-                ControllerType currentType = (ControllerType)nPadsSpan[i].InternalState.StyleSet;
+                ControllerType currentType = (ControllerType)Base(nPadsSpan[i].InternalState.StyleSet);
 
-                if (currentType != ControllerType.None && (npad & acceptedTypes) != 0 && _supportedPlayers[i])
+                // S2Arm：连着 Joy-Con 2 时只收 Joy-Con 2 位也算（手柄设置小程序原先判不收、游戏反复重开）。
+                //   样式按游戏实际看到的那个判（Remap 已把 Pro / 双 Joy-Con 按游戏声明互换过）：配的是 Pro、游戏只收 掌机 / 双 Joy-Con 时
+                //   共享内存里已是双 Joy-Con，原先照配置表判 Pro 不收，小程序回 0 人（#1671）
+                if (npad != ControllerType.None && currentType != ControllerType.None && StyleSupported(currentType, acceptedTypes) && _supportedPlayers[i])
                 {
                     configuredCount++;
                     if (primaryIndex == PlayerIndex.Unknown)
@@ -196,6 +278,11 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         }
 
         public void Update(IList<GamepadInput> states)
+        {
+            lock (_s2aUpdateLock) UpdateLocked(states);
+        }
+
+        private void UpdateLocked(IList<GamepadInput> states)
         {
             Remap();
 
@@ -243,8 +330,8 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                     config = ControllerType.JoyconPair;
                 }
 
-                // Check StyleSet and PlayerSet
-                if ((config & SupportedStyleSets) == 0 || !_supportedPlayers[i])
+                // Check StyleSet and PlayerSet（S2Arm：连着 Joy-Con 2 时，游戏只声明 Joy-Con 2 位也算收）
+                if (!StyleSupported(config, SupportedStyleSets) || !_supportedPlayers[i])
                 {
                     config = ControllerType.None;
                 }
@@ -263,9 +350,9 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         {
             ref NpadInternalState controller = ref _device.Hid.SharedMemory.Npads[(int)player].InternalState;
 
-            ControllerType oldType = (ControllerType)controller.StyleSet;
+            ControllerType oldType = (ControllerType)Base(controller.StyleSet);
 
-            if (oldType == type)
+            if (oldType == type && (controller.StyleSet & Joycon2Bits) == Joycon2StyleFor(type))
             {
                 return; // Already configured
             }
@@ -352,15 +439,17 @@ namespace Ryujinx.HLE.HOS.Services.Hid
 #pragma warning restore IDE0055
             }
 
+            controller.StyleSet |= Joycon2StyleFor(type);   // S2Arm：连着 Joy-Con 2、且游戏声明了 Joy-Con 2 位时加上对应的位
+
             _styleSetUpdateEvents[(int)player].ReadableEvent.Signal();
             _activeCount++;
 
-            Logger.Info?.Print(LogClass.Hid, $"Connected Controller {type} to {player}");
+            Logger.Info?.Print(LogClass.Hid, $"Connected Controller {type}{(Joycon2StyleFor(type) != NpadStyleTag.None ? " (Joy-Con 2)" : "")} to {player}");
         }
 
         private ref RingLifo<NpadCommonState> GetCommonStateLifo(ref NpadInternalState npad)
         {
-            switch (npad.StyleSet)
+            switch (Base(npad.StyleSet))
             {
                 case NpadStyleTag.FullKey:
                     return ref npad.FullKey;
@@ -412,6 +501,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
         {
             ref SixAxisSensorState previousEntry = ref lifo.GetCurrentEntryRef();
 
+            state.DeltaTime = SixAxisSamplePeriodNs;
             state.SamplingNumber = previousEntry.SamplingNumber + 1;
 
             lifo.Write(ref state);
@@ -449,7 +539,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
                 Attributes = NpadAttribute.IsConnected,
             };
 
-            switch (currentNpad.StyleSet)
+            switch (Base(currentNpad.StyleSet))
             {
                 case NpadStyleTag.Handheld:
                     // S2Arm：掌机 = 左右两只 Joy-Con 都插在机身滑轨上，真机属性里左右各自「已连 + 有线」都置位。原先只给已连 + 有线，
@@ -537,7 +627,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
 
         private ref RingLifo<SixAxisSensorState> GetSixAxisSensorLifo(ref NpadInternalState npad, bool isRightPair)
         {
-            switch (npad.StyleSet)
+            switch (Base(npad.StyleSet))
             {
                 case NpadStyleTag.FullKey:
                     return ref npad.FullKeySixAxisSensor;
@@ -610,7 +700,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
 
             WriteNewSixInputEntry(ref lifo, ref newState);
 
-            bool needUpdateRight = currentNpad.StyleSet == NpadStyleTag.JoyDual && !isRightPair;
+            bool needUpdateRight = Base(currentNpad.StyleSet) == NpadStyleTag.JoyDual && !isRightPair;
 
             if (!isRightPair)
             {

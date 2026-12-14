@@ -5,7 +5,7 @@
 #include <string.h>
 
 #include "direct/input_identity.h"
-#include "direct/sha256.h"
+#include "../../runtime/src/s2a_sha256.h"
 
 static int fails;
 #define CHECK(cond, what) do { if (!(cond)) { printf("FAIL: %s\n", what); fails++; } } while (0)
@@ -62,6 +62,7 @@ int main(void) {
     in.translator_closure = "closure-5";
     for (int i = 0; i < 32; i++) in.profile_sha[i] = (uint8_t)(i * 3 + 1);
     in.stage_mask = 0x3;
+    in.requires_linked_varying_interface = s2a_direct_requires_linked_varying_interface(in.stage_mask);
     for (int s = 0; s < 2; s++) for (int b = 0; b < 8; b++) in.keys[s][b] = (uint8_t)(0x10 * s + b);
     // F4.3 修订：短 key 只是完整摘要的前 8 字节，身份必须带完整源摘要与真实长度。
     // 反例基线：只改 code、强制同短 key 时，旧编码完全相同（canonical_equal=1）。
@@ -116,7 +117,7 @@ int main(void) {
     MUTATE(m.source_sha[1][0] ^= 0x80, "second stage source digest is covered");
     MUTATE(m.source_code_bytes[0] += 1, "real code length is covered (same concat digest, different split)");
     MUTATE(m.source_control_bytes[1] -= 0x10, "real control length is covered");
-    MUTATE(m.stage_mask = 0x1; m.source_present = 0x1, "stage mask is covered (consistent source proof)");
+    MUTATE(m.stage_mask = 0x1; m.source_present = 0x1; m.requires_linked_varying_interface = 0, "stage mask is covered (consistent source proof)");
     MUTATE(m.profile_sha[5] ^= 0xff, "profile identity is covered");
     MUTATE(m.translator_closure = "closure-6", "translator closure is covered");
     MUTATE(m.direct_abi = 6, "direct ABI is covered");
@@ -127,6 +128,15 @@ int main(void) {
     MUTATE(mg.topology = "Lines", "topology is covered");
     MUTATE(mg.topology = NULL, "absent topology differs from a name");
     MUTATE(mg.has_tess_mode = 0, "tess mode presence is covered");
+    MUTATE(mg.advanced_blend = 0x17, "advanced blend (color target 0) is covered");
+    {   // 高级混合段往返：编码末尾 'A' + u32，解码读回同值、重编码逐字节相等；不开时没有这一段（base 字节不变由兼容测试的金样核）
+        struct s2a_input_identity m = in; struct s2a_compile_graphics_src mg = g; m.gfx = &mg; mg.advanced_blend = 0x417;
+        uint8_t ab[8192]; size_t an = 0; struct s2a_input_identity_decoded ad; char awhy[128] = "";
+        CHECK(s2a_input_identity_encode(&m, ab, sizeof ab, &an) == 0 && an == n + 5 && ab[n] == 'A', "advanced blend appends a tagged trailing section");
+        CHECK(s2a_input_identity_decode(ab, an, &ad, awhy, sizeof awhy) == 0 && ad.gfx.advanced_blend == 0x417, "advanced blend section decodes back");
+        ab[n] = 'B';
+        CHECK(s2a_input_identity_decode(ab, an, &ad, awhy, sizeof awhy) != 0, "unknown trailing graphics section is rejected");
+    }
     MUTATE(mg.tess_mode = 0, "tess mode value is covered");
     MUTATE(mg.fragment_output_types[2] = "Uint", "fragment output format is covered");
     MUTATE(mg.fragment_output_types[1] = NULL, "unbound fragment output differs from a format");
@@ -210,21 +220,25 @@ int main(void) {
         m = in; m.source_control_bytes[0] = 0;
         CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0,
               "zero control length is rejected");
+        m = in; m.requires_linked_varying_interface = 2;
+        CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0, "nonboolean linked policy rejected");
+        m = in; m.stage_mask = 1; m.source_present = 1;
+        CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0, "linked policy on nonpaired identity rejected");
         m = in; m.stage_mask = 0;
         CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0,
               "empty stage mask is rejected");
         m = in; m.stage_mask = 0x40;
         CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0,
               "stage mask beyond the six NVN stages is rejected");
-        // 编码版本字节：v2 → v3 的修改必须改变身份（旧磁盘条目/旧内存身份不能互认）。
-        static const uint8_t v3_magic[] = { 'S', '2', 'A', 'I', '1', 3 };
-        CHECK(n >= sizeof v3_magic && !memcmp(base, v3_magic, sizeof v3_magic),
-              "identity carries the S2AI1 version 3 marker");
+        // 配对编译策略改变必须升级身份；旧磁盘条目/旧内存身份不能互认。
+        static const uint8_t v5_magic[] = { 'S', '2', 'A', 'I', '1', 5 };
+        CHECK(n >= sizeof v5_magic && !memcmp(base, v5_magic, sizeof v5_magic),
+              "paired VS->FS identity carries the S2AI1 version 5 marker");
     }
 
     // constantBufferUse 加宽（compute 的用户 uniform 槽 0..15 = NVN cbuf 3..18）：
     // 旧 5 位窗口（cbuf 0..4）的输入逐字节仍是 v3；只有出现高位 (cbuf 5..18) 的 compute 输入才用 v4。
-    // 图形路径不参与加宽：同一图形输入即使掩码带高位也保持 v3（图形填表仍只产生旧窗口内的位）。
+    // 非配对图形同样按宽掩码分 v3/v4；直接配对 VS->FS 使用独立 v5。
     {
         static const uint8_t v3_magic[] = { 'S', '2', 'A', 'I', '1', 3 };
         static const uint8_t v4_magic[] = { 'S', '2', 'A', 'I', '1', 4 };
@@ -260,6 +274,7 @@ int main(void) {
         // 图形填表也扩到完整掩码（P0-3）：图形出现高位同样必须落 v4，否则旧缓存里截断掩码的
         // 程序会和新程序混判；窗口内（cbuf 0..4）仍逐字节 v3。
         struct s2a_input_identity gfx = in;
+        gfx.stage_mask = 1; gfx.source_present = 1; gfx.requires_linked_varying_interface = 0; // non-paired graphics retains v3/v4
         gfx.ubo_use[0] = 0x1f;
         size_t gn = 0;
         CHECK(s2a_input_identity_encode(&gfx, cwide, sizeof cwide, &gn) == 0 &&
@@ -272,6 +287,16 @@ int main(void) {
               gwn >= sizeof v4_magic && !memcmp(gwbuf, v4_magic, sizeof v4_magic),
               "graphics identity version-bumps to v4 when a high cbuf bit is set");
         CHECK(!(gwn == gn && !memcmp(cwide, gwbuf, gn)), "graphics high cbuf mask cannot share the v3 identity");
+        gfx.stage_mask = 3; gfx.source_present = 3; gfx.requires_linked_varying_interface = 1;
+        uint8_t pairedLow[4096]; size_t pairedLowLen = 0;
+        for (int wide = 0; wide < 2; wide++) {
+            gfx.ubo_use[0] = wide ? 0x38 : 0x1f;
+            CHECK(s2a_input_identity_encode(&gfx, gwbuf, sizeof gwbuf, &gwn) == 0 &&
+                  gwn > 5 && gwbuf[5] == 5, "paired low/high cbuf uses new v5 identity");
+            if (!wide) { memcpy(pairedLow, gwbuf, gwn); pairedLowLen = gwn; }
+            else CHECK(gwn != pairedLowLen || memcmp(pairedLow, gwbuf, gwn),
+                       "paired low/high cbuf full identities differ");
+        }
     }
 
     // F4.3/A2：名字不在已映射表里时必须明确失败。以前用 wstr 编名字，未知名字照样能编码，
@@ -294,17 +319,17 @@ int main(void) {
               "missing texture stage differs from vs and is rejected");
     }
 
-    // A2 容量：64 条最长的纹理事实 + 满额 attribute/fragment 名字必须仍能编码。
+    // A2 容量：最大数量的纹理事实 + 满额 attribute/fragment 名字必须仍能编码。
     // 这是 S2A_INPUT_IDENTITY_MAX 存在的理由；编不下就必须失败，不能靠降级掩盖。
     {
-        static struct s2a_compile_texture_src many[64];
+        static struct s2a_compile_texture_src many[S2A_COMPILE_TEXTURE_MAX];
         static struct s2a_compile_graphics_src bg;
         struct s2a_input_identity m = in;
         bg = g;
         for (int i = 0; i < 32; i++) bg.attribute_types[i] = "R16G16B16A16Unorm";   // 18 字节
         for (int i = 0; i < 8; i++) bg.fragment_output_types[i] = "R16G16B16A16Unorm";
         m.gfx = &bg;
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < S2A_COMPILE_TEXTURE_MAX; i++) {
             many[i] = texts[i & 1];
             many[i].stage = (i & 1) ? "fs" : "vs";
             many[i].handle = (uint32_t)(8 + 2 * (i % 32));
@@ -313,14 +338,132 @@ int main(void) {
             many[i].array_length = 2048;
         }
         m.textures = many;
-        m.texture_count = 64;
+        m.texture_count = S2A_COMPILE_TEXTURE_MAX;
         uint8_t big[S2A_INPUT_IDENTITY_MAX];
         size_t bn = 0;
         CHECK(s2a_input_identity_encode(&m, big, sizeof big, &bn) == 0,
-              "64 worst-case texture facts + full attribute names fit the identity cap");
+              "maximum texture facts + full attribute names fit the identity cap");
         CHECK(bn < S2A_INPUT_IDENTITY_MAX, "worst-case identity leaves headroom");
         if (bn >= S2A_INPUT_IDENTITY_MAX)
             printf("  identity worst case = %zu B (cap %d)\n", bn, S2A_INPUT_IDENTITY_MAX);
+    }
+
+    // ---- 解码（F4.3）：只接受能原样重编码的 blob，坏输入必须明确失败 ----
+    // 判据不是“解出来了”，而是「decode(blob) 成功 ⇔ encode(decode(blob)) 逐字节等于 blob」。
+    {
+        static struct s2a_input_identity_decoded dec;
+        static uint8_t again[4096];
+        char why[192] = "";
+        size_t an = 0;
+        CHECK(s2a_input_identity_decode(base, n, &dec, why, sizeof why) == 0 && !why[0],
+              "canonical identity decodes");
+        CHECK(dec.id.direct_abi == in.direct_abi && dec.id.stage_mask == in.stage_mask &&
+              dec.id.texture_count == in.texture_count, "decoded identity keeps its header fields");
+        CHECK(dec.id.translator_closure && !strcmp(dec.id.translator_closure, in.translator_closure),
+              "decoded closure points into the decode storage");
+        CHECK(dec.id.gfx == &dec.gfx && dec.id.textures == dec.tex, "decoded pointers are internal");
+        CHECK(dec.id.ubo_use[1] == in.ubo_use[1] && dec.id.source_code_bytes[0] == in.source_code_bytes[0],
+              "decoded identity keeps ubo_use and real source lengths");
+        CHECK(dec.tex[0].format && !strcmp(dec.tex[0].format, texts[0].format) &&
+              dec.tex[1].sampler_type && !strcmp(dec.tex[1].sampler_type, texts[1].sampler_type) &&
+              dec.tex[1].cbuf_slot == texts[1].cbuf_slot && dec.tex[1].separate == texts[1].separate,
+              "decoded texture facts keep indices resolved back to the stored names");
+        // 严格对称：解码结果重编码必须逐字节等于原 blob。
+        CHECK(s2a_input_identity_encode(&dec.id, again, sizeof again, &an) == 0 && an == n &&
+              !memcmp(again, base, n), "decode -> encode is byte-identical to the input");
+        if (n > 0) {
+            static uint8_t bad[4096];
+            memcpy(bad, base, n);
+            why[0] = 0;
+            CHECK(s2a_input_identity_decode(base, n - 1, &dec, why, sizeof why) != 0 && why[0],
+                  "truncated blob is rejected with a reason");
+            memcpy(bad, base, n); bad[0] = 'X';
+            CHECK(s2a_input_identity_decode(bad, n, &dec, why, sizeof why) != 0 && why[0],
+                  "foreign magic is rejected");
+            memcpy(bad, base, n); bad[5] = 7;
+            CHECK(s2a_input_identity_decode(bad, n, &dec, why, sizeof why) != 0 && why[0],
+                  "unknown identity version is rejected");
+            memcpy(bad, base, n); bad[n] = 0;
+            CHECK(s2a_input_identity_decode(bad, n + 1, &dec, why, sizeof why) != 0 && why[0],
+                  "trailing bytes after the canonical input are rejected");
+            // closure 是第一个字符串（magic 5 + 版本 1 + directABI 4 = 偏移 10 处的 u32 长度）。
+            memcpy(bad, base, n);
+            bad[10] = 0xff; bad[11] = 0x7f;   // 32767 字节 > 解码存储上限
+            CHECK(s2a_input_identity_decode(bad, n, &dec, why, sizeof why) != 0 && why[0],
+                  "string longer than the decode storage is rejected");
+            // 纹理事实的最后一条固定 17 字节：stage(1) handle(4) cbufSlot(4) target(1) format(2) flags(1) array(4)。
+            // target 索引 9 与索引 1 都叫 "2d"，只有编码器会产出的 1 是规范索引。
+            memcpy(bad, base, n);
+            bad[n - 17 + 9] = 9;
+            CHECK(s2a_input_identity_decode(bad, n, &dec, why, sizeof why) != 0 && why[0],
+                  "non-canonical texture target index is rejected");
+            memcpy(bad, base, n);
+            bad[n - 17 + 12] = 0x80;   // 纹理标志字节只有低 3 位有意义（stage1 handle4 cbuf4 target1 format2 flags1 array4）
+            CHECK(s2a_input_identity_decode(bad, n, &dec, why, sizeof why) != 0 && why[0],
+                  "unknown texture flag bits are rejected");
+            // 字符串超过解码存储上限：编码端接受任意 closure 串（provider 的 closure 字段本身 128 字节），
+            // 解码端必须明确拒绝，绝不截断成“看起来相同”的输入。
+            {
+                struct s2a_input_identity lc = in;
+                char long_closure[200];
+                memset(long_closure, 'c', sizeof long_closure);
+                long_closure[sizeof long_closure - 1] = 0;
+                lc.translator_closure = long_closure;
+                static uint8_t lbuf[8192];
+                size_t ln = 0;
+                CHECK(s2a_input_identity_encode(&lc, lbuf, sizeof lbuf, &ln) == 0, "long closure still encodes");
+                why[0] = 0;
+                CHECK(s2a_input_identity_decode(lbuf, ln, &dec, why, sizeof why) != 0 && why[0],
+                      "closure longer than the decode storage is rejected, not truncated");
+            }
+            // 版本必须由内容决定：v4 blob 改成 v3 后重编码会变成另一版，必须拒绝。
+            struct s2a_input_identity wide = in;
+            wide.requires_linked_varying_interface = 0;
+            wide.ubo_use[0] = 0x38;   // 旧 5 位窗口外的 cbuf 位 → v4
+            static uint8_t wbuf[4096];
+            size_t wn = 0;
+            CHECK(s2a_input_identity_encode(&wide, wbuf, sizeof wbuf, &wn) == 0 &&
+                  wn > 5 && wbuf[5] == 4, "wide constantBufferUse identity is v4");
+            memcpy(bad, wbuf, wn); bad[5] = 3;
+            CHECK(s2a_input_identity_decode(bad, wn, &dec, why, sizeof why) != 0 && why[0],
+                  "identity version that contradicts its content is rejected");
+            CHECK(s2a_input_identity_decode(wbuf, wn, &dec, why, sizeof why) == 0,
+                  "wide identity still decodes (rejection above is about the version byte)");
+        }
+    }
+
+    // Linked v5 must round-trip both cbuf policies without leaking into legacy v3/v4.
+    {
+        static struct s2a_input_identity_decoded dec;
+        static uint8_t linked[4096], again[4096];
+        char why[192];
+        for (int high = 0; high < 2; high++) {
+            struct s2a_input_identity pair = in;
+            pair.requires_linked_varying_interface = 1;
+            pair.ubo_use[0] = high ? 0x38u : 1u;
+            size_t ln = 0, an = 0;
+            CHECK(s2a_input_identity_encode(&pair, linked, sizeof linked, &ln) == 0 && linked[5] == 5,
+                  "linked low/high cbuf encodes v5");
+            CHECK(s2a_input_identity_decode(linked, ln, &dec, why, sizeof why) == 0 &&
+                  dec.id.requires_linked_varying_interface == 1 && dec.id.stage_mask == 3,
+                  "linked decoder restores explicit pair policy");
+            CHECK(s2a_input_identity_encode(&dec.id, again, sizeof again, &an) == 0 &&
+                  an == ln && !memcmp(again, linked, ln), "linked v5 round-trip is byte identical");
+            // Header stage_mask follows closure and profile SHA; non-pair v5 must fail before payload parsing.
+            size_t mask_at = 14 + strlen(pair.translator_closure) + 32;
+            linked[mask_at] = 7;
+            CHECK(s2a_input_identity_decode(linked, ln, &dec, why, sizeof why) != 0 &&
+                  !strcmp(why, "linked identity requires exact VS/FS stages"),
+                  "v5 non-pair rejects with exact policy reason");
+        }
+        struct s2a_input_identity legacy = in;
+        legacy.requires_linked_varying_interface = 0;
+        size_t legacy_n = 0;
+        CHECK(s2a_input_identity_encode(&legacy, linked, sizeof linked, &legacy_n) == 0,
+              "legacy fixture encodes without linked policy");
+        CHECK(s2a_input_identity_decode(linked, legacy_n, &dec, why, sizeof why) == 0 &&
+              dec.id.requires_linked_varying_interface == 0,
+              "legacy decode after linked resets request policy");
     }
 
     // 容量不足：准确失败，不截断成“看似相同”的输入。

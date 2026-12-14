@@ -9,6 +9,7 @@ using Ryujinx.Graphics.Shader.Translation.Optimizations;
 using Ryujinx.Graphics.Shader.Translation.Transforms;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -165,7 +166,21 @@ namespace Ryujinx.Graphics.Shader.Translation
         internal int GetDepthRegister()
         {
             // The depth register is always two registers after the last color output.
-            return BitOperations.PopCount((uint)Definitions.OmapTargets) + 1;
+            // S2A #674：每个启用的颜色目标占满 4 个寄存器（哪怕只写其中一个分量，同 EmitterContext 里颜色输出的 regIndexBase += 4），
+            //   所以按启用的目标数算，不能按启用的分量数：两者只在每个目标都写满 4 个分量时相等。
+            //   例：某款游戏的深度缩小片元 OmapTargets = 0x10f（目标 0 四个分量 + 目标 2 一个分量）：按分量数取到 6 号（没人写、恒 0），实际在 9 号，
+            //   半分辨率深度被写成 0，粒子特效全被深度测试挡掉
+            int targets = 0;
+
+            for (int rtIndex = 0; rtIndex < 8; rtIndex++)
+            {
+                if ((Definitions.OmapTargets & (0xf << (rtIndex * 4))) != 0)
+                {
+                    targets++;
+                }
+            }
+
+            return targets * 4 + 1;
         }
 
         public void SetLayerOutputAttribute(int attr)
@@ -212,6 +227,15 @@ namespace Ryujinx.Graphics.Shader.Translation
         /// 非直通型（异度神剑3 131 支里 129 支）只记它自己写的输出，片元可能读、它没写的 32 个通用输出由读取变体按缺省值 (0, 0, 0, 1) 直接给（S2AReaderDefaultsUnwritten）：
         /// 补进记录的话每个发射顶点要多存 128 字常数（95bfab6122539993 记录步长 5 → 133），场景帧几千笔几何绘制、每帧 GPU 1.5–3.3 秒、帧临时缓冲攒爆（10-31）。
         /// 直通型照旧按「片元读全部 32 个」转发（转发的是输入的值，只能进记录）</summary>
+        /// <summary>S2A：离线库单独翻译顶点 / 曲面细分求值阶段（不配片元）：本阶段写到的输出位置一律写满 4 个分量（AttributeUsage.S2ANextReadsOwnOutputs）。
+        /// 不补就留给驱动的未定义值：片元读到没写的分量时与按实际片元链接的现编不同（0100F2C0115B6000 开场洞穴，片元读位置 0 的 w，
+        /// 现编补 1、库件未定义，雾密度整张算错、画面变亮）</summary>
+        public void S2ASetStandaloneCompleteOutputs()
+        {
+            if (AttributeUsage.RequiresLinkedVaryingInterface) return;
+            if (Definitions.Stage == ShaderStage.Vertex || Definitions.Stage == ShaderStage.TessellationEvaluation) AttributeUsage.S2ANextReadsOwnOutputs();
+        }
+
         public void S2ASetStandaloneGeometryNextFragment()
         {
             if (Definitions.Stage != ShaderStage.Geometry) return;
@@ -225,6 +249,241 @@ namespace Ryujinx.Graphics.Shader.Translation
         /// <summary>S2A：几何着色器头标了直通（着色器头第 0 字第 24 位，ShaderDefinitions.GpPassthrough）</summary>
         public bool S2AGpPassthrough => Definitions.GpPassthrough;
 
+        /// <summary>S2A：几何阶段是不是「只选层」（没有几何着色器的宿主上可折掉：顶点直接配片元，片元按层号丢弃、回放逐层画）。
+        /// 认的形状（同 iOS dmsh_build gs_slice 的口径，改在中间码上认，不靠文本）：唯一被写的非照搬输出是 Layer，值是某个输入用户属性
+        /// （location / 分量常量）的直接加载；其余输出（用户属性、位置）都是同 location / 分量的输入照搬；没有存储 / 图像写、原子、屏障；
+        /// 允许跳转，但条件只能由常量与循环计数算出（不依赖任何加载的数据）：每个调用走同一条路、发射次数固定，没有按数据剔除 / 有条件发射
+        /// （UE4 写切片的几何是定长的逐顶点循环、输入顶点号由计数算出）。值的来源按 SSA 经拷贝 / phi 回溯，每个定义都得是输入加载；
+        /// 至少发射一个顶点（或头标了直通：照搬由翻译器模拟）。认不出返回 false，why 写具名原因（调用方照旧拒收几何程序）。
+        /// 只翻译不出代码：发射的中间码丢掉，本阶段之后不再 Translate（折叠时几何阶段不进程序）</summary>
+        public bool S2AGeometryLayerSelect(out int location, out int component, out string why)
+        {
+            bool ok = S2AGeometryLayerSelectCore(out location, out component, out why, out FunctionCode[] code);
+            if (!ok && code != null && code.Length > 0)
+            {
+                // 认不出时附上中间码摘要（前 60 条：指令 / 存储类别 / 变量），真机日志里看得到实际形状
+                var b = new System.Text.StringBuilder(" [ir:");
+                int n = 0;
+                foreach (Operation op in code[0].Code)
+                {
+                    if (n++ >= 60) { b.Append(" ..."); break; }
+                    b.Append(' ').Append(op.Inst);
+                    if (op.Inst is Instruction.Load or Instruction.Store && op.SourcesCount > 0 && op.GetSource(0).Type == OperandType.Constant)
+                        b.Append('(').Append(op.StorageKind).Append(':').Append(op.StorageKind is StorageKind.Input or StorageKind.Output ? ((IoVariable)op.GetSource(0).Value).ToString() : op.GetSource(0).Value.ToString()).Append(')');
+                }
+                why += b.Append(']').ToString();
+            }
+            return ok;
+        }
+
+        private bool S2AGeometryLayerSelectCore(out int location, out int component, out string why, out FunctionCode[] code)
+        {
+            code = null;
+            location = component = -1;
+            why = null;
+            if (Definitions.Stage != ShaderStage.Geometry)
+            {
+                why = "not a geometry shader";
+                return false;
+            }
+
+            code = EmitShader(this, CreateResourceManager(false), _program, false, initializeOutputs: false, out _);
+            if (code.Length != 1)
+            {
+                why = "geometry shader calls functions";
+                return false;
+            }
+
+            int emits = 0;
+            foreach (Operation op in code[0].Code)
+            {
+                string name = op.Inst.ToString();
+                if (name.StartsWith("Atomic") || name.Contains("Barrier") || op.Inst is Instruction.ImageStore or Instruction.ImageAtomic or Instruction.Discard)
+                {
+                    why = "geometry shader has side effects (" + name + ")";
+                    return false;
+                }
+                if (op.Inst == Instruction.EmitVertex) emits++;
+                if (op.Inst == Instruction.Store && op.StorageKind != StorageKind.Output)
+                {
+                    why = "geometry shader stores to " + op.StorageKind;
+                    return false;
+                }
+                if (op.Inst == Instruction.Load && op.StorageKind is StorageKind.Output or StorageKind.OutputPerPatch)
+                {
+                    why = "geometry shader reads its outputs";
+                    return false;
+                }
+            }
+
+            // 值的来源按 SSA 追（同 Translate 的前几步：控制流图、支配、改名）：存进输出的值经拷贝 / phi 回溯到的每一个定义都必须是输入加载，
+            //   逐顶点循环里输入顶点号是 phi，不看它，只比变量与地址常量
+            ControlFlowGraph cfg = ControlFlowGraph.Create(code[0].Code);
+            if (cfg.Blocks.Length == 0)
+            {
+                why = "geometry shader is empty";
+                return false;
+            }
+            Dominance.FindDominators(cfg);
+            Dominance.FindDominanceFrontiers(cfg.Blocks);
+            Ssa.Rename(cfg.Blocks);
+
+            static bool Trace(Operand o, HashSet<INode> seen, List<Operation> loads)
+            {
+                if (o == null || o.AsgOp == null) return false;
+                if (!seen.Add(o.AsgOp)) return true;   // 循环回边：已在追
+                if (o.AsgOp is PhiNode phi)
+                {
+                    for (int i = 0; i < phi.SourcesCount; i++) if (!Trace(phi.GetSource(i), seen, loads)) return false;
+                    return true;
+                }
+                if (o.AsgOp is Operation d)
+                {
+                    if (d.Inst == Instruction.Copy) return Trace(d.GetSource(0), seen, loads);
+                    if (d.Inst == Instruction.Load && d.StorageKind == StorageKind.Input && d.SourcesCount > 0 && d.GetSource(0).Type == OperandType.Constant)
+                    {
+                        loads.Add(d);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            // 加载 / 存储的地址常量（变量之后、值之前）：输入加载里夹着的输入顶点号不是常量（拷出来的局部量 / phi），只取常量，两边按顺序比
+            static List<int> Addr(Operation o, int end)
+            {
+                var a = new List<int>();
+                for (int i = 1; i < end; i++) if (o.GetSource(i).Type == OperandType.Constant) a.Add(o.GetSource(i).Value);
+                return a;
+            }
+
+            // 分支条件不能依赖数据：只许常量、phi（循环计数）与它们的算术；碰到任何加载（输入、常量缓冲……）就是按数据走不同路径
+            static bool DataFree(Operand o, HashSet<INode> seen)
+            {
+                if (o == null) return false;
+                if (o.Type == OperandType.Constant) return true;
+                if (o.AsgOp == null) return false;
+                if (!seen.Add(o.AsgOp)) return true;
+                if (o.AsgOp is PhiNode phi)
+                {
+                    for (int i = 0; i < phi.SourcesCount; i++) if (!DataFree(phi.GetSource(i), seen)) return false;
+                    return true;
+                }
+                if (o.AsgOp is not Operation d || d is TextureOperation || d.Inst == Instruction.Load || d.Inst == Instruction.Call) return false;
+                for (int i = 0; i < d.SourcesCount; i++) if (!DataFree(d.GetSource(i), seen)) return false;
+                return true;
+            }
+
+            foreach (BasicBlock block in cfg.Blocks)
+            {
+                foreach (INode node in block.Operations)
+                {
+                    if (node is Operation br && br.Inst is Instruction.BranchIfTrue or Instruction.BranchIfFalse &&
+                        !DataFree(br.GetSource(0), new HashSet<INode>()))
+                    {
+                        why = "geometry shader branches on data (conditional emit or culling)";
+                        return false;
+                    }
+                }
+            }
+
+            foreach (BasicBlock block in cfg.Blocks)
+            {
+                foreach (INode node in block.Operations)
+                {
+                    if (node is not Operation op || op.Inst != Instruction.Store) continue;
+                    IoVariable io = (IoVariable)op.GetSource(0).Value;
+                    var loads = new List<Operation>();
+                    if (!Trace(op.GetSource(op.SourcesCount - 1), new HashSet<INode>(), loads) || loads.Count == 0)
+                    {
+                        why = "output " + io + " is computed, not copied from an input";
+                        return false;
+                    }
+
+                    if (io == IoVariable.Layer)
+                    {
+                        foreach (Operation src in loads)
+                        {
+                            List<int> la = Addr(src, src.SourcesCount);
+                            if ((IoVariable)src.GetSource(0).Value != IoVariable.UserDefined || la.Count != 2)
+                            {
+                                why = "layer does not come from an input user attribute";
+                                return false;
+                            }
+                            if (location >= 0 && (la[0] != location || la[1] != component))
+                            {
+                                why = "layer comes from different input attributes";
+                                return false;
+                            }
+                            location = la[0];
+                            component = la[1];
+                        }
+                        continue;
+                    }
+
+                    if (io != IoVariable.UserDefined && io != IoVariable.Position)
+                    {
+                        why = "geometry shader writes " + io;
+                        return false;
+                    }
+
+                    // 照搬：同一个变量、地址常量逐个相同（输出的地址里不能有非常量：那是按下标写，认不出）
+                    List<int> oa = Addr(op, op.SourcesCount - 1);
+                    if (oa.Count != op.SourcesCount - 2)
+                    {
+                        why = "output " + io + " is written with a dynamic index";
+                        return false;
+                    }
+                    foreach (Operation src in loads)
+                    {
+                        if ((IoVariable)src.GetSource(0).Value != io || !oa.SequenceEqual(Addr(src, src.SourcesCount)))
+                        {
+                            why = "output " + io + " is not a plain copy of the same input";
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            if (location < 0)
+            {
+                why = "geometry shader does not write the layer";
+                return false;
+            }
+
+            if (emits == 0 && !Definitions.GpPassthrough)
+            {
+                why = "geometry shader emits no vertex";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>S2A：片元配合 S2AGeometryLayerSelect（折掉选层几何）：读上一阶段输出 location / 分量的层号（平插），入口处不等于特化常量 1026 就丢弃。
+        /// 要在 SetNextStage 之前调（上一阶段按本阶段用到的输入留输出）。这个 location 本阶段已按非平插读着时不能折（同一 location 一种插值），返回 false</summary>
+        public bool S2ASetLayerSelect(int location, int component, out string why)
+        {
+            why = null;
+            if (Definitions.Stage != ShaderStage.Fragment)
+            {
+                why = "layer selection needs a fragment stage";
+                return false;
+            }
+
+            PixelImap used = Definitions.ImapTypes[location].GetFirstUsedType();
+            if (used != PixelImap.Unused && used != PixelImap.Constant)
+            {
+                why = "fragment shader reads the layer location with interpolation " + used;
+                return false;
+            }
+
+            Definitions.S2ALayerSelLocation = location;
+            Definitions.S2ALayerSelComponent = component;
+            AttributeUsage.SetInputUserAttribute(location, component);
+            return true;
+        }
+
         /// <summary>S2A：直通几何快路的「只算副作用」变体（直连库 _bgs）：宿主不支持直通时 EmitterContext 在每个返回点模拟直通（逐顶点拷位置与直通属性、发射、结束图元），
         /// 这个开关下不模拟，转计算收尾也不补空下标：几何核不写记录、不写下标，只留几何着色器本体（存储写、原子等副作用）。
         /// 输出图元就是输入图元、顶点值就是上一阶段的输出，主遍改读抓顶点输出（S2AGeneratePassthroughCaptureReader），不读记录、不压缩下标</summary>
@@ -234,7 +493,16 @@ namespace Ryujinx.Graphics.Shader.Translation
         /// 这时记录里有本体算出的值或多出的图元，抓顶点读取器给不出，不能走快路（不出 _bgs / _bgc）</summary>
         public bool S2APassthroughBodyOutputs { get; private set; }
 
-        public void SetNextStage(TranslatorContext nextStage)
+        public void SetNextStage(TranslatorContext nextStage) => SetNextStage(nextStage, false);
+
+        // 配对编译已持有真实下游阶段时，可按其实际输入建立输出接口，
+        // 避免独立缓存策略把原生 GS 输出扩到全部 32 个 location。
+        public void S2ASetNextStageActual(TranslatorContext nextStage) => SetNextStage(nextStage, true);
+
+        // S2A：Translate() 之后读本阶段实际发射的用户 varying「逻辑 location → 宿主 Location」（输出 / 输入各一份，按逻辑号升序）。
+        public IReadOnlyDictionary<int, int> S2AVaryingLocationMap(bool isOutput) => AttributeUsage.S2AEmittedVaryingLocations(isOutput);
+
+        private void SetNextStage(TranslatorContext nextStage, bool actualNextStage)
         {
             bool linked = AttributeUsage.RequiresLinkedVaryingInterface;
             if (linked != nextStage.AttributeUsage.RequiresLinkedVaryingInterface)
@@ -242,7 +510,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 throw new InvalidOperationException("Linked shader stages must use the same effective varying policy.");
             }
 
-            if (!linked && S2AStageIndep && nextStage.Definitions.Stage == ShaderStage.Fragment && !nextStage._program.UsedFeatures.HasFlag(FeatureFlags.FixedFuncAttr))
+            if (!actualNextStage && !linked && S2AStageIndep && nextStage.Definitions.Stage == ShaderStage.Fragment && !nextStage._program.UsedFeatures.HasFlag(FeatureFlags.FixedFuncAttr))
             {
                 AttributeUsage.MergeAllGenericInputsForFragment(Definitions.GpPassthrough);   // S2A：顶点输出接口不看片元实际读哪些（见 AttributeUsage）
             }
@@ -484,7 +752,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs.Add(null);
             }
 
-            HelperFunctionManager hfm = new(funcs, Definitions.Stage);
+            HelperFunctionManager hfm = new(funcs, Definitions.Stage, Options.Flags.HasFlag(TranslationFlags.OrderedHmma));
             // S2A（F1）：钳位不生效（Metal、NVIDIA）时不算哈希、不收集，GlobalToStorage 走改前原样代码
             StorageRangeContext storageRange = GpuAccessor.QueryHostStorageWindowClamp() ? S2ACreateStorageRangeContext() : null;
 

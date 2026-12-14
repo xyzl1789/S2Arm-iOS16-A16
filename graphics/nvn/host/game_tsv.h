@@ -2,7 +2,6 @@
 // 键与换算同 graphics/nvn/games/game.py header()；没写的键按 Switch 真实语义的缺省（10-25 维护者定「手写档只当测试夹具，运行时与出包都不依赖它」）：
 //   render_cond on（条件渲染照 NVN 语义求值；关 = 忽略游戏的条件，动森把清屏包在条件里、不开每帧全黑）
 //   gpu_timestamps segment（计数器时间戳取 GPU 实际起止，submission 是整次提交一个近似时刻）
-//   draw_barriers full（绘制遍各等前面全部 GPU 活；game = 只按游戏自己的屏障排序，遍的顶点段可与前一遍的片元段重叠：上游参考实现（MIT）时之笛档 game，GPU 25→18 ms；DM_NVN_BARRIER 覆盖）
 //   tex_flush_upload / tex_dirty_upload on（CPU 写进池的贴图要上传：Switch 上 CPU / GPU 同一份内存。只重传字节真变了的页，GPU 后写的页留着，见 nvn_mtl.m NvPkg ph / pgpu）
 //   其余同 game.py：tex_dyn_slots on（10-31 改回 Switch 真实语义：10-25 关它是因马车8 马里奥全黑，10-31 main 上马车8 开着跑到 MARK、比赛画面正常、本路线 0 支动态句柄着色器；关着时这类着色器整支建不出、不画，脑锻炼因此进不了局），present_interval game、fps_hold on、vconv_range off、app_pool 0xCD500000、alpha_from_red / feedback_snap 空
 // 档里显式写的值优先（含 off）；值看不懂报红、按缺省。纯 C、无副作用，host_adapt.m 与单测 graphics/nvn/tests/t_game_tsv.c 共用。
@@ -14,7 +13,7 @@
 
 typedef struct {
     uint64_t app_pool;
-    int present_display, present_display_derived, fps_hold, render_cond, tex_flush_upload, tex_dirty_upload, tex_dyn_slots, gpu_ts_segment, vconv_range, draw_barriers_game;
+    int present_display, present_display_derived, fps_hold, render_cond, tex_flush_upload, tex_dirty_upload, tex_dyn_slots, gpu_ts_segment, vconv_range;
     char alpha_from_red[2048], feedback_snap[512], zero_skip[512];
 } s2a_game_tsv;
 
@@ -50,7 +49,7 @@ static inline int s2a_game_tsv_find(const char *text, const char *key, char *out
     return 0;
 }
 
-// 开关键：on / off（gpu_timestamps：segment / submission；present_interval：display / game；draw_barriers：game / full）。看不懂 → 写一行到 err、保持缺省
+// 开关键：on / off（gpu_timestamps：segment / submission；present_interval：display / game）。看不懂 → 写一行到 err、保持缺省
 static inline void s2a_game_tsv_switch(const char *text, const char *key, const char *on, const char *off, int *dst, char *err, size_t en) {
     char v[64]; if (!s2a_game_tsv_find(text, key, v, sizeof v)) return;
     if (!strcmp(v, on)) *dst = 1; else if (!strcmp(v, off)) *dst = 0;
@@ -79,7 +78,6 @@ static inline void s2a_game_tsv_parse(const char *text, s2a_game_tsv *g, char *e
     s2a_game_tsv_switch(text, "tex_dyn_slots", "on", "off", &g->tex_dyn_slots, err, en);
     s2a_game_tsv_switch(text, "gpu_timestamps", "segment", "submission", &g->gpu_ts_segment, err, en);
     s2a_game_tsv_switch(text, "vconv_range", "on", "off", &g->vconv_range, err, en);
-    s2a_game_tsv_switch(text, "draw_barriers", "game", "full", &g->draw_barriers_game, err, en);
     { char d[8]; if (!s2a_game_tsv_find(text, "tex_dirty_upload", d, sizeof d)) g->tex_dirty_upload = g->tex_flush_upload; }   // 同 game.py：没写时随 tex_flush_upload
     if (!g->tex_flush_upload) g->tex_dirty_upload = 0;   // 同 game.py：tex_dirty_upload 要 tex_flush_upload 开
     s2a_game_tsv_words(text, "alpha_from_red", g->alpha_from_red, sizeof g->alpha_from_red);
@@ -114,4 +112,5 @@ static inline int s2a_present_decide(int explicit_set, int explicit_display, int
     return l3_result && !strcmp(l3_result, "need_l3") ? 0 : 1;
 }
 // 60 帧开关（S2A_FPS60，同 runtime/src/fps.c fps_on_at_start：只认整串 "0" 为关）：关 = 回游戏原帧率，档里的 present_interval display（显式或推导）也不生效
-static inline int s2a_present_fps60_gate(int display, const char *fps60_env) { return display && !(fps60_env && !strcmp(fps60_env, "0")); }
+// 11-11 维护者：60 帧改成玩家手动开（默认游戏原本的帧率）——放开出图间隔只在 S2A_FPS60=1 时；没设 / 0 / 别的值一律退回游戏自己的间隔
+static inline int s2a_present_fps60_gate(int display, const char *fps60_env) { return display && fps60_env && !strcmp(fps60_env, "1"); }

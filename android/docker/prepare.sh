@@ -5,7 +5,7 @@
 # Use Rosetta). Some QEMU configurations fail .NET MSBuild evaluation.
 # Linux arm64: use a verified binfmt/QEMU setup or a native amd64 builder.
 # The fixed Dockerfile base digest and SHA-checked SDK/tool downloads populate
-# the image; .NET/NuGet, Gradle, Opus, VP8 and OpenSSL populate the volume.
+# the image; .NET/NuGet, Gradle, Opus, VP8, dav1d and OpenSSL populate the volume.
 # 2026-10-28 commit eb66111f9, M2 Max / OrbStack, amd64 emulation: absent
 # image + empty volume, --no-cache layers, existing base/host caches: 1197 s;
 # image logical size
@@ -91,12 +91,15 @@ vpx_ver=$(pin services/vpx/build.sh 's/^VER=\([0-9.]*\); SHA=.*/\1/p')
 vpx_sha=$(pin services/vpx/build.sh 's/^VER=[0-9.]*; SHA=\([0-9a-f]*\)$/\1/p')
 opus_ver=$(pin services/opus/build.sh 's/^VER=\([0-9.]*\); SHA=.*/\1/p')
 opus_sha=$(pin services/opus/build.sh 's/^VER=[0-9.]*; SHA=\([0-9a-f]*\)$/\1/p')
+dav1d_ver=$(pin services/dav1d/build.sh 's/^VER=\([0-9.]*\); SHA=.*/\1/p')
+dav1d_sha=$(pin services/dav1d/build.sh 's/^VER=[0-9.]*; SHA=\([0-9a-f]*\)$/\1/p')
 ssl_ver=$(pin android/openssl/build.sh 's/^version=\([0-9.]*\).*/\1/p')
 ssl_sha=$(pin android/openssl/build.sh 's/^sha256=\([0-9a-f]*\)$/\1/p')
-[ -n "$vpx_ver" ] && [ -n "$vpx_sha" ] && [ -n "$opus_ver" ] && [ -n "$opus_sha" ] && [ -n "$ssl_ver" ] && [ -n "$ssl_sha" ] \
+[ -n "$vpx_ver" ] && [ -n "$vpx_sha" ] && [ -n "$opus_ver" ] && [ -n "$opus_sha" ] && [ -n "$dav1d_ver" ] && [ -n "$dav1d_sha" ] && [ -n "$ssl_ver" ] && [ -n "$ssl_sha" ] \
   || { echo '【红】准备无法读取固定版本与 sha256' >&2; exit 1; }
 s2a_source_fetch "libvpx-${vpx_ver}.tar.gz" "https://github.com/webmproject/libvpx/archive/refs/tags/v${vpx_ver}.tar.gz" "$vpx_sha" >/dev/null \
   && s2a_source_fetch "opus-${opus_ver}.tar.gz" "https://downloads.xiph.org/releases/opus/opus-${opus_ver}.tar.gz" "$opus_sha" >/dev/null \
+  && s2a_source_fetch "dav1d-${dav1d_ver}.tar.xz" "https://downloads.videolan.org/pub/videolan/dav1d/${dav1d_ver}/dav1d-${dav1d_ver}.tar.xz" "$dav1d_sha" >/dev/null \
   && s2a_source_fetch "openssl-${ssl_ver}.tar.gz" "https://github.com/openssl/openssl/releases/download/openssl-${ssl_ver}/openssl-${ssl_ver}.tar.gz" "$ssl_sha" >/dev/null \
   || { echo '【红】源码包准备失败；原因见上方【红】行' >&2; exit 1; }
 sources=$(s2a_source_cache_dir)

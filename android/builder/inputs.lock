@@ -1,0 +1,8 @@
+# 设备端出包环境包（build_payload.sh）与预编件（prebuilt_*.sh、build_payload_bin.sh）的外部原件：公开出处 + 哈希钉死。
+# fetch_inputs.sh 按这张表下载到 builder-cache（缺省 ~/.s2arm/android/builder-cache），已在且哈希对就不下；不符就报红，不用缓存里别的版本。
+# 许可与对应源码的位置同步写在 THIRD_PARTY_LICENSES.md。
+# nixport 两件只发在滚动标签（payload-latest / base-latest）下：对方换文件后这里会报 sha 不符，核对后改钉值，不放宽。
+# 名字	缓存文件名	URL	哈希	字节数	许可	出处
+nixport-payload-arm64	payload-arm64.tar.gz	https://github.com/NixPort/nixport-rootfs/releases/download/payload-latest/payload-arm64.tar.gz	sha256:0650013a14bf47aef8d3da75ac0d863cca07fec6eab55dbfef463bf10d1d6650	228718906	Debian 包各自许可（DFSG）+ glibc LGPL-2.1-or-later（补丁见出处）	NixPort/nixport-rootfs@5efb22099a5b598a960b83a65f31e2ae426c19c4（meta.json built_from），Debian 13 trixie，libc6 2.41-12+deb13u4
+nixport-sysroot-arm64	sysroot-arm64.tar.gz	https://github.com/NixPort/nixport-rootfs/releases/download/base-latest/sysroot-arm64.tar.gz	sha256:3631bac2242b235656cdd1cd9fdd3a67ae30c7c7e9c987b66b300831f118ad35	238844586	Debian 包各自许可（DFSG），纯 Debian 原版、不含补丁；只作交叉编译用，不进载荷	NixPort/nixport-rootfs@5efb22099a5b598a960b83a65f31e2ae426c19c4，Debian 13 trixie
+dotnet-sdk-10.0.403-linux-arm64	dotnet-sdk-10.0.403-linux-arm64.tar.gz	https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.403/dotnet-sdk-10.0.403-linux-arm64.tar.gz	sha512:0966aa2b70f4677b8319be9df447a78a0dcd6164836425b55a68fd714f4023feb87b4cac21b9a996b79472ad54487cd0adcd2a9dfd570e2b2a1d26423a2baa9b	232484877	MIT（.NET 运行时与 SDK）	微软官方发布 10.0.14 / SDK 10.0.403（releases-index 10.0 的 releases.json）

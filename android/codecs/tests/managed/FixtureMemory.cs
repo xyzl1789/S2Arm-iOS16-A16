@@ -50,7 +50,7 @@ sealed class FixtureMemory : IVirtualMemoryManager
 }
 static class CallPath
 {
-    public static PictureInfo Metadata(H264PictureInfo info)
+    public static PictureInfo Metadata(H264PictureInfo info,int dpbReferences=0)
     {
         ulong flags = (info.Direct8x8InferenceFlag?2ul:0) | (info.WeightedPredFlag?4ul:0) | (info.ConstrainedIntraPredFlag?8ul:0) |
             ((ulong)info.Log2MaxFrameNumMinus4<<8) | ((ulong)info.ChromaFormatIdc<<12) | ((ulong)info.PicOrderCntType<<14) |
@@ -64,6 +64,8 @@ static class CallPath
             RedundantPicCntPresentFlag=info.RedundantPicCntPresentFlag?1u:0,Transform8x8ModeFlag=info.Transform8x8ModeFlag?1u:0 };
         for(int i=0;i<6;i++) p.ScalingLists4x4.AsSpan()[i].AsSpan().Fill(16);
         for(int i=0;i<2;i++) p.ScalingLists8x8.AsSpan()[i].AsSpan().Fill(16);
+        // nvdec_dpb_entry_s：index 在低 7 位，state（参考标记）在第 12–13 位
+        for(int i=0;i<dpbReferences;i++) p.RefFrames.AsSpan()[i].Flags=(uint)i|(3u<<12);
         return p;
     }
     public static void Run(IH264Decoder decoder,H264PictureInfo info,byte[] au,bool success)

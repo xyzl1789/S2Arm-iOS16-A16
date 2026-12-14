@@ -23,6 +23,7 @@ public struct GameStateView: View {
             }
             Button(action: perform) { Label(game.state.actionTitle, systemImage: game.state.actionSymbol) }
                 .buttonStyle(PrimaryPillStyle())
+                .disabled(game.state.isArriving)   // 传着 / 解着：开始键在、按不动，能玩了才亮
                 .accessibilityIdentifier("state.action")
                 .accessibilityLabel(game.state.actionTitle + ", " + game.title)
                 .shellTarget("set.play", radius: 25, action: perform)
@@ -41,8 +42,12 @@ public struct GameStateView: View {
         switch game.state {
         case .playable: actions.onPlay(game.id)
         case .needsGameData: actions.onPickGameData(game.id)
-        case .needsAppUpdate: actions.onAppUpdate()
-        case .broken: actions.onShowLog(game.id)
+        case .needsAppUpdate: actions.onAppUpdate?()
+        case .needsGameUpdate, .sourceOffline: break   // needsHelp：上面已展开说明
+        case .needsLegacyUpdate, .needsProgram: actions.onImportProgram?(game.id)   // 选这款的 .s2arm 导入（电脑「更新一次」是第二条路，写在说明里）
+        case .needsCertificate: actions.onGetSigningCert?()   // 直接导证书（装了 SideStore 向它要，否则选 .p12），导好库自己回「可以玩」
+        case .broken: actions.onShowLog?(game.id)
+        case .installing(let stage): if stage.phase == .failed { actions.onPlay(game.id) }   // 重试解开；传着 / 解着按钮按不动
         }
     }
 }
@@ -68,9 +73,15 @@ public struct StateHelpView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(ShellStrings.text("Details")).shellText(11.5, .semibold).foregroundStyle(.white.opacity(0.5))
                     Text(verbatim: ShellStrings.text("Title ID \(game.id)")).font(.system(size: 12, design: .monospaced)).foregroundStyle(.white.opacity(0.5))
-                        .textSelection(.enabled).accessibilityIdentifier("help.titleid")
+                        #if !os(tvOS)   // tvOS 没有文字选取
+                        .textSelection(.enabled)
+                        #endif
+                        .accessibilityIdentifier("help.titleid")
                     Text(verbatim: technical).font(.system(size: 12, design: .monospaced)).foregroundStyle(.white.opacity(0.5))
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        #if !os(tvOS)
+                        .textSelection(.enabled)
+                        #endif
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("help.details")
                 }
             }
@@ -81,16 +92,20 @@ public struct StateHelpView: View {
                     .shellTarget("help.done", radius: 25, action: onClose)
                 switch game.state {
                 case .broken:
-                    Button(ShellStrings.text("Show log")) { actions.onShowLog(game.id) }
-                        .buttonStyle(ShellButtonStyle(fills: true))
-                        .accessibilityHint(ShellStrings.text("For a bug report"))
-                        .accessibilityIdentifier("help.log")
-                        .shellTarget("help.log") { actions.onShowLog(game.id) }
+                    if let showLog = actions.onShowLog {
+                        Button(ShellStrings.text("Show log")) { showLog(game.id) }
+                            .buttonStyle(ShellButtonStyle(fills: true))
+                            .accessibilityHint(ShellStrings.text("For a bug report"))
+                            .accessibilityIdentifier("help.log")
+                            .shellTarget("help.log") { showLog(game.id) }
+                    }
                 case .needsAppUpdate:
-                    Button(ShellStrings.text("Update app")) { actions.onAppUpdate() }
-                        .buttonStyle(ShellButtonStyle(fills: true))
-                        .accessibilityIdentifier("help.update")
-                        .shellTarget("help.update") { actions.onAppUpdate() }
+                    if let update = actions.onAppUpdate {
+                        Button(ShellStrings.text("Update app")) { update() }
+                            .buttonStyle(ShellButtonStyle(fills: true))
+                            .accessibilityIdentifier("help.update")
+                            .shellTarget("help.update") { update() }
+                    }
                 default:
                     EmptyView()
                 }
@@ -105,6 +120,10 @@ public struct StateHelpView: View {
         case .broken(_, let detail, _) where !detail.isEmpty: detail
         case .broken: ShellStrings.text("Build this game again on your Mac and install it on this device. The Mac app checks every file while it builds, so the new copy is complete.")
         case .needsAppUpdate: ShellStrings.text("This game needs a newer version of this app. Update it with the Mac app on your Mac, then install it on this device again.")
+        case .needsGameUpdate: ShellStrings.text("This game on your phone doesn't match S2Arm on this phone, so it can't open: it was built for another version, installed from another computer or Apple ID, or didn't finish installing. Connect your phone to your computer and click \"Push to iPhone\" for this game in S2Arm.")
+        case .needsLegacyUpdate: ShellStrings.text("This game was installed with an older S2Arm. Its saves and game data are still on this iPhone; it only needs its program once. Import this game's .s2arm file here (exported from S2Arm on a computer, or shared by a friend), or update your older games once in S2Arm on your computer.")
+        case .sourceOffline: GameState.sourceOffline.explanation
+        case .needsProgram: ShellStrings.text("This game's data is on this iPhone, but its program, the game's .s2arm file, isn't yet. Import the .s2arm here, or put it in the Import Here folder in Files. If your computer is sending it, it arrives on its own.")
         default: ""
         }
     }
@@ -125,7 +144,7 @@ public struct EmptyLibraryView: View {
             SectionHeading(title: ShellStrings.text("Your games"))
             Text(ShellStrings.text("A little room for adventure")).shellType(ShellType.heroTitle(30))
                 .fixedSize(horizontal: false, vertical: true)
-            Text(ShellStrings.text("Your games will appear here when they are included in this app."))
+            Text(ShellStrings.text("Install a game from S2Arm on your computer and it will appear here."))
                 .shellText(15).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
         }
         .padding(28).frame(maxWidth: 460, alignment: .leading)

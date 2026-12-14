@@ -57,6 +57,9 @@ def resources(path, reflection):
                     gl_binding=resource.get("binding", 0),
                     normalized_set=namespace,
                     normalized_binding=binding,
+                    # 变量自己的名字（OpName）：统一块的实例名（uniform Custom {…} custom; → "custom"，没写实例名 → ""）。
+                    #   spirv-cross --reflect 的 name 是块名、不带实例名，GL 反射的成员名要按它定「块名.成员」还是「成员」
+                    instance=names.get(variable, ""),
                 )
             )
     additions = []

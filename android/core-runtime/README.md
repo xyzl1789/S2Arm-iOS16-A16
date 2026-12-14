@@ -65,6 +65,11 @@ Java 原合同：`userRoot = files/user/0`，`saveRoot = userRoot/saves/<titleId
 
 Android typed 配置不使用 `S2A_GAME_DATA`、`S2A_RYU_DATA`、`S2A_SYSTEM_LANGUAGE`、
 `S2A_REGION`、`S2A_TIMEZONE`、`S2A_DOCKED` 或 `S2A_SAVE_DIR` 覆盖冻结值。
+游戏语言（游戏库按款选）也守这条：语言值仍以 HostApi 冻结的语言标签为准（`Host.Language` 经 `SystemLocale.Map`），
+选了某种语言时 :game 把 BootSpec 的语言标签换成那种（`GameLanguages.tag`，18 种逐个对 `SystemLocale.Map`）；
+同时设的 `S2A_SYSTEM_LANGUAGE`（宿主枚举名）只作「玩家明确选了」的标记，给 `S2AHooks.ExplicitSystemLanguage`
+（合成控制数据 / 支持位为 0 时听玩家的），不改语言。跟随系统两样都不设，标记为 false
+（`tests/GameLanguageBootTests.cs` 真跑 `Host.Boot` 到这两个挂点核）。
 尤其 `Saves.Dir()` 在 typed 模式关闭 Apple seed 导入路径，绝不把 saveRoot 当 seed
 清空再复制。Apple 不传 typed 配置，既有 seed 与无参 `S2A_Init` ABI 保留。
 非 UTC 时区需要游戏 systemdata 中的实际时区数据；缺失会明确失败，不能伪装为 UTC。
@@ -76,10 +81,14 @@ Writer / Registrar.Issue，统一通过 registrar 返回其实际分配的 slot�
 需要其服务 / 游戏回归。Android 额外要求 EnsureSaveData 的真实返回值成功，失败不清理存档。
 
 宿主界面直接登记共用 `HostUi`（services/S2A.Services/Host.cs）：与 iOS 同一套策略，
-错误提示 / 选用户 / 手柄设置 / 软键盘四个小程序零配置自动应答（手柄设置含多人——
+错误提示 / 选用户 / 手柄设置三个小程序零配置自动应答（手柄设置含多人——
 `InputPump.SetPads` 开第二个虚拟手柄），其余未接界面报红一次后按契约回包、不停局。
-平台只注册软键盘：`AndroidHostUi → AndroidKeyboard → AndroidHostApi` 的有界 UI broker，
-使用内部 `version:1/type:software-keyboard` 协议；broker 异常报红并按「取消」回包。
+游戏软键盘（前台小程序 / 内嵌键盘）和 iOS 走同一条异步路：`AndroidTextInput` 在公用分发
+`runtime/src/text_input.c` 登记 begin / cancel，服务层 `TextInput` 只发起不等玩家，开着期间算
+「小程序开着」（停帧看门暂停）；每个输入框自己的等待线程经 `AndroidKeyboard → AndroidHostApi`
+的有界 UI broker 弹框（内部 `version:1/type:software-keyboard` 协议，模式只分数字 / 半角 / 其余），
+broker 异常报红并按「取消」回调；游戏收起键盘后不再回调、请求在下一次等待超时时撤回。
+选用户（localPlayers）与无人值守局不接，服务层照旧自己应答。
 Activity 主线程的 HostKeyboard
 经 JNI byte[] 非阻塞取请求、显示原生 EditText/系统 IME，并按 request ID/Activity
 代际回复；detach/stop 撤销会唤醒等待者。旧临时 JNI 输入桥不是当前 handler 的调用路径。
@@ -108,9 +117,9 @@ adapter 的版本，不能用缺功能替身。新入口在 `libs2a_cs` 内；�
 生产源码，验证 ABI / 生命周期竞争、回调上下文和输入范围、失败自检、真实 CsApi 注册
 错误传播、typed locale 和禁用破坏性 seed。宿主界面用例（`HostUiTests`）对生产装配
 断言：错误小程序 / 消息框 / 截图不停局、按共用实现报红、返回值与 iOS 共用 `HostUi`
-一致；前台软键盘挂点经 `HostFixture(ui: true)` 的 broker 回调走通
-`AndroidKeyboard → ExchangeUi` 全程（确认 / 取消 / 撤销 / 异常四结局），
-`hostui-nohook` 参数作撤挂点负控（必红）。手柄设置 / 选用户要活会话，由共用侧
+一致；游戏软键盘用装配登记到的生产 begin / cancel，经 `HostFixture(ui: true)` 的 broker 回调走通
+`AndroidKeyboard → ExchangeUi` 全程（确认含繁中模式 / 数字 / 取消 / 游戏收起不回调 / 异常 /
+选用户与无人值守不接），`hostui-nohook` 参数作不登记负控（必红在登记断言）。手柄设置 / 选用户要活会话，由共用侧
 `--hostui-applets` 与 `TwoPadsTest` 覆盖。
 
 `tests/AndroidRuntime.Tests.csproj` 额外编译实际 AndroidGameRuntime、GPU runtime 和

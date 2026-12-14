@@ -1,3 +1,5 @@
+#if !os(tvOS)   // tvOS 不编本文件：触屏竖屏 / 网格库（电视版库界面见 TVLibraryView.swift，UPSTREAM.md「我方改动」）
+// S2Arm modification: add an entry to the dedicated game sorting list.
 import SwiftUI
 
 /// A Recently played row starts its game, or opens the same fix as Play (game data, an app update).
@@ -83,6 +85,7 @@ struct PortraitLibrary: View, Equatable {
                             }.padding(.top, 8)
                         }
                     }
+                    SavedMomentStrip(games: games, axis: .horizontal, short: short).padding(.top, short ? 6 : 14)
                     collection.padding(.top, short ? 6 : 14)
                     recent.padding(.top, 34)
                 }.padding(.bottom, 28 + (wide ? bottomInset : 0))
@@ -91,13 +94,19 @@ struct PortraitLibrary: View, Equatable {
             .scrollIndicators(.hidden)
             .ignoresSafeArea(edges: wide ? [.top, .bottom] : .top)
             .safeAreaInset(edge: .bottom, spacing: 0) { if !wide { bottomBar } }
-            .overlay(alignment: .topTrailing) {
-                if !chipsInSideBar {
-                    HStack(spacing: 10) {
+            .overlay(alignment: .top) {
+                // S2Arm: the version for screenshots, level with the chips, in one row with them so it gives way first on a
+                // narrow phone; the player (#623) before Controllers, so the name says whose saves Play opens.
+                HStack(spacing: 10) {
+                    LibraryVersionBadge().layoutPriority(-1)
+                    Spacer(minLength: 8)
+                    if !chipsInSideBar {
+                        PlayerChip()
                         ControllerChip(count: controllers, action: openControllers)
                         ShellSettingsChip(action: openShellSettings)
-                    }.padding(.top, 6).padding(.trailing, 16)
+                    }
                 }
+                .frame(minHeight: 44).padding(.top, 6).padding(.leading, 24).padding(.trailing, 16)
             }
             .onChange(of: focus.id) { _, id in
                 guard let id, id.hasPrefix("lib.tile.") || id.hasPrefix("lib.recent.") else { return }
@@ -109,7 +118,10 @@ struct PortraitLibrary: View, Equatable {
 
     private var collection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeading(title: ShellStrings.text("Your games"), trailing: "\(games.count)").padding(.horizontal, 24)
+            HStack {
+                SectionHeading(title: ShellStrings.text("Your games"), trailing: "\(games.count)")
+                GameOrderButton(gameCount: games.count)
+            }.padding(.horizontal, 24)
             if wide {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 320), spacing: 22, alignment: .top)],
                           alignment: .leading, spacing: 24) {
@@ -146,16 +158,26 @@ struct PortraitLibrary: View, Equatable {
         return Button { rowSelecting = !chosen; select(detail.id) } label: {
             VStack(alignment: .leading, spacing: 0) {
                 CoverView(game: detail.game, showsState: true)
+                    .overlay(alignment: .topTrailing) {   // 有存下的时刻：右上角一个小角标（入口在上面「从这一刻继续」那一条）
+                        if detail.game.moment != nil {
+                            Image(systemName: "record.circle").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                                .frame(width: 20, height: 20).background(.black.opacity(0.55), in: Circle()).padding(6)
+                                .accessibilityLabel(ShellStrings.text("Continue from this moment"))
+                        }
+                    }
                     .shellTarget("lib.tile.\(detail.id)") { primary(detail) }
-                Text(detail.game.title).shellType(ShellType.cardTitle).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
-                    .foregroundStyle(.white.opacity(chosen ? 1 : 0.86))
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 10)
+                HStack(spacing: 6) {
+                    if detail.game.showsNewNote { NewDot(size: 7) }
+                    Text(detail.game.title).shellType(ShellType.cardTitle).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                        .foregroundStyle(.white.opacity(chosen ? 1 : 0.86))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 10)
                 // The dot on the card carries the state. Words only where the game needs something, the line kept for
                 // every card so the row stays even.
-                Text(detail.game.state == .playable ? " " : detail.game.state.title)
-                    .shellType(ShellType.status).foregroundStyle(detail.game.state.color).lineLimit(1)
+                Text(detail.game.showsNewNote ? ShellStrings.text("Installed – have fun!") : detail.game.state == .playable ? " " : detail.game.state.title)
+                    .shellType(ShellType.status).foregroundStyle(detail.game.showsNewNote ? .white.opacity(0.7) : detail.game.state.color).lineLimit(1)
                     .padding(.top, 4)
-                    .accessibilityHidden(detail.game.state == .playable)
+                    .accessibilityHidden(detail.game.state == .playable && !detail.game.showsNewNote)
                 // The Mac's selection mark: a cream bar under the chosen game.
                 Capsule().fill(ShellPalette.cream).frame(height: 3).padding(.top, 10).opacity(chosen ? 1 : 0)
             }.contentShape(Rectangle())
@@ -164,6 +186,7 @@ struct PortraitLibrary: View, Equatable {
         .accessibilityLabel(detail.game.title + ", " + detail.game.state.title)
         .accessibilityAddTraits(chosen ? .isSelected : [])
         .accessibilityIdentifier("tile.\(detail.id)")
+        .modifier(GameTileMenu(detail: detail, select: select, openSettings: openSettings))
         .id(detail.id)
     }
 
@@ -252,8 +275,9 @@ struct HeroView<Accessory: View>: View {
                          explanation: short ? "M" : "M\nM", titleSize: titleSize, hintLines: short ? 1 : 2)
                     .hidden().accessibilityHidden(true)
                 HeroText(status: game.state, title: game.title, meta: meta,
-                         // The hint only where the game cannot start. For a playable game the meta line is enough.
-                         explanation: game.state == .playable ? "" : game.state.explanation,
+                         // The hint only where the game cannot start. For a playable game the meta line is enough, unless
+                         // the host has a notice for it (an empty shader library): it takes the reserved hint lines.
+                         explanation: game.state == .playable ? (game.libraryNotice ?? "") : game.state.explanation,
                          titleSize: titleSize, hintLines: short ? 1 : 2)
                     .id(game.id).transition(.opacity)
             }
@@ -313,3 +337,4 @@ struct HeroText: View {
         }
     }
 }
+#endif   // !os(tvOS)

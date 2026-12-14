@@ -27,6 +27,8 @@
 #endif
 //   ⑫ 顶点 / 片元两阶段绑同一段（塞尔达主场景每笔如此）：一处新写后第一个阶段续拼一份影子、按更新段续拷（返回 3）；第二个阶段命中缓存里同一份影子，
 //      也要拿到这份影子的来历（上一份 + 更新段）、按更新段续拷（返回 3，段表 [2048, 2064)），不再整段 32 KB 重拷、交核心整段比（改前返回 1）；新做影子只 1 份
+// ② ⑧ 量的是生产实现的用户态指令数（判据按生产优化档定）：被包含的 nvn_mtl.m 保留原优化档，不走单测缺省的不优化
+#define S2A_NVN_MTL_KEEP_OPT 1
 #include NVN_UBD_SOURCE
 #include "../gfx/nvn/nvn_protos.h"
 #include <signal.h>
@@ -59,12 +61,16 @@ static void add(uint64_t lo, uint64_t hi) {
 }
 static void reset(void) { g_nubd = 0; ubd_flush(); nref = 0; ring_off = 0; }
 static int ref_hits(uint64_t lo, uint64_t hi) { for (int i = 0; i < nref; i++) if (lo < ref[i].hi && ref[i].lo < hi) return 1; return 0; }
+// 参照按定义逐字节判 / 取，只是先和查询区间求交、再在交集里逐字节标记 / 拷贝（11-14：原先每个查询字节扫一遍全部条目、每条条目扫它全部字节，
+//   单测四遍共约 30 秒几乎全花在参照上；结果逐字节相同：盖满 = 交集并起来覆盖 [lo, hi) 每个字节，读出 = 按插入次序后写覆盖先写）
 static int ref_covers(uint64_t lo, uint64_t hi) {
-    for (uint64_t x = lo; x < hi; x++) { int c = 0; for (int i = 0; i < nref && !c; i++) c = ref[i].lo <= x && x < ref[i].hi; if (!c) return 0; }   // 逐字节
+    uint8_t m[2048] = {0}; if (hi - lo > sizeof m) return 0;
+    for (int i = 0; i < nref; i++) { uint64_t a = ref[i].lo > lo ? ref[i].lo : lo, b = ref[i].hi < hi ? ref[i].hi : hi; if (a < b) memset(m + (a - lo), 1, b - a); }
+    for (uint64_t x = 0; x < hi - lo; x++) if (!m[x]) return 0;   // 逐字节
     return 1;
 }
 static void ref_read(uint64_t lo, uint64_t hi, uint8_t *d) {
-    for (int i = 0; i < nref; i++) for (uint64_t x = ref[i].lo; x < ref[i].hi; x++) if (x >= lo && x < hi) d[x - lo] = ring[ref[i].off + (x - ref[i].lo)];
+    for (int i = 0; i < nref; i++) { uint64_t a = ref[i].lo > lo ? ref[i].lo : lo, b = ref[i].hi < hi ? ref[i].hi : hi; if (a < b) memcpy(d + (a - lo), ring + ref[i].off + (a - ref[i].lo), b - a); }
 }
 
 
@@ -267,7 +273,11 @@ int main(void) { @autoreleasepool {
         CHECK(r == 1 && !memcmp(g_wd_cbv[0][5], want8, N8), "⑧ 第一次视图 %d 字节：返回 %d、内容%s同内存 + 更新", N8, r, r == 1 && !memcmp(g_wd_cbv[0][5], want8, N8) ? "" : "不");
         // (a) 两次视图之间没有任何写：影子是缓存里同一份，副本里已是它。指令数扣掉一对 instr() 本身（取最小的一次）
         uint64_t ov = ~0ull; for (int k = 0; k < 16; k++) { uint64_t x = instr(), y = instr(); if (y - x < ov) ov = y - x; }
-        uint64_t i0 = instr(); r = wd_cb_view(0, 5, D, N8); uint64_t ia = instr() - i0 - ov;
+        // 指令数取 8 次里最小的一次（11-10 负载 35–38 时单次读到 1354：线程被抢占 / 缺页的内核指令也记在本线程上；
+        //   无写再看是幂等的，8 次都应返回 2；真去整段再拷的话每一次都 ≥ 2048 条，取最小照样拦得住）
+        uint64_t i0, ia = ~0ull; int r2 = 2;
+        for (int k = 0; k < 8; k++) { i0 = instr(); r = wd_cb_view(0, 5, D, N8); uint64_t x = instr() - i0 - ov; if (x < ia) ia = x; if (r != 2) r2 = r; }
+        r = r2;
         CHECK(r == 2 && !memcmp(g_wd_cbv[0][5], want8, N8), "⑧(a) 无写再看：返回 %d（应 2 = 副本已是这份影子、内容与上次交出逐字节同）、内容%s同", r, !memcmp(g_wd_cbv[0][5], want8, N8) ? "" : "不");
         CHECK(ia < 1000, "⑧(a) 无写再看 %llu 条指令（判据 < 1000：副本已是这份影子不再拷；整段 32 KB 再拷一遍 ≥ 2048 条）", (unsigned long long)ia);
         // (b) 写落在别处（E）：这一段自上一份影子后没有新写，上一份就是答案（同一地址、不另做一份）
@@ -278,7 +288,9 @@ int main(void) { @autoreleasepool {
         CHECK(mb == 0 && c2 == c && g2 == g, "⑧(b) 别处写后再取：新做影子 %llu 份（应 0）、%s", (unsigned long long)mb, c2 == c ? "同一份" : "换了一份（整段重拷）");
         // (c) 同 (b) 但经宽屏视图：既不另做影子、也不再拷进副本
         mtl_sub_update(u2, E + 4096, 16);
-        m0 = g_ubp_made; i0 = instr(); r = wd_cb_view(0, 5, D, N8); uint64_t ic = instr() - i0 - ov;
+        m0 = g_ubp_made; uint64_t ic = ~0ull; r2 = 2;   // 同 (a)：取 8 次里最小的指令数，每次都应返回 2、不新做影子
+        for (int k = 0; k < 8; k++) { i0 = instr(); r = wd_cb_view(0, 5, D, N8); uint64_t x = instr() - i0 - ov; if (x < ic) ic = x; if (r != 2) r2 = r; }
+        r = r2;
         CHECK(r == 2 && !memcmp(g_wd_cbv[0][5], want8, N8) && g_ubp_made == m0 && ic < 1000, "⑧(c) 别处写后视图：返回 %d（应 2）、内容%s同、新做影子 %llu 份（应 0）、%llu 条指令（判据 < 1000）",
               r, !memcmp(g_wd_cbv[0][5], want8, N8) ? "" : "不", (unsigned long long)(g_ubp_made - m0), (unsigned long long)ic);
         // (d) 这一段有新写：照常续拼一份，副本跟着换
@@ -354,6 +366,127 @@ int main(void) { @autoreleasepool {
         CHECK(g_e9_per < 4.5, "⑨ 宽屏一遍每笔 tex_mtl %.2f 次（判据 < 4.5：颜色目标 0 的尺寸在放宽画法下取一次；改前每笔多取一次、约 5.06）", g_e9_per);
         printf("%s ⑨ 宽屏一遍（2346×1080 目标、64 笔）：每笔 tex_mtl %.2f 次（共 %llu）、读回整张存储指纹 %016llx（改前同一单测编出应同）\n", bad > bad9 ? "✗" : "✓", g_e9_per,
                (unsigned long long)g_e9_tex, (unsigned long long)g_e9_hash); }
+    {   // ⑬ #640：一次提交里同一页排了很多条内联更新时，每次查常量块都把整条链走完（每次绘制一遍，链越积越长，一帧数秒）：超过 PEND_SINCE_MAX 回 -1（不做影子、结束渲染遍），没超照常全收。
+        //    期望按语义手写：100 条全在 [P, P+256) 里 → 回 100；20000 条（> 8192）→ 回 -1（修前回 20000），查一次 < 5 ms
+        int bad11 = bad; uint64_t P = 0x7f0000100000ull;
+        pend_reset(); for (int i = 0; i < 100; i++) pend_add(P + (uint64_t)(i % 16) * 16, 16, 1);
+        int n100 = pend_since(P, P + 256, 0, g_ubp_idx);
+        CHECK(n100 == 100, "⑬ 同页 100 条：pend_since 回 %d（应 100）", n100);
+        pend_reset(); for (int i = 0; i < 20000; i++) pend_add(P + (uint64_t)(i % 16) * 16, 16, 1);
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int nbig = pend_since(P, P + 256, 0, g_ubp_idx); uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+        CHECK(nbig == -1 && dt < 5000000ull, "⑬ 同页 20000 条：pend_since 回 %d（应 -1）、用时 %.3f ms（应 < 5 ms）", nbig, dt / 1e6);
+        pend_reset();
+        printf("%s ⑬ 同页 100 条回 %d、20000 条回 %d（%.3f ms）\n", bad > bad11 ? "✗" : "✓", n100, nbig, dt / 1e6); }
+    {   // ⑭ #41 补充根修与负对照：
+        //   (1) 在途提交的内联常量写（ifw_put）不拒绝未命中缓存的部分影子 ubp_get（由 ifw_get 叠回），但 CPU 读仍通过 gw_pending_fence 等它，非 ifw 写（gw_put）仍拒绝 ubp_get；
+        //   (2) > 256 KB（SBW_PAGES = 64）的大存储写进 g_sbw_wide / g_gw_wide，20 段 4 MB（合计 20,480 页 > SBW_N）不溢出 g_sbw_over / g_gw_all，
+        //       相同大区间的重复登记命中 g_sbw_memo、无关区间 ubp_get 照过，与宽区间重叠的查询在提交前后分别按 sbw / gw 拒绝
+        unsigned bad14 = bad; reset();
+        memset(g_gw, 0, sizeof g_gw); memset(g_gw_wide, 0, sizeof g_gw_wide); g_gw_all = 0; g_done = 10;
+        uint64_t F = (uint64_t)(uintptr_t)pm + 0x20000, g14 = 0; const uint8_t *c14 = NULL;
+        uint8_t patch16[16]; for (int i = 0; i < 16; i++) patch16[i] = (uint8_t)(0x80 + i);
+        CHECK(ifw_put(F + 16, F + 32, patch16, 15, g_done), "⑭(1) 夹具 ifw_put 应成功");
+        uint64_t why2_0 = g_ubp_why[2];
+        int ok_ifw = ubp_get(F, F + 256, &g14, &c14); if (ok_ifw) ubq_cpu(g_ubp_q);
+        CHECK(ok_ifw == 1 && g_ubp_why[2] == why2_0 && !memcmp(c14 + 16, patch16, 16),
+              "⑭(1) 在途 ifw_put 不拒未缓存 ubp_get 且叠回内容对（ok=%d why2 +%llu）", ok_ifw, (unsigned long long)(g_ubp_why[2] - why2_0));
+        uint64_t f_cpu = gw_pending_fence(F, F + 256, NULL);
+        CHECK(f_cpu == 15, "⑭(1a 负对照) CPU 读仍见在途 ifw 栅栏：%llu（应 15）", (unsigned long long)f_cpu);
+        gw_put(F + 0x1000, F + 0x1040, 15, g_done); why2_0 = g_ubp_why[2];
+        int ok_nonifw = ubp_get(F + 0x1000, F + 0x1100, &g14, &c14);
+        CHECK(ok_nonifw == 0 && g_ubp_why[2] == why2_0 + 1,
+              "⑭(1b 负对照) 在途非 ifw 写（gw_put）仍拒 ubp_get（ok=%d why2 +%llu）", ok_nonifw, (unsigned long long)(g_ubp_why[2] - why2_0));
+
+        pend_reset(); memset(g_gw, 0, sizeof g_gw); memset(g_gw_wide, 0, sizeof g_gw_wide); g_gw_all = 0; g_done = 20;
+        uint64_t W_hit = (uint64_t)(uintptr_t)pm + 0x80000;   // 512 KB（128 页 > SBW_PAGES=64），落在 pm 内便于做重叠负对照
+        sbw_note(W_hit, 512u << 10, SBW_GPU);
+        for (int i = 0; i < 20; i++) sbw_note(0x500000000ull + (uint64_t)i * (4u << 20), 4u << 20, SBW_GPU);
+        uint32_t sg0 = g_sbw_gen;
+        sbw_note(W_hit, 512u << 10, SBW_GPU);
+        for (int i = 0; i < 20; i++) sbw_note(0x500000000ull + (uint64_t)i * (4u << 20), 4u << 20, SBW_GPU);
+        CHECK(g_sbw_over == 0 && g_nsbw == 0 && g_nsbw_wide == 21 && g_sbw_gen == sg0,
+              "⑭(2) 20×4MB+512KB（>SBW_N 页）进 g_sbw_wide 不溢出且重复登记命中 memo（over=%d nsbw=%d wide=%d gen差=%u）",
+              g_sbw_over, g_nsbw, g_nsbw_wide, g_sbw_gen - sg0);
+        int ok_unrel = ubp_get(F, F + 256, &g14, &c14);
+        uint64_t why1_0 = g_ubp_why[1];
+        int ok_ov_sbw = ubp_get(W_hit, W_hit + 256, &g14, &c14);
+        CHECK(ok_unrel == 1 && ok_ov_sbw == 0 && g_ubp_why[1] == why1_0 + 1,
+              "⑭(2 负对照-提交前) 无关 ubp_get 过(%d)，重叠 ubp_get 按 sbw 拒(%d why1 +%llu)", ok_unrel, ok_ov_sbw, (unsigned long long)(g_ubp_why[1] - why1_0));
+        gw_commit(25);
+        CHECK(g_gw_all <= g_done, "⑭(2) gw_commit 后不触发 g_gw_all（g_gw_all=%llu g_done=%llu）", (unsigned long long)g_gw_all, (unsigned long long)g_done);
+        pend_reset();   // 新一次提交、旧 ubp 缓存失效（g_pend_gen 已推进），fence 25 仍在途
+        int ok_unrel2 = ubp_get(F, F + 256, &g14, &c14);
+        why2_0 = g_ubp_why[2];
+        int ok_ov_gw = ubp_get(W_hit, W_hit + 256, &g14, &c14);
+        CHECK(ok_unrel2 == 1 && ok_ov_gw == 0 && g_ubp_why[2] == why2_0 + 1,
+              "⑭(2 负对照-提交后) 在途 fence 25 下无关 ubp_get 仍过(%d)，重叠 ubp_get 按 gw_wide 拒(%d why2 +%llu)", ok_unrel2, ok_ov_gw, (unsigned long long)(g_ubp_why[2] - why2_0));
+
+        memset(g_gw, 0, sizeof g_gw); memset(g_gw_wide, 0, sizeof g_gw_wide); g_gw_all = 0; g_done = 0; reset();
+        printf("%s ⑭ 在途 ifw_put 叠回不拒、>256KB 大写进 wide 表不溢 g_gw_all（正/负对照全过）\n", bad > bad14 ? "✗" : "✓"); }
+    {   // ⑮ 页集装满（一款平台动作游戏每笔绑一块新的 ~15 KB 可写存储，一次提交 ~3 万页 > SBW_N）：剩下的写按区间进 g_sbw_wide，不标 g_sbw_over；
+        //   wide 表满了按最小间隙合并，表始终 ≤ SBW_WIDE、按起点有序。写过的区间照样命中，离所有写都远的区间不命中，gw_commit 后不触发 g_gw_all。
+        //   负对照：改前同样的写在第 ~16k 页把整次提交标 over（之后每笔有下标的几何绘制都等 GPU）
+        unsigned bad15 = bad;
+        pend_reset(); memset(g_gw, 0, sizeof g_gw); memset(g_gw_wide, 0, sizeof g_gw_wide); g_gw_all = 0; g_done = 30;
+        const uint64_t B = 0x600000000ull, STEP = 64u << 10, LEN = 15000;   // 20,000 块、间隔 64 KB：约 80k 页、铺满 1.25 GB
+        for (int i = 0; i < 20000; i++) sbw_note(B + (uint64_t)i * STEP, LEN, SBW_GPU);
+        int sorted = 1; for (int i = 0; i + 1 < g_nsbw_wide; i++) if (!(g_sbw_wide[i].lo < g_sbw_wide[i].hi && g_sbw_wide[i].hi <= g_sbw_wide[i + 1].lo)) sorted = 0;
+        int last_hit = sbw_hits(B + 19999 * STEP, B + 19999 * STEP + 16), first_hit = sbw_hits(B, B + 16);
+        int far_lo = sbw_hits(B - (64u << 20), B - (64u << 20) + 16), far_hi = sbw_hits(B + 20000 * STEP + (64u << 20), B + 20000 * STEP + (64u << 20) + 16);
+        CHECK(g_sbw_over == 0 && g_nsbw > 0 && g_nsbw_wide > 0 && g_nsbw_wide <= SBW_WIDE && sorted,
+              "⑮ 页集满后不标 over、剩下的进有序 wide 表（over=%d nsbw=%d wide=%d 有序=%d）", g_sbw_over, g_nsbw, g_nsbw_wide, sorted);
+        CHECK(first_hit && last_hit && !far_lo && !far_hi,
+              "⑮ 页集里的首块(%d)、wide 表里的末块(%d)命中；写区间外 64 MB 不命中（下 %d 上 %d）", first_hit, last_hit, far_lo, far_hi);
+        gw_commit(35);
+        CHECK(g_gw_all <= g_done, "⑮ gw_commit 后不触发 g_gw_all（g_gw_all=%llu g_done=%llu）", (unsigned long long)g_gw_all, (unsigned long long)g_done);
+        pend_reset();
+        CHECK(gw_pending_fence(B + 19999 * STEP, B + 19999 * STEP + 16, NULL) == 35 && gw_pending_fence(B - (64u << 20), B - (64u << 20) + 16, NULL) == 0,
+              "⑮ 下一次提交：在途写区间等 fence 35、无关区间不等");
+        // wide 表满时的合并：先放 SBW_WIDE 段两两间隔不同的区间，再加一段，合并的是间隙最小的那一对
+        pend_reset();
+        for (int i = 0; i < SBW_WIDE; i++) sbw_wide_add(0x700000000ull + (uint64_t)i * (1u << 20), 0x700000000ull + (uint64_t)i * (1u << 20) + 0x1000 + (i == 40 ? (1u << 20) - 0x1100 : 0));
+        int n0 = g_nsbw_wide; uint64_t j0 = g_sbw_joins;
+        sbw_wide_add(0x800000000ull, 0x800001000ull);   // 离所有段都远：段 40 与 41 之间只剩 0x100 的间隙，合并它们
+        int joined4041 = 0; for (int i = 0; i < g_nsbw_wide; i++) if (g_sbw_wide[i].lo == 0x700000000ull + 40u * (1u << 20) && g_sbw_wide[i].hi == 0x700000000ull + 41u * (1u << 20) + 0x1000) joined4041 = 1;
+        CHECK(n0 == SBW_WIDE && g_nsbw_wide == SBW_WIDE && g_sbw_joins == j0 + 1 && joined4041 && sbw_hits(0x800000000ull, 0x800000010ull) && !sbw_hits(0x700000000ull + 0x2000, 0x700000000ull + 0x2010),
+              "⑮ wide 表满：合并间隙最小的一对（段 40+41 合并=%d、表 %d→%d、新段命中、段 0 后的空隙不命中）", joined4041, n0, g_nsbw_wide);
+        pend_reset();
+        // 表满、新段只和右邻重叠（#2392 评审：原先走插入，满表整体右移一格写出数组 16 字节）：数组后放哨兵，核哨兵不变、仍 128 段、新段命中
+        struct { sbw_rg w[SBW_WIDE]; uint64_t guard[4]; } gd; int gn = 0;
+        for (int i = 0; i < 4; i++) gd.guard[i] = 0xC0DEC0DEC0DEC0DEull + (uint64_t)i;
+        for (int i = 0; i < SBW_WIDE; i++) wide_add(gd.w, &gn, SBW_WIDE, 0x900000000ull + (uint64_t)i * (1u << 20), 0x900000000ull + (uint64_t)i * (1u << 20) + 0x1000);
+        uint64_t s5 = gd.w[5].lo; wide_add(gd.w, &gn, SBW_WIDE, s5 - 0x800, s5 + 0x10);
+        int guard_ok = 1; for (int i = 0; i < 4; i++) if (gd.guard[i] != 0xC0DEC0DEC0DEC0DEull + (uint64_t)i) guard_ok = 0;
+        int right_hit = 0; for (int i = 0; i < gn; i++) if (gd.w[i].lo <= s5 - 0x800 && s5 + 0x10 <= gd.w[i].hi) right_hit = 1;
+        CHECK(guard_ok && gn == SBW_WIDE && right_hit, "⑮ 满表加只和右邻重叠的段：数组后哨兵不变(%d)、仍 %d 段（应 %d）、新段命中(%d)", guard_ok, gn, SBW_WIDE, right_hit);
+        // 随机压测（同评审的抽出压测）：每轮从空表起加 1,650 段随机区间（重叠 / 相接 / 远离都有），每次加完核：哨兵不变、≤ 128 段、有序不重叠、
+        //   到此为止加过的每段首 / 末 / 中间字节都在某段里（只多怀疑、不漏真实写）
+        uint64_t rs = 0x9E3779B97F4A7C15ull, viol_guard = 0, viol_order = 0, viol_cover = 0, adds = 0;
+        static uint64_t added[1650][2];
+        for (int round = 0; round < 200; round++) {
+            gn = 0; for (int i = 0; i < 4; i++) gd.guard[i] = 0xC0DEC0DEC0DEC0DEull + (uint64_t)i;
+            for (int a = 0; a < 1650; a++) {
+                rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17;
+                uint64_t lo = 0xA00000000ull + (rs % (256u << 20)), len = 16 + (rs >> 40) % (a & 1 ? 0x3000 : 0x40000);
+                wide_add(gd.w, &gn, SBW_WIDE, lo, lo + len); added[a][0] = lo; added[a][1] = lo + len; adds++;
+                for (int i = 0; i < 4; i++) if (gd.guard[i] != 0xC0DEC0DEC0DEC0DEull + (uint64_t)i) viol_guard++;
+                if (gn > SBW_WIDE) viol_order++;
+                for (int i = 0; i < gn; i++) if (!(gd.w[i].lo < gd.w[i].hi) || (i + 1 < gn && gd.w[i].hi > gd.w[i + 1].lo)) viol_order++;
+                if (a % 50 == 49 || a == 1649) for (int b = 0; b <= a; b++) {
+                    uint64_t pt[3] = {added[b][0], added[b][1] - 1, (added[b][0] + added[b][1]) / 2};
+                    for (int q = 0; q < 3; q++) { int in = 0; for (int i = 0; i < gn && !in; i++) in = gd.w[i].lo <= pt[q] && pt[q] < gd.w[i].hi; if (!in) viol_cover++; } }
+            }
+        }
+        CHECK(!viol_guard && !viol_order && !viol_cover, "⑮ 随机压测 %llu 次加段：越界 %llu、有序 / ≤128 违例 %llu、漏覆盖 %llu（都应 0）",
+              (unsigned long long)adds, (unsigned long long)viol_guard, (unsigned long long)viol_order, (unsigned long long)viol_cover);
+        // 满表时每次加段的开销（本机没有 iPhone 测试，给与平台无关的指令数）：满表、每次加一段离所有段都远的（走合并最小间隙 + memmove）
+        gn = 0; for (int i = 0; i < SBW_WIDE; i++) wide_add(gd.w, &gn, SBW_WIDE, 0xB00000000ull + (uint64_t)i * (4u << 20), 0xB00000000ull + (uint64_t)i * (4u << 20) + 0x4000);
+        uint64_t ov = ~0ull; for (int k = 0; k < 16; k++) { uint64_t x = instr(), y = instr(); if (y - x < ov) ov = y - x; }
+        uint64_t best_ins = ~0ull;
+        for (int k = 0; k < 64; k++) { uint64_t lo = 0xC00000000ull + (uint64_t)k * (64u << 20); uint64_t t0 = instr(); wide_add(gd.w, &gn, SBW_WIDE, lo, lo + 0x3a98); uint64_t d = instr() - t0 - ov; if (d < best_ins) best_ins = d; }
+        CHECK(best_ins < 3000, "⑮ 满表每次加段 %llu 条指令（判据 < 3000：两遍扫 128 段 + 一次 2 KB memmove）", (unsigned long long)best_ins);
+        printf("%s ⑮ 页集满后剩下的写进 wide 表、表满按最小间隙合并，不标 over、不触发 g_gw_all；满表只和右邻重叠不越界；随机 %llu 次加段 0 违例；满表每次加段 %llu 条指令\n",
+               bad > bad15 ? "✗" : "✓", (unsigned long long)adds, (unsigned long long)best_ins); }
     printf("%s t_nvn_ubd_index：%s\n", bad ? "✗" : "✓", bad ? "有不符" : "延后表查找同参照、512 条下单次查找低于 400 条指令");
     return bad != 0;
 } }

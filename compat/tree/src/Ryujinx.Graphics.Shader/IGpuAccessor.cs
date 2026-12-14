@@ -39,12 +39,8 @@ namespace Ryujinx.Graphics.Shader
         /// </summary>
         bool QueryBindlessPhiSeeThrough() => false;
 
-        /// <summary>
-        /// S2A（直连）：追不到槽的句柄回退数组（BindlessElimination）里，贴图缓冲与图像的数组长度：直连宿主按槽绑它们（nvn_mtl.m TEXD，tex_dyn_slots），
-        /// 采样贴图照池长（宿主按句柄的编号建池表，nvn_mtl.m pool_gpu）。上游参考实现（MIT）BindlessElimination NvnSlotArrayLength 同此分法。
-        /// 0 = 与采样贴图一样按池长（上游 Ryujinx 原样）：只有直连翻译器答 32，通用模式缺省 0，输出不变。
-        /// </summary>
-        int QueryBindlessSlotArrayLength() => 0;
+        /// <summary>Whether the host can look up a dynamically loaded guest uniform handle in the descriptor pools.</summary>
+        bool QueryHostSupportsBindlessUniformHandles() => false;
 
         /// <summary>
         /// S2A：特化状态运行时化（点大小、DepthMode、alpha 测试、绘制参数来源、贴图坐标归一化改读支持缓冲 s2a_flags / s2a_point）。缺省 = 进程开关
@@ -274,6 +270,9 @@ namespace Ryujinx.Graphics.Shader
             return false;
         }
 
+        /// <summary>Emit the storage-window mask for Vulkan library loading to specialize.</summary>
+        bool QueryS2ALateStorageBufferAlignment() => false;
+
         /// <summary>
         /// Queries host's gather operation precision bits for biasing their coordinates. Zero means no bias.
         /// </summary>
@@ -380,6 +379,18 @@ namespace Ryujinx.Graphics.Shader
         bool QueryHostSupportsImageLoadFormatted()
         {
             return true;
+        }
+
+        /// <summary>
+        /// S2A: Queries whether raw loads (SULD.D) from non-buffer storage images may be declared without a format,
+        /// keeping the integer sampled type of the load size. The host then binds a view of the texture's byte size in
+        /// that numeric class (an RG32F texture read as raw bits gets an RG32_UINT view), so the declaration matches the view.
+        /// Off by default: a host that binds the texture's own format view keeps the explicit size format.
+        /// </summary>
+        /// <returns>True if raw image loads may be declared without a format, false otherwise</returns>
+        bool QueryHostSupportsImageLoadFormattedRaw()
+        {
+            return false;
         }
 
         /// <summary>
@@ -601,6 +612,12 @@ namespace Ryujinx.Graphics.Shader
         TextureFormat QueryTextureFormat(int handle, int cbufSlot = -1)
         {
             return TextureFormat.R8G8B8A8Unorm;
+        }
+
+        /// <summary>S2A: bound sampled-view format for numeric type selection; Unknown preserves the upstream float declaration.</summary>
+        TextureFormat QueryS2ASampledTextureFormat(int handle, int cbufSlot = -1)
+        {
+            return TextureFormat.Unknown;
         }
 
         /// <summary>

@@ -1,0 +1,822 @@
+{
+  "schemaVersion": 1,
+  "id": "preset-01001b300b9be000",
+  "name": "ARPG",
+  "buttons": [
+    {
+      "id": "A",
+      "x": 0.8981042654028436,
+      "y": 0.7794871794871795,
+      "width": 0.20512820512820512,
+      "height": 0.20512820512820512,
+      "cornerRadius": 0.10256410256410256
+    },
+    {
+      "id": "B",
+      "x": 0.9383886255924171,
+      "y": 0.5435897435897435,
+      "width": 0.13333333333333333,
+      "height": 0.13333333333333333,
+      "cornerRadius": 0.06666666666666667
+    },
+    {
+      "id": "X",
+      "x": 0.7985781990521327,
+      "y": 0.6512820512820513,
+      "width": 0.13333333333333333,
+      "height": 0.13333333333333333,
+      "cornerRadius": 0.06666666666666667
+    },
+    {
+      "id": "Y",
+      "x": 0.8578199052132701,
+      "y": 0.5435897435897435,
+      "width": 0.13333333333333333,
+      "height": 0.13333333333333333,
+      "cornerRadius": 0.06666666666666667
+    },
+    {
+      "id": "ZL",
+      "x": 0.9383886255924171,
+      "y": 0.38974358974358975,
+      "width": 0.13333333333333333,
+      "height": 0.13333333333333333,
+      "cornerRadius": 0.06666666666666667
+    },
+    {
+      "id": "ZR",
+      "x": 0.7843601895734598,
+      "y": 0.8256410256410256,
+      "width": 0.13333333333333333,
+      "height": 0.13333333333333333,
+      "cornerRadius": 0.06666666666666667
+    },
+    {
+      "id": "L",
+      "x": 0.052132701421800945,
+      "y": 0.38974358974358975,
+      "width": 0.17435897435897435,
+      "height": 0.09230769230769231,
+      "cornerRadius": 0.046153846153846156
+    },
+    {
+      "id": "R",
+      "x": 0.7251184834123223,
+      "y": 0.6717948717948717,
+      "width": 0.12307692307692308,
+      "height": 0.12307692307692308,
+      "cornerRadius": 0.06153846153846154
+    },
+    {
+      "id": "PLUS",
+      "x": 0.9715639810426541,
+      "y": 0.258974358974359,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    },
+    {
+      "id": "MINUS",
+      "x": 0.02843601895734597,
+      "y": 0.047435897435897434,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    },
+    {
+      "id": "UP",
+      "x": 0.6279620853080569,
+      "y": 0.8461538461538461,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    },
+    {
+      "id": "DOWN",
+      "x": 0.6279620853080569,
+      "y": 0.9487179487179487,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    },
+    {
+      "id": "LEFT",
+      "x": 0.6042654028436019,
+      "y": 0.8974358974358975,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    },
+    {
+      "id": "RIGHT",
+      "x": 0.6516587677725119,
+      "y": 0.8974358974358975,
+      "width": 0.08717948717948718,
+      "height": 0.08717948717948718,
+      "cornerRadius": 0.04358974358974359
+    }
+  ],
+  "sticks": [
+    {
+      "id": "left",
+      "activation": {
+        "x": 0.0,
+        "y": 0.4461538461538462,
+        "width": 0.27488151658767773,
+        "height": 0.5538461538461539
+      },
+      "radius": 0.15384615384615385
+    },
+    {
+      "id": "right",
+      "activation": {
+        "x": 0.683649289099526,
+        "y": 0.7769230769230769,
+        "width": 0.05924170616113744,
+        "height": 0.1282051282051282
+      },
+      "radius": 0.0641025641025641
+    }
+  ],
+  "behavior": {
+    "opacityPercent": 80,
+    "minPressMs": 55,
+    "sticks": {
+      "left": {
+        "floating": true,
+        "fullTilt": true
+      },
+      "right": {
+        "pulseMs": 140,
+        "tapPulse": true,
+        "swipeArea": [0.46, 0.0, 1.0, 1.0]
+      }
+    },
+    "pages": [
+      {
+        "id": "combat",
+        "name": {
+          "en": "Combat",
+          "zh": "战斗",
+          "zh-Hant": "戰鬥",
+          "es": "Combate",
+          "fr": "Combat",
+          "ja": "戦闘"
+        },
+        "hide": [
+          "L"
+        ]
+      },
+      {
+        "id": "menu",
+        "name": {
+          "en": "Menu",
+          "zh": "菜单",
+          "zh-Hant": "選單",
+          "es": "Menú",
+          "fr": "Menu",
+          "ja": "メニュー"
+        },
+        "hide": [
+          "ZR",
+          "ZL",
+          "PLUS",
+          "UP",
+          "DOWN",
+          "LEFT",
+          "RIGHT",
+          "right"
+        ],
+        "buttons": [
+          {
+            "id": "R",
+            "x": 0.9478672985781991,
+            "y": 0.38974358974358975,
+            "width": 0.17435897435897435,
+            "height": 0.09230769230769231,
+            "cornerRadius": 0.046153846153846156
+          }
+        ],
+        "sticks": {
+          "left": {
+            "floating": true
+          }
+        }
+      }
+    ],
+    "autoPage": {
+      "page": "combat",
+      "otherwise": "menu",
+      "enter": 2,
+      "leave": 2,
+      "when": {
+        "all": [
+          {
+            "not": {
+              "all": [
+                {
+                  "region": "life",
+                  "metric": "match",
+                  "pixel": {
+                    "r": [
+                      111,
+                      255
+                    ],
+                    "rg": [
+                      71,
+                      255
+                    ],
+                    "rb": [
+                      71,
+                      255
+                    ]
+                  },
+                  "min": 0.75
+                },
+                {
+                  "region": "potion",
+                  "metric": "match",
+                  "pixel": {
+                    "r": [
+                      111,
+                      255
+                    ],
+                    "rg": [
+                      71,
+                      255
+                    ],
+                    "rb": [
+                      71,
+                      255
+                    ]
+                  },
+                  "min": 0.75
+                },
+                {
+                  "region": "resource",
+                  "metric": "match",
+                  "pixel": {
+                    "r": [
+                      111,
+                      255
+                    ],
+                    "rg": [
+                      71,
+                      255
+                    ],
+                    "rb": [
+                      71,
+                      255
+                    ]
+                  },
+                  "min": 0.75
+                }
+              ]
+            }
+          },
+          {
+            "not": {
+              "all": [
+                {
+                  "region": "life",
+                  "metric": "match",
+                  "pixel": {
+                    "r": [
+                      111,
+                      255
+                    ],
+                    "rg": [
+                      71,
+                      255
+                    ],
+                    "rb": [
+                      71,
+                      255
+                    ]
+                  },
+                  "max": 0.0299
+                },
+                {
+                  "region": "bottom",
+                  "metric": "lumaMean",
+                  "max": 8.5
+                },
+                {
+                  "region": "bottom",
+                  "metric": "lumaP95",
+                  "max": 15
+                }
+              ]
+            }
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "region": "life",
+                    "metric": "match",
+                    "pixel": {
+                      "r": [
+                        111,
+                        255
+                      ],
+                      "rg": [
+                        71,
+                        255
+                      ],
+                      "rb": [
+                        71,
+                        255
+                      ]
+                    },
+                    "min": 0.03
+                  },
+                  {
+                    "any": [
+                      {
+                        "all": [
+                          {
+                            "region": "skillA",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillA",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillB",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillB",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillX",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillX",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillY",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillY",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillZL",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillZL",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillZR",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillZR",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "potion",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "potion",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "region": "resource",
+                    "metric": "match",
+                    "pixel": {
+                      "max": [
+                        60,
+                        255
+                      ],
+                      "chroma": [
+                        30,
+                        255
+                      ]
+                    },
+                    "min": 0.14
+                  },
+                  {
+                    "any": [
+                      {
+                        "all": [
+                          {
+                            "region": "skillA",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillA",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillB",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillB",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillX",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillX",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillY",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillY",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillZL",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillZL",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "skillZR",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "skillZR",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      },
+                      {
+                        "all": [
+                          {
+                            "region": "potion",
+                            "metric": "lumaStd",
+                            "min": 22
+                          },
+                          {
+                            "region": "potion",
+                            "metric": "edgeMean",
+                            "min": 16
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "hud": {
+      "tile": 64,
+      "strideFrames": 4,
+      "regionSets": [
+        {
+          "maxAspect": 1.7,
+          "regions": {
+            "skillA": [
+              0.08281,
+              0.9075,
+              0.10625,
+              0.945
+            ],
+            "skillB": [
+              0.23906,
+              0.9075,
+              0.2625,
+              0.945
+            ],
+            "skillX": [
+              0.16094,
+              0.9075,
+              0.18438,
+              0.945
+            ],
+            "skillY": [
+              0.2,
+              0.9075,
+              0.22344,
+              0.945
+            ],
+            "skillZL": [
+              0.27813,
+              0.9075,
+              0.30156,
+              0.945
+            ],
+            "skillZR": [
+              0.12188,
+              0.9075,
+              0.14531,
+              0.945
+            ],
+            "potion": [
+              0.04453,
+              0.90813,
+              0.06641,
+              0.94313
+            ],
+            "life": [
+              0.13477,
+              0.855,
+              0.18555,
+              0.86625
+            ],
+            "resource": [
+              0.13477,
+              0.87688,
+              0.28906,
+              0.88313
+            ],
+            "bottom": [
+              0.332,
+              0.95,
+              0.668,
+              0.99
+            ]
+          }
+        },
+        {
+          "regions": {
+            "skillA": [
+              0.07734,
+              0.90764,
+              0.09922,
+              0.94653
+            ],
+            "skillB": [
+              0.21797,
+              0.90764,
+              0.23984,
+              0.94653
+            ],
+            "skillX": [
+              0.14766,
+              0.90764,
+              0.16953,
+              0.94653
+            ],
+            "skillY": [
+              0.18281,
+              0.90764,
+              0.20469,
+              0.94653
+            ],
+            "skillZL": [
+              0.25313,
+              0.90764,
+              0.275,
+              0.94653
+            ],
+            "skillZR": [
+              0.1125,
+              0.90764,
+              0.13438,
+              0.94653
+            ],
+            "potion": [
+              0.04297,
+              0.90833,
+              0.06328,
+              0.94444
+            ],
+            "life": [
+              0.11719,
+              0.85486,
+              0.165,
+              0.86597
+            ],
+            "resource": [
+              0.13086,
+              0.87569,
+              0.25781,
+              0.88264
+            ],
+            "bottom": [
+              0.332,
+              0.95,
+              0.668,
+              0.99
+            ]
+          }
+        }
+      ],
+      "icons": {
+        "A": {
+          "region": "skillA",
+          "when": {
+            "all": [
+              {
+                "region": "skillA",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillA",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "B": {
+          "region": "skillB",
+          "when": {
+            "all": [
+              {
+                "region": "skillB",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillB",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "X": {
+          "region": "skillX",
+          "when": {
+            "all": [
+              {
+                "region": "skillX",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillX",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "Y": {
+          "region": "skillY",
+          "when": {
+            "all": [
+              {
+                "region": "skillY",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillY",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "ZL": {
+          "region": "skillZL",
+          "when": {
+            "all": [
+              {
+                "region": "skillZL",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillZL",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "ZR": {
+          "region": "skillZR",
+          "when": {
+            "all": [
+              {
+                "region": "skillZR",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "skillZR",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        },
+        "R": {
+          "region": "potion",
+          "when": {
+            "all": [
+              {
+                "region": "potion",
+                "metric": "lumaStd",
+                "min": 13
+              },
+              {
+                "region": "potion",
+                "metric": "edgeMean",
+                "min": 12
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

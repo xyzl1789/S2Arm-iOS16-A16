@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # 通用着色器抽取：递归（Yaz0 / SARC / zstd，认不出的打包格式按 zlib 流）扫游戏资源目录与主程序模块，找标准容器 BNSH / 引擎归档 BAHS / 相邻的控制段+机器码，
 # 沿 变体 → 二进制程序 → 各阶段代码记录 取出 Maxwell 机器码与控制段，按运行时键落盘。
-# 运行时键（与 nvn_mtl.m prog_get 同口径）= sha256(控制段[0 : 控制段+0x20 处的长度] ‖ 机器码[0 : 控制段+0x704 处的长度]) 前 16 位十六进制。
+# 运行时键（与 nvn_mtl.m prog_get 同口径）= sha256(控制段[0 : 控制段+0x20 处的长度]，两段易变字段置零（translator/nvn_key.py） ‖ 机器码[0 : 控制段+0x704 处的长度]) 前 16 位十六进制。
 #   （暗黑的控制段能唯一标识着色器；塞尔达 10918 份机器码只有 7163 种控制段，键必须把机器码算进去）
 # 用法：nxsh_extract.py <输出目录> <资源目录…> [--nso <主程序 NSO>…]   环境 J=并发
 # 输出：<输出目录>/src/<键>.code / .ctl，<输出目录>/index.tsv（键、阶段、来源、容器内变体号）
-import bisect, sys, os, re, struct, zlib, hashlib, collections, concurrent.futures as cf
+import bisect, sys, os, re, struct, zlib, hashlib, collections, concurrent.futures as cf, contextlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')))
 import nxfmt
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'translator'))); import nvn_key   # Switch 1 键规则（宿主 nvn_key.h 同一口径）
 # 仓库里唯一的 RomFS 遍历（graphics/nvn/tools/romfs_list.py：walk 同 os.walk，heads 给清单里的文件头，同一份 RomFS 只读一次）
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'nvn', 'tools'))); import romfs_list
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))); from pool_workers import process_pool_size; from progress import Ticker   # 进程池路数（Windows 至多 61，#1332）
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'translator'))); import mdb1   # Media.Vision 的 MVGL（MDB1）归档逐条目解出（时空异客等）
 _NXFMT_SRC = 'graphics/tools/nxfmt.py'  # 字面路径给 pack/stage_inputs.py 收进抽取 / 直连库的源码键
 if os.path.basename(nxfmt.__file__) != os.path.basename(_NXFMT_SRC):
     raise ImportError(_NXFMT_SRC)
@@ -26,12 +29,12 @@ def trpfs_report(root, outdir, stat, rf=None):
     rep = os.path.join(outdir, 'trpfs.tsv')
     for rel in sorted(romfs_list.listdir(root)):
         p = os.path.join(root, rel)
-        if not p.endswith('.trpfs') or not os.path.exists(p[:-1] + 'd'):
+        if not p.endswith('.trpfs') or not romfs_list.exists(p[:-1] + 'd'):
             continue
         # 读不了的容器（打不开 / FlatBuffers 偏移越界抛 struct.error）只记这一个红、接着列下一个，不打断整次抽取（审计 #846 F-trpfs-extract-abort：
         #   原先 open 失败时 finally 里 fsrc 未绑定 → UnboundLocalError，struct.error 也不在捕获列表里，两者都从这里冒出去、后面的 pak / 目录不再扫）
         try:
-            with open(p, 'rb') as fsrc:
+            with romfs_list.open_file(p) as fsrc:
                 for off, name, size, rows in T.walk(p, p[:-1] + 'd'):
                     packs += 1
                     for h, comp, ln, doff in rows:
@@ -59,7 +62,7 @@ def trpfs_report(root, outdir, stat, rf=None):
 def key_of(ctl, code):
     cn = struct.unpack_from('<I', ctl, 0x20)[0]; dn = struct.unpack_from('<I', ctl, 0x704)[0]
     if ctl[:4] != bytes.fromhex('34127698') or cn != len(ctl) or dn != len(code): return None
-    return hashlib.sha256(ctl + code).hexdigest()[:16]
+    return hashlib.sha256(nvn_key.key_bytes(ctl) + code).hexdigest()[:16]   # 第 2 代：两段易变字段置零（translator/nvn_key.py）
 def sph(code):
     """SPH（机器码 +0x30 起 0x50 字节，NVIDIA 公开布局）的通用属性接口位图 (读, 写)，逐分量一位；与 ShaderBake.cs Sph 同口径（程序表读取器按接口配阶段用：red_static_programs 曲面、ue_programs 全局几何）"""
     h = code[0x30:0x80]
@@ -87,6 +90,11 @@ def bnsh_codes(b):
             # 容器控制块可能比控制段自报长度多 12 字节（惊奇 1.2.1）；容器尾部不进入控制段或键，key_of 仍严格核长度。
             out.append((v, STAGES[si], b[pd:pd + dsz], ctl[:cn], pc))   # （机器码，控制段，控制段在容器内的偏移）
     return out
+def put_blob(blobs, key, code, ctl):
+    """同键多内容：留 (控制段, 机器码) 字节序最小的那份。任务怎么划、谁先扫到都不影响留下的内容（见 srcpack.py 头注）"""
+    old = blobs.get(key)
+    if old is None or (ctl, code) < (old[1], old[0]): blobs[key] = (code, ctl)
+
 def scan_raw(path, data, rows, blobs, stat):
     """不在标准容器里的着色器（字体库自带的、SDK 模块内嵌的）：控制段以 34127698 开头并自带长度，机器码以 78563412 开头、长度记在控制段 +0x704。
     容器格式不认识就不猜对应关系：同一个文件里的控制段与机器码两两配对算键（数量小），运行时只会用到真正成对的那些键。"""
@@ -108,7 +116,7 @@ def scan_raw(path, data, rows, blobs, stat):
             key = key_of(ctl, code)
             if not key: continue
             stat['裸配对'] += 1; rows.append((key, st, f'{path}@ctl{c:#x}+code{d:#x}', 0))
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
 def scan_bahs(path, data, rows, blobs, stat):
     """引擎自带的着色器归档（魔数 BAHS，塞尔达 / 任天堂本家引擎的 .sharcb）：不是标准容器 BNSH。布局（10-14 对着塞尔达的文件定的）：
     头 +0x1c = 机器码区起点。记录区里每个着色器一条记录：[记录长 S][阶段 0/1][0][S−0x10] 之后在 x 处依次是
@@ -131,8 +139,30 @@ def scan_bahs(path, data, rows, blobs, stat):
         ctl = data[c:c + cn]; st = 'cs' if comp else {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf); key = key_of(ctl, code)
         if not st or not key: stat['BAHS 记录对不上'] += 1; continue
         rows.append((key, st, f'{path}@bahs{x:#x}', 0)); n += 1; owned.add(c)
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     stat['BAHS 归档'] += 1; stat['BAHS 着色器'] += n
+    return owned
+def scan_nxfs(path, data, rows, blobs, stat):
+    """NXFS 容器（时空异客 app_0 / 补丁归档里的着色器条目变体）：0x40 头里记录偏移，控制段与机器码
+    之间隔着 0x80 的间隙（反射区），相邻扫描够不着。头布局（对着时空异客 entry112960 实样定的）：
+      +0x00 'NXFS'  +0x04 总长  +0x0c 控制段偏移  +0x14 机器码偏移  +0x18 机器码长
+    控制段长读控制段自己的 +0x20；阶段从机器码 SPH（+0x30 的 10..13 位）。头或记录对不上就不认
+    （返回空集，退回相邻扫描），不猜。返回认领的控制段偏移。"""
+    owned = set()
+    if len(data) < 0x40 or data[:4] != b'NXFS': return owned
+    co = struct.unpack_from('<I', data, 0x0c)[0]
+    do, dn = struct.unpack_from('<I', data, 0x14)[0], struct.unpack_from('<I', data, 0x18)[0]
+    if not (0x40 <= co < do < len(data)) or co + 0x708 > do or do + dn > len(data): return owned
+    if data[co:co + 8] != bytes.fromhex('3412769801000000'): return owned
+    cn = struct.unpack_from('<I', data, co + 0x20)[0]
+    if not 0x708 <= cn <= do - co or data[do:do + 16] != bytes.fromhex('78563412') + bytes(12): return owned
+    ctl, code = data[co:co + cn], data[do:do + dn]
+    st = {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf)
+    key = key_of(ctl, code)
+    if not st or not key: return owned
+    rows.append((key, st, f'{path}@nxfs{co:#x}', 0)); owned.add(co)
+    put_blob(blobs, key, code, ctl)
+    stat['NXFS 容器'] += 1; stat['NXFS 着色器'] += 1
     return owned
 def scan_offhdr(path, data, rows, blobs, stat):
     """NVN SDK 自带的着色器文件（nn::font / PrimitiveRenderer 的 *_nvn_shader.bin，动森 System/Font 与 System/PrimitiveRenderer 下）：
@@ -153,7 +183,7 @@ def scan_offhdr(path, data, rows, blobs, stat):
         got.append((key, st, c, data[d:d + dn], data[c:c + cn]))
     for key, st, c, code, ctl in got:
         rows.append((key, st, f'{path}@hdr{c:#x}', 0)); owned.add(c)
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     stat['偏移头着色器文件'] += 1; stat['偏移头着色器'] += len(got)
     return owned
 def scan_sdf(path, data, rows, blobs, stat):
@@ -186,7 +216,7 @@ def scan_sdf(path, data, rows, blobs, stat):
     for r, (nm, st) in enumerate(got):
         for key, want, c, code, ctl in st:
             rows.append((key, want, f'{path}#sdf|{nm}', r)); owned.add(c)
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
     stat['SDF 文件'] += 1; stat['SDF 记录'] += sum(1 for _, st in got if st)
     return owned
 def scan_spch(path, data, rows, blobs, stat):
@@ -224,7 +254,7 @@ def scan_spch(path, data, rows, blobs, stat):
             stat['【红】SPCH 结构对不上（不认，退回相邻扫描）'] += 1; continue
         for key, st, src, i, c, code, ctl in got:
             rows.append((key, st, src, i)); owned.add(c)
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
         stat['SPCH'] += 1; stat['SPCH 阶段记录'] += len(got)
     return owned
 _NOP, _BRA, _EXIT = 0x50b0000000070f00, (0xe2400fffff87000f, 0xe2400fffff07000f), 0xe30000000007000f
@@ -266,7 +296,7 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
             stat['无头且线程组为 0（不是计算着色器，丢弃）'] += 1; return
         if not key: return
         rows.append((key, st, f'{path}@{tag}{how}{c:#x}', 0)); n += 1
-        if key not in blobs: blobs[key] = (code, ctl)
+        put_blob(blobs, key, code, ctl)
     # 「机器码在前」背靠背排的（11-02 Unravel Two 的 PhyreEngine 集群：机器码 1、控制段 1、机器码 2、控制段 2…）：控制段后面带头的是下一支的机器码，按正向带头会切给上一支，
     #   出幽灵键、丢真着色器；「控制段在前」的（暗黑三 / 怪猎崛起）两支长度相同时前面也恰好是一段像样的机器码。两头都像的分不出，按这段字节里只有一头像的控制段多数定方向：
     #   反向（前面紧贴一段带头、像指令的机器码）多才对两头都像的取前面那段，正向多或一样多照旧取后面
@@ -377,7 +407,9 @@ def scan_ue_archive(path, data, rows, blobs, stat, oodle=None):
             if not key or got[0] != want: raise ValueError('着色器存档控制段与代码不能唯一配对')
             if st == 'cs' and got[2][:4] != bytes.fromhex('79563412') and 0 in struct.unpack_from('<3I', got[1], 0x748): raise ValueError('着色器存档里的计算着色器没有线程组')
             rr, bb = [(key, st, f'{path}@uearc{i:x}+lslg', 0)], {key: (got[2], got[1])}; stat['UE 存档条目按 LSLG 结构取'] += 1
-        rows.extend(rr); blobs.update(bb); stat['UE 存档条目'] += 1
+        rows.extend(rr)
+        for _k, _v in bb.items(): put_blob(blobs, _k, _v[0], _v[1])   # 后到者覆盖会让产物随任务次序变；同键取字节序最小
+        stat['UE 存档条目'] += 1
     stat['UE 着色器存档'] += 1
 def _zlib_try(mv, i, lim, zdict=None, want=None):
     """从 i 起解一条 zlib 流。返回 (输出, 用掉的输入字节, 结局)：结局 'ok' 完整解完；'far' 流里回指了窗口之前的数据
@@ -540,11 +572,19 @@ def _scan_blob(path, data, rows, blobs, stat):
     owned = set()   # 容器按结构认领的控制段（文件内偏移）：先解容器，相邻扫描最后跑、跳过它们
     if data[:4] == b'BAHS' and len(data) > 0x20: owned |= scan_bahs(path, data, rows, blobs, stat)
     if data[:4] == b'SDF\0': owned |= scan_sdf(path, data, rows, blobs, stat)
+    owned |= scan_nxfs(path, data, rows, blobs, stat)
     owned |= scan_offhdr(path, data, rows, blobs, stat)
-    if b'HCPS' in data: owned |= scan_spch(path, data, rows, blobs, stat)
-    if RAW and (b'BNSH\0\0\0\0' not in data or path.startswith('nso:')): scan_raw(path, data, rows, blobs, stat)
+    # SPCH 不先判 `b'HCPS' in data`：大文件按 mmap 传进来（work 的 big_split），mmap 不支持子串 in（逐个取单字节和整串比），永远判不中，
+    #   4.7 GB 的 0100F43008C44000 arc/data.trpfs 上还白走 30 秒；scan_spch 自己就按魔数 finditer，没有就是一遍扫描。RAW 的判断同理改 find
+    owned |= scan_spch(path, data, rows, blobs, stat)
+    if RAW and (data.find(b'BNSH\0\0\0\0') < 0 or path.startswith('nso:')): scan_raw(path, data, rows, blobs, stat)
     for k, m in enumerate(re.finditer(b'BNSH\0\0\0\0', data)):
-        b = data[m.start():]; size = struct.unpack_from('<I', b, 0x1c)[0]; b = b[:size] if 0 < size <= len(b) else b
+        # 按头里的长度只切这一支（#711：原先先切到文件尾再截短，几 GB 的容器 mmap 每遇一处 BNSH 就拷一份到文件尾，Windows 提交上限下 MemoryError）
+        o = m.start(); size = struct.unpack_from('<I', data, o + 0x1c)[0]; end = o + size if 0 < size <= len(data) - o else len(data)
+        # 切之前先在原数据上看 +0x60 是不是 grsc（bnsh_codes 头一步就判它，判不中返回 None，结果同「无 grsc」）：大容器里碰巧是 BNSH 魔数的字节，
+        #   头里的长度也是乱的，0100F43008C44000 arc/data.trpfs（4.7 GB）里 148 处、长度最大 4.17 GB，原先每处照长度切一份、合计拷 168 GB，最后全是无 grsc
+        if end - o < 0x64 or data[o + 0x60:o + 0x64] != b'grsc': stat['BNSH 无 grsc'] += 1; continue
+        b = data[o:end]
         try: codes = bnsh_codes(b)
         except Exception: stat['BNSH 解析失败'] += 1; continue
         if codes is None: stat['BNSH 无 grsc'] += 1; continue
@@ -553,7 +593,7 @@ def _scan_blob(path, data, rows, blobs, stat):
             owned.add(m.start() + co); key = key_of(ctl, code)
             if not key: stat['控制段与机器码长度对不上'] += 1; continue
             rows.append((key, st, f'{path}#{k}', v))
-            if key not in blobs: blobs[key] = (code, ctl)
+            put_blob(blobs, key, code, ctl)
     scan_adj(path, data, rows, blobs, stat, owned=owned)
 # zstd（.zs：动物森友会的界面包 / 模型包 / 字体包全是它）：直接用本机 libzstd，不引第三方 Python 包
 _zstd = None
@@ -585,7 +625,24 @@ def _zstd_lib():
         _zstd.ZSTD_createDCtx.restype = ctypes.c_void_p
         _zstd.ZSTD_decompress_usingDict.restype = ctypes.c_size_t
         _zstd.ZSTD_decompress_usingDict.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+        global _ZBuf
+        class _ZBuf(ctypes.Structure): _fields_ = [('p', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]   # ZSTD_inBuffer / ZSTD_outBuffer
+        _zstd.ZSTD_createDStream.restype = ctypes.c_void_p; _zstd.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]; _zstd.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+        _zstd.ZSTD_decompressStream.restype = ctypes.c_size_t; _zstd.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ZBuf), ctypes.POINTER(_ZBuf)]
     return _zstd
+ZSTD_BLOCK_IN = (128 << 10) + 3 + 18   # 解出帧的头几个字节最多要读到的压缩字节：帧头 ≤ 18 + 首块（块头 3 + 块内容 ≤ 128 KB）
+def zstd_head(b, n=4):   # 不带字典号的 zstd 帧（b 为文件开头，至少 ZSTD_BLOCK_IN 字节或整个文件）只解出前 n 字节；解不开返回已解出的部分
+    import ctypes
+    z = _zstd_lib(); ds = z.ZSTD_createDStream(); z.ZSTD_initDStream(ds)
+    try:
+        src, dst = ctypes.create_string_buffer(b, len(b)), ctypes.create_string_buffer(n)
+        # addressof 不用 ctypes.cast：cast 成引用环，缓冲区等循环垃圾回收才放（同 graphics/tools/nxfmt.py yaz0_decompress）
+        i, o = _ZBuf(ctypes.c_void_p(ctypes.addressof(src)), len(b), 0), _ZBuf(ctypes.c_void_p(ctypes.addressof(dst)), n, 0)
+        while o.pos < n and i.pos < i.size:
+            r = z.ZSTD_decompressStream(ds, ctypes.byref(o), ctypes.byref(i))
+            if z.ZSTD_isError(r) or r == 0: break
+        return dst.raw[:o.pos]
+    finally: z.ZSTD_freeDStream(ds)
 # zstd 字典（王国之泪 romfs/Pack/ZsDic.pack.zs 里 3 本：帧头写字典号，不给字典解不开）：扫描前 find_zsdicts 从资源里收齐、写进目录，
 #   经环境变量 NXSH_ZSDICT 交给各工作进程（spawn 起的进程不继承全局变量）；帧头字典号非 0 就按号取字典解
 _zd = None; _zdctx = None
@@ -619,13 +676,22 @@ def find_zsdicts(roots, outd):   # 资源里所有 zstd 字典：文件本身是
         return h[:4] == b'\x28\xb5\x2f\xfd' and bool(z.ZSTD_getDictID_fromFrame(h, len(h)))
     # 按需：先只看每个文件开头 18 字节探有没有带字典号的 zstd 帧；没有就不收（动森这类不用字典的款不必把小文件整读一遍；着色器线审，抽取墙钟增量 ≤ 10%）
     # 文件头取 RomFS 清单（romfs_list.heads：前 32 字节，同一份 RomFS 各阶段只读一次；打不开的文件同原先算「没有」）
-    def uses_dict():
-        return any(head(e.head) for t in trees for e in romfs_list.heads(t.top, tree=t).files() if e.error is None)
-    if not os.listdir(outd) and not uses_dict(): return 0
+    hd = {e.path: e.head for t in trees for e in romfs_list.heads(t.top, tree=t).files() if e.error is None and e.head is not None}
+    if not os.listdir(outd) and not any(head(h) for h in hd.values()): return 0
+    # 只把开头可能带字典的文件交给 dicts：字典本身、SARC、不带字典号的 zstd 帧（解开后可能是 SARC）；别的文件 dicts 整读完也只会返回空（#639：
+    #   用到字典的款原先把每个 ≤ 8 MB 的文件都整读一遍）。头表里没有的（读头失败）照原样交给 dicts
+    def maybe(p):
+        h = hd.get(p)
+        return h is None or h[:4] in (ZDICT_MAGIC, b'SARC') or (h[:4] == b'\x28\xb5\x2f\xfd' and not head(h))
+    paths = [p for p in paths if maybe(p)]
     def dicts(p):   # → 这个文件里的字典（文件本身，或 SARC 成员）
         try:
-            if os.path.getsize(p) > 8 << 20: return []
-            b = open(p, 'rb').read()
+            if romfs_list.file_size(p) > 8 << 20: return []
+            with romfs_list.open_file(p) as f:
+                b = f.read(ZSTD_BLOCK_IN)
+                # 不带字典号的 zstd 帧先只解开头 4 字节：不是 SARC 就不会有字典成员，不必整读整解（#639：0400486024DEC000 这类有 5.9 万个，解出来是 SARC 的只有 1 个）
+                if b[:4] == b'\x28\xb5\x2f\xfd' and not z.ZSTD_getDictID_fromFrame(b, len(b)) and zstd_head(b) != b'SARC': return []
+                b += f.read()
             if b[:4] == ZDICT_MAGIC: return [b]
             if b[:4] == b'\x28\xb5\x2f\xfd' and not z.ZSTD_getDictID_fromFrame(b, len(b)):
                 try: b = zstd_dec(b)
@@ -633,11 +699,18 @@ def find_zsdicts(roots, outd):   # 资源里所有 zstd 字典：文件本身是
             if b[:4] == b'SARC': return [bytes(m.data) for m in nxfmt.Sarc(b).get_files() if bytes(m.data[:4]) == ZDICT_MAGIC]
         except Exception: pass
         return []
+    def take(ds):   # 结果按文件顺序取、写字典在本线程：同一字典号先到先留，同串行版
+        nonlocal n
+        for d in ds:
+            did = z.ZSTD_getDictID_fromDict(d, len(d))
+            if did and not os.path.exists(os.path.join(outd, f'{did}.zsdict')): open(os.path.join(outd, f'{did}.zsdict'), 'wb').write(d); n += 1
+    # 有界提交：同时在排队的任务不超过 4 × 读线程数（ex.map 一开始就把全部文件提交成任务，文件数到几十万时排队本身就占内存，#639）
     with cf.ThreadPoolExecutor(PJ) as ex:
-        for ds in ex.map(dicts, paths, chunksize=64):   # 结果按文件顺序回来、写字典在本线程：同一字典号先到先留，同串行版
-            for d in ds:
-                did = z.ZSTD_getDictID_fromDict(d, len(d))
-                if did and not os.path.exists(os.path.join(outd, f'{did}.zsdict')): open(os.path.join(outd, f'{did}.zsdict'), 'wb').write(d); n += 1
+        pend = collections.deque()
+        for p in paths:
+            pend.append(ex.submit(dicts, p))
+            if len(pend) >= 4 * PJ: take(pend.popleft().result())
+        while pend: take(pend.popleft().result())
     return n
 def zstd_dec(data):
     import ctypes
@@ -646,22 +719,39 @@ def zstd_dec(data):
     buf = ctypes.create_string_buffer(n); r = _zdecompress(buf, n, data, len(data))
     if _zstd.ZSTD_isError(r) or r != n: raise ValueError('zstd 解压失败')
     return buf.raw
-def zstd_frame(data, i):   # data[i:] 起一个 zstd 帧：返回 (解压内容, 压缩长度)；帧头没写原长、过大、解不开都返回 None
+class _PyBuf(__import__('ctypes').Structure):   # CPython 缓冲区协议的 Py_buffer（zstd_frame 取 bytes / 只读 mmap 的内部地址，不复制）
+    import ctypes as _c
+    _fields_ = [('buf', _c.c_void_p), ('obj', _c.c_void_p), ('len', _c.c_ssize_t), ('itemsize', _c.c_ssize_t), ('readonly', _c.c_int), ('ndim', _c.c_int),
+                ('format', _c.c_char_p), ('shape', _c.c_void_p), ('strides', _c.c_void_p), ('suboffsets', _c.c_void_p), ('internal', _c.c_void_p)]
+def _buf_api():
     import ctypes
-    z = _zstd_lib()
-    for w in (1 << 20, 64 << 20):   # 先取 1 MB 窗口找帧尾，帧更长才取 64 MB（Trine 5 主程序 4795 个小帧，每个都复制 64 MB 要几百 GB 内存拷贝）；窗口盖住整帧时两者结果相同
-        b = bytes(data[i:i + w]); cs = z.ZSTD_findFrameCompressedSize(b, len(b))
-        if not z.ZSTD_isError(cs) or i + w >= len(data): break
-    n = z.ZSTD_getFrameContentSize(b, len(b))
-    if z.ZSTD_isError(cs) or n == (1 << 64) - 2 or (n < 1 << 62 and n > 256 << 20): return None
-    if n == (1 << 64) - 1:   # 帧头没写原长（大乱斗 data.arc：原长记在归档自己的表里）：容量从小往大试，解到帧尾为止
-        for cap in (1 << 20, 16 << 20, 256 << 20):
-            buf = ctypes.create_string_buffer(cap); r = _zdecompress(buf, cap, b, cs)
-            if not z.ZSTD_isError(r): return buf.raw[:r], cs
-        return None
-    buf = ctypes.create_string_buffer(n); r = _zdecompress(buf, n, b, cs)
-    if z.ZSTD_isError(r) or r != n: return None
-    return buf.raw, cs
+    g, r = ctypes.pythonapi.PyObject_GetBuffer, ctypes.pythonapi.PyBuffer_Release
+    g.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuf), ctypes.c_int]; g.restype = ctypes.c_int
+    r.argtypes = [ctypes.POINTER(_PyBuf)]; r.restype = None
+    return g, r
+def zstd_frame(data, i):   # data[i:] 起一个 zstd 帧：返回 (解压内容, 压缩长度)；帧头没写原长、过大、解不开都返回 None
+    """找帧尾与解压都直接用 data 的内部地址 + 偏移（bytes / 只读 mmap / memoryview 经缓冲区协议取，不复制）。
+    原先每遇到一个魔数先 bytes(data[i:i + 1 MB]) 复制 1 MB 再判帧长：每帧约 37 µs，一款 657 万个帧（大文件逐段盲扫）光复制就 245 秒；直接取地址每帧约 0.7 µs。
+    可见长度仍封顶 64 MB，与原先「先 1 MB、不够再 64 MB」两档窗口结果相同（帧在 1 MB 内两档一样；超过 64 MB 的帧两者都判不出帧尾）"""
+    import ctypes
+    z = _zstd_lib(); get, rel = _buf_api(); v = _PyBuf()
+    if get(data, ctypes.byref(v), 0) != 0: return None
+    try:
+        avail = min(v.len - i, 64 << 20)
+        if avail <= 0: return None
+        b = ctypes.cast(v.buf + i, ctypes.c_char_p)
+        cs = z.ZSTD_findFrameCompressedSize(b, avail)
+        n = z.ZSTD_getFrameContentSize(b, avail)
+        if z.ZSTD_isError(cs) or n == (1 << 64) - 2 or (n < 1 << 62 and n > 256 << 20): return None
+        if n == (1 << 64) - 1:   # 帧头没写原长（大乱斗 data.arc：原长记在归档自己的表里）：容量从小往大试，解到帧尾为止
+            for cap in (1 << 20, 16 << 20, 256 << 20):
+                buf = ctypes.create_string_buffer(cap); r = _zdecompress(buf, cap, b, cs)
+                if not z.ZSTD_isError(r): return buf.raw[:r], cs
+            return None
+        buf = ctypes.create_string_buffer(n); r = _zdecompress(buf, n, b, cs)
+        if z.ZSTD_isError(r) or r != n: return None
+        return buf.raw, cs
+    finally: rel(ctypes.byref(v))
 def scan_zstd_frames(path, data, rows, blobs, stat, lo=0, hi=None):
     """顶层打包文件里逐条 zstd 压缩的条目（怪猎崛起 RE 引擎 re_chunk_*.pak：着色器在 SDF 文件里，7 万多个 zstd 帧，10-17 前一个都没抽到）：
     找起点在 [lo, hi) 的帧魔数，按帧头解开，每段照普通文件再走一遍 visit（里面还可能是 SARC / Yaz0）。解不开的跳过（魔数也可能出现在别的压缩数据里）
@@ -686,32 +776,42 @@ def scan_nso_zstd(path, img, rows, blobs, stat):   # 主程序镜像里内嵌字
         try: fr = zstd_frame(img, i)
         except Exception: fr = None
         sh = fr and nso_zstd.frame_shader(fr[0], code_ok); key = sh and sh != 'bad' and key_of(sh[1], sh[2])
-        if key: rows.append((key, sh[0], f'{path}@zs{i:#x}', 0)); blobs.setdefault(key, (sh[2], sh[1])); stat['主程序 zstd 着色器帧'] += 1
+        if key: rows.append((key, sh[0], f'{path}@zs{i:#x}', 0)); put_blob(blobs, key, sh[2], sh[1]); stat['主程序 zstd 着色器帧'] += 1
         elif sh: stat['主程序 zstd 着色器帧对不上（丢弃）'] += 1
         i = img.find(b'\x28\xb5\x2f\xfd', i + (fr[1] if fr else 4))
 # CRI CRILAYLA（CPK 里逐文件压缩；P5R 等 CRI 中间件游戏）：同目录 crilayla.c（按公开算法写），首次用时按源码内容哈希编成 <仓库>/build/shbake/libcrilayla_<哈希>.dylib
 #   （NXSH_CRILAYLA 可直接给 .dylib 路径；不进仓库）。按魔数找起点，
 #   头 +8 原长、+12 未压缩头偏移 → 压缩段总长 = 0x10 + 偏移 + 0x100；解开的照普通文件再走一遍 visit
 _cri = None
+def cri_lib_name():   # 按源码摘要命名：现编缓存与预编件同名
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'crilayla.c')
+    return f"libcrilayla_{hashlib.sha256(open(src, 'rb').read()).hexdigest()[:12]}.dylib"
+def cri_prebuilt():
+    """启动器随发版预编的一份（S2A_PREBUILT_TOOLS/codecs/libcrilayla_<摘要>，launchers/windows/bundle_prepare_win.py）：同名在就用，不现编。
+    玩家的 Windows 机器没有 clang：现编报 WinError 2，CRI 压缩的游戏（#95 女神异闻录4）抽取整单红"""
+    tools = os.environ.get('S2A_PREBUILT_TOOLS')
+    lib = os.path.join(tools, 'codecs', cri_lib_name()) if tools else None
+    return lib if lib and os.path.isfile(lib) else None
+def cri_compile():
+    here = os.path.dirname(os.path.abspath(__file__)); src = os.path.join(here, 'crilayla.c')
+    bd = os.path.join(here, '..', '..', '..', 'build', 'shbake'); os.makedirs(bd, exist_ok=True)
+    lib = os.path.join(bd, cri_lib_name())
+    if not os.path.exists(lib):
+        import subprocess
+        tmp = f'{lib}.{os.getpid()}.tmp'; subprocess.run(['clang', '-O2', '-shared', '-o', tmp, src], check=True)
+        # 几个抽取进程同时首次编：库名按源码哈希定、内容相同，谁先换上都一样。Windows 上目标已被别的进程加载时 os.replace 报拒绝访问
+        #   （11-06 Windows 出包机女神异闻录5：WinError 5，整单抽取红）：目标已在就用它、删自己的临时文件
+        try: os.replace(tmp, lib)
+        except OSError:
+            if not os.path.exists(lib): raise
+            try: os.remove(tmp)
+            except OSError: pass
+    return lib
 def _cri_lib():
     import ctypes
     global _cri
     if _cri is None:
-        lib = os.environ.get('NXSH_CRILAYLA')
-        if not lib:
-            here = os.path.dirname(os.path.abspath(__file__)); src = os.path.join(here, 'crilayla.c')
-            h = hashlib.sha256(open(src, 'rb').read()).hexdigest()[:12]; bd = os.path.join(here, '..', '..', '..', 'build', 'shbake'); os.makedirs(bd, exist_ok=True)
-            lib = os.path.join(bd, f'libcrilayla_{h}.dylib')
-            if not os.path.exists(lib):
-                import subprocess
-                tmp = f'{lib}.{os.getpid()}.tmp'; subprocess.run(['clang', '-O2', '-shared', '-o', tmp, src], check=True)
-                # 几个抽取进程同时首次编：库名按源码哈希定、内容相同，谁先换上都一样。Windows 上目标已被别的进程加载时 os.replace 报拒绝访问
-                #   （11-06 Windows 出包机女神异闻录5：WinError 5，整单抽取红）：目标已在就用它、删自己的临时文件
-                try: os.replace(tmp, lib)
-                except OSError:
-                    if not os.path.exists(lib): raise
-                    try: os.remove(tmp)
-                    except OSError: pass
+        lib = os.environ.get('NXSH_CRILAYLA') or cri_prebuilt() or cri_compile()
         _cri = ctypes.CDLL(lib)
         _cri.crilayla_dec.restype = ctypes.c_long; _cri.crilayla_dec.argtypes = [ctypes.c_char_p, ctypes.c_long, ctypes.c_char_p, ctypes.c_long]
     return _cri
@@ -811,7 +911,7 @@ def visit(path, data, rows, blobs, stat, depth=0, zl=True, in_pkz=False):
             else:
                 stage, ctl, code = pkz.shader(data); key = key_of(ctl, code)
                 if key is None: raise pkz.FormatError('着色器运行时键无效')
-                rows.append((key, stage, path, 0)); blobs.setdefault(key, (code, ctl)); stat['PKZ/DAT 着色器'] += 1
+                rows.append((key, stage, path, 0)); put_blob(blobs, key, code, ctl); stat['PKZ/DAT 着色器'] += 1
         except pkz.FormatError as e:
             stat['【红】PKZ/DAT 解析失败'] += 1
             print(f'【红】PKZ/DAT 抽取：{path}：{e}', file=sys.stderr, flush=True)
@@ -835,10 +935,15 @@ def visit(path, data, rows, blobs, stat, depth=0, zl=True, in_pkz=False):
         except Exception: stat['SARC 失败'] += 1; return
         for f in arc.get_files(): visit(path + '//' + f.name, bytes(f.data), rows, blobs, stat, depth + 1, in_pkz=in_pkz)
         return
+    if magic == b'MDB1' and depth < 6:   # 嵌套 / 小的 MVGL 归档（大归档在 work 里流式走，到不了这里）
+        try: arc = mdb1.Archive(_BufView(data))
+        except ValueError: pass
+        else: mdb1_visit(path, arc, rows, blobs, stat, depth); return
     stat['叶子文件'] += 1; scan_blob(path, data, rows, blobs, stat)
     if b'LSLGS' in data: scan_ue(path, data, rows, blobs, stat)
-    # 内嵌 gzip / xz / LZ4 只在没被整文件解开的顶层文件里搜（10-22 量：15 款 0 命中；塞尔达 4 万个整文件 Yaz0 里盲搜 10.5 GB、CPU +20%）
-    if zl and depth == 0 and b'BNSH\0\0\0\0' not in data and data[:4] != b'BAHS': scan_zlib(path, data, rows, blobs, stat); scan_zstd_frames(path, data, rows, blobs, stat); scan_crilayla(path, data, rows, blobs, stat); not whole and scan_streams(path, data, rows, blobs, stat)   # 认不出容器的顶层文件再按 zlib 流扫一遍（大文件这一遍在 work_zlib 里分段并行）
+    # 内嵌压缩流只在没被整文件解开的顶层文件里搜：gzip / xz / LZ4（10-22 量：15 款 0 命中；塞尔达 4 万个整文件 Yaz0 里盲搜 10.5 GB、CPU +20%），
+    #   zlib 流 / zstd 帧 / CRILAYLA 同样（#744：0400486024DEC000 的 10 万个整文件 zstd 里搜出 5 万多个内嵌帧、38 万个假起点，键 0 个；不搜后抽取 CPU −25%、结果一致）
+    if zl and depth == 0 and not whole and b'BNSH\0\0\0\0' not in data and data[:4] != b'BAHS': scan_zlib(path, data, rows, blobs, stat); scan_zstd_frames(path, data, rows, blobs, stat); scan_crilayla(path, data, rows, blobs, stat); scan_streams(path, data, rows, blobs, stat)   # 认不出容器的顶层文件再按 zlib 流扫一遍（大文件这一遍在 work_zlib 里分段并行）
     undecoded(path, data); _COVER.pop(path, None)
 def flush(blobs, outdir):   # 着色器字节追加进本进程的 src/p<进程号>.pk（srcpack.py 头注：逐支两个小文件九成时间耗在元数据上）
     import srcpack
@@ -850,8 +955,8 @@ def top_wwise(p):   # 顶层文件是确证的 Wwise 音频包 → 'AKPK' / 'BKH
     #   11-01 出包线：异度3 sound/*.pck（AKPK）4.1 GB 逐段 zlib 盲扫、零着色器；12 款现行根抽取记录 0 条来自这类文件。Wwise 包只装 WEM 音频与音频库，不含着色器
     #   AKPK（文件包）：'AKPK' u32 头长 u32 版本 1；头长 + 8 ≤ 文件长。BKHD（音频库）：'BKHD' u32 段长 u32 版本（Wwise 2008–2024 实际取值 < 0x200）；段长 + 8 ≤ 文件长
     try:
-        with open(p, 'rb') as f: h = f.read(12)
-        n = os.path.getsize(p)
+        with romfs_list.open_file(p) as f: h = f.read(12)
+        n = romfs_list.file_size(p)
     except OSError: return None
     if len(h) < 12: return None
     m, a, b = h[:4], *struct.unpack_from('<II', h, 4)
@@ -861,39 +966,89 @@ def top_wwise(p):   # 顶层文件是确证的 Wwise 音频包 → 'AKPK' / 'BKH
 def skip_wwise(root, p, stat):   # 跳过的每个文件记进日志（款由调用方的日志定位，这里写路径与字节数）；核查模式不跳
     w = top_wwise(p)
     if not w or WWISE_AUDIT: return False
-    stat['Wwise 音频包不扫'] += 1; stat['Wwise 音频包不扫（字节）'] += os.path.getsize(p)
-    print(f'跳过 Wwise 音频包（{w}）：{_rel(p, root)}\t{os.path.getsize(p)} 字节', file=sys.stderr, flush=True)
+    stat['Wwise 音频包不扫'] += 1; stat['Wwise 音频包不扫（字节）'] += romfs_list.file_size(p)
+    print(f'跳过 Wwise 音频包（{w}）：{_rel(p, root)}\t{romfs_list.file_size(p)} 字节', file=sys.stderr, flush=True)
     return True
 BIG = 128 << 20   # 超过这么大的顶层文件：zlib 流扫描按 BIG 字节一段分给各进程（暗黑三 Common.cpk 2.5 GB 单进程扫 117 秒，整步被最大的文件卡住）
 def big_split(p):   # 要分段扫 zlib 的大文件：顶层不是 zstd / Yaz0 / SARC（那些照常整读解开）
     try:
-        if os.path.getsize(p) <= BIG: return False
-        with open(p, 'rb') as f: m = f.read(0x80)
+        if romfs_list.file_size(p) <= BIG: return False
+        with romfs_list.open_file(p) as f: m = f.read(0x80)
     except OSError: return False
     return m[:4] not in (b'\x28\xb5\x2f\xfd', b'Yaz0', b'SARC', b'pkzl') and not _vendor(m)   # 厂商归档（Telltale 465 MB 的 ttarch2）整读后按成员 visit
+READ_RED, READ_RED_SHOW = '【红】文件读不了', 3   # 每个工作分片逐条打前 3 个（带路径与原因），总数在收尾的红行与降级表
+class _BufView:
+    """mdb1.Archive 要 seek / read 的文件接口；对已整读进内存的 bytes / mmap 给个不复制的小视图"""
+    def __init__(self, b): self.b = b; self.p = 0
+    def seek(self, p): self.p = p
+    def read(self, n): r = self.b[self.p:self.p + n]; self.p += len(r); return bytes(r)
+def mdb1_visit(path, arc, rows, blobs, stat, depth=0):
+    """MVGL（MDB1）归档按条目解出逐个 visit（条目里是控制段 + 机器码背靠背的着色器条目、模型 / 贴图 / 脚本包，
+    scan_blob 的相邻扫描照常配对）。大归档（时空异客 app_0 6.2 GB、17.7 万条目）整读进内存吃不消：
+    调用方给 romfs_list.open_file 流式读，条目逐个解、逐个扫，不整份落内存"""
+    n0 = len(rows)
+    try:
+        for did, nm, blob in arc.entries():   # 生成器逐条取：不 list()，6.2 GB 的归档同一时刻只有一个条目在内存
+            if not blob: continue
+            visit(f'{path}//{nm or f"entry{did}"}', blob, rows, blobs, stat, depth + 1)
+    except Exception as e:
+        stat['【红】MDB1 条目解不出'] += 1
+        print(f'【红】MDB1 归档条目解不出：{path}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True); return
+    stat['MDB1 归档'] += 1; stat['MDB1 着色器条目'] += len(rows) - n0
+# 按文件计的进度（12-02：一款大型赛车游戏 Windows 出包「抽取着色器 4/4」两小时以上进度不动、看着像卡住）：最后那段普通文件按 8 × J 份分给进程池，
+#   原先完成一份才进一格，一份要几分钟。工作进程每开始扫一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已开始的文件 + 已完成的
+#   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）
+_PROG, PROG_POLL = None, 2.0
+def _pool_init(counter):
+    global _PROG; _PROG = counter
+def _tick():
+    if _PROG is not None:
+        with _PROG.get_lock(): _PROG.value += 1
+def wait_progress(fw, fz, counter, nfiles, tk, poll=PROG_POLL):
+    """等 fw（普通文件各份）与 fz（大文件分段）全部做完：每 poll 秒按 已开始的文件数（counter，封顶 nfiles）+ 已完成的分段数 报 tk.update，最后报满"""
+    pending, zs, zdone = set(fw) | set(fz), set(fz), 0
+    while pending:
+        done, pending = cf.wait(pending, timeout=poll)
+        zdone += len(done & zs)
+        tk.update(min(counter.value, nfiles) + zdone)
+    tk.update(tk.total)
+
+
 def work(args):
     root, files, outdir = args; rows, blobs, stat = [], {}, collections.Counter()
     for p in files:
+        _tick()
         if skip_wwise(root, p, stat): continue
         try:
-            with open(p, 'rb') as f:
-                if f.read(4) == b'pkzl':   # 按索引逐成员解压；不整读大 PKZ，也不排盲扫分段作业
-                    import mmap
-                    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                        stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
-                    continue
+            # 读内容按路径经 romfs_list（目录形态同 open / mmap；RomFS 不落散文件、只有镜像时从镜像读）
+            with romfs_list.open_file(p) as f: head4 = f.read(4)
+            pk = head4 == b'pkzl'
+            if head4 == b'MDB1':   # MVGL 归档：条目逐个解出逐个 visit（不整读大归档，见 mdb1_visit）
+                stat['顶层文件'] += 1
+                with romfs_list.open_file(p) as f:
+                    try: arc = mdb1.Archive(f)
+                    except ValueError as e:
+                        stat['【红】MDB1 解析失败'] += 1
+                        print(f'【红】MDB1 归档解析失败：{_rel(p, root)}（{e}）', file=sys.stderr, flush=True); continue
+                    mdb1_visit(_rel(p, root), arc, rows, blobs, stat)
+                continue
+            if pk:   # 按索引逐成员解压；不整读大 PKZ，也不排盲扫分段作业
+                with romfs_list.map_file(p) as data:
+                    stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
+                continue
             if big_split(p):   # 大文件 mmap 着整扫容器与相邻对（不整读进内存），zlib 流由 work_zlib 分段扫
-                import mmap
-                with open(p, 'rb') as f: data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                data = romfs_list.map_file(p)
                 stat['顶层文件'] += 1; stat['叶子文件'] += 1; scan_blob(_rel(p, root), data, rows, blobs, stat); continue
-            data = open(p, 'rb').read()
-        except Exception: stat['读失败'] += 1; continue
+            data = romfs_list.read_file(p)
+        except Exception as e:   # 读不了的文件整份漏抽：计红、进降级表（原先只计「读失败」进统计行，RomFS 只有镜像时 19012 个文件这样悄悄跳过）
+            stat[READ_RED] += 1
+            if stat[READ_RED] <= READ_RED_SHOW: print(f'【红】文件读不了：{_rel(p, root)}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True)
+            continue
         stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
     flush(blobs, outdir); return rows, stat
 def work_zlib(args):   # 大文件的一段：只认起点在 [lo, hi) 的 zlib 流；往前多解 16 MB 接上跨段的尾巴（单个流不超过 16 MB，见 scan_zlib 的解压上限）
-    import mmap
     root, p, lo, hi, outdir = args; rows, blobs, stat = [], {}, collections.Counter()
-    with open(p, 'rb') as f: data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    data = romfs_list.map_file(p)
     # 不再因整个大文件里出现过 BNSH 就跳过流扫描（大乱斗 data.arc 17.6 GB 里有 4 个 BNSH，整份没扫 zstd 帧）：多扫的按键去重
     if data[:4] != b'BAHS': scan_zlib(_rel(p, root), data, rows, blobs, stat, lo, hi, 16 << 20); scan_zstd_frames(_rel(p, root), data, rows, blobs, stat, lo, hi); scan_crilayla(_rel(p, root), data, rows, blobs, stat, lo, hi); scan_streams(_rel(p, root), data, rows, blobs, stat, lo, hi)
     undecoded(_rel(p, root), data, lo, min(hi, len(data))); _COVER.pop(_rel(p, root), None)
@@ -931,52 +1086,100 @@ def work_members(args):   # 带索引 / 分卷的厂商档案的一批条目（k
             ctl, code = sh; key = key_of(ctl, code)
             if not key: raise ValueError(f'{nm}：控制段 / 机器码长度对不上')
             rows.append((key, {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf, 'cs') if code[:4] == bytes.fromhex('78563412') else 'cs', where, 0))
-            blobs.setdefault(key, (code, ctl)); stat[f'{mod} 着色器'] += 1
+            put_blob(blobs, key, code, ctl); stat[f'{mod} 着色器'] += 1
     except (ValueError, RuntimeError) as e: stat['【红】厂商档案读不了'] += 1; print(f'【红】{mod}：{_rel(p, root)} 读不了（{e}）', file=sys.stderr, flush=True)   # RuntimeError：没有 Oodle 宿主
     flush(blobs, outdir); return rows, stat
 def work_kpka(args):   # RE 引擎 pak 的一批条目（已按补丁链取最新版）：逐条解出再当普通文件 visit；来源 = kpka:<pak 文件名>@<路径哈希>
     import re_pak
     es, outdir = args; rows, blobs, stat = [], {}, collections.Counter(); fs = {}
     for p, h, off, csz, usz, attr in es:
-        f = fs.get(p) or fs.setdefault(p, open(p, 'rb'))
+        f = fs.get(p) or fs.setdefault(p, romfs_list.open_file(p))
         try: data = re_pak.read(f, off, csz, usz, attr)
         except re_pak.Unsupported as e: stat[f'RE pak 条目不支持：{e}'] += 1; continue
         except Exception: stat['RE pak 条目解码失败'] += 1; continue
         if b'\x34\x12\x76\x98' in data or data[:4] in (b'SARC', b'Yaz0', b'BAHS', b'\x28\xb5\x2f\xfd'): visit(f'kpka:{os.path.basename(p)}@{h:016x}', data, rows, blobs, stat, zl=False)
         else: undecoded(f'kpka:{os.path.basename(p)}@{h:016x}', data)   # 不进 visit 的条目（没有 NVN 魔数 / 容器魔数）也报：里面可能还有一层压缩
     flush(blobs, outdir); return rows, stat
-def scan_unity(root, files, stat):
-    """Unity 资源（unity_res.py）：先读 UnityFS 资源包（Shader 带类型树，记下借给播放器数据），再读不带类型树的序列化文件。
-    每个代码块条目里的着色器来源记 unity:<文件>[//<包内文件>]@<对象>#<平台>.<分段>、变体号 = 条目号（同一条目的 vs + ps = 一个程序，「# 变体组」规则配）。返回 (rows, blobs)"""
+def _unity_file(kind, p, root, rows, blobs, stat, tt):
+    """一个 Unity 文件（kind = 'b' 资源包 / 'd' 播放器序列化文件）：每个代码块条目里的着色器来源记 unity:<文件>[//<包内文件>]@<对象>#<平台>.<分段>、
+    变体号 = 条目号（同一条目的 vs + ps = 一个程序，「# 变体组」规则配）。tt = [Shader 类型树]（不带类型树的文件借它）"""
     import unity_res
-    rows, blobs, tt = [], {}, [None]
     def entries(name, b):
         for pid, plat, si, i, ent in unity_res.shader_entries(b, tt, stat):
             r = []; _scan_blob('e', ent, r, blobs, stat)
             for k, st, _, _ in r: rows.append((k, st, f'unity:{name}@{pid:x}#{plat}.{si}', i))
-    heads = {}
-    for p in files:
+    if kind == 'b':
+        # 只读映射 + 逐个节点解（unity_res.iter_bundle）：原先整个包读进内存、全部解开再每个节点复制一份，
+        #   v0.3.0 Windows 8 GB 机 3.45 GB 的 Unity 游戏第一个文件就 MemoryError
         try:
-            with open(p, 'rb') as f: heads[p] = f.read(48)
-        except OSError: pass
-    for p in files:   # 资源包先（类型树在这里）
-        if not unity_res.is_bundle(heads.get(p, b'')): continue
-        try: inner = unity_res.read_bundle(open(p, 'rb').read())
+            with romfs_list.map_file(p) as mm:
+                for n, b in unity_res.iter_bundle(mm):
+                    try: entries(f'{_rel(p, root)}//{n}', b)
+                    except Exception: stat['UnityFS 包内文件不是序列化文件'] += 1
         except Exception as error:
             method = re.search(r'压缩方式 \d+（([^）]+)）', str(error))
             reason = method.group(1) if method else '其他'
             stat[f'UnityFS 解不开（{reason}）'] += 1
-            continue
+            return
         stat['UnityFS 资源包'] += 1
-        for n, b in inner.items():
-            try: entries(f'{_rel(p, root)}//{n}', b)
-            except Exception: stat['UnityFS 包内文件不是序列化文件'] += 1
-    for p in files:   # 播放器数据：头 = 4 个大端 u32，第 3 个（格式版本）22–40，+16 字节序位 0 / 1，+24 文件长 = 实际长
-        h = heads.get(p, b'')
-        if len(h) < 48 or unity_res.is_bundle(h) or not 22 <= struct.unpack_from('>I', h, 8)[0] <= 40 or h[16] > 1: continue
-        if struct.unpack_from('>Q', h, 24)[0] != os.path.getsize(p): continue   # 头里记的文件长 = 实际长（动森 34 个文件头前几项碰巧像，这一项不像）
-        try: entries(_rel(p, root), open(p, 'rb').read())
+    else:
+        try: entries(_rel(p, root), romfs_list.read_file(p))
         except Exception: stat['Unity 序列化文件解析失败'] += 1
+NO_TT = 'Unity Shader 没有类型树可用（跳过）'
+def work_unity(args):   # 进程池里的一个 Unity 文件 → (rows, stat, 本文件里第一份 Shader 类型树, 着色器字节)
+    #   字节交回主进程、按文件顺序先到先得合并后一次落盘（不在工作进程里各写各的）：Unity 条目里同键可有尾部不同的几份，
+    #   各进程各写一份时读端取哪份随进程号变（丝之歌 45 键）；合并在主进程才与原串行逐字节相同
+    root, kind, p, rt = args; rows, blobs, stat, tt = [], {}, collections.Counter(), [rt]
+    _unity_file(kind, p, root, rows, blobs, stat, tt)
+    return rows, stat, tt[0], blobs
+def pmap(pool, fn, tasks, tk):
+    """进程池跑一组任务：完成一个计一个（tools/progress.py Ticker，不按提交顺序等），结果按提交顺序交回（来源取第一个，顺序决定 index.tsv 的「首个来源」）"""
+    futs = [pool.submit(fn, t) for t in tasks]
+    for _ in cf.as_completed(futs): tk.step()
+    return [f.result() for f in futs]
+def scan_unity(root, files, stat, known=None, pool=None):
+    """Unity 资源（unity_res.py）：先读 UnityFS 资源包（Shader 带类型树，记下借给播放器数据），再读不带类型树的序列化文件。返回 rows（字节已由各工作进程落盘）。
+    逐文件进进程池（11-20 丝之歌：原先在主进程串行，2068 个资源包 41.8 秒单核、进度不动）。类型树：资源包各自用自己的；
+    播放器数据借文件顺序里第一份（同原串行：第一份出现后就一直是它）；资源包里有 Shader 因本包还没见到类型树而跳过、别的包有类型树的，借第一份重读这个包。
+    返回 (rows, blobs)，blobs 由调用方落盘；没给进程池（单测）在本进程一个线程里逐个跑"""
+    heads = {}
+    for p in files:   # known = 调用方给的文件头表（RomFS 清单前 32 字节，判下面两种文件够用）；表里没有的才读盘
+        if known is not None and p in known: heads[p] = known[p]; continue
+        try:
+            with romfs_list.open_file(p) as f: heads[p] = f.read(32)
+        except OSError: pass
+    import unity_res
+    bund = [p for p in files if unity_res.is_bundle(heads.get(p, b''))]   # 资源包先（类型树在这里）
+    data = []
+    for p in files:   # 播放器数据：Unity 序列化文件 v17–40
+        h = heads.get(p, b'')
+        if len(h) < 20 or unity_res.is_bundle(h) or h[16] > 1: continue
+        version = struct.unpack_from('>I', h, 8)[0]
+        if not 17 <= version <= 40: continue
+        if version < 22:
+            declared_size = struct.unpack_from('>I', h, 4)[0]
+        else:
+            if len(h) < 32: continue   # 文件长在偏移 24 的 8 字节
+            declared_size = struct.unpack_from('>Q', h, 24)[0]
+        if declared_size != romfs_list.file_size(p): continue   # 头里记的文件长 = 实际长（动森 34 个文件头前几项碰巧像，这一项不像）
+        data.append(p)
+    if not bund and not data: return [], {}
+    if pool is None:
+        with cf.ThreadPoolExecutor(1) as one: return scan_unity(root, files, stat, heads, one)
+    tk = Ticker('抽取·S2Arm（Unity）', len(bund) + len(data))
+    rb = pmap(pool, work_unity, [(root, 'b', p, None) for p in bund], tk)
+    rt = next((r[2] for r in rb if r[2] is not None), None)
+    redo = [i for i, r in enumerate(rb) if r[1][NO_TT] and rt is not None]
+    for i, r in zip(redo, pmap(pool, work_unity, [(root, 'b', bund[i], rt) for i in redo], Ticker('抽取·S2Arm（Unity 借类型树）', len(redo)))): rb[i] = r
+    rd = pmap(pool, work_unity, [(root, 'd', p, rt) for p in data], tk)
+    if rt is None:   # 资源包里一份类型树都没有：同原串行，播放器数据里第一份出现后借给其后的文件
+        rt = next((r[2] for r in rd if r[2] is not None), None)
+        redo = [i for i, r in enumerate(rd) if r[1][NO_TT] and rt is not None]
+        for i, r in zip(redo, pmap(pool, work_unity, [(root, 'd', data[i], rt) for i in redo], Ticker('抽取·S2Arm（Unity 借类型树）', len(redo)))): rd[i] = r
+    rows, blobs = [], {}
+    for r, s, _, b in rb + rd:
+        rows += r; stat.update(s)
+        for k, v in b.items(): put_blob(blobs, k, v[0], v[1])   # 先到先得，同原串行 _scan_blob
     return rows, blobs
 def work_casc(args):
     import casc_flat
@@ -1001,29 +1204,40 @@ if __name__ == '__main__':
     miss = None
     if '--miss' in a: i = a.index('--miss'); miss = a[i + 1]; del a[i:i + 2]   # 运行时落盘的缺失着色器目录（NX_SHADER_MISS_DIR）
     # 资源目录可写 @<列表文件>（一行一个；11-05 Windows 出包机怪猎崛起 273 个追加内容逐个放进命令行超过 Windows 32767 字符上限）
-    outdir = a[0]; roots = [r for x in a[1:] for r in (open(x[1:], encoding='utf-8').read().splitlines() if x.startswith('@') else [x]) if r]; J = int(os.environ.get('J', '8')); os.makedirs(os.path.join(outdir, 'src'), exist_ok=True)
+    outdir = a[0]; roots = [r for x in a[1:] for r in (open(x[1:], encoding='utf-8').read().splitlines() if x.startswith('@') else [x]) if r]; J = process_pool_size(int(os.environ.get('J', '8'))); os.makedirs(os.path.join(outdir, 'src'), exist_ok=True)
     # PKZ Oodle 成员的游戏解码器（pkz_oodle）：没设 DM_OODLE_MODULES 时按第一个资源目录的父目录（标准产物根）补上，工作进程继承环境变量
     if not os.environ.get('DM_OODLE_MODULES'):
         for rd in roots:
             cand = os.path.dirname(os.path.abspath(rd))
             if os.path.isfile(os.path.join(cand, 'main.fixups.tsv')): os.environ['DM_OODLE_MODULES'] = cand; break
     rows, stat = [], collections.Counter()
+    # 进度（12-05：Windows 首次出包，直连抽取跑满后这一路的计数要等盘点、探字典、读文件头做完才第一次出现，整单进度停住 33 秒）：
+    #   一起跑就按资源文件总数写一行 0，读端从开头就认得这一路；后面同名计数接着报（只是目录遍历，不打开文件）
+    Ticker('抽取·S2Arm', sum(len(fn) for rd in roots if romfs_list.is_dir(rd) for _, _, fn in romfs_list.walk(rd)))
     # Trinity 容器：扫任何资源目录之前先把条目列全（一次抽取里 trpfs.tsv 只截断一次，后续目录追加）
     rep = os.path.join(outdir, 'trpfs.tsv')
     rf = open(rep, 'w')
     rf.write('# 包名\t包偏移\t文件哈希\t压缩\t长度\t数据偏移\n')
     try:
         for rd in roots:
-            if os.path.isdir(rd):
-                trpfs_report(os.path.join(rd, 'arc') if os.path.isdir(os.path.join(rd, 'arc')) else rd, outdir, stat, rf)
+            if romfs_list.is_dir(rd):
+                trpfs_report(os.path.join(rd, 'arc') if romfs_list.is_dir(os.path.join(rd, 'arc')) else rd, outdir, stat, rf)
     finally:
         rf.close()
     # 字典目录：调用方给了 NXSH_ZSDICT 就往那里累加（tools/shscan.sh 分批扫：第一批小文件里收到的字典后面各批都用），没给用输出目录下 zsdict/
     zd = os.environ.get('NXSH_ZSDICT') or os.path.join(outdir, 'zsdict'); stat['zstd 字典'] = find_zsdicts(roots, zd); os.environ['NXSH_ZSDICT'] = zd
     import casc_flat
+    # 进程池整次抽取只建一个（原先每个资源目录建 5 个：macOS 起进程是 spawn，怪猎崛起 273 个追加内容目录 / 门禁 list_arg 300 个目录 → 上千次新起解释器）
+    import multiprocessing as mp
+    ctx = mp.get_context(); prog = ctx.Value('q', 0)   # 按文件计的进度（见 wait_progress）
+    pool = cf.ProcessPoolExecutor(J, mp_context=ctx, initializer=_pool_init, initargs=(prog,))
     for root in roots:
         # 同一次盘点走两遍（原先两次 os.walk 各盘点一次）
         tree = romfs_list.scan(root)
+        # 文件头一次取齐（romfs_list.heads：前 32 字节，并行读、按内容身份落盘，同一份 RomFS 各阶段只读一次）：厂商档案 / Unity 判魔数都查这张表，
+        #   不再各自把全部文件串行打开一遍（#606：Windows 30.4 万个文件，kitpak / hgpak / scan_unity 三遍逐个 open，停在「抽取 3/4」很久）
+        #   读头就失败的文件记空头：厂商档案 / Unity 探魔数一律不认、不再各自重开（kitpak 重开抛 OSError，原先一个读不了的文件让整个抽取退出），由 work() 计红进降级表
+        hd = {e.path: (e.head if e.error is None else b'') for e in romfs_list.heads(tree.top, tree=tree).files() if e.error is not None or e.head is not None}
         cdirs = sorted(dp for dp, dn, fn in tree.walk() if 'build_manifest.psv' in fn)   # 扁平 CASC 归档（暴雪游戏）：按清单逐条解出再扫，归档文件本身不当普通文件扫
         files = sorted(os.path.join(dp, f) for dp, dn, fn in tree.walk() if dp not in cdirs for f in fn)
         import unreal_pak as ue_pak
@@ -1039,8 +1253,8 @@ if __name__ == '__main__':
                 if str(e) == '索引加密' or isinstance(e, ue_pak.Corrupt): files.remove(pp)
                 continue
             files.remove(pp); stat['pak'] += 1; stat['pak 条目'] += len(E)
-            with cf.ProcessPoolExecutor(J) as ex:
-                for r, s_ in ex.map(work_pak, [(pp, E[i::J * 8], outdir, key) for i in range(J * 8)]): rows += r; stat.update(s_)
+            T = [(pp, E[i::J * 8], outdir, key) for i in range(J * 8)]
+            for r, s_ in pmap(pool, work_pak, T, Ticker('抽取·S2Arm', len(T))): rows += r; stat.update(s_)
         import re_pak
         kp = [f for f in files if f.lower().endswith('.pak') and re_pak.is_pak(f)]   # RE 引擎 pak：按补丁链取每个文件的最新版逐条解出再扫，pak 本身不进普通文件 / zlib 分段扫描
         for base, chain in re_pak.chains(kp).items():
@@ -1049,28 +1263,31 @@ if __name__ == '__main__':
             for p in chain: files.remove(p)
             stat['RE pak'] += len(chain); stat['RE pak 文件（取最新版）'] += len(E); stat['RE pak 被补丁换掉的旧版（不扫）'] += shadowed
             E.sort(key=lambda e: (e[0], e[2]))   # 同一 pak 内按偏移顺序读
-            with cf.ProcessPoolExecutor(J) as ex:
-                for r, s_ in ex.map(work_kpka, [(E[i::J * 8], outdir) for i in range(J * 8)]): rows += r; stat.update(s_)
+            T = [(E[i::J * 8], outdir) for i in range(J * 8)]
+            for r, s_ in pmap(pool, work_kpka, T, Ticker('抽取·S2Arm', len(T))): rows += r; stat.update(s_)
         import kitpak, hgpak
         for m in (kitpak, hgpak):   # 带索引 / 分卷的厂商档案（11-02 着色器容器族 B 组：Unravel Two 的 kit! 索引 + 数据卷、No Man's Sky 的 HGPAK）：按条目切成任务逐条解出，档案本身不进普通文件 / 分段扫描
-            try: E, taken = m.jobs(files, pkz_oodle)
+            try: E, taken = m.jobs(files, pkz_oodle, heads=hd)
             except (ValueError, RuntimeError) as e: stat['【红】厂商档案读不了'] += 1; print(f'【红】{m.__name__}：目录读不了（{e}）', file=sys.stderr, flush=True); continue
             if not taken: continue
             files = [f for f in files if f not in taken]; stat[m.__name__] += len(taken)
-            with cf.ProcessPoolExecutor(J) as ex:
-                for r, s_ in ex.map(work_members, [(root, m.__name__, e, outdir) for e in E]): rows += r; stat.update(s_)
-        ur, ub = scan_unity(root, files, stat)
+            T = [(root, m.__name__, e, outdir) for e in E]
+            for r, s_ in pmap(pool, work_members, T, Ticker('抽取·S2Arm', len(T))): rows += r; stat.update(s_)
+        ur, ub = scan_unity(root, files, stat, hd, pool)
         if ur: rows += ur; flush(ub, outdir); stat['Unity 着色器条目'] += len({(r[2], r[3]) for r in ur})
         for cd in cdirs:
             E = casc_flat.entries(cd); pick = [e for e in E if 'shader' in e[0].lower()] or E   # 路径带 shader 的优先（暗黑2 164 个包）；没有就全扫
             stat['CASC 条目'] += len(E); stat['CASC 扫的条目'] += len(pick)
-            with cf.ProcessPoolExecutor(J) as ex:
-                for r, s in ex.map(work_casc, [(cd, pick[i::J * 4], outdir) for i in range(J * 4)]): rows += r; stat.update(s)
-        zt = [(root, p, lo, min(lo + BIG, os.path.getsize(p)), outdir) for p in files if big_split(p) and not (top_wwise(p) and not WWISE_AUDIT) for lo in range(0, os.path.getsize(p), BIG)]
-        with cf.ProcessPoolExecutor(J) as ex:
-            fz = [ex.submit(work_zlib, t) for t in sorted(zt, key=lambda t: t[1])]
-            for r, s in ex.map(work, [(root, files[i::J * 8], outdir) for i in range(J * 8)]): rows += r; stat.update(s)
-            for x in fz: r, s = x.result(); rows += r; stat.update(s)
+            T = [(cd, pick[i::J * 4], outdir) for i in range(J * 4)]
+            for r, s in pmap(pool, work_casc, T, Ticker('抽取·S2Arm', len(T))): rows += r; stat.update(s)
+        zt = [(root, p, lo, min(lo + BIG, romfs_list.file_size(p)), outdir) for p in files if big_split(p) and not (top_wwise(p) and not WWISE_AUDIT) for lo in range(0, romfs_list.file_size(p), BIG)]
+        # 进度（11-20 丝之歌：抽取段里直连抽取先完、这一路还在跑时进度停住）：完成一个计一个；结果仍按原次序收（普通文件各批在前、大文件分段在后）
+        with prog.get_lock(): prog.value = 0
+        fz = [pool.submit(work_zlib, t) for t in sorted(zt, key=lambda t: t[1])]
+        fw = [pool.submit(work, (root, files[i::J * 8], outdir)) for i in range(J * 8)]
+        wait_progress(fw, fz, prog, len(files), Ticker('抽取·S2Arm', len(files) + len(fz)))   # 按文件进一格（原先按份，一份几分钟）
+        for x in fw + fz: r, s = x.result(); rows += r; stat.update(s)
+    pool.shutdown()
     for p in nsos:
         blobs = {}; img = nso_image(p); scan_blob('nso:' + os.path.basename(p), img, rows, blobs, stat)
         scan_nso_zstd('nso:' + os.path.basename(p), img, rows, blobs, stat)
@@ -1083,10 +1300,16 @@ if __name__ == '__main__':
             if key != f[:-4]: stat['缺失目录里键对不上的'] += 1; continue
             ty = struct.unpack_from('<I', code, 0x30)[0] >> 10 & 0xf if code[:4] == bytes.fromhex('78563412') else 0
             st = {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}.get(ty, 'cs'); stat['运行时落盘'] += 1
-            rows.append((key, st, 'miss:' + f[:-4], 0)); blobs[key] = (code, ctl)
+            rows.append((key, st, 'miss:' + f[:-4], 0)); put_blob(blobs, key, code, ctl)
         flush(blobs, outdir)
+    # 各进程的 p<进程号>.pk 合成一份 p0.pk：同键取 (控制段, 机器码) 字节序最小、记录按键排序——产物与 J / 进程号 / 写盘先后无关（见 srcpack.py 头注）
+    import srcpack
+    srcpack.consolidate(outdir)
+    # 同键多来源（多内容键的各份来自不同文件）取 (阶段, 来源, 变体号) 最小的一行：只依赖行内容，不依赖合并次序（次序随 J 变）
     uniq = {}
-    for key, st, src, v in rows: uniq.setdefault(key, (st, src, v))
+    for key, st, src, v in rows:
+        old = uniq.get(key)
+        if old is None or (st, src, v) < old: uniq[key] = (st, src, v)
     with open(os.path.join(outdir, 'index.tsv'), 'w') as f:
         f.write('# 键\t阶段\t首个来源\t变体号\n')
         for key in sorted(uniq): f.write('\t'.join(map(str, (key,) + uniq[key])) + '\n')
@@ -1095,19 +1318,16 @@ if __name__ == '__main__':
         f.write('# 键\t阶段\t来源\t变体号\n')
         for r in sorted(set(rows), key=lambda r: (r[2], r[3], r[1], r[0])): f.write('\t'.join(map(str, r)) + '\n')
     if WWISE_AUDIT:   # 跳过规则的反例：着色器记录的来源顶层文件是确证 Wwise 包（分母 = 本次扫到的 Wwise 包个数与字节）
-        ww = {os.path.relpath(p, rd) for rd in roots if os.path.isdir(rd) for dp, dn, fn in romfs_list.walk(rd) for f in fn for p in [os.path.join(dp, f)] if top_wwise(p)}
+        ww = {os.path.relpath(p, rd) for rd in roots if romfs_list.is_dir(rd) for dp, dn, fn in romfs_list.walk(rd) for f in fn for p in [os.path.join(dp, f)] if top_wwise(p)}
         bad = [r for r in rows if str(r[2]).split('@')[0].split('#')[0].split('|')[0] in ww]
         stat['Wwise 核查：包个数'] = len(ww); stat['【红】Wwise 核查：来自音频包的着色器记录（跳过规则反例）' if bad else 'Wwise 核查：反例'] = len(bad)
         for r in bad[:20]: print(f'【红】Wwise 核查反例：{r[2]} → {r[0]}', file=sys.stderr, flush=True)
     print('统计', dict(stat)); print('阶段记录', len(rows), '唯一键', len(uniq), '按阶段', dict(collections.Counter(v[0] for v in uniq.values())))
-    # 漏抽是硬错误（10-23 维护者）：分块压缩里续解不了的块 → 退出 1，shader_pack 报红中止，不静默少抽
-    if stat['【红】pak 索引加密']:
-        print(f"【红】抽取：{stat['【红】pak 索引加密']} 个 pak 索引加密、条目读不到（着色器会漏抽），见上方逐条", file=sys.stderr)
-    if stat['【红】zlib 块续解失败']:
-        print(f"【红】抽取：{stat['【红】zlib 块续解失败']} 个 zlib 块回指前块窗口、续解不了（块里的着色器会漏抽），见上方逐条", file=sys.stderr)
-    if stat['【红】PKZ/DAT 解析失败']:
-        print(f"【红】抽取：{stat['【红】PKZ/DAT 解析失败']} 处 PKZ/DAT 解析失败，见上方逐条", file=sys.stderr)
-    if stat['【红】pak 损坏'] or stat['【红】pak 条目解码失败']:
-        print(f"【红】抽取：pak 损坏 {stat['【红】pak 损坏']}、条目解码失败 {stat['【红】pak 条目解码失败']}", file=sys.stderr)
-    if stat['【红】厂商档案读不了']: print(f"【红】抽取：{stat['【红】厂商档案读不了']} 处厂商档案（kit! / HGPAK）读不了，见上方逐条", file=sys.stderr); sys.exit(1)
-    if stat['【红】pak 索引加密'] or stat['【红】pak 损坏'] or stat['【红】pak 条目解码失败'] or stat['【红】zlib 块续解失败'] or stat['【红】PKZ/DAT 解析失败']: sys.exit(1)
+    # 读不了的文件跳过、其余照抽（v0.3.1 拿不准不停；原先 10-23 定「漏抽是硬错误」退 1、整款出不了包）：漏的那部分着色器运行时首遇现编，
+    #   按类计数写进 <输出目录>/degrade.tsv（graphics/tools/direct/extract.py 并进抽取的降级汇总），逐条原因见上方【红】行
+    skip = [(k, stat[k]) for k in ('【红】pak 索引加密', '【红】pak 损坏', '【红】pak 条目解码失败', '【红】zlib 块续解失败', '【红】PKZ/DAT 解析失败', '【红】厂商档案读不了', READ_RED) if stat[k]]
+    with open(os.path.join(outdir, 'degrade.tsv'), 'w', encoding='utf-8') as f:
+        for k, n in skip:
+            f.write(f"extract\ts2x:{k[3:]}\t{n}\t\tS2Arm 抽取跳过读不了的部分，里面的着色器运行时首遇现编\n")
+    if stat[READ_RED]: print(f'【红】抽取：{stat[READ_RED]} 个文件读不了、整份没抽（前几个见上方「【红】文件读不了」行），其余照抽；这些文件里的着色器运行时首遇现编', file=sys.stderr)
+    if skip: print(f"【黄】抽取：跳过读不了的部分（{'、'.join(f'{k[3:]} {n}' for k, n in skip)}），其余照抽；这些着色器运行时首遇现编，逐条见上方", file=sys.stderr)

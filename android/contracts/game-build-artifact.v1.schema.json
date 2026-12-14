@@ -204,6 +204,16 @@
       "type": "string",
       "format": "date-time"
     },
+    "packed_by_version": {
+      "description": "出包版本：出这份包的启动器界面版本字（pack/jobs/core.display_version；同 iOS 程序包清单）",
+      "type": "string",
+      "minLength": 1
+    },
+    "packed_by_build": {
+      "description": "出包版本：出这份包的引擎提交号前 9 位（pack/jobs/core.engine_commit）",
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
     "toolchain": {
       "type": "object",
       "additionalProperties": false,

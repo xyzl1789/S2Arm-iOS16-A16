@@ -1,0 +1,8 @@
+// 金手指面板（齿轮菜单「金手指」进入）：导入 Atmosphere 格式 txt、逐条开关；执行在服务层 services/S2A.Services/Cheats.cs
+#import <UIKit/UIKit.h>
+
+// 按本款文档根（$S2A_DOCS，没有则 App Documents）/cheats 读写；closed 在面板关掉后回调（虚拟手柄恢复触控）
+void s2a_cheats_present(UIViewController *host, void (^closed)(void));
+// 金手指页本身（推进别的导航里用，S 级优化组；pushed = YES 时不放「完成」，用导航的返回）
+UIViewController *s2a_cheats_controller(BOOL pushed);
+#import "cheats_parse.h"

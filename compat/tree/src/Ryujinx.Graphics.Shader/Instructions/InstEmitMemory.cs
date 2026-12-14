@@ -24,6 +24,35 @@ namespace Ryujinx.Graphics.Shader.Instructions
             context.Copy(GetDest(op.Dest), res);
         }
 
+        // ATOM.CAS Rd, [Ra + 偏移], Rb, Rb+1（Maxwell 全局比较交换）：字段按 Mesa NAK sm50.rs OpAtom::encode 的 CmpExch 分支（MIT）——
+        //   操作码 0xee00 + 子操作 15（52..56），Rd 0..8、Ra 8..16、数据 Rb 20..28、地址偏移 28..48（有符号 20 位，同 Atom）、48 地址是寄存器对、49 类型 0 = U32 / 1 = U64、
+        //   50..52 数据布局 0 = 打包：Rb 是比较值、Rb+1 是新值（NAK 注：真机只支持打包布局）。Rd 得到原值（同 Ampere ATOMG.CAS，PTX atom.global.cas）。
+        //   原先只记日志不出代码：安卓直连整支拒编，拒编后高通驱动编计算管线崩（libllvm-qgl，D-REPA / D-TH5T）；iOS 出库读成旧值。
+        //   只收 32 位打包形式；64 位、非打包照旧拒，日志点名
+        public static void AtomCas(EmitterContext context)
+        {
+            InstAtomCas op = context.GetOp<InstAtomCas>();
+            ulong raw = context.CurrOp.RawOpCode;
+            int type = (int)((raw >> 49) & 1);
+
+            if (type != 0 || op.BcRz != 0)
+            {
+                context.TranslatorContext.GpuAccessor.Log($"Shader instruction AtomCas is not implemented (type {type}, layout {op.BcRz}).");
+                return;
+            }
+
+            int sOffset = ((int)((raw >> 28) & 0xFFFFF) << 12) >> 12;
+
+            (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, sOffset);
+
+            Operand expected = GetSrcReg(context, op.SrcB);
+            Operand value = op.SrcB == RegisterConsts.RegisterZeroIndex ? Const(0) : Register(op.SrcB + 1, RegisterType.Gpr);
+
+            Operand res = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, addrLow, addrHigh, expected, value);
+
+            context.Copy(GetDest(op.Dest), res);
+        }
+
         public static void Atoms(EmitterContext context)
         {
             if (context.TranslatorContext.Definitions.Stage != ShaderStage.Compute)
@@ -228,6 +257,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
                         context.MarkLabel(lblRetry);
                         Operand old = context.Load(storageKind, e0, e1);
                         Operand sum = context.FPAdd(old, value);
+                        Operand seen = context.AtomicCompareAndSwap(storageKind, e0, e1, old, sum);
+                        context.BranchIfFalse(lblRetry, context.ICompareEqual(seen, old));
+                        res = old;
+                    }
+                    else if (type == AtomSize.F16x2FtzRn)
+                    {
+                        // S2Arm 11-17: a packed pair of half-float adds (RED / ATOM .F16x2.FTZ.RN; a full scan of 25 packaged libraries, 501,335 shaders, found 2 in one game,
+                        // which the log-and-drop path lost). The same compare-and-swap loop as the 32-bit float add above: each half of the word is added in 32 bits and packed
+                        // back, rounding to nearest (an fp32 sum of two halves rounded to half is the correctly rounded half sum: 24 bits >= 2 x 11 + 2); half denormals are kept, not
+                        // flushed as FTZ would. Returns the word before this thread's add
+                        Operand lblRetry = Label();
+                        context.MarkLabel(lblRetry);
+                        Operand old = context.Load(storageKind, e0, e1);
+                        Operand lo = context.FPAdd(context.UnpackHalf2x16Low(old), context.UnpackHalf2x16Low(value));
+                        Operand hi = context.FPAdd(context.UnpackHalf2x16High(old), context.UnpackHalf2x16High(value));
+                        Operand sum = context.PackHalf2x16(lo, hi);
                         Operand seen = context.AtomicCompareAndSwap(storageKind, e0, e1, old, sum);
                         context.BranchIfFalse(lblRetry, context.ICompareEqual(seen, old));
                         res = old;
@@ -542,15 +587,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 addrHigh = Const(0);
             }
 
-            Operand offs = Const(offset);
+            Operand baseLow = addrLow;
 
-            addrLow = context.IAdd(addrLow, offs);
+            addrLow = context.IAdd(addrLow, Const(offset));
 
             if (extended)
             {
-                Operand carry = context.ICompareLessUnsigned(addrLow, offs);
+                // 偏移是有符号 20 / 24 位：正偏移看进位、负偏移看借位（同 Ampere AGlobalAddress）。原先负偏移也按无符号比进位，
+                // [R4:R5 - 8] 这类地址高字多出 1、落到 4 GiB 之外（ATOM.CAS 单测「负偏移」一例先红后绿）
+                Operand carry = offset >= 0
+                    ? context.ConditionalSelect(context.ICompareLessUnsigned(addrLow, baseLow), Const(1), Const(0))
+                    : context.ConditionalSelect(context.ICompareGreaterUnsigned(addrLow, baseLow), Const(-1), Const(0));
 
-                addrHigh = context.IAdd(addrHigh, context.ConditionalSelect(carry, Const(1), Const(0)));
+                addrHigh = context.IAdd(addrHigh, carry);
             }
 
             return (addrLow, addrHigh);

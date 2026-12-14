@@ -1,16 +1,27 @@
 // iOS App 壳：UIKit 占主线程（s2a_front_run 覆盖 host_main.c 的弱缺省）。窗口与根视图在这里建；Metal 层与触屏 / 手柄由帧率能耗线、服务接入线挂到 s2a_ios_root_view()。
+#include "s2a_loadprog.h"   // 前台激活门
+#include "os_notice.h"   // 系统版本提示（library_play）
+#include "cloud_seed.h"   // 云端管线种子（s2arm_open / library_play_now）
 #include <dlfcn.h>
+#import "s2a_l10n.h"
 #import <UIKit/UIKit.h>
+#import "picker_present.h"   // 选文件界面弹出 + 日志（#1939）
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <AVFAudio/AVFAudio.h>
 #import "controller.h"
 #include "input_config.h"
 #include "root_ready.h"
 #import "vpad.h"
 #import "save_transfer.h"
 #import "app_settings.h"
+#import "play_layout.h"
 #import "notice.h"
 #include "s2a_session.h"
 #include "s2a_dguard.h"
-#include "s2a_init_fail.h"   // 初启失败页的标题 / 按钮文案（与 launchers/shared/experience.v1.json init_fail_page 逐字一致）
+#include "s2a_ui_text.h"   // GPU 卡住暂停页文案（S2A_GPU_STUCK_*，与 macos/front_mac.m 同一套）
+#include "s2a_direct_prompt.h"   // 「切换游戏」确认框文案（规格 prompts，S2APICK）
+#include "ask_pick.h"         // 开局前提示页两颗按钮只认第一次点
+#include "s2a_selfcheck_page.h"   // 起局自检提示页文案：C 层（selfcheck.c）递中文原宏，这里按 App 语言换成 <宏>_EN（host_text）
 void s2a_loadpage_attach(UIView *root); void s2a_loadpage_front(void);   // loadpage.m：首次加载页 / 简短启动画面
 #import <Metal/Metal.h>   // NSProcessPerformanceProfileSustained 定义在 Metal 的 MTLDeviceCertification.h（心跳打持续执行档用）
 static _Atomic double g_brightness = -1;   // 屏幕亮度：主线程建场景 / 心跳时更新，渲染侧（hle_nvn.c 每 300 帧那行）只读缓存，不在别的线程碰 UIKit
@@ -19,15 +30,29 @@ void s2a_brightness_hold_log(void);   // 亮度保持（S2A_BRIGHTNESS）：心�
 #include "s2a_pad.h"
 #include "s2a_boot.h"
 #include "s2a_launch_ctx.h"
+#if !TARGET_OS_TV
+#import "d2r_route.h"
+#endif
+#include <sys/stat.h>   // 程序包清单修改时间（s2a_shell_game_sign_state）
+#include <sys/mount.h>   // statfs（free_note）
 #include "s2a_docs.h"   // s2a_container_docs：游戏库按款核资源包的进程级 Documents
+#include "s2a_sesdiag.h"   // 会话标记：上一局是不是死在前台（启动前崩溃询问）
+#include "s2a_unattended.h"   // 自动化局不弹崩溃询问
+#include "settings.h"   // 浮层开关要在建视图 / Metal 设备之前先落环境变量（#153）
 // 游戏库界面（shell 的 S2ArmShellHost，C 边界同 Sources/S2ArmShellBridge/include/s2a_shell.h）：make ios S2A_SHELLUI=1 才链进来，
 //   缺省壳不带、为空指针（多款容器包配了不带库界面的壳 = 报红提示，不起游戏）。这里本地声明、不 include 那个头：缺省出壳不读 frontend-ios（壳输入闭包）
 // 弱链接[ios]：s2a_shell_library_vc
 // 弱链接[ios]：s2a_shell_set_play_handler
+static void img_scan_if_library(void);   // 下面游戏库段：回前台时认领「文件」里新拷进来的 game.img
 void *s2a_shell_library_vc(const char *catalogue_json_path) __attribute__((weak_import));
 void s2a_shell_set_play_handler(void (*fn)(const char *game_id, void *ctx), void *ctx) __attribute__((weak_import));
 // 弱链接[ios]：s2a_shell_refresh
+// 弱链接[ios]：s2a_shell_test_cloud_picker
 void s2a_shell_refresh(void) __attribute__((weak_import));
+// 弱链接[ios]：s2a_shell_cloud_sync_vc
+void *s2a_shell_cloud_sync_vc(const char *game_id, void (*done)(void *ctx), void *ctx) __attribute__((weak_import));
+// 弱链接[ios]：s2a_shell_cloud_upload_background
+void s2a_shell_cloud_upload_background(const char *game_id) __attribute__((weak_import));
 void s2a_boot_rebase(const char *why);   // boot.c：起局计时起点改为此刻（多款容器点 Play；不进 native.h——它在抽取阶段键里，改它冷全库）
 const char *s2a_host_pre_ui_checks(void);   // host_main.c：起 UIKit 前读游戏相关值的检查（多款容器在选游戏之后调）
 #include <stdatomic.h>
@@ -44,32 +69,74 @@ static void display_focus_publish(BOOL active) {
 }
 static _Atomic int g_front_running;
 static void s2a_ios_suspend(int on, const char *why);
+static void s2a_ios_suspend_enqueue(int on, const char *why);
 // 重启完成（runtime/src/session.c s2a_session_on_restart_done，启动时登记一次）：不管设置页 / 游戏 ExecuteProgram / 测试开关谁发起，
 //   新局起来后都在这里放「重启首帧屏障」（s2a_session_guest_start_prepare 立的客体冻结 + GPU hold）。屏障防的是重建期间 App 进了后台、
 //   新局在后台提交 GPU：所以只在 UIKit 确认前台活跃时放；不活跃就留给「回前台 / 获得焦点」那次 s2a_ios_suspend(0) 放
+static void snap_result_check(void);
 static void restart_done(unsigned generation) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ snap_result_check(); });   // 快照恢复中途失败后重新开局：告诉玩家
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) s2a_ios_suspend(0, "重启完成");
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) s2a_ios_suspend_enqueue(0, "重启完成");
         else LOG("iOS 壳：会话 %u 重启完成，App 不在前台活跃，屏障留到回前台放", generation);
     });
+}
+// 快照恢复的结果（引擎每次恢复尝试都重写文档根下 snap_result.tsv：结果 / 分类 / 给玩家 / 时刻，runtime/src/snapshot.c s2a_snap_result_note）：
+//   结果不是「恢复成功」也不是「需要确认」（那一类 vpad / 游戏库已当场问过）就把「给玩家」那句弹出来，弹完删文件不重复弹。
+//   本局文档根找不到（游戏库里，还没起局）就看上一局那款的文档根（S2ALastGameId → <容器>/games/<号>/）
+static void snap_result_check(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    char p[2048]; if (s2a_docs_path(p, sizeof p, "snap_result.tsv") > 0) [paths addObject:@(p)];
+    NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:@"S2ALastGameId"]; char d[1024];
+    if (last.length && ![last containsString:@"/"] && s2a_container_docs(d, sizeof d) > 0) [paths addObject:[NSString stringWithFormat:@"%s/games/%@/snap_result.tsv", d, last]];
+    for (NSString *f in paths) {
+        NSString *text = [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil]; if (!text) continue;
+        NSMutableDictionary<NSString *, NSString *> *kv = [NSMutableDictionary dictionary];
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) { NSArray *c = [line componentsSeparatedByString:@"\t"]; if (c.count >= 2) kv[c[0]] = c[1]; }
+        [NSFileManager.defaultManager removeItemAtPath:f error:nil];
+        NSString *result = kv[@"结果"], *say = kv[@"给玩家"];
+        if (!result.length || [result isEqualToString:@"恢复成功"] || [result isEqualToString:@"需要确认"]) return;
+        LOG("快照：恢复结果「%s」（%s），告诉玩家", result.UTF8String, kv[@"分类"].UTF8String ?: "");
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"snap.result.title") message:say.length && s2a_l10n_zh() ? say : S2AL(@"snap.result.generic") preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.ok") style:UIAlertActionStyleDefault handler:nil]];
+        UIView *s2a_ios_root_view(void); UIViewController *top = s2a_ios_root_view().window.rootViewController; while (top.presentedViewController) top = top.presentedViewController;
+        [top presentViewController:a animated:YES completion:nil];
+        return;
+    }
 }
 // 设置页「立刻重启」的请求回调：只回设置页结果；屏障由 restart_done 放（控制线程先调它，两者都派主线程，先放屏障后回设置页）
 static void settings_restart_result(int result, const char *detail, void *context) {
     void (^completion)(NSString *) = CFBridgingRelease(context);
-    NSString *error = result ? (detail ? [NSString stringWithUTF8String:detail] : @"游戏未能重新启动，请查看诊断日志。") : nil;
+    // detail 是 session.c 的内部原因（已进 host.log）：中文 App 照旧显示原文；英文 App 显示通用一句，内部原因不翻（#316）
+    NSString *error = result ? (detail && s2a_l10n_zh() ? [NSString stringWithUTF8String:detail] : S2AL(@"app.restart.failed")) : nil;
     dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+}
+// 切换游戏（多款容器）：一个进程只跑一款，换游戏 = 照退出流程收尾（等存档写完）、结束进程，再点开 App 就是游戏库（willConnect 容器分支）。
+//   确认框同游戏内「存档管理」的退出确认（save_transfer.m s2a_ios_save_present）：先提醒在游戏里存档；收尾放后台队列，主线程不等
+static void switch_game_present(UIViewController *presenter) {
+    if (!presenter) return;
+    presenter = s2a_top_presenter(presenter);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:S2APICK(S2A_DPROMPT_SWITCH_GAME_TITLE) message:S2APICK(S2A_DPROMPT_SWITCH_GAME_BODY)
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_HOME_QUIT_DECLINE) style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:S2APICK(S2A_DPROMPT_SWITCH_GAME_ACCEPT) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *item) {
+        (void)item; LOG("切换游戏：玩家确认，收尾退出，下次打开回到游戏库");
+        void s2a_host_shutdown(const char *why);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("切换游戏"); });
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 static void settings_attach_runtime(void) {
     S2ASettingsRuntime *runtime = [S2ASettingsRuntime new];
     runtime.manageSaves = ^(UIViewController *presenter) { s2a_ios_save_present(presenter); };
-    runtime.multiGameContainer = s2a_launch_ctx_container() != 0;   // 设置页「换一款游戏」说明（一进程一款，换游戏要划掉重开）
+    if (s2a_launch_ctx_container()) runtime.switchGame = ^(UIViewController *presenter) { switch_game_present(presenter); };   // 单款包没有游戏库，不给
     runtime.canRestart = ^BOOL { return s2a_host_session_state() == S2A_SESSION_RUNNING; };
     runtime.restart = ^(void (^completion)(NSString *)) {
         void *context = (void *)CFBridgingRetain([completion copy]);
         int result = s2a_host_restart(settings_restart_result, context);
         if (!result) { s2a_controller_set_foreground(0); return; }
         void (^rejected)(NSString *) = CFBridgingRelease(context);
-        NSString *error = result == -3 ? @"游戏正在重启，请稍候。" : result == -2 ? @"当前构建不支持完整重启。" : @"当前没有可重启的游戏会话。";
+        NSString *error = result == -3 ? S2AL(@"app.restart.busy") : result == -2 ? S2AL(@"app.restart.unsupported") : S2AL(@"app.restart.noSession");
         rejected(error);
     };
     s2a_settings_set_runtime(runtime);
@@ -93,7 +160,7 @@ uint64_t s2a_ap_frames(void);   // ap_host.c：上屏帧数
 void s2a_guest_run_mark(int running);   // vawin.c：「本局在跑」标记（前台写、后台 / 将终止删；下一局见标记还在 = 上局在前台死掉，强制开客体内存文件后备）
 static unsigned long long s2a_footprint_mb(void) { task_vm_info_data_t v; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) == KERN_SUCCESS ? v.phys_footprint >> 20 : 0; }
-// 客体内存分区账（S2A_MEM_SPLIT=1，缺省关；11-05 时之笛读档进场景被系统杀）：
+// 客体内存分区账（S2A_MEM_SPLIT=1，缺省关；11-05 0400486024DEC000读档进场景被系统杀）：
 //   堆区当前段、别名区（MapPhysicalMemory）各扫一次常驻 / 压缩，窗口其余（代码、栈、线程局部、共享 / 传输内存等）= 窗口合计 − 两者，窗口外 ≈ 我方。
 //   kinds：再带我方细分（图形层 nvn_be_mem_kinds：驻留集里的私有贴图 / 私有缓冲（上传暂存块为主）/ 游戏池零拷贝缓冲虚拟长度与其中常驻页 / 其它共享缓冲），
 //   以及实占的内核分项（task_vm_info：匿名 internal、已压缩、图形账 graphics）。注意 mincore「常驻」≠ 计进实占：M5 Pro 实测把没写过的 1 GB
@@ -142,6 +209,7 @@ static void mem_split_start(void) {
 }
 static UIView *g_root;
 static _Atomic int g_render_failed;
+static _Atomic int g_gpu_stuck_page;   // GPU 卡住暂停页在屏上（s2a_ios_gpu_stuck）：回前台不解冻游戏线程，等玩家在页上选
 static _Atomic int g_gpu_stopped;   // GPU 挂死安全停页在屏上（s2a_ios_gpu_stopped 置位）：停帧看门的提示不盖掉它
 void s2a_guest_freeze(int on);                   // thread.c
 void s2a_host_focus_set(int focused);            // os.c（接口 v2.15）
@@ -150,6 +218,16 @@ void nxgal_gpu_hold(int on, const char *why);    // gal_core.m
 static _Atomic int g_bg;              // 进过后台、还没恢复
 static _Atomic uint64_t g_fg_note;   // 最近一次「将回前台」通知的时刻（恢复时间线起点）
 void s2a_resume_timeline(uint64_t t_note, uint64_t t_ds, uint64_t t_gpu, uint64_t t_thr, uint64_t t_done);   // ap_host.c
+static void s2a_direct_gate(int on) {
+    static void (*gate)(int); static int got;
+    if (!got) { gate = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_direct_suspend_gate"); got = 1; }
+    if (gate) gate(on);
+}
+static void s2a_direct_drain_or_resume(int on) {
+    static void (*suspend)(int); static int got;
+    if (!got) { suspend = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_direct_suspend"); got = 1; }
+    if (suspend) suspend(on);
+}
 static void s2a_ios_suspend(int on, const char *why) {
     int transition = s2a_session_background_begin(on);
     if (transition == S2A_SESSION_LIFECYCLE_DEFERRED) {
@@ -178,23 +256,24 @@ static void s2a_ios_suspend(int on, const char *why) {
         dispatch_async(dispatch_get_main_queue(), ^{
             UIApplicationState state = UIApplication.sharedApplication.applicationState;
             if ((on && state == UIApplicationStateBackground) || (!on && state != UIApplicationStateBackground))
-                s2a_ios_suspend(on, why);
+                s2a_ios_suspend_enqueue(on, why);
         });
         return;
     }
     // A failed render startup is terminal for this session. Foregrounding must
     // not restart the guest behind the error page.
     if (atomic_load(&g_render_failed)) { s2a_controller_set_foreground(0); s2a_guest_freeze(1); s2a_session_background_end(); return; }
-    s2a_controller_set_foreground(!on);
+    int stuck = atomic_load(&g_gpu_stuck_page);   // GPU 卡住暂停页在屏上：回前台照常恢复图形与时钟，但游戏线程留在冻结、手柄不接，等玩家在页上选
+    s2a_controller_set_foreground(!on && !stuck);
     // 焦点报给服务层（接口 v2.15，缺口扫描族 1）：服务层把它转成游戏的焦点消息（失焦 / 回到前台）；进后台的消息在回前台解冻后游戏才读到
     s2a_host_focus_set(!on); s2a_host_sleep_set(on);   // iOS 后台同时算睡眠（psc 休眠 / 唤醒请求）
     // 直连模式进出后台（双轨 §12.2，s2a_direct_suspend 在直连图形层 graphics/nvn/host_adapt.m）：运行时取符号，没链直连层的构建取不到就不调；通用模式下它是空操作
     uint64_t t_ds = now_ns();
-    { static void (*ds)(int); static int got; if (!got) { ds = (void (*)(int))dlsym(RTLD_DEFAULT, "s2a_direct_suspend"); got = 1; } if (ds) ds(on); }
+    s2a_direct_drain_or_resume(on);
     // 游戏时钟（#495）：进后台最先冻、回前台最后放——解冻瞬间先跑的线程看到的是停住的时钟，不会看到后台那段时间
     if (on) { guest_clock_freeze_for(1, 1); s2a_guest_freeze(1); nxgal_gpu_hold(1, why); atomic_store(&g_bg, 1); LOG("iOS 壳：%s → 游戏时钟与线程冻结、GPU 停止提交", why); }
     else {
-        uint64_t t1 = now_ns(); nxgal_gpu_hold(0, why); uint64_t t2 = now_ns(); s2a_guest_freeze(0); guest_clock_freeze_for(1, 0); uint64_t t3 = now_ns();
+        uint64_t t1 = now_ns(); nxgal_gpu_hold(0, why); uint64_t t2 = now_ns(); if (!stuck) s2a_guest_freeze(0); guest_clock_freeze_for(1, 0); uint64_t t3 = now_ns();
         s2a_clock_catchup();   // 游戏日历（#863）：后台那段（含锁屏睡眠）补进 Ryujinx 稳态时钟；计数器仍从冻结那一刻接着走（#495）
         if (atomic_exchange(&g_bg, 0)) {   // 从后台回来的第一次（回前台 / 获得焦点两条通知都会到这里）：打恢复时间线（ap_host.c）
             uint64_t t0 = atomic_load(&g_fg_note); if (!t0 || t0 > t_ds) t0 = t_ds;
@@ -204,32 +283,179 @@ static void s2a_ios_suspend(int on, const char *why) {
     }
     s2a_session_background_end();
 }
+static dispatch_queue_t s2a_lifecycle_queue(void) {
+    static dispatch_queue_t queue; static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("s2a.ios-lifecycle", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return queue;
+}
+// UIKit 的 scene-update 回调只做两件有界操作：同步关图形入口、登记一段后台执行时间；
+// 等旧提交 / PSO 编译退出、排空 GPU、冻结客体都在串行生命周期队列上完成。前台恢复排在其后，不会在 drain 中途重开 gate。
+static void s2a_ios_suspend_enqueue(int on, const char *why) {
+    if (!on) { dispatch_async(s2a_lifecycle_queue(), ^{ s2a_ios_suspend(0, why); }); return; }
+    s2a_direct_gate(1);   // 不等 g_inflight_api；通知返回前已经挡住新提交
+    UIApplication *app = UIApplication.sharedApplication;
+    __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+    task = [app beginBackgroundTaskWithName:@"S2A graphics suspend" expirationHandler:^{
+        UIBackgroundTaskIdentifier expired = task; task = UIBackgroundTaskInvalid;
+        LOG("【红】iOS 后台图形排空超过系统给的后台执行时间");
+        if (expired != UIBackgroundTaskInvalid) [app endBackgroundTask:expired];
+    }];
+    dispatch_async(s2a_lifecycle_queue(), ^{
+        s2a_ios_suspend(1, why);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIBackgroundTaskIdentifier finished = task; task = UIBackgroundTaskInvalid;
+            if (finished != UIBackgroundTaskInvalid) [app endBackgroundTask:finished];
+        });
+    });
+}
 // 提示 / 出错页（notice.m 画；11-02 维护者：满屏、一句人话 + 下一步、和加载页同一套样子、技术细节进诊断包不上屏）。窗口还没建时只记下，建窗口时显示
 static NSString *g_msg;   // 正在屏上（或待显示）的提示，s2a_ios_clear_message 按它认
-static NSArray *g_note;   // 待显示 / 正显示的提示页参数：@[符号, 标题, 正文, 进度, 进度小字, 是否给「导出诊断包」]
+static NSArray *g_note;   // 待显示 / 正显示的提示页参数：@[符号, 标题, 正文, 进度, 进度小字, 是否给「故障报修」, (可选) 它是否主按钮]
+static NSArray *g_note_alt;   // 第二个按钮：@[按钮字, 点了调的块]（GPU 卡住页的「退出」；别的提示页清掉）
+static NSArray *g_note_go;   // 提示页上的「仍要启动」这类继续按钮：@[按钮字, 点了调的块]（s2a_ios_ask_continue 设，别的提示页清掉）
 static UIView *g_note_view;
+#if TARGET_OS_TV
+static __weak UIButton *g_note_focus;   // 提示页上遥控器焦点先落的按钮（主按钮，没有主按钮取第一颗），S2AGameVC preferredFocusEnvironments 读
+#endif
+// 电视（#1758）：提示页上的按钮遥控器按不到，玩家只能强退。tvOS 模拟器实测：缺省首焦点不在页上，按一下落到左上角报修小按钮，
+//   从那里再怎么按方向也走不到页中间的主按钮，确认键也不触发；另外游戏根控制器关着系统接管（controllerUserInteractionEnabled = NO，
+//   B 键不退桌面，见 play_layout.h），Siri 遥控器在系统里也算手柄，实机上方向 / 确认键可能不交给 UIKit（模拟器遥控器不受这个开关影响，实机待证）。
+//   提示页在屏上时打开系统接管、焦点落到主按钮（S2AGameVC preferredFocusEnvironments）；收起时关回去。g_note_view 每次变动（建 / 收）后调；iPhone / iPad 不编
+static void note_focus_sync(void) {
+#if TARGET_OS_TV
+    UIResponder *r = g_root.nextResponder;   // g_root 是游戏根控制器（S2AGameVC）的 view
+    if (![r isKindOfClass:GCEventViewController.class]) return;
+    GCEventViewController *vc = (GCEventViewController *)r;
+    vc.controllerUserInteractionEnabled = g_note_view != nil;
+    [vc setNeedsFocusUpdate]; [vc updateFocusIfNeeded];
+#endif
+}
+static void note_drop(void) { [g_note_view removeFromSuperview]; g_note_view = nil; note_focus_sync(); }
 static UIView *g_help; static NSArray *g_help_args; static void (*g_help_recheck)(void);   // 缺资源包说明页（见 s2a_ios_show_pack_help）
-void s2a_diag_export(void);
+void s2a_diag_report(void);
 static void note_build(void) {
     [g_note_view removeFromSuperview]; g_note_view = nil;
-    if (!g_root || !g_note) return;
-    NSMutableArray *bs = [NSMutableArray array];
-    if (g_note.count > 6) { NSString *text = g_note[6];   // 「复制诊断」（初启失败页）：诊断文本放进剪贴板，玩家直接粘贴发给我们
-        [bs addObject:s2a_notice_button(@S2A_INIT_FAIL_COPY, YES, ^(UIButton *b) { UIPasteboard.generalPasteboard.string = text; [b setTitle:@S2A_INIT_FAIL_COPIED forState:UIControlStateNormal]; LOG("初启失败页：诊断已复制到剪贴板"); })]; }
-    if ([g_note[5] boolValue]) [bs addObject:s2a_notice_button(@"导出诊断包", NO, ^(UIButton *b) { (void)b; s2a_diag_export(); })];
+    if (!g_root || !g_note) { note_focus_sync(); return; }
+    NSMutableArray *bs = [NSMutableArray array]; UIButton *lead = nil;   // lead：主按钮（电视上焦点先落它）
+    if (g_note_go) { void (^go)(void) = g_note_go[1]; [bs addObject:lead = s2a_notice_button(g_note_go[0], YES, ^(UIButton *b) { b.enabled = NO; go(); })]; }
+    if (g_note_alt) { void (^alt)(void) = g_note_alt[1]; [bs addObject:s2a_notice_button(g_note_alt[0], NO, ^(UIButton *b) { b.enabled = NO; alt(); })]; }
+    // 「故障报修」（诊断一键上传，11-13：取代原「复制诊断」「导出诊断包」两个按钮；上传失败时弹窗里退回导出）。
+    //   初启失败页（g_note[6] 为真）它是主按钮：那页的诊断文字 host_main.c 已写进 host.log，随诊断包一起传
+    if ([g_note[5] boolValue]) { BOOL primary = g_note.count > 6 && [g_note[6] boolValue];
+        UIButton *r = s2a_notice_button(S2AL(@"diag.report.title"), primary, ^(UIButton *b) { (void)b; s2a_diag_report(); });
+        [bs addObject:r]; if (primary && !lead) lead = r; }
     g_note_view = s2a_notice_page(g_root.bounds, g_note[0], g_note[1], g_note[2], [g_note[3] floatValue], [g_note[4] length] ? g_note[4] : nil, bs);
     [g_root addSubview:g_note_view];
+    { void s2a_report_gear_attach(UIView *); s2a_report_gear_attach(g_note_view); }   // 左上角「故障报修」按钮
+#if TARGET_OS_TV   // 焦点先落主按钮，没有主按钮取第一颗：缺省会落到最靠左上的那颗（上面的左上角按钮），不是这页该按的
+    g_note_focus = lead ?: bs.firstObject;
+#else
+    (void)lead;
+#endif
+    note_focus_sync();
+}
+// C 层递来的规格文案（起局自检提示页 host_main.c → s2a_selfcheck_page）是 runtime/include 里的中文原宏；
+//   英文 App 按逐字相等换成同名 <宏>_EN（#316）。不在表里的原样显示
+static const char *host_text(const char *s) {
+    static const char *const k[][2] = {
+        {S2A_SELFCHECK_ENT_TITLE, S2A_SELFCHECK_ENT_TITLE_EN}, {S2A_SELFCHECK_ENT_BODY, S2A_SELFCHECK_ENT_BODY_EN},
+        {S2A_SELFCHECK_PKG_TITLE, S2A_SELFCHECK_PKG_TITLE_EN}, {S2A_SELFCHECK_PKG_BODY, S2A_SELFCHECK_PKG_BODY_EN},
+        {S2A_SELFCHECK_DEVICE_TITLE, S2A_SELFCHECK_DEVICE_TITLE_EN}, {S2A_SELFCHECK_DEVICE_BODY, S2A_SELFCHECK_DEVICE_BODY_EN},
+        {S2A_SELFCHECK_AS_TITLE, S2A_SELFCHECK_AS_TITLE_EN}, {S2A_SELFCHECK_AS32_BODY, S2A_SELFCHECK_AS32_BODY_EN},
+        {S2A_SELFCHECK_MEM_BODY, S2A_SELFCHECK_MEM_BODY_EN}, {S2A_SELFCHECK_GO, S2A_SELFCHECK_GO_EN},
+        {S2A_SELFCHECK_ADDR_TITLE, S2A_SELFCHECK_ADDR_TITLE_EN}, {S2A_SELFCHECK_ADDR_BODY, S2A_SELFCHECK_ADDR_BODY_EN},   // 地址空间不够这款（svc_mem.c addr_short_note）
+        {S2A_SELFCHECK_ENT_BODY_APP, S2A_SELFCHECK_ENT_BODY_APP_EN}, {S2A_SELFCHECK_MEM_BODY_APP, S2A_SELFCHECK_MEM_BODY_APP_EN},   // 独立 App 的说法
+    };
+    if (!s || s2a_l10n_zh()) return s;
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (!strcmp(s, k[i][0])) return k[i][1];
+    return s;
+}
+// 提示页正显示着（diag.m 问「把上次的诊断发给我们？」前看：等它收起再问，不叠在一起）。主线程调
+int s2a_ios_note_up(void) { return g_note_view.window != nil; }
+// 反过来：那个询问正开着就等它收起再出提示页（每半秒看一次）。diag.m 不在输入工作台工程里时弱引用为空，直接出
+int s2a_diag_asking(void) __attribute__((weak_import));
+static void after_diag_prompt(void (^show)(void)) {
+    if (s2a_diag_asking && s2a_diag_asking()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ after_diag_prompt(show); }); return; }
+    show();
 }
 // 可从任意线程调（导入资源的后台线程用它刷进度）：主线程上直接改，别的线程派回主线程。done / total：total > 0 时画进度条；diag：给「导出诊断包」按钮
 void s2a_ios_show_notice(const char *symbol, const char *title, const char *body, int done, int total, int diag) {
+    title = host_text(title); body = host_text(body);
     NSString *sy = @(symbol), *t = @(title), *b = @(body ?: ""), *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
-    NSArray *n = @[sy, t, b, @(total > 0 ? (float)done / total : -1.0f), total > 0 ? [NSString stringWithFormat:@"第 %d / %d 批", done < total ? done + 1 : total, total] : @"", @(diag != 0)];
-    void (^show)(void) = ^{ g_msg = key; g_note = n; [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build(); };
+    NSArray *n = @[sy, t, b, @(total > 0 ? (float)done / total : -1.0f), total > 0 ? [NSString stringWithFormat:S2AL(@"notice.batch"), done < total ? done + 1 : total, total] : @"", @(diag != 0)];
+    void (^show)(void) = ^{ g_msg = key; g_note = n; g_note_go = nil; g_note_alt = nil; [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build(); };
+    if (diag) { void (^orig)(void) = show; show = ^{ after_diag_prompt(orig); }; }   // 带「发送诊断」的出错提示页（起局自检等）：询问开着就等它收起
     if (NSThread.isMainThread) show(); else dispatch_async(dispatch_get_main_queue(), show);
 }
+// 带「继续」按钮的提示页，调用线程等玩家点（v0.3.1：起局自检只差内存上限时「仍要启动」）。只在宿主工作线程上用（游戏库已在主线程跑 UIKit）：
+//   主线程上等就把界面卡死了，返回 0（调用方照旧只给提示）。玩家点了 → 收起提示页、返回 1；不点就一直停在提示页（同原先）
+//   back 非空：多一个「返回」（12-10 维护者：开局前「内存 / 地址不够」提示不拦，但要给玩家退路）——点了同「切换游戏」收尾退出、下次打开回到游戏库，本线程不再返回
+static int ask_continue(const char *symbol, const char *title, const char *body, const char *go, const char *back) {
+    if (NSThread.isMainThread) return 0;
+    title = host_text(title); body = host_text(body); go = host_text(go);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    NSString *sy = @(symbol), *t = @(title), *b = @(body ?: ""), *label = @(go), *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
+    NSString *backLabel = back ? @(back) : nil, *noteTitle = t;
+    NSArray *n = @[sy, t, b, @(-1.0f), @"", @YES];
+    __block int picked = 0;   // 两颗按钮只认第一次点（ios/ask_pick.h）：点了「返回」后「仍然试试」再被点到也不放宿主线程
+    dispatch_async(dispatch_get_main_queue(), ^{ after_diag_prompt(^{
+        g_msg = key; g_note = n; g_note_alt = nil; [g_help removeFromSuperview]; g_help = nil; g_help_args = nil;
+        g_note_go = @[label, ^{ if (!s2a_ask_pick(&picked, S2A_ASK_GO)) { LOG("开局前提示：已选过，这次「%s」忽略", label.UTF8String); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop(); dispatch_semaphore_signal(done); }];
+        if (backLabel) g_note_alt = @[backLabel, ^{
+            if (!s2a_ask_pick(&picked, S2A_ASK_BACK)) { LOG("开局前提示：已选过，这次「返回」忽略"); return; }
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop();   // 先收掉整页：不留「仍然试试」可点（点了会放宿主线程接着装模块、与收局并跑）
+            LOG("开局前提示「%s」：玩家点了返回，收尾退出（多款容器下次打开回到游戏库；单款 App 退回主屏）", noteTitle.UTF8String);
+            void s2a_host_shutdown(const char *why);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("开局前提示，玩家选返回"); });
+        }];
+        note_build();
+    }); });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return 1;
+}
+int s2a_ios_ask_continue(const char *symbol, const char *title, const char *body, const char *go) { return ask_continue(symbol, title, body, go, NULL); }
+// 同上，文案按 S2ArmHost.strings 的键取（五语）：<键>.title / <键>.body +「仍然试试 / 返回」。C 层只认得键名（svc_mem.c 地址空间不够这款，11-20）
+int s2a_ios_ask_continue_l10n(const char *key) {
+    if (!key) return 0;
+    if ([@(key) isEqualToString:@"addrshort"])
+        return ask_continue("exclamationmark.triangle.fill", S2AL(@"addrshort.title").UTF8String, S2AL_TV(@"addrshort.body").UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
+    return 0;
+}
 // 老入口（停帧看门 ap_host.c 经 dlsym 调）：第一段当标题、其余当正文
+// 可用空间按「重要用途」口径（含系统随时能清掉的空间，同「设置 → 储存空间」里的「可用」）：statfs 的 f_bavail 不含这部分，常小好几 GB，
+//   拿它判「空间不够」会冤枉玩家（runtime/src/vawin.c 客体内存文件后备经 dlsym 调）。取不到回 0
+uint64_t s2a_ios_free_important(const char *path) {
+#if TARGET_OS_TV   // 电视没有「重要用途」口径（tvOS 不给这两个键），按 statfs 可用
+    struct statfs sf; return statfs(path, &sf) ? 0 : (uint64_t)sf.f_bavail * sf.f_bsize;
+#else
+    NSNumber *n = nil;
+    [[NSURL fileURLWithPath:@(path)] getResourceValue:&n forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+    return n.longLongValue > 0 ? (uint64_t)n.longLongValue : 0;
+#endif
+}
+// 手机可用空间记给电脑端（v0.3.4，玩家反馈：「设置」里剩 70 多 GB，一键安装说只剩 2 GB）：电脑端经 AFC / lockdown 读到的空闲不含系统随时能清掉的空间，
+//   只有手机上的 App 读得到「重要用途」口径。每次启动在后台读一次写进 Documents/s2a_free.tsv，一行：重要用途 \t 可选用途 \t statfs 空闲 \t 写入时刻（Unix 秒），字节数；
+//   电脑端推包前读它（tools/push_pack.py free_from_phone）。读不到的项写 0
+static void free_note(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        char p[1024], d[1000]; s2a_container_docs(d, sizeof d); snprintf(p, sizeof p, "%s/s2a_free.tsv", d);   // 固定在容器 Documents 下（多款容器也是这一份：可用空间是整机的）
+        NSNumber *imp = nil, *opp = nil;
+#if !TARGET_OS_TV   // 电视上两项都写 0（电脑端按 statfs 那一列）
+        NSURL *u = [NSURL fileURLWithPath:NSHomeDirectory()];
+        [u getResourceValue:&imp forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+        [u getResourceValue:&opp forKey:NSURLVolumeAvailableCapacityForOpportunisticUsageKey error:nil];
+#endif
+        struct statfs sf; unsigned long long av = statfs(NSHomeDirectory().fileSystemRepresentation, &sf) ? 0 : (unsigned long long)sf.f_bavail * sf.f_bsize;
+        char t[1100]; snprintf(t, sizeof t, "%s.tmp", p); FILE *f = fopen(t, "w"); if (!f) return;
+        fprintf(f, "%lld\t%lld\t%llu\t%ld\n", imp.longLongValue > 0 ? imp.longLongValue : 0, opp.longLongValue > 0 ? opp.longLongValue : 0, av, (long)time(NULL)); fclose(f);
+        if (rename(t, p)) unlink(t);
+        LOG("可用空间（记给电脑端 s2a_free.tsv）：重要用途 %lld MB、可选用途 %lld MB、statfs 空闲 %llu MB", imp.longLongValue >> 20, opp.longLongValue >> 20, av >> 20);
+    });
+}
 void s2a_ios_show_message(const char *m) {
-    if (atomic_load(&g_gpu_stopped)) return;   // GPU 安全停页在屏上：不盖掉
+    if (atomic_load(&g_gpu_stopped) || atomic_load(&g_gpu_stuck_page)) return;   // GPU 安全停页 / 卡住暂停页在屏上：不盖掉（卡住页冻了游戏，停帧看门照样会到点）
     const char *nl = strchr(m, '\n'); char t[512]; size_t k = nl ? (size_t)(nl - m) : strlen(m); if (k >= sizeof t) k = sizeof t - 1;
     memcpy(t, m, k); t[k] = 0; const char *b = nl ? nl : ""; while (*b == '\n') b++;
     s2a_ios_show_notice("info.circle.fill", t, b, 0, 0, 0);
@@ -241,7 +467,7 @@ void s2a_ios_clear_message(const char *m) {
     void (^clear)(void) = ^{
         NSString *cur = [g_msg stringByReplacingOccurrencesOfString:@"\n\n" withString:@""], *want = [s stringByReplacingOccurrencesOfString:@"\n" withString:@""];
         if (![cur isEqualToString:want]) return;
-        g_msg = nil; g_note = nil; [g_note_view removeFromSuperview]; g_note_view = nil;
+        g_msg = nil; g_note = nil; note_drop();
     };
     if (NSThread.isMainThread) clear(); else dispatch_async(dispatch_get_main_queue(), clear);
 }
@@ -252,9 +478,10 @@ void s2a_ios_clear_message(const char *m) {
 static void help_build(NSString *title, NSString *detail, NSString *app) {
     [g_help removeFromSuperview]; g_help = nil;
     if (!g_root) return;
-    UIButton *btn = s2a_notice_button(@"我已放好，重新检查", YES, ^(UIButton *b) { b.enabled = NO; [b setTitle:@"正在检查…" forState:UIControlStateDisabled];
+    UIButton *btn = s2a_notice_button(S2AL(@"app.packHelp.recheckPlaced"), YES, ^(UIButton *b) { b.enabled = NO; [b setTitle:S2AL(@"app.packHelp.checking") forState:UIControlStateDisabled];
         void (*f)(void) = g_help_recheck; if (f) f(); });
     g_help = s2a_notice_help_page(g_root.bounds, title, detail, app, btn); [g_root addSubview:g_help];
+    { void s2a_report_gear_attach(UIView *); s2a_report_gear_attach(g_help); }   // 左上角「故障报修」按钮
     // 测试开关（真机验收没法点屏）：S2A_PACK_RECHECK_AUTO=<秒> 每隔这么久代按一次「重新检查」，说明页收起即停
     { static int armed; const char *e = getenv("S2A_PACK_RECHECK_AUTO"); double sec = e ? atof(e) : 0;
       if (sec > 0 && !armed) { armed = 1; LOG("说明页：测试开关 S2A_PACK_RECHECK_AUTO=%s，每 %.0f 秒代按「重新检查」", e, sec);
@@ -264,7 +491,7 @@ static void help_build(NSString *title, NSString *detail, NSString *app) {
 }
 void s2a_ios_show_pack_help(const char *title, const char *detail, const char *app, void (*recheck)(void)) {
     NSString *t = [NSString stringWithUTF8String:title], *d = [NSString stringWithUTF8String:detail], *a = [NSString stringWithUTF8String:app];
-    void (^show)(void) = ^{ g_help_recheck = recheck; g_help_args = @[t, d, a]; [g_note_view removeFromSuperview]; g_note_view = nil; g_note = nil; g_msg = nil; help_build(t, d, a); };
+    void (^show)(void) = ^{ g_help_recheck = recheck; g_help_args = @[t, d, a]; note_drop(); g_note = nil; g_msg = nil; help_build(t, d, a); };
     if (NSThread.isMainThread) show(); else dispatch_async(dispatch_get_main_queue(), show);
 }
 void s2a_ios_hide_pack_help(void) {
@@ -273,22 +500,24 @@ void s2a_ios_hide_pack_help(void) {
 // 收掉提示页（任意线程）：资源导入就绪、当场接着起游戏时调（pack_apply.c gate_thread）。导入进度 / 「还在传」那几页是提示页不是说明页，
 //   只收说明页的话提示页留在出图层上面盖住游戏（提示页 zPosition 2000，出图层在最底层）
 void s2a_ios_hide_notice(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ g_msg = nil; g_note = nil; [g_note_view removeFromSuperview]; g_note_view = nil; });
+    dispatch_async(dispatch_get_main_queue(), ^{ g_msg = nil; g_note = nil; note_drop(); });
 }
 // Called on the render thread only for attach failure, before GPU emulation.
 // Leave UIKit and diagnostic export alive instead of throwing across NativeAOT.
 // 直连安全网提示页（host_main.c 起游戏主线程前、本款直连已连续失败满 3 次时调，宿主线程）：同一套提示页样子（notice.m），一句话 + 「导出诊断包」「仍然启动」。
 //   诊断信息（失败记录）进 host.log、随诊断包带走，不上屏（11-02 维护者：内部词不上屏）。阻塞到玩家点「仍然启动」才返回；宿主在主线程上时也一样等（审计 P2-16），见 s2a_ios_wait_ui_signal
-@interface S2ADguardTarget : NSObject { @public dispatch_semaphore_t go; UIView *page; BOOL pending; } @end
+@interface S2ADguardTarget : NSObject { @public dispatch_semaphore_t go; UIView *page; BOOL pending, device; } @end
 @implementation S2ADguardTarget
 @end
 static S2ADguardTarget *g_dguard_target;
 // 提示页（主线程，g_root 已建）
 static void dguard_build(S2ADguardTarget *t) {
     __weak S2ADguardTarget *w = t;
-    UIButton *diag = s2a_notice_button(@S2A_DGUARD_DIAG, NO, ^(UIButton *b) { (void)b; s2a_diag_export(); });
-    UIButton *go = s2a_notice_button(@S2A_DGUARD_GO, YES, ^(UIButton *b) { (void)b; S2ADguardTarget *x = w; if (!x) return; [x->page removeFromSuperview]; x->page = nil; dispatch_semaphore_signal(x->go); });
-    UIView *page = s2a_notice_page(g_root.bounds, @"exclamationmark.triangle.fill", @S2A_DGUARD_TITLE, @S2A_DGUARD_MSG, -1, nil, @[diag, go]);
+    UIButton *diag = s2a_notice_button(S2APICK(S2A_DGUARD_DIAG), NO, ^(UIButton *b) { (void)b; s2a_diag_report(); });
+    UIButton *go = s2a_notice_button(S2APICK(S2A_DGUARD_GO), YES, ^(UIButton *b) { (void)b; S2ADguardTarget *x = w; if (!x) return; [x->page removeFromSuperview]; x->page = nil; dispatch_semaphore_signal(x->go); });
+    UIView *page = t->device   // 上一局已知不是直连（这台设备给不了这款要的内存）：换说明，「仍然启动」照常
+        ? s2a_notice_page(g_root.bounds, @"memorychip", S2APICK(S2A_DGUARD_DEVICE_TITLE), S2APICK(S2A_DGUARD_DEVICE_MSG), -1, nil, @[diag, go])
+        : s2a_notice_page(g_root.bounds, @"exclamationmark.triangle.fill", S2APICK(S2A_DGUARD_TITLE), S2APICK(S2A_DGUARD_MSG), -1, nil, @[diag, go]);
     t->page = page; [g_root addSubview:page]; [g_root bringSubviewToFront:page];
     LOG("直连安全网：提示页已显示");
 }
@@ -297,8 +526,8 @@ static void dguard_show_pending(void) {
     S2ADguardTarget *t = g_dguard_target;
     if (t && t->pending && g_root) { t->pending = NO; dguard_build(t); }
 }
-void s2a_ios_dguard_prompt(const char *diag) {
-    S2ADguardTarget *t = [S2ADguardTarget new]; t->go = dispatch_semaphore_create(0); g_dguard_target = t;
+void s2a_ios_dguard_prompt(const char *diag, int device) {   // device = 1：上一局已知不是直连（diag 是原因），说这台设备内存不够
+    S2ADguardTarget *t = [S2ADguardTarget new]; t->go = dispatch_semaphore_create(0); t->device = device != 0; g_dguard_target = t;
     LOG("直连安全网：诊断信息（随诊断包带走，不上屏）\n%s", diag);
     // 窗口还没建：记下，建好窗口时补画（dguard_show_pending），调用方照旧等玩家选；不放行（审计 P2-5：原先直接照常起局，玩家不知道在强行再试直连）
     void (^show)(void) = ^{ if (g_root) dguard_build(t); else { t->pending = YES; LOG("直连安全网：窗口还没建，建好窗口再画提示页"); } };
@@ -313,9 +542,38 @@ void s2a_ios_render_init_failed(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         atomic_store(&g_render_failed, 1);
         s2a_controller_set_foreground(0); s2a_guest_freeze(1);
-        s2a_ios_show_notice("exclamationmark.triangle.fill", "游戏画面没能启动", "请从后台划掉本 App，再重新打开。还是不行的话，点下面「导出诊断包」发给我们。", 0, 0, 1);
+        s2a_ios_show_notice("exclamationmark.triangle.fill", S2AL(@"app.renderFail.title").UTF8String, S2AL_TV(@"app.renderFail.body").UTF8String, 0, 0, 1);
     });
     { int s2a_dump_threads(const char *why); s2a_dump_threads("iOS 出图层挂接失败"); }
+    s2a_logcon_flush();
+}
+// GPU 卡住暂停页（11-13；graphics/nvn/host_adapt.m s2a_gpu_stuck 经 dlsym 调，Metal 完成回调线程）：连续 3 帧各过 3 秒，判据在 nvn_mtl.m gpu_frame_stuck。
+//   冻游戏线程（不再往 GPU 送新活，已交的跑完）、手柄不接，盖「继续玩 / 退出」：继续 → 收页、解冻、清判据（s2a_gpu_stuck_resume）；
+//   退出 → 同「切换游戏」收尾退出，下次打开回到游戏库。驱动报挂死的安全停页（下面）是终局、不给继续，在屏上时这页不盖它
+void s2a_ios_gpu_stuck(const char *why) {
+    (void)why;   // 原文已打进 host.log（nvn_mtl.m gpu_frame_stuck），不上屏
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load(&g_gpu_stopped)) return;
+        atomic_store(&g_gpu_stuck_page, 1);
+        s2a_controller_set_foreground(0); s2a_guest_freeze(1);
+        NSString *t = S2APICK(S2A_GPU_STUCK_TITLE), *b = S2APICK(S2A_GPU_STUCK_BODY);
+        g_msg = [NSString stringWithFormat:@"%@\n\n%@", t, b]; g_note = @[@"hourglass", t, b, @(-1.0f), @"", @YES];
+        g_note_go = @[S2APICK(S2A_GPU_STUCK_GO), ^{
+            g_note_go = nil; g_note_alt = nil; g_note = nil; g_msg = nil; note_drop();
+            void (*resume)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gpu_stuck_resume"); if (resume) resume();
+            atomic_store(&g_gpu_stuck_page, 0); s2a_guest_freeze(0);
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) s2a_controller_set_foreground(1);
+            LOG("GPU 卡住暂停页：玩家选继续玩，游戏线程解冻");
+        }];
+        g_note_alt = @[S2APICK(S2A_GPU_STUCK_QUIT), ^{
+            LOG("GPU 卡住暂停页：玩家选退出，收尾退出，下次打开回到游戏库");
+            void s2a_host_shutdown(const char *why);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_host_shutdown("GPU 卡住，玩家选退出"); });
+        }];
+        [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build();
+        if (g_note_view) [g_root bringSubviewToFront:g_note_view];
+        LOG("【红】iOS 壳：GPU 卡住 → 冻结游戏线程、显示「继续玩 / 退出」页（%s）", g_note_view ? "已显示" : "窗口还没建，建好窗口再画");
+    });
     s2a_logcon_flush();
 }
 // GPU 挂死安全停页（11-07 Switch2 线 84；graphics/nvn/host_adapt.m s2a_gpu_safe_stop 经 dlsym 调，Metal 完成回调线程）：GPU 已在 nvn_mtl.m 那道门停交，这里冻游戏线程、
@@ -328,28 +586,74 @@ void s2a_ios_gpu_stopped(const char *why) {
     dispatch_async(dispatch_get_main_queue(), ^{
         atomic_store(&g_render_failed, 1);
         s2a_controller_set_foreground(0); s2a_guest_freeze(1);
-        NSString *t = @"画面出错，已停止\nGraphics error — stopped", *b = @"请从后台划掉本 App，再重新打开游戏。\nPlease reopen the game.";
+        NSString *t = S2AL(@"app.gpuStop.title"), *b = S2AL_TV(@"app.gpuStop.body");
         g_msg = [NSString stringWithFormat:@"%@\n\n%@", t, b]; g_note = @[@"exclamationmark.triangle.fill", t, b, @(-1.0f), @"", @YES];
+        g_note_go = nil; g_note_alt = nil; atomic_store(&g_gpu_stuck_page, 0);   // 终局页盖过卡住页：不留「继续玩」
         [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build();
         if (g_note_view) [g_root bringSubviewToFront:g_note_view];
         LOG("GPU 挂死安全停页：%s", g_note_view ? "已显示" : "窗口还没建，建好窗口再画");
     });
     s2a_logcon_flush();
 }
-// 初启失败页（host_main.c failed_session，宿主线程；审计 #1534 P1-4）：初启失败 = 本进程终局，不在本进程重试。
-//   原先直接 _exit，玩家只看到 App 自己消失；现在停在提示页：玩家话术一句 +「复制诊断」（剪贴板）+「导出诊断包」，请玩家从后台划掉再打开（新进程是唯一干净的重置）。
-//   body 由 s2a_init_fail_screen 按错误码给（只含玩家话术），这里只负责显示；内部摘要只在 diag 里（11-02 维护者：内部词不上屏）。
-//   复用渲染失败的终局标记：回前台不恢复游戏、不再碰服务层焦点 / GPU 闸门（s2a_ios_suspend）
-void s2a_ios_init_failed(const char *body, const char *diag) {
-    NSString *t = @S2A_INIT_FAIL_TITLE, *b = @(body ?: S2A_INIT_FAIL_MSG_GENERIC);
-    NSString *d = @(diag ?: ""), *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
+// 游戏数据读不到了的停局页（11-22 外部游戏来源：game.img 在外接盘上、玩到一半拔掉；服务层 RomFsIndex.SourceLost 经导出调，读线程随后停住不再返回）：
+//   同 GPU 挂死安全停页——冻游戏线程、盖 UIKit 原生页、复用渲染失败的终局标记（回前台不恢复本局）。存档在 App 内，不受影响；玩家插好盘、从后台划掉再开。
+//   多条读线程会先后进来：只画一次
+void s2a_ios_game_data_lost(const char *why) {
+    static _Atomic int once; if (atomic_exchange(&once, 1)) return;
+    LOG("【红】iOS 壳：游戏数据读不到了（%s）→ 冻结游戏线程、显示停局页，不再恢复本局", why ? why : "-");
     dispatch_async(dispatch_get_main_queue(), ^{
         atomic_store(&g_render_failed, 1);
         s2a_controller_set_foreground(0); s2a_guest_freeze(1);
-        g_msg = key; g_note = @[@"exclamationmark.triangle.fill", t, b, @(-1.0f), @"", @YES, d];
+        NSString *t = S2AL(@"app.dataLost.title"), *b = S2AL_TV(@"app.dataLost.body");
+        g_msg = [NSString stringWithFormat:@"%@\n\n%@", t, b]; g_note = @[@"externaldrive.badge.xmark", t, b, @(-1.0f), @"", @YES];
+        g_note_go = nil; g_note_alt = nil; atomic_store(&g_gpu_stuck_page, 0);
         [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build();
         if (g_note_view) [g_root bringSubviewToFront:g_note_view];
-        LOG("初启失败页：%s", g_note_view ? "已显示" : "窗口还没建，建好窗口再画");
+        LOG("游戏数据读不到的停局页：%s", g_note_view ? "已显示" : "窗口还没建，建好窗口再画");
+    });
+    s2a_logcon_flush();
+}
+// 初启失败页的原因句（12-02 起改走字符串表 initFail.*，六种界面语言；原先 C 层递中文原宏、只有中英两份）：按 C 层给的码 id 取句。
+//   码 id → 键的归类登记在 launchers/shared/experience.v1.json init_fail_page.codes，check_experience.py 核这里每个码 id 与键都在。
+//   地址空间不够那两类带两个数（have = 这次给了多少、need = 这款要多少，MB）：两个都有就用带数字的句子（「只有 X MB、这款要 Y MB」），否则用不带数字的
+// 弱链接[lab]：s2a_iml_third_party（ios/iml_text.m；输入工作台不编它，取不到按通用措辞）
+int s2a_iml_third_party(void) __attribute__((weak_import));   // ios/iml_text.m：第三方 / 通配描述文件重签（描述文件 App ID 与包名不符）→ .thirdParty 措辞（输入工作台工程没链它：照旧通用措辞）
+static NSString *init_fail_reason(NSString *cid, unsigned long long need_mb, unsigned long long have_mb) {
+    NSString *have = [NSString stringWithFormat:@"%llu", have_mb], *need = [NSString stringWithFormat:@"%llu", need_mb];
+    BOOL nums = need_mb && have_mb;
+    if ([cid isEqualToString:@"device_address_space_iml"]) {
+        if (!s2a_iml_third_party || !s2a_iml_third_party()) return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers"), have, need] : S2AL(@"initFail.reason.deviceIml");
+        return nums ? [NSString stringWithFormat:S2AL(@"initFail.reason.deviceIml.numbers.thirdParty"), have, need] : S2AL(@"initFail.reason.deviceIml.thirdParty");   // 第三方 / 通配描述文件重签：首句直接点名
+    }
+    if ([cid isEqualToString:@"device_address_space"])
+        return nums ? [NSString stringWithFormat:S2AL_TV(@"initFail.reason.device.numbers"), have, need] : S2AL_TV(@"initFail.reason.device");
+    if ([cid isEqualToString:@"session_ctrl"]) return S2AL(@"initFail.reason.runtime");
+    if ([cid isEqualToString:@"service_init"] || [cid isEqualToString:@"service_early"]) return S2AL(@"initFail.reason.service");
+    if ([cid isEqualToString:@"game_thread"]) return S2AL(@"initFail.reason.game");
+    if ([cid isEqualToString:@"game_files_missing"]) return S2AL_TV(@"initFail.reason.files");
+    if ([cid isEqualToString:@"direct_lib_missing"]) return S2AL_TV(@"initFail.reason.shaders");
+    if ([cid isEqualToString:@"heap_learned"]) return S2AL(@"initFail.reason.heap");
+    if ([cid isEqualToString:@"image_exec_denied"]) return S2AL_TV(@"initFail.reason.exec");
+    if ([cid isEqualToString:@"image_exec_cert"]) return S2AL(@"initFail.reason.execCert");
+    if ([cid isEqualToString:@"image_exec_lc"]) return S2AL(@"initFail.reason.execLc");
+    return S2AL(@"initFail.reason.generic");   // dguard_limit、unknown 与码表外
+}
+// 初启失败页（host_main.c failed_session，宿主线程；审计 #1534 P1-4）：初启失败 = 本进程终局，不在本进程重试。
+//   原先直接 _exit，玩家只看到 App 自己消失；现在停在提示页：玩家话术一句 +「故障报修」，请玩家从后台划掉再打开（新进程是唯一干净的重置）。
+//   上屏只有玩家话术（标题 + 按码的一句原因 + 下一步）；内部摘要只在诊断里（11-02 维护者：内部词不上屏），诊断文字 host_main.c 已写进 host.log、随「故障报修」的诊断包带走。
+//   复用渲染失败的终局标记：回前台不恢复游戏、不再碰服务层焦点 / GPU 闸门（s2a_ios_suspend）
+void s2a_ios_init_failed(const char *code_id, unsigned long long need_mb, unsigned long long have_mb) {
+    NSString *t = S2AL(@"initFail.title");
+    NSString *b = [NSString stringWithFormat:@"%@\n%@", init_fail_reason(@(code_id ?: "unknown"), need_mb, have_mb),
+                   [NSString stringWithFormat:S2AL_TV(@"initFail.next"), S2AL(@"diag.report.title")]];
+    NSString *key = [NSString stringWithFormat:@"%@\n\n%@", t, b];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&g_render_failed, 1);
+        s2a_controller_set_foreground(0); s2a_guest_freeze(1);
+        g_msg = key; g_note = @[@"exclamationmark.triangle.fill", t, b, @(-1.0f), @"", @YES, @YES];
+        [g_help removeFromSuperview]; g_help = nil; g_help_args = nil; note_build();
+        if (g_note_view) [g_root bringSubviewToFront:g_note_view];
+        LOG("初启失败页（码 %s）：%s", code_id ?: "unknown", g_note_view ? "已显示" : "窗口还没建，建好窗口再画");
     });
 }
 UIView *s2a_ios_root_view(void) { return g_root; }
@@ -357,120 +661,144 @@ UIView *s2a_ios_root_view(void) { return g_root; }
 //   设置页「60 帧」「宽屏」开关读写的是同一个设置（S2AFps60 / S2AWidescreen），玩家随时改回。帧率选「切换」当场热切（s2a_fps_set_enabled(0)，游戏速度不变）；
 //   宽屏选「切换」调满屏线 s2a_widen_force_native(1)（runtime/src/widen.c：本局钉成 1920×1080、热切到原生 16:9）：返回 1 = 已热切；
 //   -1 = 游戏自己出宽图的款（第二层值槽装载时填死，裁中间会切掉贴边界面）→ 提示重启后生效（下次起局读 S2AWidescreen 关宽屏）
+#include "settings.h"   // s2a_ios_settings_defaults：问过 / 原生 60 帧 / 自动退回都记在这一款（11-11，原先 App 级、串到所有游戏）
 static NSString *qp_key(int kind) { return kind == 1 ? @"S2AFps60Asked" : @"S2AWidescreenAsked"; }
-int s2a_ios_qp_asked(int kind) { return [NSUserDefaults.standardUserDefaults boolForKey:qp_key(kind)]; }
+int s2a_ios_qp_asked(int kind) { return [s2a_ios_settings_defaults() boolForKey:qp_key(kind)]; }
 // 本款原生 60 帧（runtime/src/qprompt_host.c 按运行时实际状态判定后调）：记进本 App 设置，设置页 60 帧那行据此显示「本款原生 60 帧」、开关置灰（app_settings.m）
-void s2a_ios_fps_native60(int on) { [NSUserDefaults.standardUserDefaults setBool:on != 0 forKey:@"S2AFpsNative60"]; }
+void s2a_ios_fps_native60(int on) { [s2a_ios_settings_defaults() setBool:on != 0 forKey:@"S2AFpsNative60"]; }
 void s2a_fps_set_enabled(int on);
 int s2a_fps_hot_revert_ok(void);   // runtime/src/fps.c：1 = 运行中关 60 帧能完全回原帧率；0 = 游戏自己的限帧变量要重启才回（帧率表 w 行没写关值）
 // 「切换到原生帧率」重启后生效（原生线 11-02：w 行写回的「原值」是初始化前的快照，八方2 / 巫师3 写 0 = 不限帧）：S2AFps60 已写 NO，新局帧率表起局就关。
 //   能进程内重启就问要不要立刻重启（同设置页「立刻重启」s2a_host_restart）；重启失败或当前不能重启，提示从后台划掉再打开
 static void qp_fps_restart_ask(void) {
-    UIAlertController *r = [UIAlertController alertControllerWithTitle:@"重启游戏后生效"
-        message:@"这款游戏的帧率上限由游戏自己记着，运行中改不回去，要重启游戏才会回到原生帧率。是否立刻重启？未保存的进度会丢失。" preferredStyle:UIAlertControllerStyleAlert];
-    [r addAction:[UIAlertAction actionWithTitle:@"稍后自行重启" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; LOG("撑不住就问玩家：原生帧率重启后生效，玩家选稍后"); }]];
-    [r addAction:[UIAlertAction actionWithTitle:@"立刻重启" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x;
+    UIAlertController *r = [UIAlertController alertControllerWithTitle:S2AL(@"app.restartToApply")
+        message:S2AL(@"app.qp.fpsRestart.message") preferredStyle:UIAlertControllerStyleAlert];
+    [r addAction:[UIAlertAction actionWithTitle:S2AL(@"common.restartLater") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; LOG("撑不住就问玩家：原生帧率重启后生效，玩家选稍后"); }]];
+    [r addAction:[UIAlertAction actionWithTitle:S2AL(@"common.restartNow") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x;
         void (^done)(NSString *) = ^(NSString *error) {
             if (!error) { LOG("撑不住就问玩家：原生帧率，已进程内重启"); return; }
             LOG("撑不住就问玩家：原生帧率进程内重启没成：%s", error.UTF8String);
-            UIAlertController *e = [UIAlertController alertControllerWithTitle:@"没能自动重启" message:[NSString stringWithFormat:@"%@\n请从后台划掉本 App 再打开，原生帧率就会生效。", error] preferredStyle:UIAlertControllerStyleAlert];
-            [e addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+            UIAlertController *e = [UIAlertController alertControllerWithTitle:S2AL(@"app.qp.autoRestartFailed") message:[NSString stringWithFormat:S2AL(@"app.qp.autoRestartFailed.message"), error] preferredStyle:UIAlertControllerStyleAlert];
+            [e addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
             UIViewController *p = g_root.window.rootViewController; while (p.presentedViewController) p = p.presentedViewController; [p presentViewController:e animated:YES completion:nil]; };
         void *context = (void *)CFBridgingRetain([done copy]);
         int result = s2a_host_session_state() == S2A_SESSION_RUNNING ? s2a_host_restart(settings_restart_result, context) : -1;
         if (!result) { s2a_controller_set_foreground(0); return; }
         void (^rejected)(NSString *) = CFBridgingRelease(context);
-        rejected(result == -3 ? @"游戏正在重启，请稍候。" : result == -2 ? @"当前构建不支持完整重启。" : @"当前没有可重启的游戏会话。"); }]];
+        rejected(result == -3 ? S2AL(@"app.restart.busy") : result == -2 ? S2AL(@"app.restart.unsupported") : S2AL(@"app.restart.noSession")); }]];
     UIViewController *p = g_root.window.rootViewController; while (p.presentedViewController) p = p.presentedViewController; [p presentViewController:r animated:YES completion:nil];
 }
 void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double seconds);   // dprompt.m
-// 60 帧降档 / 恢复（runtime/src/fps.c s2a_fps_cap_tick，审计 P1-80）：降档时设置里的 60 帧开关仍显示玩家选的「开」，画面已回到原生帧率——横幅说清楚，原因去掉自动恢复
-void s2a_ios_fps_capped(int reason) {
-    NSString *body = reason == 1 ? @"手机温度过高（危急），已暂时回到原生帧率，降温后自动恢复。" : reason == 2 ? @"低电量模式开着，已暂时回到原生帧率，关掉低电量模式后自动恢复。" : @"60 帧已恢复。";
-    dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(@"60 帧", body, 0, 6); });
+// 档位梯子压回原生帧率 / 恢复（runtime/src/qladder_host.c，原因 4）：设置里的 60 帧开关仍显示玩家选的「开」，画面已回到原生帧率——横幅说清楚。
+//   热 / 低电量自动降档（原因 1 / 2）11-13 删了（维护者「不读电量、不设自己挡自己的闸」），这里不再有对应文案
+// 客体内存三档判定落到「物理内存也装不下」、文件后备兜底后仍装不下（runtime/src/vawin.c s2a_guest_lowram_ask，D-YDKK）：装模块前在宿主线程问一次，
+//   「本款约需 X GB，这台 Y GB，可能中途退出」+「仍要启动」；本机本款只问一次（vawin.c 记号）。GB 取一位小数、整数不带 .0
+static NSString *gb_text(uint64_t mb) { double g = round(mb / 102.4) / 10; return g == floor(g) ? [NSString stringWithFormat:@"%.0f", g] : [NSString stringWithFormat:@"%.1f", g]; }
+int s2a_ios_low_ram_ask(uint64_t need_mb, uint64_t phys_mb) {
+    NSString *body = [NSString stringWithFormat:S2AL(@"app.lowRam.body"), gb_text(need_mb), gb_text(phys_mb)];
+    return ask_continue("memorychip", S2AL(@"app.lowRam.title").UTF8String, body.UTF8String, S2AL(@"host.tryAnyway").UTF8String, S2AL(@"host.back").UTF8String);
 }
-// 档位梯子要下次启动才生效的换档（runtime/src/qladder_host.c：宽屏第二层按起局档位装表的款切主机 / 掌机）：一行横幅，不打断游戏
-void s2a_ios_ladder_note(const char *msg) {
-    NSString *body = @(msg ?: "");
-    dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(@"画面档位", body, 0, 6); });
+//   压回时带「再试 60 帧」按钮（#1688）：点了梯子回 60 帧档（s2a_ql_retry60）；下一局本来就从 60 帧起
+void s2a_dprompt_ask(NSString *title, NSString *body, NSString *accept, NSString *decline, double delay, double seconds, void (^cb)(BOOL));   // dprompt.m
+void s2a_ql_retry60(void);   // runtime/src/qladder_host.c
+int s2a_caps_fps_fast(void);   // runtime/src/caps.c
+//   本构建号同局 A/B 红（开 60 帧游戏会加速，runtime/src/caps.c s2a_caps_fps_fast）：不给「再试 60 帧」，照实说明（11-24 #2201 维护者：点了就加速，是坏选项）
+void s2a_ios_fps_capped(int reason) {
+    if (reason != 4) { dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(S2AL(@"cpatch.group.fps"), S2AL(@"app.fpsCap.restored"), 0, 6); }); return; }
+    if (s2a_caps_fps_fast()) { LOG("档位梯子：压回原帧率；本构建号同局 A/B 红（开 60 帧会加速），不给再试");
+        dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(S2AL(@"cpatch.group.fps"), S2AL(@"app.fpsCap.fast"), 0, 8); }); return; }
+    s2a_dprompt_ask(S2AL(@"cpatch.group.fps"), S2AL(@"app.fpsCap.ladder"), S2AL(@"app.fpsCap.retry"), S2AL(@"common.gotIt"), 0, 15, ^(BOOL accept) {
+        if (accept) { LOG("档位梯子：玩家点了再试 60 帧"); s2a_ql_retry60(); } });
 }
 // 满屏自检自动退回（runtime/src/qprompt_host.c widen_auto_revert，11-06 满屏泛化）：记进本 App 设置（宽屏关 = 下次起局 16:9，设置页可改回），横幅一行告诉玩家
 //   persist（11-06 起）：两次不同启动都触发才记住（runtime/src/widen_remember.c）；只一次的不写设置，下次启动重新试满屏
 void s2a_ios_widen_auto(int hot, int why, int persist) {
-    if (persist) { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:NO forKey:@"S2AWidescreen"]; [d setBool:YES forKey:qp_key(2)]; }
-    NSString *body = persist ? (hot ? @"检测到满屏画面异常，已切回原生画面比例，之后都用原生比例。可在设置里重新打开满屏。" : @"检测到满屏画面异常，之后启动都会用原生画面比例。可在设置里重新打开满屏。")
-                             : (hot ? @"检测到满屏画面异常，本次已切回原生画面比例，下次启动会再试满屏。" : @"检测到满屏画面异常，下次启动会再试满屏。");
-    (void)why; dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(@"满屏", body, 0, 6); });
+    if (persist) { NSUserDefaults *d = s2a_ios_settings_defaults(); [d setBool:NO forKey:@"S2AWidescreen"]; [d setBool:YES forKey:qp_key(2)]; }
+    // 记住关（之后起局都不开）：11-15 与 Mac「已关掉上次出问题的设置」、齿轮菜单状态句同一句 sgrade.notice.fullscreen_off
+    NSString *body = persist ? S2AL(@"sgrade.notice.fullscreen_off") : (hot ? S2AL(@"app.widen.onceHot") : S2AL(@"app.widen.once"));
+    (void)why; dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(S2AL(@"app.widen.title"), body, 0, 6); });
 }
 void s2a_ios_qprompt(int kind, int secs) {   // 文案 维护者 11-02 定：「过去 XX 秒检测到自适应满屏/60帧不稳定，是否切换到原生画面比例/帧率。」
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *top = g_root.window.rootViewController; while (top.presentedViewController) top = top.presentedViewController;
         if (!top) { LOG("撑不住就问玩家：没有可弹窗的界面，这次不问"); return; }
-        NSString *t = kind == 1 ? [NSString stringWithFormat:@"过去 %d 秒检测到 60 帧不稳定，是否切换到原生帧率？", secs]
-                                : [NSString stringWithFormat:@"过去 %d 秒检测到自适应满屏不稳定，是否切换到原生画面比例？", secs];
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:@"选择会记住，之后可在设置里随时改。" preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"切换" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x;
-            NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:YES forKey:qp_key(kind)];
+        NSString *t = kind == 1 ? [NSString stringWithFormat:S2AL(@"app.qp.fps.title"), secs]
+                                : [NSString stringWithFormat:S2AL(@"app.qp.widen.title"), secs];
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:t message:S2AL(@"app.qp.message") preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:S2AL(@"app.qp.switch") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x;
+            NSUserDefaults *d = s2a_ios_settings_defaults(); [d setBool:YES forKey:qp_key(kind)];
             if (kind == 1) { [d setBool:NO forKey:@"S2AFps60"];
                 if (s2a_fps_hot_revert_ok()) { s2a_fps_set_enabled(0); LOG("撑不住就问玩家：玩家选还原原生帧率，60 帧已热切关"); return; }
                 LOG("撑不住就问玩家：玩家选还原原生帧率，这款要重启后生效（帧率表有没写关值的 w 行）"); qp_fps_restart_ask(); return; }
             [d setBool:NO forKey:@"S2AWidescreen"];
             if (s2a_widen_force_native(1) > 0) { LOG("撑不住就问玩家：玩家选原生画面比例，已运行中退回 16:9"); return; }
             LOG("撑不住就问玩家：玩家选原生画面比例，这款要重启后生效");
-            UIAlertController *r = [UIAlertController alertControllerWithTitle:@"重启游戏后生效" message:@"这款游戏的宽画面由游戏自己画，需要从后台划掉本 App 再打开，才会切到 16:9。" preferredStyle:UIAlertControllerStyleAlert];
-            [r addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+            UIAlertController *r = [UIAlertController alertControllerWithTitle:S2AL(@"app.restartToApply") message:S2AL(@"app.qp.widenRestart.message") preferredStyle:UIAlertControllerStyleAlert];
+            [r addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
             UIViewController *p = g_root.window.rootViewController; while (p.presentedViewController) p = p.presentedViewController; [p presentViewController:r animated:YES completion:nil]; }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"保持" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x;
-            [NSUserDefaults.standardUserDefaults setBool:YES forKey:qp_key(kind)]; LOG("撑不住就问玩家：玩家选保持（%s）", kind == 1 ? "60 帧" : "宽屏"); }]];
+        [a addAction:[UIAlertAction actionWithTitle:S2AL(@"app.qp.keep") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x;
+            [s2a_ios_settings_defaults() setBool:YES forKey:qp_key(kind)]; LOG("撑不住就问玩家：玩家选保持（%s）", kind == 1 ? "60 帧" : "宽屏"); }]];
         [top presentViewController:a animated:YES completion:nil];
         LOG("撑不住就问玩家：已弹「%s」", t.UTF8String);
     });
 }
 // 资源导入期间不让系统自动锁屏（锁屏后 App 被挂起、解包停住）；任意线程可调
-void s2a_ios_keep_awake(int on) { dispatch_async(dispatch_get_main_queue(), ^{ UIApplication.sharedApplication.idleTimerDisabled = on ? YES : NO; }); }
-// 宽屏用的屏幕宽（游戏 1080 高对应的宽）：横屏 = 1080 × 长边 ÷ 短边，取偶（iOS 壳锁横屏，进程内不变）
-// 屏幕比例取 App 根视图实际所在的那块屏（视图控制器每次布局记下长边 ÷ 短边）：10-27 Duo 上 UIScreen.mainScreen.nativeBounds 一直报外屏 2034×1398（1.455），
-//   内屏起局（视图 951×669 点，1.422）也按外屏比例出图、内屏上下留黑。视图还没布局时退回主屏原生尺寸。读的一方（runtime/src/widen.c）首次读后缓存，进程内不变
-static _Atomic double g_view_ratio;
-//   宽屏装载（模块装载后 0.15 秒、游戏线程）比场景连上早：非主线程第一次问时等场景记下比例，至多 5 秒；等不到 / 主线程上问才退回主屏原生尺寸（记红）
-static double screen_ratio(void) {
-    double r = g_view_ratio;
-    if (!(r > 0) && !NSThread.isMainThread) for (int i = 0; i < 500 && !((r = g_view_ratio) > 0); i++) usleep(10000);
-    if (r > 0) return r;
-    CGSize z = UIScreen.mainScreen.nativeBounds.size; double a = fmax(z.width, z.height), b = fmin(z.width, z.height);
-    return b > 0 ? a / b : 16.0 / 9.0;
+// 保持亮屏按原因记（#1199）：1 = 游戏库后台解开资源包，2 = 游戏画面在前台，4 = 手机出包在跑（12-11，onphone_pack_ui.m）。任一原因在就不自动锁屏，都没了才交还系统。
+//   原先只有解包一个原因、开关直接写，玩的时候没人开（过场 / 接外接屏时 iPhone 照样自动锁）；两个原因各管各的，解包结束不会把游戏中的亮屏关掉。
+//   App 退到后台时系统本来就不因它亮着；切回游戏它还在、接着生效。主机和原生手游的做法，不另设开关
+static int g_awake_mask;
+static void s2a_ios_awake_set(int bit, int on) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_awake_mask = on ? (g_awake_mask | bit) : (g_awake_mask & ~bit);
+        UIApplication.sharedApplication.idleTimerDisabled = g_awake_mask != 0;
+    });
 }
-int s2a_ios_screen_known(void) { return g_view_ratio > 0; }   // 窗口场景已连上、比例取自实际所在的屏（runtime/src/widen.c 到这时才缓存屏幕高）
-int s2a_ios_screen_w(void) { double r = screen_ratio(); return ((int)(1080.0 * r)) & ~1; }
-int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((int)(1920.0 / r)) & ~1 : 1080; }   // 比 16:9 窄的屏（Duo 内屏 951×669 点 → 1350）
-// 游戏画面根控制器：只许横屏（Info.plist 同声明）；画面铺满全屏，四边系统边缘手势延后一拍（贴边控件一拖不退出游戏）、底部横条自动隐藏、状态栏隐藏（照旧库 SwGameVC）
-@interface S2AGameVC : UIViewController
+void s2a_ios_keep_awake(int on) { s2a_ios_awake_set(1, on); }
+void s2a_ios_pack_awake(int on) { s2a_ios_awake_set(4, on); }   // 手机出包在跑（不管出包页开没开）
+// 根控制器共用方向 / 铰链 / 分屏区域；游戏层、触点、宽屏都读 play_layout 的同一份区域（屏幕比例与外接屏比例见 ios/play_layout.m screen_ratio）。
+id s2a_ios_ext_register(UIViewController *vc);   // extdisplay.m：登记外接屏场景配件（iOS 27 起系统靠它才给外接屏场景）
+@interface S2AGameVC : S2APlayViewController
+@property (strong, nonatomic) id extDisplay;   // 外接屏场景配件的登记，跟本控制器同寿
 @end
+int s2a_ios_mouse_lock_wanted(void);   // ios/mouse.m
 @implementation S2AGameVC
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (void)viewDidLoad { [super viewDidLoad]; self.extDisplay = s2a_ios_ext_register(self); }
+// 游戏画面在前台就保持亮屏（#1199）；回游戏库 / 换游戏时根控制器被替换，这里收到消失、交还自动锁屏
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; s2a_ios_awake_set(2, 1); }
+- (void)viewDidDisappear:(BOOL)animated { [super viewDidDisappear:animated]; s2a_ios_awake_set(2, 0); }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (BOOL)prefersStatusBarHidden { return YES; }
+// 触控板 / 鼠标「转动视角」（ios/mouse.m，#1869 PR 2）：点左键后要系统锁定指针，Esc / 切后台 / 虚拟按键回来就放
+- (BOOL)prefersPointerLocked { return s2a_ios_mouse_lock_wanted(); }
+#if TARGET_OS_TV   // 提示页在屏上：遥控器焦点先落它的主按钮（#1758，切换时机见 note_focus_sync）
+- (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments {
+    UIButton *b = g_note_focus;
+    if (b && g_note_view.superview == self.view && [b isDescendantOfView:g_note_view]) return @[b];
+    return [super preferredFocusEnvironments];
+}
+#endif
 - (void)viewDidLayoutSubviews {   // 屏幕尺寸变了（10-27 Duo 合上切外屏、展开回内屏）：记下当前屏的比例；直连出图层按新尺寸重摆（graphics/nvn/host_adapt.m；通用模式没有这个符号）
     [super viewDidLayoutSubviews];
-    CGSize z = self.view.bounds.size; double a = fmax(z.width, z.height), b = fmin(z.width, z.height); if (b > 0) g_view_ratio = a / b;
+    void s2a_dprompt_layout(void) __attribute__((weak_import));   // ios/dprompt.m：屏幕尺寸变了，触屏提示条按新宽度重排（只链前端的单测没有它）
+    if (s2a_dprompt_layout) s2a_dprompt_layout();
     void s2a_direct_relayout(void) __attribute__((weak_import));
     if (s2a_direct_relayout) s2a_direct_relayout();
+    void nxgal_window_relayout_ios(void) __attribute__((weak_import));
+    if (nxgal_window_relayout_ios) nxgal_window_relayout_ios();
 }
 - (void)viewSafeAreaInsetsDidChange {   // 方向与视图尺寸记进日志（真机验横屏用）
-    [super viewSafeAreaInsetsDidChange]; UIEdgeInsets i = self.view.safeAreaInsets; CGSize z = self.view.bounds.size; CGSize n = UIScreen.mainScreen.nativeBounds.size;
+    [super viewSafeAreaInsetsDidChange]; UIEdgeInsets i = self.view.safeAreaInsets; CGSize z = self.view.bounds.size; UIScreen *sc = self.view.window.windowScene.screen ?: UIScreen.mainScreen; CGSize n = sc.nativeBounds.size;   // 当前窗口所在的屏（Duo 内屏亮着时 mainScreen 仍报外屏）
+#if TARGET_OS_TV   // 电视只有横屏
+    LOG("iOS 壳：朝向 横屏（电视），视图 %.0fx%.0f 点，屏幕 %.0fx%.0f 像素，屏幕宽（1080 高对应）%d；安全区 上 %.1f 左 %.1f 下 %.1f 右 %.1f",
+        z.width, z.height, fmax(n.width, n.height), fmin(n.width, n.height), s2a_ios_screen_w(), i.top, i.left, i.bottom, i.right);
+#else
     UIInterfaceOrientation o = self.view.window.windowScene.interfaceOrientation;
     LOG("iOS 壳：朝向 %s（%ld），视图 %.0fx%.0f 点，屏幕 %.0fx%.0f 像素，屏幕宽（1080 高对应）%d；安全区 上 %.1f 左 %.1f 下 %.1f 右 %.1f",
         UIInterfaceOrientationIsLandscape(o) ? "横屏" : UIInterfaceOrientationIsPortrait(o) ? "竖屏" : "未知", (long)o, z.width, z.height, fmax(n.width, n.height), fmin(n.width, n.height),
         s2a_ios_screen_w(), i.top, i.left, i.bottom, i.right);
-    // 横屏判据看落定后的朝向：每次变化后等 1 秒，那时仍不是横屏才报红。LiveContainer 里 UIKit 读的是 LC 本体的 Info.plist（竖屏排第一、没声明全屏），
-    //   场景先以竖屏起、本类只许横屏随即转过来（10-30 测试设备1：视图 440x956 → 956x440，画面最终横屏满屏），转的那一下不是缺陷；原生安装起手就是横屏
-    static unsigned gen; unsigned g = ++gen; __weak UIViewController *wself = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        UIViewController *s = wself; if (!s || g != gen) return;   // 1 秒内又变过：以最后一次为准
-        UIInterfaceOrientation now = s.view.window.windowScene.interfaceOrientation;
-        if (!UIInterfaceOrientationIsLandscape(now) && now != UIInterfaceOrientationUnknown) LOG("【红】iOS 壳：画面不是横屏（落定 1 秒后朝向 %ld）", (long)now);
-    });
+#endif
+
 }
 @end
 @interface S2AAppDelegate : UIResponder <UIApplicationDelegate>
@@ -478,8 +806,99 @@ int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((in
 - (void)startMonitoring;
 @end
 @implementation S2AAppDelegate
+// 静音键下照样出声（#789，系统设置「静音模式下也播放声音」S2APlayInSilentMode，缺省关 = 跟随静音键）：音频会话类别开 = Playback（不跟静音键），
+//   关 = SoloAmbient（系统缺省，原先一直是它）。启动和每次回前台各设一次（玩家去「设置」改完切回来就生效）；放后台队列，
+//   不在主线程启动早期抢 AVAudioSession（phone_motion.m：真机首次抢会话卡约 2 秒）。类别没变不重设
+//   「与其他 App 混音」（#896，S2AMixWithOthers，缺省关）开 = Ambient：别的 App 的音乐 / 播客照放、和游戏混在一起，静音键只静音游戏；
+//   两项都开 = Playback + MixWithOthers：既混音、静音键也不静音游戏（#2273：原先混音优先走 Ambient，「静音键下照样出声」开着也被静音键静音）
+//   游戏库设置页（S2ArmShellHost ShellSettingsView「声音」）也能改：库与游戏同一进程，改完不经过回前台，听偏好变更即设（只在这两个值真变了才设）
+static atomic_int g_audio_play = -1;   // 上次按哪组值设的（静音键下出声 | 混音 << 1；-1 = 还没设过）
+// 正在用麦克风的收音会话数（#2151，s2a_mic_begin / s2a_mic_end）：> 0 时类别 = PlayAndRecord（只有它能收音；外放走扬声器、不走听筒，
+//   混音开关照旧带上），用完回到上面三选一。收音期间静音键不静音游戏（PlayAndRecord 不跟随静音键）
+static atomic_int g_mic_users;
+static int audio_choice(void) { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; return [d boolForKey:@"S2APlayInSilentMode"] | [d boolForKey:@"S2AMixWithOthers"] << 1; }
+static void audio_category_set(int choice) {
+        BOOL play = choice & 1, mix = (choice >> 1) & 1, mic = atomic_load(&g_mic_users) > 0;
+        AVAudioSession *s = AVAudioSession.sharedInstance;
+        NSString *want = mic ? AVAudioSessionCategoryPlayAndRecord : play ? AVAudioSessionCategoryPlayback : mix ? AVAudioSessionCategoryAmbient : AVAudioSessionCategorySoloAmbient;
+        // 混音靠选项：Ambient 本身就和别的 App 混；Playback / PlayAndRecord 要带 MixWithOthers（两项都开、或收音时开着混音）
+        AVAudioSessionCategoryOptions mixopt = mix && (play || mic) ? AVAudioSessionCategoryOptionMixWithOthers : 0;
+        // 每次（起局 / 回前台 / 改设置）记一行现状：「没声音」类诊断据此判是不是跟随静音键的类别、声音去了哪个输出、系统音量是不是 0
+        //   （D-N6G7 等：管线满、设备照常播完，看不出声音被谁吞了；静音拨片本身的状态系统不给读，类别 SoloAmbient / Ambient 才会被它静音）
+        { NSMutableString *outs = [NSMutableString string];
+          for (AVAudioSessionPortDescription *o in s.currentRoute.outputs) [outs appendFormat:@"%s%@", outs.length ? ", " : "", o.portType];
+          NSString *cat = s.category;
+          LOG("[声] 音频会话现状：类别 %s（%s）、输出 %s、系统音量 %.0f%%", cat.UTF8String ?: "?",
+              [cat isEqualToString:AVAudioSessionCategoryPlayback] ? "不跟随静音键" : "跟随静音键：拨到静音就没声音", outs.length ? outs.UTF8String : "无", s.outputVolume * 100.0); }
+        if ([s.category isEqualToString:want] && (s.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) == mixopt) return;   // 类别与混音选项都没变不重设
+        NSError *e = nil;
+#if TARGET_OS_TV   // 电视不收音（g_mic_users 恒 0），也没有「外放走扬声器」这个选项
+        BOOL ok = [s setCategory:want withOptions:mixopt error:&e];
+#else
+        BOOL ok = mic ? [s setCategory:want withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+                                                        mixopt error:&e]
+                      : [s setCategory:want withOptions:mixopt error:&e];
+#endif
+        LOG("[声] 音频会话类别 → %s%s（%s）%s%s", mic ? "PlayAndRecord" : play ? "Playback" : mix ? "Ambient" : "SoloAmbient", mixopt ? " + MixWithOthers" : "",
+            mic ? "游戏在用麦克风" : play && mix ? "与其他 App 混音、静音键下照样出声" : play ? "静音键下照样出声" : mix ? "与其他 App 混音、静音键只静音游戏" : "跟随静音键",
+            ok ? "" : "，设不上：", ok ? "" : e.localizedDescription.UTF8String ?: "?");
+}
+static void audio_category_apply(void) {
+    int choice = audio_choice();
+    atomic_store(&g_audio_play, choice);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ audio_category_set(choice); });
+}
+#if !TARGET_OS_TV   // 电视没有麦克风收音：走 runtime/src/game_volume.c 的弱定义
+// 麦克风（#2151，C# AppleHardwareDeviceSessionInput 调，任意线程）：查 / 申请录音权限，收音期间会话类别切到 PlayAndRecord（同步切：调用方随后就建收音队列）。
+//   权限：0 已授权 / 1 拒绝 / 2 还没问（发起询问，系统弹窗；答复前收音会话按静音给游戏、每个缓冲重查一次，给了就起队列）
+int s2a_mic_state(void) {
+    if (@available(iOS 17.0, *)) {
+        switch (AVAudioApplication.sharedInstance.recordPermission) {
+            case AVAudioApplicationRecordPermissionGranted: return 0;
+            case AVAudioApplicationRecordPermissionDenied: return 1;
+            default: return 2;
+        }
+    }
+    switch (AVAudioSession.sharedInstance.recordPermission) {
+        case AVAudioSessionRecordPermissionGranted: return 0;
+        case AVAudioSessionRecordPermissionDenied: return 1;
+        default: return 2;
+    }
+}
+void s2a_mic_notice(int reason);
+int s2a_mic_begin(void) {
+    atomic_fetch_add(&g_mic_users, 1);
+    audio_category_set(audio_choice());
+    int st = s2a_mic_state();
+    if (st == 1) s2a_mic_notice(1);
+    if (st == 2) {
+        void (^reply)(BOOL) = ^(BOOL granted) {
+            LOG("[声] 麦克风权限询问：玩家%s", granted ? "允许" : "拒绝");
+            if (!granted) s2a_mic_notice(1);
+        };
+        if (@available(iOS 17.0, *)) [AVAudioApplication requestRecordPermissionWithCompletionHandler:reply];
+        else [AVAudioSession.sharedInstance requestRecordPermission:reply];
+    }
+    return st;
+}
+void s2a_mic_end(void) {
+    if (atomic_fetch_sub(&g_mic_users, 1) == 1) audio_category_set(audio_choice());
+}
+// 收不到声音时告诉玩家（各原因每次启动只说一次）：1 没有麦克风权限（去「设置 › 隐私与安全性 › 麦克风」）、2 收音设备打不开
+void s2a_mic_notice(int reason) {
+    static atomic_int said;
+    if (atomic_fetch_or(&said, 1 << reason) & (1 << reason)) return;
+    LOG("[声] 麦克风不可用：%s", reason == 1 ? "没有麦克风权限" : "收音设备打不开");
+    dispatch_async(dispatch_get_main_queue(), ^{ s2a_dprompt_notice(S2AL(@"app.mic.title"), reason == 1 ? S2AL(@"app.mic.denied") : S2AL(@"app.mic.failed"), 0, 10); });
+}
+#endif
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     display_focus_publish(app.applicationState == UIApplicationStateActive);
+    // 壳号进起局日志（冒烟与真机局据此核「跑的是不是本版壳」：机上 App 包的 Info.plist 外部读不到，devicectl 只给版本号）
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    LOG("iOS 壳：壳号 %s、包号 %s、版本 %s（%s）", [info[@"S2AShellId"] ?: @"无" UTF8String], [info[@"S2ABuildID"] ?: @"无" UTF8String],
+        [info[@"CFBundleShortVersionString"] ?: @"?" UTF8String], [NSBundle.mainBundle.bundleIdentifier ?: @"?" UTF8String]);
+    free_note();
     if (!s2a_host_boot_deferred()) [self startMonitoring];
     return YES;
 }
@@ -488,36 +907,66 @@ int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((in
     // iOS 27 场景生命周期（27.1 SDK 对链接新 SDK 的 App 强制 UIScene；没有场景代理 UIKit 会在
     // _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption 启动即崩）：窗口 / 根视图 / 虚拟手柄挪到
     // S2ASceneDelegate 的 scene:willConnectToSession 里建（见下）。这里只留 App 级的电量 / 前后台 / 心跳 / 热。
-    // 测试层契约第 4 节：每分钟一行「[电] 电量 <N>%，<充电中|已充满|未充电>」（拔电时电量闸 / 局中停局用）
+    // 测试层契约第 4 节：每分钟一行「[电] 电量 <N>%，<充电中|已充满|未充电>」（只是读数：能耗记录用；11-13 起不再据此挡局）
+    audio_category_apply();
+    [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n;
+        if (audio_choice() != atomic_load(&g_audio_play)) audio_category_apply(); }];   // 游戏库设置页里改的
     { void s2a_diag_boot(void); s2a_diag_boot(); }   // 导出诊断包（diag.m）：订阅 MetricKit、设置页开关回前台时检查
+#if !TARGET_OS_TV   // 电视没有电池
     UIDevice.currentDevice.batteryMonitoringEnabled = YES;
     void (^battery)(NSTimer *) = ^(NSTimer *t) { (void)t; UIDevice *d = UIDevice.currentDevice; UIDeviceBatteryState st = d.batteryState;
         LOG("[电] 电量 %d%%，%s", (int)lroundf(d.batteryLevel * 100), st == UIDeviceBatteryStateCharging ? "充电中" : st == UIDeviceBatteryStateFull ? "已充满" : "未充电"); };
     battery(nil); [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:battery];
-    // 前后台（10-20 测试设备1 塞尔达切桌面后 GPU 拒收后台提交、渲染器按出错退出）：iOS 只禁后台提交 GPU，进后台 = 游戏线程在系统调用出入口冻结 + GPU 闸门关
-    // （不放新提交、已提交的做完才返回；queue:nil 在发通知的主线程上同步跑完，满足「进后台回调返回前停提交」）；回前台 = 放开，游戏接着跑，不重开
-    // 只失去焦点（系统弹框 / 控制中心 / 来电横幅，仍在前台）不冻结：10-21 测试设备2 塞尔达起局 3 秒系统浮层失焦，旧做法冻到收局 54 秒没出首帧；
+#endif
+    // 前后台（10-20 测试设备1 一款第一方动作冒险游戏切桌面后 GPU 拒收后台提交、渲染器按出错退出）：iOS 只禁后台提交 GPU，进后台 = 游戏线程在系统调用出入口冻结 + GPU 闸门关
+    // （通知返回前只同步关入口；已在图形 API 里的调用与 GPU 排空在后台任务 + 串行生命周期队列完成）；回前台 = 排在排空之后放开，游戏接着跑，不重开
+    // 只失去焦点（系统弹框 / 控制中心 / 来电横幅，仍在前台）不冻结：10-21 测试设备2 一款第一方动作冒险游戏起局 3 秒系统浮层失焦，旧做法冻到收局 54 秒没出首帧；
     // 同一浮层下随后起的暗黑3 从没「回前台」过、一直出帧——失焦期间画面照常可提交，冻结只该跟后台走
     // 用通知不用委托方法：场景式 / 旧式生命周期都发这几条
     s2a_session_on_restart_done(restart_done);   // 任何发起方的进程内重启完成都由壳放重启首帧屏障（见 restart_done）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ snap_result_check(); });   // 兜住「恢复失败、进程直接退出」：下次打开时说
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(NO); LOG("iOS 壳：失去焦点（仍在前台，游戏照跑）"); }];
-    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(NO); s2a_dguard_background(1, now_ns()); { void s2a_diag_session_fg(int); s2a_diag_session_fg(0); } s2a_ios_suspend(1, "进后台"); s2a_guest_run_mark(0); }];   // 直连安全网：后台被杀 / 玩家划掉不算崩
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(NO); s2a_dguard_background(1, now_ns()); { int s2a_playtime_flush(void); s2a_playtime_flush(); } { void s2a_diag_session_fg(int); s2a_diag_session_fg(0); } s2a_ios_suspend_enqueue(1, "进后台"); s2a_guest_run_mark(0); }];   // 直连安全网：后台被杀 / 玩家划掉不算崩
     // 直连安全网：前台收到内存告警算这局的失败证据（之后被系统按内存杀掉进不了崩溃处理）；玩满 60 秒照样清零，进后台撤回
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n;
         if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) s2a_dguard_evidence("内存告警", 0); }];
     [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n;
         display_focus_publish(NO);
         atomic_store(&g_fg_note, now_ns()); s2a_dguard_background(0, now_ns());
+        img_scan_if_library();   // 多款容器挂着库：玩家可能刚在「文件」里拷进 game.img
+        audio_category_apply();   // 玩家可能刚在「设置」里改了静音键下出声
         // 回前台时可能停在失焦（浮层还在），等不到「获得焦点」：主线程下一拍状态已离开后台就放开
-        dispatch_async(dispatch_get_main_queue(), ^{ if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) s2a_ios_suspend(0, "回前台"); }); }];
-    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(UIApplication.sharedApplication.applicationState == UIApplicationStateActive); { void s2a_diag_session_fg(int); s2a_diag_session_fg(1); } s2a_ios_suspend(0, "获得焦点"); s2a_guest_run_mark(1); }];
-    // 心跳：每 10 秒一行，被系统直接杀（SIGKILL 不进崩溃处理）时也能看到死前最后的帧号 / 热状态 / 内存（10-20 维护者 塞尔达闪退，日志 12 秒后无一行）
+        dispatch_async(dispatch_get_main_queue(), ^{ if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) s2a_ios_suspend_enqueue(0, "回前台"); }); }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(UIApplication.sharedApplication.applicationState == UIApplicationStateActive); { void s2a_diag_session_fg(int); s2a_diag_session_fg(1); } s2a_ios_suspend_enqueue(0, "获得焦点"); s2a_guest_run_mark(1); }];
+    // 测试开关 S2A_TEST_LIFECYCLE=<秒>（宿主生命周期自测，11-11 v0.3.0 局中失焦崩溃之后加；环境变量只有 devicectl / Xcode 起 App 能给，玩家碰不到）：
+    //   启动后这么多秒（起局、虚拟手柄已显示），在主线程上按真机顺序发系统的前后台通知——失去焦点 → 获得焦点（短暂失焦，如下拉横幅）→
+    //   进后台 → 回前台 → 获得焦点，走的是上面同一套处理函数与生命周期队列（s2a_ios_suspend_enqueue）。同时设 S2A_STRICT_MAIN=1：
+    //   任何只许主线程的 UIKit 入口（S2A_MAIN_ONLY）在后台线程被调就当场中止。每步打「生命周期自测：…」，走完打「生命周期自测：完成」
+    {
+        const char *e = getenv("S2A_TEST_LIFECYCLE"); double after = e ? atof(e) : 0;
+        if (after > 0) {
+            setenv("S2A_STRICT_MAIN", "1", 1);
+            NSArray<NSNotificationName> *steps = @[UIApplicationWillResignActiveNotification, UIApplicationDidBecomeActiveNotification,
+                                                  UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification,
+                                                  UIApplicationDidBecomeActiveNotification];
+            LOG("生命周期自测：%.0f 秒后开始，共 %d 步（S2A_STRICT_MAIN=1）", after, (int)steps.count);
+            for (NSUInteger k = 0; k <= steps.count; k++)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((after + 3.0 * k) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (k == steps.count) { LOG("生命周期自测：完成（%d 步都走完，进程还在）", (int)steps.count); return; }
+                    LOG("生命周期自测：第 %d 步 %s", (int)k + 1, k == 0 ? "失去焦点" : k == 2 ? "进后台" : k == 3 ? "回前台" : "获得焦点");
+                    [nc postNotificationName:steps[k] object:UIApplication.sharedApplication];
+                });
+        }
+    }
+    // 心跳：每 10 秒一行，被系统直接杀（SIGKILL 不进崩溃处理）时也能看到死前最后的帧号 / 热状态 / 内存（10-20 维护者 一款第一方动作冒险游戏闪退，日志 12 秒后无一行）
     // 低区余量（10-21 巫师3 玩约 2 分钟低区耗尽、Metal 申请失败崩溃）：每行带上，局中能看到往下掉的过程
     [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *t) { (void)t;
+#if !TARGET_OS_TV   // 电视没有屏幕亮度
         g_brightness = UIScreen.mainScreen.brightness;   // 自动亮度 / 手动调过也跟上（主线程）
+#endif
         s2a_brightness_hold_log();
-        // 前后台状态只能在主线程读；其余（整窗 mincore 扫描、分区账、能耗、输入延迟）放后台串行队列：11-05 时之笛客体内存文件后备后，
+        // 前后台状态只能在主线程读；其余（整窗 mincore 扫描、分区账、能耗、输入延迟）放后台串行队列：11-05 0400486024DEC000客体内存文件后备后，
         //   整窗 64 GB 的 mincore 一次要数秒，在主线程上跑让系统卡顿检测连报 2–6 秒（MetricKit 卡顿诊断栈：startMonitoring 心跳块 → s2a_window_resident / mem_split_line）
         int app_state = MIN((int)UIApplication.sharedApplication.applicationState, 2);
         static dispatch_queue_t hb_q; static dispatch_once_t hb_once; dispatch_once(&hb_once, ^{ hb_q = dispatch_queue_create("s2a.heartbeat", DISPATCH_QUEUE_SERIAL); });
@@ -527,18 +976,25 @@ int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((in
         //   每 10 秒在后台吃秒级 CPU、分段持有进程地址映射锁，执行器还据此误判「出图停」）；缺省只报实占（phys_footprint，系统杀进程按它判），窗口常驻记「未扫」
         int scan = mem_split_on(); if (scan) s2a_window_resident(&wr, &wo);
         char wins[160]; if (scan) snprintf(wins, sizeof wins, "，客体窗口常驻 %llu MB、已压缩换出 %llu MB", (unsigned long long)(wr >> 20), (unsigned long long)(wo >> 20)); else snprintf(wins, sizeof wins, "，客体窗口常驻 未扫（S2A_MEM_SPLIT=1 才扫）");
-        LOG("[心跳] 帧 %llu，热状态 %ld（0 正常 1 一般 2 严重 3 危急），进程实占 %llu MB，%s，持续执行档 %d（1 = 系统按稳态功率限制本进程，要权限 sustained-execution），低电量模式 %d，低区空洞合计 %llu MB、最大一块 %llu MB，文件句柄 %d / 软上限 %llu%s", (unsigned long long)s2a_ap_frames(), (long)NSProcessInfo.processInfo.thermalState,
+        int sustained = -1; // 老系统没有性能档查询，不能把未知记成未启用。
+#if __has_include(<Metal/MTLDeviceCertification.h>)
+        if (@available(iOS 18.0, tvOS 18.0, *)) sustained = (int)[NSProcessInfo.processInfo hasPerformanceProfile:NSProcessPerformanceProfileSustained];
+#endif
+        LOG("[心跳] 帧 %llu，热状态 %ld（0 正常 1 一般 2 严重 3 危急），进程实占 %llu MB，%s，持续执行档 %d（-1 = 未知，1 = 系统按稳态功率限制本进程，要权限 sustained-execution），低电量模式 %d，低区空洞合计 %llu MB、最大一块 %llu MB，文件句柄 %d / 软上限 %llu%s", (unsigned long long)s2a_ap_frames(), (long)NSProcessInfo.processInfo.thermalState,
             s2a_footprint_mb(), (const char *[]){"前台", "前台失焦", "后台"}[app_state],
-            (int)[NSProcessInfo.processInfo hasPerformanceProfile:NSProcessPerformanceProfileSustained], (int)NSProcessInfo.processInfo.lowPowerModeEnabled, (unsigned long long)(lt >> 20), (unsigned long long)(ll >> 20), fn, (unsigned long long)fs, wins);
-        // 本款本机实测峰值（vawin.c s2a_guest_mem_note：进程实占 + 文件后备里已落块的客体字节）：下一局起局按它判文件后备开不开（11-07 卡顿线）
+            sustained, (int)NSProcessInfo.processInfo.lowPowerModeEnabled, (unsigned long long)(lt >> 20), (unsigned long long)(ll >> 20), fn, (unsigned long long)fs, wins);
+        // 本局需求（vawin.c s2a_guest_mem_note：匿名局记实占、文件后备局记实占 + 窗口里在内存的客体页）：下一局起局结算进实测记录，按它判文件后备开不开（#1634）
         { void s2a_guest_mem_note(uint64_t footprint); s2a_guest_mem_note((uint64_t)s2a_footprint_mb() << 20); }
-        int s2a_disk_written(uint64_t *bytes);   // energy.c（只此一处用，不进 native.h：那是出包抽取阶段的键）
+        int s2a_disk_io(uint64_t *rd, uint64_t *wr, uint64_t *pageins);   // energy.c（只此一处用，不进 native.h：那是出包抽取阶段的键）
         // 写盘量（11-05 能耗线，客体内存文件后备的代价）：本进程累计与近 10 秒，内存紧张时内核把文件脏页写回闪存的量在这里看
-        { static uint64_t last; static int have; uint64_t w;
-          if (!s2a_disk_written(&w)) { LOG("[写盘] 进程累计 %llu MB，近 10 秒 %llu MB（客体内存文件后备 %s）", (unsigned long long)(w >> 20), (unsigned long long)(have && w >= last ? (w - last) >> 20 : 0), s2a_guest_fd() >= 0 ? "开" : "关"); last = w; have = 1; } }
+        { static uint64_t last, lr, lp; static int have; uint64_t w, r, p;
+          if (!s2a_disk_io(&r, &w, &p)) { LOG("[写盘] 进程累计 %llu MB，近 10 秒 %llu MB（客体内存文件后备 %s）；近 10 秒读盘 %llu MB、缺页读入 %llu 次", (unsigned long long)(w >> 20), (unsigned long long)(have && w >= last ? (w - last) >> 20 : 0), s2a_guest_fd() >= 0 ? "开" : "关",
+              (unsigned long long)(have && r >= lr ? (r - lr) >> 20 : 0), (unsigned long long)(have && p >= lp ? p - lp : 0)); last = w; lr = r; lp = p; have = 1; } }
+        { void s2a_guest_backing_log(void); s2a_guest_backing_log(); }   // vawin.c：文件后备开着时报匿名块 / 文件块各多少（溢出模式，没开不打）
         // 客体内存分区账（S2A_MEM_SPLIT=1，缺省关）：心跳每 10 秒一行，另起 100 ms 采样线程抓跳变（mem_split_*）
         if (mem_split_on()) { mem_split_line("内存分区", s2a_footprint_mb(), wr, wo, 0); mem_split_start(); }
         s2a_energy_log();
+        { int s2a_playtime_flush(void); s2a_playtime_flush(); }   // 游玩时间同节拍落盘（runtime/src/playtime.c）：闪退 / 被杀最多丢这 10 秒
         s2a_pad_latency latency; s2a_pad_get_latency(&latency, 1);
         if (latency.samples) LOG("[输入延迟] %llu 次变化：快照到HID提交 平均 %.3f ms / 最大 %.3f ms；读取到提交 平均 %.3f ms / 最大 %.3f ms（不含蓝牙和画面显示）",
             (unsigned long long)latency.samples, latency.host_total_us / (1000.0 * latency.samples), latency.host_max_us / 1000.0,
@@ -548,8 +1004,15 @@ int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((in
     [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n;
         LOG("[热] 热状态变为 %ld（0 正常 1 一般 2 严重 3 危急），帧 %llu", (long)NSProcessInfo.processInfo.thermalState, (unsigned long long)s2a_ap_frames()); }];
 }
-- (UIInterfaceOrientationMask)application:(UIApplication *)app supportedInterfaceOrientationsForWindow:(UIWindow *)w { return UIInterfaceOrientationMaskLandscape; }
+#if !TARGET_OS_TV
+// 应用层放开全部方向，由各页面自己的 supportedInterfaceOrientations 决定（系统取两者交集）。原先写死「除倒置外」：Duo 内屏是可缩放窗口、游戏页要全部方向
+//   （play_layout.m resizable），倒置竖屏被这里挡掉，摄像头那侧朝下拿时画面一直是倒的（#1364）。普通 iPhone 的游戏页仍只给横屏，其他页面系统缺省本来就不含倒置
+- (UIInterfaceOrientationMask)application:(UIApplication *)app supportedInterfaceOrientationsForWindow:(UIWindow *)w { return UIInterfaceOrientationMaskAll; }
+#endif
 - (void)applicationWillTerminate:(UIApplication *)app {
+#if !TARGET_OS_TV
+    if (s2a_d2r_is_active()) { s2a_d2r_stop(); return; }
+#endif
     s2a_guest_run_mark(0);   // 正常终止不算「前台死掉」
     if (s2a_host_boot_pending()) return;
     s2a_controller_set_foreground(0); s2a_host_shutdown("iOS 终止回调");
@@ -560,11 +1023,16 @@ int s2a_ios_screen_h(void) { double r = screen_ratio(); return r * 9 < 16 ? ((in
 @interface S2ASceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @property BOOL managingSaves;
+@property BOOL previousAsked;                       // 本进程已判过「要不要回到上一份存档」（ios/save_transfer.m s2a_ios_previous_save_prompt）
+@property BOOL cloudSynced;                         // 本进程已跑过起局前的 iCloud 存档同步
+@property BOOL cloudSyncing;                        // 同步页正盖着：期间切走再回来不起宿主（11-09 审查：曾在同步页底下直接起局）
+@property(strong) UIViewController *previousRoot;   // 同步页盖住之前的根（游戏界面），同步完换回
 @end
 // 亮度保持（10-30 维护者）：只在起局设一次留不住——测试设备开着自动亮度，0.5 设下去随后被系统拉回 0.20–0.33（10-30 暗黑3 测试设备2 一局），
 //   那局整机瓦数就不是 0.5 口径。设了 S2A_BRIGHTNESS 时每 2 秒、以及亮度变化通知时重设回目标；整局实际亮度的最小 / 最大值在每次检查时
 //   记下，由心跳行与收局行带出（tools/quality_check.py 读「亮度保持」行：偏离设定超过 0.05 判局无效）
 static double g_bright_target = -1, g_bright_min = 2, g_bright_max = -1; static unsigned g_bright_resets;
+#if !TARGET_OS_TV   // 电视没有屏幕亮度：保持亮度这一套不编（S2A_BRIGHTNESS 在电视上不起作用）
 static void brightness_check(UIScreen *scr) {
     double now = scr.brightness;
     if (now < g_bright_min) g_bright_min = now;
@@ -578,6 +1046,21 @@ static void brightness_hold(UIScreen *scr, double b) {
     [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:scr queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification *n) { (void)n; brightness_check(scr); }];
 }
+#endif
+// 起局套亮度（#1369）：玩家设置里的「画面亮度」由 settings.m 在起游戏时（host_run → s2a_ios_load_graphics_settings）才导出成 S2A_BRIGHTNESS，
+//   而建场景（scene:willConnectToSession）读它在那之前——玩家设置从来没在起局生效，只有启动环境直接带它（能耗测试）的才生效。
+//   导出之后由 host_run 调这里，在主线程设亮度并开保持；建场景时已按启动环境设过（g_bright_target ≥ 0）就不再设一遍
+void s2a_ios_brightness_start(void) {
+#if !TARGET_OS_TV
+    const char *e = getenv("S2A_BRIGHTNESS"); double b = e && *e ? atof(e) : -1;
+    if (!(b >= 0 && b <= 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_bright_target >= 0) return;
+        UIScreen *scr = UIScreen.mainScreen;
+        scr.brightness = b; LOG("屏幕亮度设为 %.2f（S2A_BRIGHTNESS，起局）", b); brightness_hold(scr, b); g_brightness = scr.brightness;
+    });
+#endif
+}
 // 收局 / 心跳都打：「亮度保持：设定 0.50，实际最小 0.50 最大 0.50，重设 N 次」（没设 S2A_BRIGHTNESS 不打）
 void s2a_brightness_hold_log(void) {
     if (g_bright_target < 0) return;
@@ -588,91 +1071,820 @@ void s2a_brightness_hold_log(void) {
 //   冷启动（App 没开时选）：置开关，走原有打开流程；热启动（游戏开着时选）：就地执行
 void s2a_diag_export(void);
 void s2a_diag_open_menu(void);
+// 主屏快捷操作（ios/shortcuts.json）。多款容器打开先是游戏库、游戏界面点了 Play 才建，原先三项都挂在游戏界面上，
+//   在库里要么没反应、要么弹游戏内的退出框（11-11 宿主梳理）。现在：诊断包不依赖游戏界面、点了就导出分享；设置在库里直达
+//   游戏库设置（单款壳仍开游戏内设置）；「存档管理」删掉（库里不知道是哪款），改在长按游戏卡片里
+static _Atomic int g_game_picked;   // 本进程已选过游戏（选上之后才放行 sceneDidBecomeActive 起宿主）
+static _Atomic int g_open_shell_settings;   // 冷启动点了「设置」：游戏库出现时打开游戏库设置（S2ArmShellHostView 经 s2a_shell_take_open_settings 取走）
+int s2a_shell_take_open_settings(void) { return atomic_exchange(&g_open_shell_settings, 0); }   // s2a_shell.h；主线程
+#if !TARGET_OS_TV   // 电视没有主屏快捷项
 static void home_shortcut(NSString *type, BOOL cold, UIViewController *presenter) {
+    (void)presenter;
     LOG("主屏快捷操作：%s（%s）", type.UTF8String, cold ? "冷启动" : "运行中");
-    if ([type isEqualToString:@"dev.s2arm.save"]) {
-        // 冷启动：同「设置 → 管理存档」置的开关（save_transfer.m ManageKey），sceneDidBecomeActive 先进存档管理页
-        if (cold) [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"S2ASaveManageOnOpen"];
-        else if (presenter) s2a_ios_save_present(presenter);
-    } else if ([type isEqualToString:@"dev.s2arm.diag"]) {
-        // 冷启动：同设置页「下次打开时导出诊断包」开关（diag.m kOpenToggle，打开时导出并复位）
-        if (cold) [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"S2ADiagExportOnOpen"];
+    BOOL library = s2a_launch_ctx_container() && !atomic_load(&g_game_picked);
+    if ([type isEqualToString:@"dev.s2arm.diag"]) {
+        // 冷启动等窗口和界面起来（1 秒）再导出；运行中直接导出。diag.m 在库里取游戏库窗口弹分享面板
+        if (cold) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ s2a_diag_export(); });
         else s2a_diag_export();
     } else if ([type isEqualToString:@"dev.s2arm.settings"]) {
-        // 冷启动：游戏界面建好后 2 秒开设置页（diag.m 读 S2A_OPEN_SETTINGS 的同一条路）；运行中直接开（四指长按同一入口）
-        if (cold) setenv("S2A_OPEN_SETTINGS", "2", 1);
+        if (library) {
+            // 游戏库设置：冷启动记下、库界面出现时打开；运行中直接通知库界面（ShellUI LibraryView 收 S2AShellOpenSettings）
+            if (cold) atomic_store(&g_open_shell_settings, 1);
+            else [NSNotificationCenter.defaultCenter postNotificationName:@"S2AShellOpenSettings" object:nil];
+        } else if (cold) setenv("S2A_OPEN_SETTINGS", "2", 1);   // 单款壳 / 游戏里：游戏界面建好后 2 秒开设置页（diag.m 同一条路）
         else s2a_diag_open_menu();
     }
 }
+#endif
 // 多款容器（launchctx.c ③，11-07 P2 单款启动门）：场景先挂游戏库；Play → s2a_launch_ctx_select → 起局前检查 → 换游戏界面 → 现行起宿主流程。一进程一款
-static _Atomic int g_game_picked;   // 本进程已选过游戏（选上之后才放行 sceneDidBecomeActive 起宿主）
+//   （g_game_picked 声明在上面 home_shortcut 前）
 static void top_alert(UIWindow *w, NSString *title, NSString *body) {
     UIViewController *top = w.rootViewController; while (top.presentedViewController) top = top.presentedViewController;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:body preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.ok") style:UIAlertActionStyleDefault handler:nil]];
     [top presentViewController:a animated:YES completion:nil];
 }
 @interface S2ASceneDelegate ()
 - (void)enterGame;
+- (void)bootFromScene;
+- (void)bootFromSceneState;
 @end
+static void library_play_go(const char *gid, S2ASceneDelegate *sd);
+// 崩了能恢复（11-13 维护者改定：补丁 / 金手指是玩家主动开的，开局前不再问；崩了下次进来自动关掉、告诉玩家关了什么，想用去设置里再开）：
+//   上一局死在前台、死的就是这一款（会话标记是整个 App 一份，runtime/src/sesdiag.c；靠上次点开始的那款 S2ALastGameId 认）、当时开着金手指 /
+//   玩家开的未验证社区补丁（ios/game_options.m）→ 启动这一局之前关掉它们（社区补丁要在装载前关才不再带进这一局），进游戏后横幅告诉玩家。
+//   记下已处理，进游戏后 diag.m 不再处理一遍（只问发诊断）
+//   v0.4.1：只关出事的那份（game_options.m s2a_ios_crash_pick_for），并记下这局开着的（s2a_ios_crash_session_begin）。
+//   多款容器一律在这里处理（g_s2a_crash_asked 先置上）：原先上一局死的是别的游戏时这里提前返回、没置标记，进游戏后 diag.m 会把这一款开着的关掉
+NSArray<NSDictionary *> *s2a_ios_crash_decide_for(NSString *gid);
+void s2a_ios_crash_session_begin(NSString *gid, BOOL prev_clean);
+void s2a_ios_crash_turn_off_for(NSString *gid, NSArray<NSDictionary *> *items);
+extern int g_s2a_crash_asked;
+void s2a_dprompt_notice(NSString *title, NSString *body, double delay, double seconds);   // dprompt.m
+static void crash_auto_off(const char *gid) {
+    g_s2a_crash_asked = 1;
+    NSString *g = @(gid);
+    char d[1024]; if (s2a_container_docs(d, sizeof d) <= 0) return;
+    BOOL same = [[NSUserDefaults.standardUserDefaults stringForKey:@"S2ALastGameId"] isEqualToString:g], fg = s2a_sesmark_prev(d) == S2A_SESMARK_FG;
+    NSArray<NSDictionary *> *items = same && fg ? s2a_ios_crash_decide_for(g) : @[];   // 宿主自己崩第一次不关（game_options.m）
+    if (items.count) s2a_ios_crash_turn_off_for(g, items);
+    s2a_ios_crash_session_begin(g, same && !fg);   // 关完再记这局开着的；上一局是这款且好好收局 → 那局开着的升为「好的」
+    if (!items.count) return;
+    NSString *names = [[items valueForKey:@"name"] componentsJoinedByString:S2AL(@"common.listSeparator")];
+    LOG("崩溃恢复：%s 上一局开着 %s 时死在前台，这一局启动前已关掉（玩家可在设置里再开）", gid, names.UTF8String);
+    { void s2a_diag_note_crash_off(NSString *); s2a_diag_note_crash_off(names); }   // 进游戏后诊断询问（diag.m，上次死在前台必问）一并说，不另弹横幅
+}
+// ---------- 0.6.0 快照：游戏库长按卡片「回到上次存下的这一刻」 ----------
+// 有没有：这款快照目录里有完整清单，且玩家开着快照、或这一局只是因地址放不下关了快照（照样能恢复，snapsw.c s2a_snap_restore_offered）；玩家关了快照一律 0
+static void *g_snap_play_ctx;
+int s2a_shell_snapshot_available(const char *gid) {
+    int s2a_snap_restore_offered(int), s2a_snap_dir_for(const char *, char *, size_t), s2a_snap_exists(const char *);
+    char d[2048]; return gid && *gid && s2a_snap_restore_offered(!s2a_snap_dir_for(gid, d, sizeof d) && s2a_snap_exists(d));   // 本局因地址关了快照也照样给（snapsw.c）
+}
+// 游戏库「从这一刻继续」：有完整快照的那款给出快照目录（宿主模型每秒重判时读里面的缩略图和保存时刻）；开关关着 / 没有完整快照回 -1
+int s2a_shell_snapshot_dir(const char *gid, char *out, unsigned long size) {
+    int s2a_snap_saving(void), s2a_snap_dir_for(const char *, char *, size_t), s2a_snap_exists(const char *);
+    char d[2048];
+    if (!gid || !*gid || !out || !s2a_snap_saving() || s2a_snap_dir_for(gid, d, sizeof d) || !s2a_snap_exists(d)) return -1;
+    return snprintf(out, size, "%s", d) < (int)size ? 0 : -1;
+}
+// 游戏库长按「删除这一刻」（玩家已确认）：连同缩略图、清单一起删，空间腾出来（runtime/src/snapdel.c）
+int s2a_shell_delete_snapshot(const char *gid) {
+    int s2a_snap_dir_for(const char *, char *, size_t), s2a_snap_delete(const char *);
+    char d[2048]; if (!gid || !*gid || s2a_snap_dir_for(gid, d, sizeof d)) return -1;
+    int rc = s2a_snap_delete(d);
+    LOG("游戏库：%s 删除存下的这一刻 → %s", gid, rc ? "没删干净" : "已删");
+    return rc;
+}
+static void library_play(const char *gid, void *ctx);
+static void snap_library_go(NSString *gid, NSString *dir, BOOL rollback) {
+    setenv("S2A_SNAP_RESTORE", dir.fileSystemRepresentation, 1);   // 起局（host_run）时读：核对 → 起服务层 → 按快照恢复，不从头起游戏
+    if (rollback) setenv("S2A_SNAP_SAVE_ROLLBACK", "1", 1); else unsetenv("S2A_SNAP_SAVE_ROLLBACK");
+    LOG("游戏库：%s 回到上次存下的这一刻（%s）", gid.UTF8String, rollback ? "玩家确认退回存档" : "存档没变过");
+    library_play(gid.UTF8String, g_snap_play_ctx);
+}
+void s2a_shell_restore_snapshot(const char *gid) {   // 主线程
+    int s2a_snap_dir_for(const char *, char *, size_t), s2a_snap_exists(const char *), s2a_snap_save_changed(const char *);
+    char d[2048]; if (!gid || !*gid || !g_snap_play_ctx || s2a_snap_dir_for(gid, d, sizeof d) || !s2a_snap_exists(d)) return;
+    NSString *g = @(gid), *dir = @(d);
+    // 存快照之后游戏又存过档：回去会把游戏存档退回那一刻——先问（当前存档会先整棵备份）；没变过直接回
+    if (s2a_snap_save_changed(d) != 1) { snap_library_go(g, dir, NO); return; }
+    S2ASceneDelegate *sd = (__bridge S2ASceneDelegate *)g_snap_play_ctx;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"vpad.snap.saveChanged.title") message:S2AL(@"vpad.snap.saveChanged.body") preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"vpad.snap.saveChanged.go") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) { snap_library_go(g, dir, YES); }]];
+    UIViewController *p = sd.window.rootViewController; while (p.presentedViewController) p = p.presentedViewController; [p presentViewController:a animated:YES completion:nil];
+}
+extern NSString *g_s2a_prev_last_game;   // ios/save_transfer.m 定义。多款容器：这次点开始之前上一局是哪款（library_play_go 覆盖 S2ALastGameId 前记下）；单款 App 一直 nil
+// 首装级冷启动（测试契约 tests/真机契约.md §1 的第 2 级，S2A_COLD_START=2；只有执行器经 devicectl 起局能带环境变量，玩家点开不会有）：
+//   卸载重装会清掉 App 的联网权限、重装后必弹系统授权框（11-27 首装对照）。所以不卸载，在点开始之后、取云端种子之前，把首装时还不存在的东西清掉：
+//   这一款的 wire/（预热完成标记 warm_done、本机见过的管线 pso_user.tsv、云端种子 pso_cloud.tsv、设备管线归档 pipelines/、兜底现编 shaders/、图形模式记录）
+//   与容器里 Metal 自己的着色器 / 管线缓存（Library/Caches/com.apple.metal，及带包名的那一层）。存档、资源包、壳不动。清完打一行（个数 / 字节）
+static void cold_first_install_wipe(const char *gid) {
+    const char *c = getenv("S2A_COLD_START"); if (!c || strcmp(c, "2")) return;
+    char d[1024]; s2a_container_docs(d, sizeof d);
+    NSFileManager *fm = NSFileManager.defaultManager; NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSArray<NSString *> *dirs = @[[NSString stringWithFormat:@"%s/games/%s/wire", d, gid], [caches stringByAppendingPathComponent:@"com.apple.metal"],
+                                  [[caches stringByAppendingPathComponent:NSBundle.mainBundle.bundleIdentifier ?: @"-"] stringByAppendingPathComponent:@"com.apple.metal"]];
+    // S2A_COLD_KEEP_CLOUD=1（测试用，11-28）：保留这一款的云端种子 pso_cloud.tsv，模拟「第一次打开、清单满」（玩家电脑出的包随包种子是满的）
+    NSString *keep = getenv("S2A_COLD_KEEP_CLOUD") && !strcmp(getenv("S2A_COLD_KEEP_CLOUD"), "1") ? [NSString stringWithFormat:@"%s/games/%s/wire/%s/pso_cloud.tsv", d, gid, gid] : nil;
+    NSData *kept = keep ? [NSData dataWithContentsOfFile:keep] : nil;
+    for (NSString *dir in dirs) {
+        unsigned long long n = 0, b = 0; NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir]; NSString *f;
+        while ((f = en.nextObject)) { NSDictionary *a = en.fileAttributes; if ([a.fileType isEqual:NSFileTypeRegular]) { n++; b += a.fileSize; } }
+        NSError *e = nil; BOOL had = [fm fileExistsAtPath:dir], ok = !had || [fm removeItemAtPath:dir error:&e];
+        LOG("首装级冷启动：%s %s（%llu 个文件 %llu KB）%s", dir.UTF8String, !had ? "本来没有" : ok ? "已清" : "【红】清不掉", n, b >> 10, ok ? "" : e.localizedDescription.UTF8String);
+    }
+    if (kept) { [fm createDirectoryAtPath:keep.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        BOOL w = [kept writeToFile:keep atomically:YES]; LOG("首装级冷启动：保留云端种子 %s（%lu 字节）%s", keep.UTF8String, (unsigned long)kept.length, w ? "" : "【红】写不回"); }
+}
+static void library_play_now(const char *gid, S2ASceneDelegate *sd) {
+    if (!atomic_load(&g_game_picked)) crash_auto_off(gid);
+    cold_first_install_wipe(gid);
+    { char d[1024]; s2a_container_docs(d, sizeof d); s2a_cloud_seed_fetch(d, gid, 0); }   // 开这一款：后台补取 / 按 ETag 比对云端管线种子（没有就取、下载站变了才重取），不等它
+    library_play_go(gid, sd);
+}
 static void library_play(const char *gid, void *ctx) {   // 主线程（s2a_shell.h 约定）
     S2ASceneDelegate *sd = (__bridge S2ASceneDelegate *)ctx;
-    if (atomic_load(&g_game_picked)) {
-        LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
-        top_alert(sd.window, @"请关掉 App 重新打开", @"同一次打开只能玩一款游戏。请从后台划掉 App 后重新打开，再选这款。"); return;
+    // iOS / iPadOS 18.0.x：系统自己的上屏断言（ios/os_notice.h），开局前提示一次升级系统，只有「知道了」，点了照常开局（认得出的风险让玩家确认后继续）
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion; NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (s2a_os_18_0_affected(v.majorVersion, v.minorVersion) && ![ud boolForKey:@"S2AOS180NoticeShown"]) {
+        LOG("系统版本提示：%ld.%ld.%ld 上屏有系统断言，开局前提示一次升级到 18.1 或更新", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion);
+        char *g = strdup(gid);
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"app.os180.title") message:S2AL(@"app.os180.body") preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x) {
+            [ud setBool:YES forKey:@"S2AOS180NoticeShown"]; library_play_now(g, sd); free(g); }]];
+        UIViewController *p = sd.window.rootViewController; while (p.presentedViewController) p = p.presentedViewController; [p presentViewController:a animated:YES completion:nil];
+        return;
     }
+    library_play_now(gid, sd);
+}
+// 程序约定号对不上本宿主的款（游戏号 → 1 / 0）：s2a_shell_game_needs_host_update 的缓存，点开被拒时也写进来
+static NSMutableDictionary<NSString *, NSNumber *> *g_host_update;
+// 程序包签名本机不认的款：点开被拒（S2A_SELECT_NEEDS_RESIGN）时记下这款程序包清单的修改时间（纳秒）。程序包换过（电脑重推、手机重签）时间就变，
+//   不再算被拒；手机上导入了签名证书（S2ASigningCertChanged）全部清掉：起局时用新证书重签，不用重开 App。清单读不到记 -1（同样一变就清）
+static NSMutableDictionary<NSString *, NSNumber *> *g_reinstall;
+static long long program_cat_mtime(const char *gid) {
+    char root[1024], p[1300]; struct stat st;
+    if (s2a_program_games_root(root, sizeof root, getenv("HOME")) || snprintf(p, sizeof p, "%s/%s/program/catalogue.json", root, gid) >= (int)sizeof p || stat(p, &st)) return -1;
+    return (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+}
+// 每款签名状态（s2a_shell.h s2a_shell_game_sign_state；判据 ios/sign_state.m）：库每秒重判，按（程序包清单修改时间、证书代数、被拒没有）缓存，变了才重读那几个小文件。
+//   证书代数：手机上导入了证书（cert_import.m 发 S2ASigningCertChanged）加一，同时清被拒记录、让库立刻重判 → 卡片自己回「可以玩」
+int s2a_sign_state_at(const char *home, const char *catalogue, int rejected);   // ios/sign_state.m
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *g_sign_cache;   // 游戏号 → [清单时间, 证书代数, 被拒, 状态]
+static long g_cert_gen;
+static void sign_watch_certs(void) {
+    static int once; if (once++) return;
+    [NSNotificationCenter.defaultCenter addObserverForName:@"S2ASigningCertChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *n) {
+        g_cert_gen++; NSUInteger k = g_reinstall.count; [g_reinstall removeAllObjects];
+        LOG("游戏库：签名证书换了，清掉 %lu 款「签名被拒」记录、重判各款签名状态", (unsigned long)k);
+        if (s2a_shell_refresh) s2a_shell_refresh();
+    }];
+}
+int s2a_shell_game_sign_state(const char *gid) {
+#if !TARGET_OS_TV
+    if (s2a_d2r_matches(gid)) return 0;
+#endif
+    if (!gid || !*gid) return 0;
+    sign_watch_certs();
+    long long mt = program_cat_mtime(gid); NSNumber *rj = g_reinstall[@(gid)];
+    if (rj && rj.longLongValue != mt) { [g_reinstall removeObjectForKey:@(gid)]; rj = nil; LOG("游戏库：%s 的程序包换过了，不再算签名被拒", gid); }
+    if (!g_sign_cache) g_sign_cache = [NSMutableDictionary dictionary];
+    NSArray<NSNumber *> *c = g_sign_cache[@(gid)];
+    if (c && c[0].longLongValue == mt && c[1].longValue == g_cert_gen && c[2].boolValue == (rj != nil)) return c[3].intValue;
+    char root[1024], p[1300]; int st = 0;
+    if (mt >= 0 && !s2a_program_games_root(root, sizeof root, getenv("HOME")) && snprintf(p, sizeof p, "%s/%s/program/catalogue.json", root, gid) < (int)sizeof p)
+        st = s2a_sign_state_at(getenv("HOME"), p, rj != nil);
+    else st = rj ? 5 : 0;
+    if (!c || c[3].intValue != st) LOG("游戏库：%s 签名状态 %d（0 可玩 / 1 没证书 / 2 证书团队不符 / 3 证书已换 / 4 签名格式老 / 5 只能电脑重装 / 6 证书不是装 App 的那张 / 7 包名与描述文件 App ID 不符、重签被拒）", gid, st);
+    g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
+    return st;
+}
+// 出包末尾预建开局管线（ios/onphone_pack.m stage_prebuild）把本进程绑定到那一款：图形层已按它建了设备、读了映射表、开了归档（一进程一款，
+//   同开局之后）。只在还没开过局、没绑过别款时绑上（回 0）；同一款再绑也回 0。出包线程调，主线程读：先写号再置标记
+static char g_bound_gid[17]; static _Atomic int g_bound;
+int s2a_app_bind_game(const char *gid) {
+    if (atomic_load(&g_game_picked)) return 1;
+    if (atomic_load(&g_bound)) return strcmp(g_bound_gid, gid) ? 1 : 0;
+    snprintf(g_bound_gid, sizeof g_bound_gid, "%s", gid); atomic_store(&g_bound, 1);
+    LOG("游戏库：本进程已为 %s 预建开局管线，同一进程只开这一款", gid);
+    return 0;
+}
+static void library_play_go(const char *gid, S2ASceneDelegate *sd) {
+    if (atomic_load(&g_game_picked) || (atomic_load(&g_bound) && strcmp(g_bound_gid, gid))) {
+        if (atomic_load(&g_game_picked)) LOG("游戏库：同一进程第二次 Play %s，拒绝（一进程一款）", gid);
+        else LOG("游戏库：本进程已为 %s 预建开局管线，Play %s 拒绝（一进程一款）", g_bound_gid, gid);
+        top_alert(sd.window, S2AL(@"app.library.reopen.title"), S2AL(@"app.library.reopen.message")); return;
+    }
+#if !TARGET_OS_TV
+    if (s2a_d2r_matches(gid)) {
+        NSString *reason = nil;
+        if (s2a_d2r_open(sd.window, &reason)) {
+            atomic_store(&g_game_picked, 1);
+        } else {
+            top_alert(sd.window, @"D2R-Mobile", reason);
+        }
+        return;
+    }
+#endif
     const char *why = s2a_launch_ctx_select(gid);
-    if (why) { top_alert(sd.window, @"这款游戏打不开", @(why)); return; }
+    // why 是 launchctx.c 的内部原因（路径 / errno，已进 host.log「选游戏…被拒」）：屏上按类别说人话 + 下一步，原文只进日志 / 诊断（v0.3.1）
+    if (why) {
+        int kind = s2a_launch_ctx_select_kind();
+        if (kind == S2A_SELECT_NEEDS_RESIGN) {   // 签名本机不认（通用壳 11-16）：不弹窗，回游戏库按原因标（s2a_shell_game_sign_state：手机上缺能用的证书 → 「需要签名证书」直接导；有证书仍被拒 → 电脑上重装）
+            if (!g_reinstall) g_reinstall = [NSMutableDictionary dictionary];
+            g_reinstall[@(gid)] = @(program_cat_mtime(gid));
+            LOG("游戏库：%s 的程序库签名本机不认，记下、库按原因重判（签名状态 %d）", gid, s2a_shell_game_sign_state(gid));
+            if (s2a_shell_refresh) s2a_shell_refresh();
+            return;
+        }
+        if (kind == S2A_SELECT_NEEDS_UPDATE) {
+            // 程序按别的约定号出：不弹窗，回游戏库在这款卡片上标「需要在电脑上更新」（预判没读到时的兜底；原因已进 host.log）
+            if (!g_host_update) g_host_update = [NSMutableDictionary dictionary];
+            g_host_update[@(gid)] = @1;
+            if (s2a_shell_refresh) s2a_shell_refresh();
+            return;
+        }
+        top_alert(sd.window, S2AL(@"app.library.cantOpen"), kind == S2A_SELECT_APP_INCOMPLETE ? S2AL(@"app.library.cantOpen.incomplete")
+                  : kind == S2A_SELECT_STORAGE ? S2AL(@"app.library.cantOpen.storage") : S2AL(@"app.library.cantOpen.message"));
+        return;
+    }
     atomic_store(&g_game_picked, 1);
+    g_s2a_prev_last_game = [NSUserDefaults.standardUserDefaults stringForKey:@"S2ALastGameId"] ?: @"";   // 覆盖前记下上一局是哪款：起局前「回到上一份存档」按它认上一局死的是不是这一款（save_transfer.m）
+    [NSUserDefaults.standardUserDefaults setObject:@(gid) forKey:@"S2ALastGameId"];   // 诊断包在库里导出时认这一款（diag.m last_container_game_root）
     s2a_boot_rebase("点 Play（多款容器选了游戏、启动上下文已冻结）");   // 起局计时从这里算，库界面停留不计
     LOG("游戏库：选了 %s，%s", gid, s2a_host_pre_ui_checks());
+    {   // 出包版本 / 运行版本（12-03）：起局日志第一屏两行对照，诊断卡头读它（private-tools ops/diag_card.py）
+        const s2a_launch_ctx *lc = s2a_launch_ctx_get(); char pc[S2A_LCTX_PATH] = "", pk[400], rn[300];
+        if (lc && lc->from_program && s2a_program_catalogue_path(pc, sizeof pc, lc->game_data)) pc[0] = 0;
+        NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+        NSString *rv = info[@"S2ADisplayVersion"] ?: info[@"CFBundleShortVersionString"] ?: @"", *rb = info[@"S2ACommit"] ?: @"";
+        s2a_version_lines(pc, gid, rv.UTF8String, rb.UTF8String, pk, sizeof pk, rn, sizeof rn);
+        LOG("%s", pk); LOG("%s", rn);
+    }
     [sd enterGame];
 }
 // 游戏库按款核资源包（11-07 Duo「游戏没能启动：系统功能没能准备好」：库里对资源包不在机上的款仍给 Play，服务层读 资源包/exefs/main.npdm 抛 DirectoryNotFound）。
 //   库界面（S2ArmShellHost）经 s2a_shell.h 的这两个口问 / 报；这里是强定义，盖过 S2ArmShellBridge 里的弱缺省。判据同起局前的导入闸门（pack_apply.c s2a_import_state，
 //   按本款文档根 Documents/games/<游戏号>）：就绪或已拷到待解开（Play 后闸门解开）= 可开始；不在 / 不完整 = 库里「需要游戏数据」、点了给下面的说明
 static __weak UIWindow *g_lib_window;
-int s2a_import_state_game(const char *proc_docs, const char *gid);   // pack_apply.c
-static int game_pack_state(const char *gid) { char d[1024]; s2a_container_docs(d, sizeof d); return s2a_import_state_game(d, gid); }
-int s2a_shell_game_data_ready(const char *gid) {
-    int st = game_pack_state(gid);
-    return st == 0 || st == 1;   // S2A_IMPORT_READY / S2A_IMPORT_PENDING
+int s2a_import_state_game_quick(const char *proc_docs, const char *gid);   // pack_apply.c
+static int game_pack_state(const char *gid) { char d[1024]; s2a_container_docs(d, sizeof d); return s2a_import_state_game_quick(d, gid); }
+static void test_picker(void);
+// 库界面一出现就给装着的各款补取云端管线种子（11-28：原先只在导入 .s2arm 时、或点开始那一刻才取；电脑推送装的款首装时种子起局后十几秒才到，
+//   本局清单已定，开局 2–3 分钟进新场景时约 550 条首遇一条条现编、出图停住 30 秒）。在库里停几秒，首装第一次点开始时清单就是满的；
+//   来不及下完的由直连层把中途到的种子另起一批后台预热兜底（nvn_mtl.m s2a_warm_cloud_arrived）。已有种子的款 s2a_cloud_seed_fetch 按 ETag 比对、没变不重取（force 0）
+static void cloud_seed_prefetch(void) {
+    char root[1024], d[1024]; if (s2a_program_games_root(root, sizeof root, getenv("HOME"))) return;
+    s2a_container_docs(d, sizeof d); int n = 0;
+    for (NSString *g in [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(root) error:nil]) {
+        if (g.length != 16 || [g rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet].location != NSNotFound) continue;
+        s2a_cloud_seed_fetch(d, g.UTF8String, 0); n++;
+    }
+    LOG("云端管线种子：游戏库出现，%d 款按需补取（已有的按 ETag 比对，没变不重取）", n);
 }
-static void library_pack_help(NSString *gid, BOOL again) {
-    int st = game_pack_state(gid.UTF8String);
+void s2a_shell_library_appeared(void) {
+    static int once; if (once++) return;
+    BOOT_MARK("游戏库界面可操作"); test_picker(); cloud_seed_prefetch();
+#if !TARGET_OS_TV
+    void s2a_pipelines_bg_kick(const char *); s2a_pipelines_bg_kick(NULL);   // ios/onphone_pack.m：上次没编完的装完后台基础管线接着编（被杀 / 玩着退出不丢进度）
+    void s2a_onphone_pack_offer_resume(void); s2a_onphone_pack_offer_resume();   // 上次出包没做完（被杀 / 失败）：弹出包页等玩家继续或放弃
+    void s2a_onphone_pack_test_action(void); s2a_onphone_pack_test_action();   // 验收用测试开关 S2A_ONPHONE_ACTION（不设时什么都不做）
+#endif
+}
+int s2a_game_install_state(const char *proc_docs, const char *gid);   // pack_apply.c
+int s2a_shell_game_install_state(const char *gid) {
+#if !TARGET_OS_TV
+    if (s2a_d2r_matches(gid)) return 1;
+#endif
+    char docs[1024];
+    s2a_container_docs(docs, sizeof docs);
+    return s2a_game_install_state(docs, gid);
+}
+int s2a_img_scan_source(const char *proc_docs, const char *dir, const char *srcid, const char *skip); int s2a_pack_source_forget(const char *proc_docs, const char *srcid);   // pack_apply.c
+int s2a_shell_scan_game_source(const char *dir, const char *source_id, const char *skip) { char d[1024]; s2a_container_docs(d, sizeof d); return s2a_img_scan_source(d, dir, source_id, skip); }
+int s2a_shell_forget_game_source(const char *source_id) { char d[1024]; s2a_container_docs(d, sizeof d); return s2a_pack_source_forget(d, source_id); }
+// 程序约定号对不上本宿主（runtime s2a_launch_ctx_game_needs_update）：每款读一次清单后记下，点开被拒的（S2A_SELECT_NEEDS_UPDATE）也记上；
+//   库每秒重判只查这里。主线程（s2a_shell.h）
+int s2a_shell_game_needs_host_update(const char *gid) {
+#if !TARGET_OS_TV
+    if (s2a_d2r_matches(gid)) return 0;
+#endif
+    if (!gid || !*gid) return 0;
+    if (!g_host_update) g_host_update = [NSMutableDictionary dictionary];
+    NSString *k = @(gid); NSNumber *v = g_host_update[k];
+    if (!v) { v = @(s2a_launch_ctx_game_needs_update(gid)); g_host_update[k] = v; if (v.intValue) LOG("游戏库：%s 的程序约定号对不上本宿主，卡片标「需要在电脑上更新」", gid); }
+    return v.intValue;
+}
+// 直连着色器库只有别的翻译链版本（runtime s2a_launch_ctx_game_direct_stale）：库里照样可玩、卡片说一句（s2a_shell.h）。只读一个目录、不缓存：电脑上更新这款后下一秒就消失
+int s2a_shell_game_direct_stale(const char *gid) { return gid && *gid ? s2a_launch_ctx_game_direct_stale(gid) : 0; }
+// 库里后台解开传完的那款（装机阶段 2，s2a_shell.h）：同一条 s2a_pack_apply（解包日志、.applied、清旧文件都同起局闸门），同时只解一款；
+//   解的时候关自动锁屏（锁屏 = 挂起 = 解包停住），进度经 s2a_pack_apply_progress 记下给库画蒙版，解完回主线程让库重判
+unsigned s2a_pack_repair_tree(const char *dir); int s2a_pack_apply(const char *docs); extern void (*s2a_pack_apply_progress)(int done, int total); const char *s2a_pack_apply_failure(void); const char *s2a_pack_apply_code(void);   // pack_apply.c
+// 装机 / 导入失败按码说人话（11-11 维护者：原文和码只进诊断，不上屏）：码表 launchers/shared/experience.v1.json errors.items，
+//   「标题 + 下一步」由 launchers/shared/experience_strings.py 出包时生成进包里的 S2ArmHost.strings（键 error.<码>.title / .next，仓库表里不放）。
+//   规格里查不到的码一律按 ios_install_unknown（键是拼出来的，不走 S2AL 字面量）
+//   alert = 1：手机上只有「好」的提示框（.s2arm 导入、「放这里导入」认领）——下一步先取 error.<码>.nextAlert（不叫玩家点没有的「重试」，
+//     errors.py PHONE_ALERT_RECOVERY），没有再取 .next；游戏库卡片「安装没完成」下面有「重试」按钮，用 .next（12-01 D-Y2GA）。
+//   空间不够（ios_install_no_space）时在下一步前写手机现在剩多少（s2a_ios_free_important：「重要用途」口径，电视上按 statfs；读不到 = 0 就不写）。
+//   不写「这款要多少」：.s2arm 是 zstd 压缩的，导入时先解成临时 tar 再拆开，峰值要的空间是解压后大小的约两倍、文件大小说明不了，写了会错
+static NSString *space_left_text(void) {
+    char d[1024]; if (s2a_container_docs(d, sizeof d) <= 0) return nil;
+    uint64_t left = s2a_ios_free_important(d);
+    return left ? [NSString stringWithFormat:S2AL(@"error.space.left"), [NSByteCountFormatter stringFromByteCount:(long long)left countStyle:NSByteCountFormatterCountStyleFile]] : nil;
+}
+static NSString *install_error_text_ex(const char *code, int alert) {
+    NSString *(^get)(NSString *, NSString *) = ^NSString *(NSString *c, NSString *part) {
+        NSString *k = [NSString stringWithFormat:@"error.%@.%@", c, part], *v = [NSBundle.mainBundle localizedStringForKey:k value:@"" table:@"S2ArmHost"];
+        return v.length && ![v isEqualToString:k] ? v : nil; };
+    NSString *c = code && *code ? @(code) : @"ios_install_unknown", *title = get(c, @"title"), *next = (alert ? get(c, @"nextAlert") : nil) ?: get(c, @"next");
+    if (!title || !next) { c = @"ios_install_unknown"; title = get(c, @"title"); next = get(c, @"next"); }
+    NSString *nums = [c isEqualToString:@"ios_install_no_space"] ? space_left_text() : nil;
+    return [NSString stringWithFormat:S2AL(@"error.sentence"), title ?: c, nums ? [nums stringByAppendingString:next ?: @""] : next ?: @""];
+}
+static NSString *install_error_text(const char *code) { return install_error_text_ex(code, 0); }   // 游戏库卡片（有「重试」）
+static char g_inst_gid[32]; static atomic_int g_inst_busy, g_inst_done, g_inst_total;
+static void inst_progress(int done, int total) { atomic_store(&g_inst_done, done); atomic_store(&g_inst_total, total); }
+// 单一 IMG 的分段进度（pack_apply.c s2a_pack_apply_phase，v0.3.0）：1 解开推送包（包数）/ 2 从 game.img 解小文件（字节）/ 3 核对机上文件（文件数）。
+//   弱引用：引擎还没有这个回调时（旧 pack_apply.c）不挂，库照旧按 s2a_pack_apply_progress 画一段进度
+extern void (*s2a_pack_apply_phase)(int phase, uint64_t done, uint64_t total) __attribute__((weak_import));
+static atomic_int g_inst_phase; static _Atomic uint64_t g_inst_pdone, g_inst_ptotal;
+static void inst_phase(int phase, uint64_t done, uint64_t total) { atomic_store(&g_inst_phase, phase); atomic_store(&g_inst_pdone, done); atomic_store(&g_inst_ptotal, total); }
+static NSMutableDictionary<NSString *, NSString *> *g_inst_fail;   // 主线程：游戏号 → 最后一次解开失败的原因（成功后清掉）
+int s2a_shell_install_phase(const char *gid, int *phase, double *fraction) {   // 主线程
+    if (!atomic_load(&g_inst_busy) || !gid || strcmp(gid, g_inst_gid)) return 0;
+    int p = atomic_load(&g_inst_phase); uint64_t done = atomic_load(&g_inst_pdone), total = atomic_load(&g_inst_ptotal);
+    if (!p) { done = (uint64_t)atomic_load(&g_inst_done); total = (uint64_t)atomic_load(&g_inst_total); }
+    *phase = p; *fraction = total ? (double)done / (double)total : -1; return 1;
+}
+const char *s2a_shell_install_failure(const char *gid) {   // 主线程
+    static char out[600]; NSString *why = gid ? g_inst_fail[@(gid)] : nil;
+    if (!why.length) return NULL;
+    strlcpy(out, why.UTF8String, sizeof out); return out;
+}
+static atomic_int g_games_repairing = 1;   // 首次清点容器 / 资源包挪位（img_scan_bg）完成之前算「在查」：冷启动库先于扫描出现时也不抢着解包
+int s2a_shell_install_game(const char *gid) {   // 主线程（s2a_shell.h 约定）
+    if (atomic_load(&g_games_repairing)) return 0;   // 还在清点 / 挪资源包：先不解，库下一秒重判再起
+    if (!gid || strlen(gid) != 16 || strchr(gid, '/') || atomic_exchange(&g_inst_busy, 1)) return 0;
+    strlcpy(g_inst_gid, gid, sizeof g_inst_gid); atomic_store(&g_inst_done, 0); atomic_store(&g_inst_total, 0);
+    atomic_store(&g_inst_phase, 0); atomic_store(&g_inst_pdone, 0); atomic_store(&g_inst_ptotal, 0);
+    char d[1024]; s2a_container_docs(d, sizeof d);
+    NSString *docs = [NSString stringWithFormat:@"%s/games/%s", d, gid], *name = @(gid);
+    LOG("游戏库：后台解开 %s", gid); s2a_ios_keep_awake(1);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        s2a_pack_apply_progress = inst_progress; if (&s2a_pack_apply_phase) s2a_pack_apply_phase = inst_phase;
+        int rc = s2a_pack_apply(docs.fileSystemRepresentation);
+        s2a_pack_apply_progress = NULL; if (&s2a_pack_apply_phase) s2a_pack_apply_phase = NULL;
+        NSString *why = rc ? install_error_text(s2a_pack_apply_code()) : nil;   // 屏上一句人话；原文与码进日志
+        if (rc) LOG("【红】游戏库：解开 %s 没成（%s）：%s", name.UTF8String, s2a_pack_apply_code(), s2a_pack_apply_failure()); else LOG("游戏库：%s 解开了", name.UTF8String);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!g_inst_fail) g_inst_fail = [NSMutableDictionary new];
+            if (why.length) g_inst_fail[name] = why; else [g_inst_fail removeObjectForKey:name];   // 卡片上「安装没完成」下面显示这一句，「重试」成功后清掉
+            s2a_ios_keep_awake(0); g_inst_gid[0] = 0; atomic_store(&g_inst_busy, 0); s2a_shell_refresh();
+        });
+    });
+    return 1;
+}
+int s2a_shell_install_wait(void) { return atomic_load(&g_games_repairing) ? 2 : atomic_load(&g_inst_busy) ? 1 : 0; }   // 主线程（s2a_shell.h）
+int s2a_shell_install_progress(const char *gid, int *done, int *total) {   // 主线程
+    if (!atomic_load(&g_inst_busy) || !gid || strcmp(gid, g_inst_gid)) return 0;
+    *done = atomic_load(&g_inst_done); *total = atomic_load(&g_inst_total); return 1;
+}
+// 「需要游戏数据 / 重新检查」：快判（.applied 等于清单）不成立时 game_pack_state 退回逐文件核对，一款约 10 万文件要几秒，放主线程会被 iOS 看门狗强杀
+//   （#438 0x8BADF00D：0.2.1 回前台主线程核对 > 2.5 秒，系统结束请求 5 秒到点）。核对挪到后台队列，核完回主线程刷新 / 给说明；
+//   超过 0.3 秒还没核完就先弹「正在检查…」（快判成立时几毫秒就回来，不闪这一下）。同时只核一款，核着时再点不重复起
+static atomic_int g_pack_checking;
+static UIViewController *lib_top(void) { UIViewController *top = g_lib_window.rootViewController; while (top.presentedViewController) top = top.presentedViewController; return top; }
+// 测试开关 S2A_TEST_PICKER=cheats|saves|cloud（复现 / 复验「点金手指导入、云存档选文件夹就卡死」）：库界面可操作后自动弹出和按钮同一个系统文件选择器
+//   （cheats = vpad_cheats.m s2a_cheats_import_picker、cloud = 壳 CloudSaves.swift 同一个、saves = save_transfer.m 导入那个配置），
+//   日志记弹出 / 弹完的时刻，60 秒内主线程每卡住 200 ms 以上记一行（看门狗线程每 100 ms 往主线程投一次）。不设开关时什么都不做
+#if TARGET_OS_TV   // 电视没有系统文件选择器
+static void test_picker(void) {}
+#else
+UIDocumentPickerViewController *s2a_cheats_import_picker(void);   // vpad_cheats.m
+void s2a_shell_test_cloud_picker(void) __attribute__((weak_import));   // 壳 CloudSaves.swift（缺省出壳不带库界面时没有）
+@interface S2ATestPickerDelegate : NSObject <UIDocumentPickerDelegate> @end
+@implementation S2ATestPickerDelegate
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls { LOG("测试选择器：选了 %lu 个", (unsigned long)urls.count); }
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)c { LOG("测试选择器：取消"); }
+@end
+static void test_picker(void) {
+    const char *kind = getenv("S2A_TEST_PICKER");
+    if (!kind || !*kind) return;
+    static S2ATestPickerDelegate *delegate; delegate = [S2ATestPickerDelegate new];
+    double t0 = CFAbsoluteTimeGetCurrent();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{   // 看门狗：主线程多久没回应
+        for (int i = 0; i < 600; i++) {
+            double sent = CFAbsoluteTimeGetCurrent();
+            __block _Atomic int back = 0;
+            dispatch_async(dispatch_get_main_queue(), ^{ back = 1; });
+            usleep(100000);
+            if (!back) {
+                while (!back) usleep(10000);
+                double stall = (CFAbsoluteTimeGetCurrent() - sent) * 1000;
+                if (stall >= 200) LOG("测试选择器：主线程卡住 %.0f ms（弹出后 %.1f 秒起）", stall, sent - t0);
+            }
+        }
+        LOG("测试选择器：看门狗 60 秒结束");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!strcmp(kind, "cloud")) {
+            if (!s2a_shell_test_cloud_picker) { LOG("测试选择器：这个壳没带库界面，没有云存档选择器"); return; }
+            LOG("测试选择器：弹出 cloud（库可操作后 %.1f 秒）", CFAbsoluteTimeGetCurrent() - t0);
+            s2a_shell_test_cloud_picker();
+            return;
+        }
+        UIDocumentPickerViewController *p;
+        if (!strcmp(kind, "saves")) {
+            p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+            p.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+        } else {
+            p = s2a_cheats_import_picker();
+        }
+        p.delegate = delegate;
+        double t1 = CFAbsoluteTimeGetCurrent();
+        LOG("测试选择器：弹出 %s（库可操作后 %.1f 秒）", kind, t1 - t0);
+        [lib_top() presentViewController:p animated:YES completion:^{ LOG("测试选择器：弹完 %.0f ms", (CFAbsoluteTimeGetCurrent() - t1) * 1000); }];
+    });
+}
+#endif
+static void library_pack_help_show(NSString *gid, BOOL again, int st);
+// 玩家把 game.img 放进「文件」里 S2Arm 的「放这里导入」文件夹（v0.3.0，自签 / 侧载玩家）：挪进本款资源包根（pack_apply.c s2a_img_scan）。
+//   冷启动挂库、回前台、库里「重新检查」时扫；已选游戏（起局后）不扫。挪好了让库重判
+int s2a_img_scan(const char *proc_docs);   // pack_apply.c
+void s2a_cert_scan_import_dirs(void);   // cert_import.m：「放这里导入」里的 .p12 / .pfx（签名证书，问密码后导入）
+BOOL s2a_cert_handle_url(NSURL *url);   // cert_import.m：SideStore 交回签名证书的回调 s2arm://sidestore-cert
+const char *s2a_img_scan_failure(void); const char *s2a_img_scan_code(void);   // pack_apply.c：最近一次认领失败的原因 / 码（空串 = 没失败）
+const char *s2a_img_scan_noshaders(void);   // pack_apply.c：这次认领里不带着色器库的文件名（空串 = 没有）
+const char *s2a_img_scan_pairmiss(void);   // pack_apply.c：这次扫描里和 .s2arm 程序包配不上的 game.img / .s2arm 文件名（空串 = 没有）
+const char *s2a_img_scan_skipped(void);   // pack_apply.c：这次扫描跳过的着色器更新包（和当前游戏版本不配套）文件名（空串 = 没有）
+static int img_scan_now(void) {   // 后台线程。几个入口（挂库 / 回前台 / 文件夹有写入 / 库里「重新检查」）可能同时进来：一次只扫一个，免得两边去挪同一个文件
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (atomic_load(&g_game_picked)) return 0;
+    pthread_mutex_lock(&mu);
+    char d[1024]; s2a_container_docs(d, sizeof d); int n = atomic_load(&g_game_picked) ? 0 : s2a_img_scan(d);
+    pthread_mutex_unlock(&mu);
+    if (n > 0) LOG("资源导入：从「文件」里认出并放好 %d 个游戏资源包（game.img）", n);
+    return n;
+}
+// 认领失败（格式号不认识、挪不动等，pack_apply.c s2a_img_scan_failure）：在游戏库上弹一次原因。同一句只弹一次，回前台重扫不刷屏
+static void img_scan_report(void) {   // 主线程
+    // 认领的文件不带着色器库（资源包文件夹里的 game.img 按设计不带）：玩家该用导出的完整 .img，缺着色器能跑只是兜底——告诉他文件不完整、该换哪一份，不拦（同一个文件名只说一次）
+    { static char told[256]; const char *f = s2a_img_scan_noshaders();
+      if (f && *f && strcmp(f, told) && g_lib_window) {
+          strlcpy(told, f, sizeof told);
+          UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"img.noShaders.title")
+              message:[NSString stringWithFormat:S2AL(@"img.noShaders.body"), @(f)] preferredStyle:UIAlertControllerStyleAlert];
+          [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
+          [lib_top() presentViewController:a animated:YES completion:nil];
+          return;   // 一次只弹一个；认领失败的那句下次回前台再说
+      } }
+    // game.img 和 .s2arm 程序包不是同一次导出（D-87BR）：照常导入，提示一次（同一个文件名只说一次）
+    { static char told[256]; const char *f = s2a_img_scan_pairmiss();
+      if (f && *f && strcmp(f, told) && g_lib_window) {
+          strlcpy(told, f, sizeof told);
+          UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"img.pairMismatch.title")
+              message:[NSString stringWithFormat:S2AL(@"img.pairMismatch.body"), @(f)] preferredStyle:UIAlertControllerStyleAlert];
+          [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
+          [lib_top() presentViewController:a animated:YES completion:nil];
+          return;
+      } }
+    // 着色器更新包和当前游戏版本不配套（维护者 11-17：替玩家判，不套用、不报错）：说一句已跳过，游戏照常玩（同一个文件只说一次）
+    { static char told[256]; const char *f = s2a_img_scan_skipped();
+      if (f && *f && strcmp(f, told) && g_lib_window) {
+          strlcpy(told, f, sizeof told);
+          UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"img.updateSkipped.title")
+              message:[NSString stringWithFormat:S2AL(@"img.updateSkipped.body"), @(f)] preferredStyle:UIAlertControllerStyleAlert];
+          [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
+          [lib_top() presentViewController:a animated:YES completion:nil];
+          return;
+      } }
+    static char shown[600]; const char *why = s2a_img_scan_failure();
+    if (!why || !*why || !strcmp(why, shown) || !g_lib_window) return;
+    strlcpy(shown, why, sizeof shown);
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"img.scanFailed.title") message:install_error_text_ex(s2a_img_scan_code(), 1) preferredStyle:UIAlertControllerStyleAlert];   // 原文已进日志（img_scan_dir）
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
+    [lib_top() presentViewController:a animated:YES completion:nil];
+}
+// App 容器里属主不是 App 的条目（#569；维护者 11-15 定：不迁移、不驻留、不靠电脑）：App 改不了也删不掉，只有删除重装能清。
+//   每进程第一次扫之前清点一次（pack_apply.c s2a_foreign_scan），读数进日志 / 诊断；只在真有影响时对玩家说：占用 ≥ 2 GB 时在库上说一次占了多少、
+//   为什么删不掉、怎么办（先导出存档 → 删除重装 S2Arm → 导回存档）。写不进导致装不上 / 起不了的，由解包失败码 ios_install_dir_unwritable 那条说
+unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n);   // pack_apply.c
+static uint64_t g_foreign_bytes;
+static void foreign_report(void) {   // 主线程
+    if (g_foreign_bytes < (2ull << 30) || !g_lib_window) return;
+    NSString *gb = [NSString stringWithFormat:@"%.1f", g_foreign_bytes / 1073741824.0];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:S2AL(@"container.locked.title")
+        message:[NSString stringWithFormat:S2AL(@"container.locked.body"), gb] preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.gotIt") style:UIAlertActionStyleCancel handler:nil]];
+    [lib_top() presentViewController:a animated:YES completion:nil];
+}
+// 资源包挪出 Documents（v0.3.0，pack_apply.c s2a_pack_migrate）：#569 修复之后、认领之前，每进程第一次扫时做；迁移期间同 #569 不起解包。
+//   新位置（Library/Application Support/S2Arm）标「不进 iCloud 备份」（几十 GB 的资源包不该进备份，电脑上都有）；建好「放这里导入」文件夹（名字跟界面语言）
+int s2a_pack_migrate(const char *proc_docs, int *failed); const char *s2a_pack_migrate_failure(void);   // pack_apply.c
+extern const char *const s2a_img_import_dirs[2];   // pack_apply.c：认领扫的两个名字（中 / 英）
+static void pack_layout_prepare(const char *proc_docs) {   // 后台线程
+    int failed = 0, moved = s2a_pack_migrate(proc_docs, &failed);
+    if (moved || failed) LOG("资源包迁移：挪进 Library %d 款%s%s", moved, failed ? "，失败 " : "", failed ? s2a_pack_migrate_failure() : "");
+    char base[1100]; if (s2a_pack_base(base, sizeof base, proc_docs) > 0) {
+        NSURL *u = [NSURL fileURLWithPath:@(base) isDirectory:YES]; NSError *e = nil;
+        [NSFileManager.defaultManager createDirectoryAtURL:u withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) LOG("【红】资源包目录标「不进备份」没成：%s", e.localizedDescription.UTF8String);
+    }
+    // 导入文件夹：名字按界面语言取（img.importFolder，两份字符串表的值必须是 s2a_img_import_dirs 里的两个名字之一，认领才扫得到）；另一个名字的已在就不再建
+    NSString *name = S2AL(@"img.importFolder"); BOOL known = NO, exists = NO;
+    for (int i = 0; i < 2; i++) {
+        known |= [name isEqualToString:@(s2a_img_import_dirs[i])];
+        exists |= [NSFileManager.defaultManager fileExistsAtPath:[@(proc_docs) stringByAppendingPathComponent:@(s2a_img_import_dirs[i])]];
+    }
+    if (!known) LOG("【红】导入文件夹名「%s」不在认领扫的名单里（pack_apply.c s2a_img_import_dirs），不建", name.UTF8String);
+    else if (!exists) [NSFileManager.defaultManager createDirectoryAtPath:[@(proc_docs) stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:nil];
+}
+int s2a_dump_threads(const char *why);   // runtime/src/tdump.c
+static void import_watch_start(void);
+// 扫描走自己的串行队列、按「玩家在等」的档位（USER_INITIATED）：玩家看着游戏库等导入，原先 UTILITY 档在手机忙时排不上（11-17 测试设备：
+//   冷启动后台块打完「容器内属主」一行就再没下文，导入函数没被调用）。启动维护（属主清点 / 补写权限 / 迁移 / 程序包清理）15 秒没做完打一次全线程现场，卡在哪一步直接看得到
+static dispatch_queue_t img_scan_queue(void) {
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("s2a.img-scan", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+    return q;
+}
+static void img_scan_bg(void) {
+    dispatch_async(img_scan_queue(), ^{
+        static atomic_int checked; int r = 0;
+        if (!atomic_exchange(&checked, 1) && !atomic_load(&g_game_picked)) { char d[1024]; s2a_container_docs(d, sizeof d);
+            static atomic_int maint_done;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (!atomic_load(&maint_done)) { LOG("【红】启动维护 15 秒没做完（属主清点 / 补写权限 / 迁移 / 程序包清理），导入在它后面等：打全线程现场"); s2a_dump_threads("启动维护 15 秒没做完"); } });
+            char line[1600]; uint64_t fb = 0; if (s2a_foreign_scan(NSHomeDirectory().fileSystemRepresentation, &fb, line, sizeof line)) { LOG("【黄】%s", line); g_foreign_bytes = fb; r = 1; }
+            { unsigned fixed = s2a_pack_repair_tree(d);   // 先补 App 自己名下缺写权限的目录 / 文件（D-A76N），电脑端下一次推送就写得进
+              NSString *lib = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/S2Arm"]; fixed += s2a_pack_repair_tree(lib.fileSystemRepresentation);
+              if (fixed) LOG("启动：%u 个目录 / 文件是 App 自己的但缺写权限，已补回属主读写（D-A76N）", fixed); }
+            pack_layout_prepare(d);
+            int gc = s2a_program_gc(NSHomeDirectory().fileSystemRepresentation, time(NULL));   // 程序包旧版本目录（电脑端换上新版后留下的、推断了的）：启动时清，一进程一次
+            if (gc) LOG("程序包清理：本次启动清掉 %d 项", gc);
+            atomic_store(&maint_done, 1);
+            dispatch_async(dispatch_get_main_queue(), ^{ import_watch_start(); }); }   // 导入文件夹这时已建好：开始盯着它
+        atomic_store(&g_games_repairing, 0);
+        int n = img_scan_now();
+        dispatch_async(dispatch_get_main_queue(), ^{ if (n > 0 && s2a_shell_refresh) s2a_shell_refresh(); if (r) foreign_report(); if (!r || g_foreign_bytes < (2ull << 30)) img_scan_report(); if (!atomic_load(&g_game_picked)) s2a_cert_scan_import_dirs(); });   // 同一刻只弹一个框：迁移那次先说迁移，认领失败下次回前台重扫再说
+    });
+}
+static void img_scan_if_library(void) { if (g_lib_window) img_scan_bg(); }
+// App 开着时玩家往「放这里导入」里放文件也要导入（原先只在冷启动挂库 / 回前台时扫，开着放进去不动）：盯两个导入文件夹和 Documents 本身
+//   （文件夹被删了重建也认）的写入 / 改名 / 新增条目，静下来 1 秒再扫一次；还在拷的大文件由导入那边判「还在拷」、拷完最后一次写入再触发。已选游戏后 img_scan_now 不扫
+static void import_watch_start(void) {   // 主线程
+    static NSMutableDictionary<NSString *, dispatch_source_t> *watch; static dispatch_block_t pending;
+    if (!watch) watch = [NSMutableDictionary new];
+    char d[1024]; s2a_container_docs(d, sizeof d);
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithObject:@(d)];
+    for (int i = 0; i < 2; i++) [paths addObject:[@(d) stringByAppendingPathComponent:@(s2a_img_import_dirs[i])]];
+    for (NSString *p in paths) {
+        if (watch[p]) continue;
+        int fd = open(p.fileSystemRepresentation, O_EVTONLY); if (fd < 0) continue;   // 还没有这个名字的文件夹：Documents 那条源在它建出来时会再进来
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+            DISPATCH_VNODE_WRITE | DISPATCH_VNODE_EXTEND | DISPATCH_VNODE_LINK | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(src, ^{
+            unsigned long ev = dispatch_source_get_data(src);
+            if (ev & (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME)) { dispatch_source_cancel(src); [watch removeObjectForKey:p]; }   // 文件夹本身没了 / 改名：撤掉，下次再挂
+            if (pending) dispatch_block_cancel(pending);
+            pending = dispatch_block_create(0, ^{ pending = nil; import_watch_start(); img_scan_if_library(); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), pending);
+        });
+        dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+        watch[p] = src; dispatch_resume(src);
+    }
+}
+static void library_pack_help(NSString *gid, BOOL again) {   // 主线程
+    if (atomic_exchange(&g_pack_checking, 1)) { LOG("游戏库：%s 正在核对资源包，这次点击不重复起", gid.UTF8String); return; }
+    __block BOOL done = NO; __block UIAlertController *wait = nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (done) return;
+        UIViewController *top = lib_top(); if (!top) return;
+        wait = [UIAlertController alertControllerWithTitle:S2AL(@"app.packHelp.checking") message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [top presentViewController:wait animated:YES completion:nil];
+    });
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        img_scan_now();   // 玩家可能刚把 game.img 拷进「文件」：先认领再核
+        int st = game_pack_state(gid.UTF8String);
+        double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done = YES; atomic_store(&g_pack_checking, 0);
+            LOG("游戏库：%s 后台核对资源包 %.0f 毫秒，结果 %d（主线程没有等）", gid.UTF8String, ms, st);
+            if (wait && wait.presentingViewController) [wait dismissViewControllerAnimated:NO completion:^{ library_pack_help_show(gid, again, st); }];
+            else library_pack_help_show(gid, again, st);
+        });
+    });
+}
+static void library_pack_help_show(NSString *gid, BOOL again, int st) {   // 主线程
     if (st == 0 || st == 1) { LOG("游戏库：%s 资源包已就绪，刷新库界面", gid.UTF8String); if (s2a_shell_refresh) s2a_shell_refresh(); return; }
     BOOL broken = st == 3;   // S2A_IMPORT_BROKEN
     LOG("游戏库：%s 资源包%s，给导入说明%s", gid.UTF8String, broken ? "不完整" : "不在机上", again ? "（重新检查后仍不行）" : "");
     NSString *body = broken
-        ? @"这款游戏的资源只拷了一部分，多半是拷到一半断了。请在 Mac 上的 S2Arm 里对这款游戏再点一次「装到 iPhone」，它会把缺的补上。补好后点「重新检查」。"
-        : [NSString stringWithFormat:@"这款游戏的资源还不在手机上。请在 Mac 上的 S2Arm 里对这款游戏点「装到 iPhone」，资源会自动拷进来；"
-                                     "也可以用访达把它的「…资源包」文件夹拷进本 App「文件」里的 games/%@ 文件夹。放好后点「重新检查」。", gid];
-    if (again) body = [@"刚刚查过，还是没有完整的资源包。\n\n" stringByAppendingString:body];
-    UIWindow *w = g_lib_window; UIViewController *top = w.rootViewController; while (top.presentedViewController) top = top.presentedViewController;
+        ? S2AL(@"app.library.packBroken")
+        : S2AL(@"app.library.packMissing");
+    if (again) body = [S2AL(@"app.library.stillMissing") stringByAppendingString:body];
+    UIViewController *top = lib_top();
     if (!top) { LOG("【红】游戏库：没有窗口，导入说明画不出来"); return; }
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:broken ? @"游戏资源不完整" : @"还缺游戏资源" message:body preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; if (s2a_shell_refresh) s2a_shell_refresh(); }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"重新检查" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; library_pack_help(gid, YES); }]];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:broken ? S2AL(@"app.library.broken.title") : S2AL(@"app.library.missing.title") message:body preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"common.later") style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { (void)x; if (s2a_shell_refresh) s2a_shell_refresh(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:S2AL(@"app.packHelp.recheck") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; library_pack_help(gid, YES); }]];
     [top presentViewController:a animated:YES completion:nil];
 }
 void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h 约定）
     if (!gid || !*gid) return;
     library_pack_help(@(gid), NO);
 }
+// 同步页完了（同步成 / 失败玩家点开始 / 冲突先不处理）：换回游戏界面，接着走存档管理 → 起宿主（主线程）
+static void cloud_sync_done(void *ctx) {
+    S2ASceneDelegate *sd = (__bridge S2ASceneDelegate *)ctx;
+    sd.cloudSyncing = NO;
+    if (sd.previousRoot) { sd.window.rootViewController = sd.previousRoot; sd.previousRoot = nil; }
+    // App 正在后台：不起宿主，等系统下次进前台时再起；前台（激活或弹框盖着未激活）就接着起，开跑前由前台激活门等激活
+    UISceneActivationState a = sd.window.windowScene.activationState;
+    if (a == UISceneActivationStateForegroundActive || a == UISceneActivationStateForegroundInactive) [sd bootFromSceneState];
+}
+// 主屏小组件点封面（s2arm://play/<游戏号>，11-16 维护者：小组件进 0.5.0；Info.plist 的 CFBundleURLTypes 见 runtime/build.mk）：
+//   游戏库还开着 → 同玩家点「开始」（library_play：崩溃恢复 → 起局前检查 → 起宿主；资源不在手机上的款照常说明为什么开不了）；
+//   这一进程已经在玩（一进程一款）→ 只把 App 拉到前台，不弹「再开一款」的提示
+// 小游戏包 .s2arm（0.6.0 通用壳，电脑「导出」出的两件套之一）：从「文件」或别的 App 用 S2Arm 打开（Info.plist 的文档类型见 runtime/build.mk）→
+//   后台导入这一款（pack_apply.c s2a_s2arm_import：程序进 program/、派生件进 资源包/），导好刷新游戏库；game.img 照常放「放这里导入」认领。
+//   系统拷进 Documents/Inbox 的那份导完删掉；原地打开的（别处的原文件）不动。失败按码说人话（同导入文件夹认领失败）
+int s2a_s2arm_import(const char *proc_docs, const char *src, char *gid_out, size_t gid_n); const char *s2a_s2arm_import_code(void);   // pack_apply.c
+static void s2arm_open(NSURL *url) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        char d[1024], gid[17] = ""; s2a_container_docs(d, sizeof d);
+        int r = s2a_s2arm_import(d, url.fileSystemRepresentation, gid, sizeof gid);
+        NSString *code = r < 0 ? @(s2a_s2arm_import_code()) : nil;
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (!r && [url.path containsString:@"/Documents/Inbox/"]) [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        LOG(".s2arm 打开：%s → %s", url.lastPathComponent.UTF8String, !r ? gid : r > 0 ? "还没拷完，稍后再打开一次" : code.UTF8String);
+        if (!r) s2a_cloud_seed_fetch(d, gid, 1);   // 手机直导不经电脑出包：补取云端管线种子（ios/cloud_seed.m）
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!r) { if (s2a_shell_refresh) s2a_shell_refresh(); return; }
+            if (r < 0 && g_lib_window) top_alert(g_lib_window, S2AL(@"img.scanFailed.title"), install_error_text_ex(code.UTF8String, 1));
+        });
+    });
+}
+// 库卡片「导入 .s2arm…」（0.6.0 自签走查第 9、10 条：只放了 .img 的款、0.5 老款，在手机上就能补程序，不只给电脑路线）：
+//   文件选择器任何文件都能选（分享来的 .s2arm 扩展名可能被改），选好交 s2arm_open 导入；选的是别的款照样导（日志记一行）
+#if !TARGET_OS_TV
+@interface S2AS2armPicker : NSObject <UIDocumentPickerDelegate> @property (copy) NSString *gid; @end
+@implementation S2AS2armPicker
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)c; NSURL *u = urls.firstObject; if (!u) return;
+    LOG("游戏库：%s 的「导入 .s2arm…」选了 %s", self.gid.UTF8String, u.lastPathComponent.UTF8String);
+    s2arm_open(u);
+}
+@end
+void s2a_shell_pick_s2arm(const char *gid) {   // 主线程（s2a_shell.h）
+    static S2AS2armPicker *delegate; if (!delegate) delegate = [S2AS2armPicker new];
+    delegate.gid = gid ? @(gid) : @"";
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+    p.delegate = delegate; UIViewController *top = lib_top();
+    if (!top) { LOG("【红】游戏库：没有窗口，.s2arm 选择器开不出来"); return; }
+    s2a_present_picker(top, p, "s2arm-import");
+}
+// 长按卡片「导出这一款…」（0.6.3，GitHub #1793：分发证书玩家换签名重装后不想再从电脑整套重推）：后台生成这款的 <名>.s2arm + <名>.img
+//   （game_export.m，.img 是资源包 game.img——推送装的款是 romfs.img——的同卷硬链接，不拷副本），放本款文档根下的临时文件夹 game-exports/<随机名>/，交「文件」App 存走（asCopy）。
+//   选好或取消都清掉临时件（同 save_transfer.m 存档导出：玩家选的目标正是临时件本身时那个不删）；导不出按码说人话。同时只做一次
+#include "game_export.h"
+@interface S2AGameExporter : NSObject <UIDocumentPickerDelegate> @property (copy) NSString *gid, *dir; @property (copy) NSArray<NSString *> *files; @end
+static S2AGameExporter *g_gexp;
+static void gexp_clear(S2AGameExporter *x, NSArray<NSURL *> *kept) {
+    NSFileManager *fm = NSFileManager.defaultManager; BOOL keep = NO;
+    for (NSString *f in x.files) {
+        NSURL *u = [NSURL fileURLWithPath:f].URLByResolvingSymlinksInPath; BOOL mine = NO;
+        for (NSURL *k in kept) mine |= [k.URLByResolvingSymlinksInPath isEqual:u];
+        if (mine) { keep = YES; continue; }
+        NSError *e = nil;
+        if (![fm removeItemAtPath:f error:&e] && [fm fileExistsAtPath:f]) LOG("【黄】导出这一款：临时件 %s 没删掉：%s", f.UTF8String, e.localizedDescription.UTF8String);
+    }
+    if (!keep && x.dir) [fm removeItemAtPath:x.dir error:nil];
+}
+@implementation S2AGameExporter
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)c; LOG("导出这一款：%s 存到了 %s 等 %lu 处", self.gid.UTF8String, urls.firstObject.path.UTF8String, (unsigned long)urls.count);
+    gexp_clear(self, urls); g_gexp = nil;
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)c { (void)c; LOG("导出这一款：%s 玩家取消", self.gid.UTF8String); gexp_clear(self, nil); g_gexp = nil; }
+@end
+static NSString *gexp_text(int r, const char *why) {
+    switch (r) {
+    case S2A_GEXP_NO_PROGRAM: return S2AL(@"gameExport.noProgram");
+    case S2A_GEXP_IN_BUNDLE: return S2AL(@"gameExport.inBundle");
+    case S2A_GEXP_PARTIAL: return S2AL(@"gameExport.partial");
+    case S2A_GEXP_NO_IMG: return S2AL(@"gameExport.noImg");
+    default: return [NSString stringWithFormat:S2AL(@"gameExport.ioFailed"), @(why)];
+    }
+}
+void s2a_shell_export_game(const char *gid_c) {   // 主线程（s2a_shell.h）
+    if (!gid_c || strlen(gid_c) != 16) return;
+    if (g_gexp) { LOG("导出这一款：%s 上一次还没完，这次不接", g_gexp.gid.UTF8String); return; }
+    S2AGameExporter *x = [S2AGameExporter new]; x.gid = @(gid_c); g_gexp = x;
+    char d[1024]; s2a_container_docs(d, sizeof d); NSString *docs = @(d);
+    NSString *root = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"games/%@/game-exports", x.gid]];
+    [NSFileManager.defaultManager removeItemAtPath:root error:nil];   // 上次导出途中 App 被关留下的
+    x.dir = [root stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    // 生成要几秒（程序库 + 着色器库原样写一遍）：0.3 秒还没好才弹「正在生成」，说明写在里面（同 library_pack_help 的「正在检查」）
+    __block BOOL done = NO; __block UIAlertController *wait = nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (done) return;
+        UIViewController *top = lib_top(); if (!top) return;
+        wait = [UIAlertController alertControllerWithTitle:S2AL(@"gameExport.preparing") message:S2AL(@"gameExport.hint") preferredStyle:UIAlertControllerStyleAlert];
+        [top presentViewController:wait animated:YES completion:nil];
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char s2[2400] = "", im[2400] = "", why[1024] = ""; int r; NSError *e = nil;
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        if (![NSFileManager.defaultManager createDirectoryAtPath:x.dir withIntermediateDirectories:YES attributes:nil error:&e]) {
+            r = S2A_GEXP_IO; snprintf(why, sizeof why, "建导出文件夹失败：%s", e.localizedDescription.UTF8String); }
+        else r = s2a_game_export(docs.fileSystemRepresentation, x.gid.UTF8String, x.dir.fileSystemRepresentation, s2, sizeof s2, im, sizeof im, why, sizeof why);
+        LOG("导出这一款：%s %s（%.0f 毫秒）%s", x.gid.UTF8String, r ? "导不出" : "已生成", (CFAbsoluteTimeGetCurrent() - t0) * 1000, r ? why : s2);
+        NSString *s2s = @(s2), *ims = @(im), *text = r ? gexp_text(r, why) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done = YES;
+            void (^next)(void) = ^{
+                if (r) { gexp_clear(x, nil); g_gexp = nil; if (g_lib_window) top_alert(g_lib_window, S2AL(@"gameExport.failed.title"), text); return; }
+                x.files = @[s2s, ims];
+                UIViewController *top = lib_top();
+                if (!top) { LOG("【红】导出这一款：没有窗口，「文件」导出页开不出来"); gexp_clear(x, nil); g_gexp = nil; return; }
+                UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[[NSURL fileURLWithPath:s2s], [NSURL fileURLWithPath:ims]] asCopy:YES];
+                p.delegate = x;
+                s2a_present_picker(top, p, "game-export");
+            };
+            if (wait && wait.presentingViewController) [wait dismissViewControllerAnimated:NO completion:next]; else next();
+        });
+    });
+}
+#endif
+static void widget_open(NSURL *url, void *ctx) {
+    if (url.isFileURL && [url.pathExtension.lowercaseString isEqualToString:@"s2arm"]) { s2arm_open(url); return; }
+    if (!url || ![url.scheme isEqualToString:@"s2arm"] || ![url.host isEqualToString:@"play"]) return;
+    NSString *gid = url.lastPathComponent.uppercaseString;
+    if (gid.length != 16 || [gid rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEF"].invertedSet].location != NSNotFound) {
+        LOG("主屏小组件：链接里的游戏号不对（%s），不处理", url.absoluteString.UTF8String); return;
+    }
+    if (!s2a_launch_ctx_container() || atomic_load(&g_game_picked) || !s2a_shell_set_play_handler) {
+        LOG("主屏小组件：点了 %s，这一进程已在游戏里（或不是多款容器），只回到前台", gid.UTF8String); return;
+    }
+    LOG("主屏小组件：点了 %s，同游戏库「开始」", gid.UTF8String);
+    library_play(gid.UTF8String, ctx);
+}
 @implementation S2ASceneDelegate
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts {
+    (void)scene;
+    if (s2a_cert_handle_url(contexts.anyObject.URL)) return;   // SideStore 交回签名证书（0.6.0，cert_import.m）
+    widget_open(contexts.anyObject.URL, (__bridge void *)self);
+}
 // 多款容器：根控制器先是游戏库；壳没链库界面（缺省 make ios）时给提示页，不起游戏
 - (void)showLibrary {
     if (!s2a_shell_library_vc || !s2a_shell_set_play_handler) {
         UIViewController *vc = [S2AGameVC new]; vc.view.backgroundColor = UIColor.blackColor; g_root = vc.view; self.window.rootViewController = vc;
         LOG("【红】多款容器：这个壳没带游戏库界面（出壳要 make ios S2A_SHELLUI=1），不起游戏");
-        s2a_ios_show_notice("exclamationmark.triangle.fill", "这个版本缺游戏库界面", "这个 App 装了多款游戏，但程序本体不带选择游戏的界面。请用新版启动器重新安装。", 0, 0, 1);
+        s2a_ios_show_notice("exclamationmark.triangle.fill", S2AL(@"app.noLibrary.title").UTF8String, S2AL(@"app.noLibrary.body").UTF8String, 0, 0, 1);
         return;
     }
     NSString *cat = [@(s2a_launch_ctx_bundle_dir()) stringByAppendingPathComponent:@"s2a_catalogue.json"];
     s2a_shell_set_play_handler(library_play, (__bridge void *)self);
+    g_snap_play_ctx = (__bridge void *)self;   // 快照：游戏库「回到上次存下的这一刻」走同一条起局路
     g_lib_window = self.window;
     self.window.rootViewController = (__bridge_transfer UIViewController *)s2a_shell_library_vc(cat.fileSystemRepresentation);
+#if !TARGET_OS_TV
+    S2APlayFollowHold(self.window);   // 库页也补倒着拿（同游戏页）
+#endif
     LOG("游戏库：已挂库界面（清单 %s）%s", cat.UTF8String, s2a_process_prewarmed() ? "，预热进程只显示库、不起宿主" : "");
+    img_scan_bg();
+    // 独立 App（一 App 一游戏，0.6.3）：包里只有这一款、程序库也在包里 → 点开图标直接进这款，同玩家在库里点开始（崩溃恢复 → 起局前检查 → 起宿主）；
+    //   起不来（被拒）照常留在库界面、按原因标。预热进程只显示库，不起宿主
+    { char gid[64];
+      if (!s2a_process_prewarmed() && s2a_launch_ctx_single_game(s2a_launch_ctx_bundle_dir(), gid, sizeof gid)) {
+          char *g = strdup(gid); S2ASceneDelegate *sd = self;
+          LOG("游戏库：独立 App（只有 %s、程序在包里），直接进这款", gid);
+          dispatch_async(dispatch_get_main_queue(), ^{ library_play(g, (__bridge void *)sd); free(g); });
+          return;
+      } }
+    // 测试开关（真机自动化点不到库界面的「开始」，同 diag.m S2A_OPEN_SETTINGS）：S2A_LIBRARY_AUTOPLAY=<程序号> 库界面挂上 2 秒后替玩家点这款的开始，
+    //   走的就是玩家点开始那条路（library_play：崩溃恢复 → 起局前检查 → 起宿主），用来在多款容器里验证起局前的处理
+    { const char *e = getenv("S2A_LIBRARY_AUTOPLAY");
+      if (e && *e && !s2a_process_prewarmed()) { char *gid = strdup(e); S2ASceneDelegate *sd = self;
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+              LOG("游戏库：测试开关 S2A_LIBRARY_AUTOPLAY=%s，替玩家点开始", gid); library_play(gid, (__bridge void *)sd); free(gid); }); } }
+    // 测试开关 S2A_LIBRARY_RESTORE=<程序号>（冒烟 ⑨ / 快照恢复矩阵）：库界面挂上 2 秒后替玩家长按这款点「回到上次存下的这一刻」——
+    //   同一个 s2a_shell_restore_snapshot：给不给（s2a_snap_restore_offered）→ 设绝对路径 S2A_SNAP_RESTORE → library_play 起宿主。构造期不知道要恢复，同玩家。
+    //   存快照之后游戏又存过档时玩家会看到确认框，自动化点不了：按「退回」那一支走（当前存档先整棵备份，同玩家点确认）。给不了 / 没快照只打一行，不起局
+    { const char *e = getenv("S2A_LIBRARY_RESTORE");
+      if (e && *e && !s2a_process_prewarmed()) { char *gid = strdup(e);
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+              int s2a_snap_dir_for(const char *, char *, size_t), s2a_snap_save_changed(const char *); char d[2048];
+              if (!s2a_shell_snapshot_available(gid) || s2a_snap_dir_for(gid, d, sizeof d)) LOG("【红】游戏库：测试开关 S2A_LIBRARY_RESTORE=%s，这款没有可恢复的快照（菜单里没有这一项），不起局", gid);
+              else { int changed = s2a_snap_save_changed(d) == 1;
+                  LOG("游戏库：测试开关 S2A_LIBRARY_RESTORE=%s，替玩家点「回到上次存下的这一刻」（%s）", gid, changed ? "存档变过，按玩家确认退回" : "存档没变过");
+                  snap_library_go(@(gid), @(d), changed); }
+              free(gid); }); } }
 }
 // Play 选上之后：换成游戏界面（同单款 willConnect 建的那套：加载页、提示页、安全网提示），再走同一条起宿主路（存档管理 → startHost）
 - (void)enterGame {
@@ -682,22 +1894,32 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
     note_build();
     if (g_help_args) help_build(g_help_args[0], g_help_args[1], g_help_args[2]);
     dguard_show_pending();
-    [self sceneDidBecomeActive:self.window.windowScene];
+    [self bootFromSceneState];
 }
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     (void)session;
+#if !TARGET_OS_TV   // 电视没有主屏快捷项
     if (options.shortcutItem) home_shortcut(options.shortcutItem.type, YES, nil);
+#endif
     UIWindowScene *ws = (UIWindowScene *)scene;
     // 屏幕亮度（S2A_BRIGHTNESS=0–1，缺省不动；帧率能耗线 10-26）：整机瓦数含屏幕，和小菠萝「亮度 0.5」读数同口径对比时用。
     //   放在建场景这里：sceneDidBecomeActive 非预热路径会早返（10-26 R41 三局都没设上）
+#if !TARGET_OS_TV
     { const char *e = getenv("S2A_BRIGHTNESS"); double b = e && *e ? atof(e) : -1;
       if (b >= 0 && b <= 1) { ws.screen.brightness = b; LOG("屏幕亮度设为 %.2f（S2A_BRIGHTNESS）", b); brightness_hold(ws.screen, b); } }
     g_brightness = ws.screen.brightness;
+#endif
     self.window = [[UIWindow alloc] initWithWindowScene:ws];
-    { CGSize z = self.window.bounds.size; double a = fmax(z.width, z.height), b = fmin(z.width, z.height); if (b > 0) g_view_ratio = a / b; }   // 当前屏的比例（宽屏装载在等它，见 screen_ratio）
     if (s2a_launch_ctx_container() && !atomic_load(&g_game_picked)) {   // 多款容器：先出游戏库，不建游戏界面、不挂加载页
         [self showLibrary];
+#if TARGET_OS_TV
+        // 电视上的焦点 / 遥控器只送给 key window；iOS 那套「窗口只显示、不成为 key」不适用（否则画面可见但遥控器完全进不来）
+        [self.window makeKeyAndVisible];
+#else
         { const char *e = getenv("S2A_NO_KEY_WINDOW"); if (e && !strcmp(e, "0")) [self.window makeKeyAndVisible]; else self.window.hidden = NO; }
+#endif
+        { NSURL *u = options.URLContexts.anyObject.URL; S2ASceneDelegate *sd = self;   // 冷启动是点主屏小组件来的：库界面挂上后再开（同点「开始」）
+          if (u) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2a_cert_handle_url(u)) widget_open(u, (__bridge void *)sd); }); }   // SideStore 交回签名证书冷启动拉起：同开着时
         LOG("iOS 壳：窗口已建 %.0fx%.0f（场景，多款容器游戏库）", self.window.bounds.size.width, self.window.bounds.size.height);
         return;
     }
@@ -708,7 +1930,11 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
     // 窗口只显示、不成为 key 窗口（缺省；S2A_NO_KEY_WINDOW=0 回到 makeKeyAndVisible）。10-26 测试设备2 全量系统日志：游戏模式开局弹游戏浮层，浮层收起后键盘事件转发目标回到
     //   我们 key 窗口所在的场景，UIKit 重建键盘代理、拉起听写（AFDictationConnection）查网络，包名禁网即弹「无线数据」框。触摸按落点分发、手柄走 GameController，都不靠 key 窗口
     //   10-26 测试设备1 同包对位：不成为 key 的两局浮层照出、App 进程听写 / 网络检测 0 行；对照局 3 行
+#if TARGET_OS_TV
+    [self.window makeKeyAndVisible];   // 电视焦点 / 遥控器只送给 key window
+#else
     { const char *e = getenv("S2A_NO_KEY_WINDOW"); if (e && !strcmp(e, "0")) [self.window makeKeyAndVisible]; else { self.window.hidden = NO; LOG("iOS 壳：窗口只显示、不成为 key 窗口"); } }
+#endif
     note_build();
     if (g_help_args) help_build(g_help_args[0], g_help_args[1], g_help_args[2]);
     dguard_show_pending();
@@ -717,6 +1943,9 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
 }
 - (void)prepareGameView {
     UIViewController *vc = self.window.rootViewController;
+    // 浮层开关要赶在 s2a_hud_attach 与建 Metal 设备之前生效；host_run 里按同口径还会再兜底一次（#153）。
+    s2a_ios_apply_overlay_settings(NSUserDefaults.standardUserDefaults);
+    [vc.view setNeedsUpdateConstraints]; [vc.view layoutIfNeeded];
     settings_attach_runtime();
     if (!g_msg) { s2a_vpad_attach(vc.view); void s2a_dprompt_attach(UIView *root); s2a_dprompt_attach(vc.view); }   // 触屏虚拟手柄（vpad.m）；游戏内提示条（dprompt.m）
     // 四指长按 1.5 秒打开设置；提示页（缺资源 / 导入失败）保留诊断按钮。
@@ -726,15 +1955,71 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
     if (g_help) [g_root bringSubviewToFront:g_help];   // 老路径说明页先于手柄建，压回最上
     s2a_ios_root_view_ready();   // RenderLoop can now attach below the virtual controls.
 }
+#if !TARGET_OS_TV
 - (void)windowScene:(UIWindowScene *)windowScene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done {
     (void)windowScene; UIViewController *top = self.window.rootViewController; while (top.presentedViewController) top = top.presentedViewController;
     home_shortcut(item.type, NO, top); done(YES);
 }
-- (void)sceneDidBecomeActive:(UIScene *)scene {
+#endif
+// 游戏进行中切到后台：开了云存档、本机进度比云端新就上传（S2ArmShellHost 要后台收尾时间、只上传不下载；云端更新 / 冲突留给下次起局前同步）。
+//   宿主还没起（游戏库 / 起局前同步页 / 存档管理页）不传：那时存档没动过
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+#if !TARGET_OS_TV
+    if (s2a_d2r_is_active()) { s2a_d2r_focus(1); return; }
+#endif
     (void)scene;
+    if (s2a_host_boot_pending() || self.cloudSyncing || self.managingSaves || !s2a_shell_cloud_upload_background) return;
+    const s2a_launch_ctx *lc = s2a_launch_ctx_get();
+    s2a_shell_cloud_upload_background(lc && lc->game_id[0] ? lc->game_id : "");
+}
+// 场景进前台（还没激活：系统弹框可能盖着）就开始起宿主：加载照做，起游戏主线程前由前台激活门（loadprog.c s2a_load_front_wait）等激活
+#if !TARGET_OS_TV
+- (void)sceneWillResignActive:(UIScene *)scene {
+    (void)scene;
+    s2a_d2r_focus(0);
+}
+#endif
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+#if !TARGET_OS_TV
+    if (s2a_d2r_is_active()) { s2a_d2r_focus(2); return; }
+#endif
+    s2a_load_front_state(((UIWindowScene *)scene).activationState == UISceneActivationStateForegroundActive ? 2 : 1);
+    [self bootFromScene];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+#if !TARGET_OS_TV
+    if (s2a_d2r_is_active()) { s2a_d2r_focus(3); return; }
+#endif
+    (void)scene;
+    s2a_load_front_state(2);
+    [self bootFromScene];
+}
+// 起宿主的那条路（游戏库 Play、云同步完、进前台、激活都走这里；领取续体只一次，重复进来是空操作）：门的状态按场景此刻实况设
+- (void)bootFromSceneState {
+    UISceneActivationState a = self.window.windowScene.activationState;
+    if (a == UISceneActivationStateForegroundActive) s2a_load_front_state(2);
+    else if (a == UISceneActivationStateForegroundInactive) s2a_load_front_state(1);
+    [self bootFromScene];
+}
+- (void)bootFromScene {
     if (!s2a_host_boot_pending()) return;
     if (s2a_launch_ctx_container() && !atomic_load(&g_game_picked)) return;   // 多款容器：等游戏库 Play（预热进程同样只显示库）
-    if (self.managingSaves) return;
+    if (self.managingSaves || self.cloudSyncing) return;
+    { int s2a_snap_guard_release_for_play(void); s2a_snap_guard_release_for_play(); }   // 云存档同步 / 存档管理 / 上一份存档提示都会进 C#（拉起运行时、GC 定档）：普通开局先放快照落点护栏、重选 GC 上限（vawin.c）
+    // iCloud 存档同步（玩家在库设置里开了云存档才有页）：起宿主前、存档管理之前跑一次；有没做完的存档事务时先交存档管理页恢复，这次不同步
+    if (!self.cloudSynced && s2a_shell_cloud_sync_vc && !s2a_ios_save_management_requested()) {
+        self.cloudSynced = YES;
+        const s2a_launch_ctx *lc = s2a_launch_ctx_get();
+        void *vc = s2a_shell_cloud_sync_vc(lc && lc->game_id[0] ? lc->game_id : "", cloud_sync_done, (__bridge void *)self);
+        if (!vc) LOG("云存档：不同步（没开云存档，或原因见上面「S2Arm 云存档」行）");
+        if (vc) {
+            LOG("云存档：起宿主前同步");
+            self.cloudSyncing = YES;
+            self.previousRoot = self.window.rootViewController;
+            self.window.rootViewController = (__bridge_transfer UIViewController *)vc;
+            return;
+        }
+    }
     if (s2a_ios_save_management_requested()) {
         self.managingSaves = YES;
         __weak S2ASceneDelegate *weakSelf = self;
@@ -748,13 +2033,24 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
         });
         return;
     }
+    // 上一局死在前台、这款有上一份存档：起宿主前问要不要回到上一份（不拦；玩家选完再起局）
+    if (!self.previousAsked) {
+        self.previousAsked = YES;
+        int s2a_ios_previous_save_prompt(UIViewController *, void (^)(void));
+        __weak S2ASceneDelegate *weakSelf = self;
+        if (s2a_ios_previous_save_prompt(self.window.rootViewController, ^{ [weakSelf startHost]; })) return;
+    }
     [self startHost];
 }
 - (void)startHost {
     s2a_boot_entry entry = s2a_host_boot_take();
     if (!entry) return;   // 先领取，再启动；后续激活只走现有恢复路径
+    { void s2a_ios_test_save_op(void); s2a_ios_test_save_op(); }   // 测试开关 S2A_TEST_SAVE_OP（ios/save_transfer.m）：游戏已选定、宿主还没起，导出 / 导回一次存档
     int inputError = s2a_ios_input_config_load();
-    if (inputError) { LOG("【红】iOS 输入配置损坏，拒绝启动（%d: %s）", inputError, s2a_input_config_error_message(inputError)); exit(2); }
+    if (inputError) {   // 11-17 维护者：校验不过不再拒启。默认键位照常起，横幅点名原因（这条只在开发 / 自动化起局设了 S2A_INPUT_CONFIG 时出现）
+        LOG("【黄】iOS 输入配置读不懂（%d: %s），这局用默认键位照常启动", inputError, s2a_input_config_error_message(inputError));
+        s2a_dprompt_notice(S2AL(@"dprompt.input.bad.title"), [NSString stringWithFormat:S2AL(@"dprompt.input.bad.body"), @(s2a_input_config_error_message(inputError))], 3, 12);
+    }
     s2a_log_session_start();
     BOOT_MARK("预热 → 场景激活");
     { uint64_t base, size; s2a_window_get(&base, &size);
@@ -775,6 +2071,8 @@ void s2a_shell_pick_game_data(const char *gid) {   // 主线程（s2a_shell.h �
     pthread_detach(th);
 }
 @end
+// 界面（UIKit）已在主线程跑着 = 预热路径：s2a_front_run 会立即返回、调用的宿主线程接着往下走（资源导入闸门据此在起线程前就定「有没有人等」）
+int s2a_front_is_running(void) { return atomic_load(&g_front_running); }
 void s2a_front_run(void (*start_host)(void)) {
     // 预热路径已在主线程运行 UIKit；宿主工作线程的提示页 / 导入 / 正常收尾不能再次进入 UIApplicationMain。
     if (atomic_exchange(&g_front_running, 1)) return;
@@ -787,4 +2085,10 @@ void s2a_front_run(void (*start_host)(void)) {
 //   NSProcessInfo 的这两个属性可在任意线程读
 double dm_brightness_now(void) { return g_brightness; }
 int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }
+// 界面语言（runtime/include/s2a_ui_text.h，#316）：C 层递上来的提示 / 横幅按它取中文原宏或 _EN；判据同 S2AL 字符串表（ios/s2a_l10n.h）。盖过各 .c 的弱缺省
+int s2a_ui_zh(void) { return s2a_l10n_zh(); }
+// 界面语言玩家选过（App 设置「界面语言」，S2AUILanguageKey）：进程一起来先把本 App 的 AppleLanguages 设成它（字符串表 / 游戏库 / 系统弹框随之），跟随系统就清掉覆盖。
+//   游戏语言不经界面语言传（11-13：界面只有简 / 繁 / 英，日 / 韩语设备会被落成英语、导入的 Switch 存档名字乱码）：服务层缺省读本 App 的首选语言列表
+//   （Host.cs PickLanguage → SystemLocale.FromPreferred），选过界面语言时列表第一项就是它，跟随系统时是设备系统语言；玩家逐款选的游戏语言走 S2A_SYSTEM_LANGUAGE（settings.m）
+__attribute__((constructor)) static void s2a_ui_language_env(void) { @autoreleasepool { (void)s2a_l10n_apply_choice(); } }
 int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled ? 1 : 0; }

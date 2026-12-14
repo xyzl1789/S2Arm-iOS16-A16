@@ -15,6 +15,8 @@ public sealed class JobEventReader(string jobId, string operation)
 {
     private long previous;
     public LibraryJobResult? Result { get; private set; }
+    /// <summary>收到过至少一条作业事件（#3081：一条都没有、stderr 也空 = 启动后被外部结束，JobSilentExit）</summary>
+    public bool AnyEvent => previous > 0;
 
     /// <summary>Validates one stdout line; returns the event (detached from the parser) or null for a blank line.</summary>
     public JsonElement? Accept(string line)
@@ -40,7 +42,8 @@ public sealed class JobEventReader(string jobId, string operation)
                 if (state != "running") throw new LibraryProtocolException("Terminal state lacks a result event.");
                 return e.Clone();
             }
-            if (state is not ("succeeded" or "failed" or "cancelled"))
+            // paused：出包编排停在要玩家处理的点上（磁盘满 / 启动器退出，剃刀 H13 pack/jobs/export_plan.py），不算完成也不算失败
+            if (state is not ("succeeded" or "failed" or "cancelled" or "paused"))
                 throw new LibraryProtocolException("Unknown terminal result state.");
             var payload = e.GetProperty("result");
             if (payload.ValueKind != JsonValueKind.Object) throw new LibraryProtocolException("Result must be an object.");
@@ -58,7 +61,7 @@ public sealed class JobEventReader(string jobId, string operation)
     public LibraryJobResult Finish(int exitCode)
     {
         if (Result is null) throw new LibraryProtocolException("EOF without a terminal result.");
-        if (exitCode != (Result.State == "succeeded" ? 0 : Result.State == "cancelled" ? 130 : 1))
+        if (exitCode != (Result.State is "succeeded" or "paused" ? 0 : Result.State == "cancelled" ? 130 : 1))
             throw new LibraryProtocolException("Terminal result disagrees with process exit.");
         return Result;
     }
@@ -66,52 +69,82 @@ public sealed class JobEventReader(string jobId, string operation)
 
 /// <summary>
 /// Export / install operations of <c>pack/jobs/main.py run --request</c>:
-/// the iPhone package (ipa), the pre-install checklist (installCheck) and install. Same private request, same fixed
+/// the iPhone package (ipa), the pre-install checklist (installCheck) and install, plus the per-game library operations of
+/// library layout v3 (moveGame / relinkGame / forgetGame, clean = clear cache). Same private request, same fixed
 /// command line and same cancel path as the library operations; events stream to the caller as they arrive.
 /// </summary>
 public static class PackJobClient
 {
-    public static readonly IReadOnlySet<string> Operations =
-        new HashSet<string>(StringComparer.Ordinal) { "ipa", "installCheck", "install", "installRemove" };
+    // 操作名不在前端设白名单（11-15：前端清单是自己给自己加的卡点——0.4.0 漏登记两页，请求进引擎前就被拒，#1149 卡死）：
+    //   请求原样交给引擎，引擎不认识的操作自己回失败结果（pack/jobs/main.py「不支持的任务类型。」），界面把它当普通失败显示成文字
 
+    /// <param name="Secrets">Environment variables for this one job process only (the developer certificate password,
+    /// pack/jobs/devcert.py); never written into the request file, and main.run_request drops them from its environment first.</param>
     public sealed record Request(LauncherPaths Paths, string PrivateRoot, string Library, string LibraryId, string Operation,
-        string GameId, IReadOnlyDictionary<string, object?>? Extra = null);
+        string GameId, IReadOnlyDictionary<string, object?>? Extra = null, IReadOnlyDictionary<string, string>? Secrets = null);
 
     /// <summary>The request body the backend reads (pure; unit-tested).</summary>
     public static Dictionary<string, object?> Payload(Request request, string jobId)
     {
-        if (!Operations.Contains(request.Operation)) throw new ArgumentException("Unsupported pack operation.", nameof(request));
-        if (string.IsNullOrWhiteSpace(request.GameId)) throw new ArgumentException("A game is required.", nameof(request));
+        // The developer certificate and the install mode belong to this computer, installUpdate to the phone (install.update_phone): no game.
+        // export 的游戏在计划里（plan.items，ExportStream），信封上不带
+        // 要不要游戏号由作业层自己判（自己人之间不设允许清单，#1149）：有就带，没有就不带；要游戏的作业缺了由作业层报「请求里没有游戏号」。
+        //   原先这里按名单要求带游戏号，名单漏登的 phoneKeptPull / installUpdatePrepare 在这一步抛异常、被循环吞掉，Windows 上自动更新一次都没发出去（0.5.0 候选验收）
         var payload = new Dictionary<string, object?>
         {
             ["schema"] = 1, ["jobId"] = jobId, ["operation"] = request.Operation,
             ["privateRoot"] = Path.GetFullPath(request.PrivateRoot), ["library"] = Path.GetFullPath(request.Library),
-            ["engineDir"] = Path.GetFullPath(request.Paths.Engine), ["libraryId"] = request.LibraryId, ["gameId"] = request.GameId,
+            ["engineDir"] = Path.GetFullPath(request.Paths.Engine), ["libraryId"] = request.LibraryId,
             // The job stops itself when this launcher process is gone (main.py supervise).
             ["parentPid"] = Environment.ProcessId
         };
+        if (!string.IsNullOrWhiteSpace(request.GameId)) payload["gameId"] = request.GameId;
+        // 随包壳目录、Apple TV 壳、随包资源：所有作业一律带（同 Mac JobClient 每个请求都带 resources）。
+        //   原先按作业名点名带，新加的 pushSelected（「更新这 N 款 / 更新所选」）漏了：ipa.bundled_shell 回落到私有目录下不存在的 Shell，
+        //   0.5 升上来的 Windows 玩家每款约 1.5 秒报 tool_missing「应用自带的预编壳缺失」（#1756，v0.6.1 热修）。作业要不要用由作业层自己判
         // The bundled iPhone shell is a launcher path setting (Settings → Shell); ipa.bundled_shell reads shellDir.
-        if (request.Operation is "ipa" or "install") payload["shellDir"] = Path.GetFullPath(request.Paths.Shell);
-        // Bundled resources next to S2Arm.exe (bundle_win.py layout): ipa reads the shared fonts from resources/Fonts (core.fonts_dir; without it
-        // "shared fonts missing", tianyan 11-07); installCheck / install use the Impactor + plumesign shipped in resources/ThirdParty/Impactor
+        payload["shellDir"] = Path.GetFullPath(request.Paths.Shell);
+        // Apple TV 预编壳（启动器目录 Shell-tvOS，安装包带了才有）：tvos.tv_shell / derive 读 tvShellDir，Windows 不能现出壳
+        var tvShell = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(request.Paths.Shell)) ?? "", "Shell-tvOS");
+        if (Directory.Exists(tvShell)) payload["tvShellDir"] = tvShell;
+        // Bundled resources next to S2Arm.exe (bundle_win.py layout): sgradeScan reads CommunityPatches/patches-v3.tar (v2 on older installs);
+        // ipa reads the shared fonts from resources/Fonts (core.fonts_dir; without it
+        // "shared fonts missing", Windows build machine 11-07); installCheck / install use the Impactor + plumesign shipped in resources/ThirdParty/Impactor
         // (pack/jobs/impactor.py bundled, 11-07 维护者: no download detour for players).
-        if (request.Operation is "ipa" or "installCheck" or "install" or "installRemove") payload["resources"] = Path.GetFullPath(AppContext.BaseDirectory);
+        payload["resources"] = Path.GetFullPath(AppContext.BaseDirectory);
         foreach (var (key, value) in request.Extra ?? new Dictionary<string, object?>())
         {
             if (payload.ContainsKey(key)) throw new ArgumentException("Extra field overrides the request envelope: " + key);
             payload[key] = value;
         }
+        // Library layout v3 (pack/jobs/library.py): a storage location / game folder is an absolute path chosen by the player;
+        // moveGame / relinkGame need theirs, ipa may carry one (export page), clean is offered only as "clear cache".
+        foreach (var (operation, key, required) in new[] { ("ipa", "location", false), ("moveGame", "location", true), ("relinkGame", "folder", true) })
+            if (request.Operation == operation && (payload.TryGetValue(key, out var value) ? value is not string path || !Path.IsPathFullyQualified(path) : required))
+                throw new ArgumentException("An absolute folder is required: " + key, nameof(request));
+        if (request.Operation == "clean" && (payload.TryGetValue("kind", out var kind) ? kind as string : null) != "cache")
+            throw new ArgumentException("Only the cache can be cleared here.", nameof(request));
+        JobLanguage.Stamp(payload);   // 界面语言（自签导出的文件夹名 / 说明按它出）
         return payload;
     }
 
-    public static async Task<LibraryJobOutput> RunAsync(Request request, Action<JsonElement>? onEvent, CancellationToken cancellationToken)
+    public static async Task<LibraryJobOutput> RunAsync(Request request, Action<JsonElement>? onEvent, CancellationToken cancellationToken, string? jobId = null)
+    {
+        jobId ??= "win-" + Guid.NewGuid().ToString("N");
+        try { return await RunOnceAsync(request, onEvent, cancellationToken, jobId); }
+        catch (JobSilentExit.Exception silent) { throw new LibraryProtocolException(silent.Message, silent); }
+    }
+
+    private static async Task<LibraryJobOutput> RunOnceAsync(Request request, Action<JsonElement>? onEvent, CancellationToken cancellationToken, string jobId)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var jobId = "win-" + Guid.NewGuid().ToString("N");
+        // jobId：前端作业登记先取好的任务号（控制口 /cancel 按它核对）；不给就在 RunAsync 现取
         var privateRoot = Path.GetFullPath(request.PrivateRoot);
-        using var file = PrivateJobRequest.Create(privateRoot, JsonSerializer.Serialize(Payload(request, jobId)));
+        using var file = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(Payload(request, jobId)));
         var info = EnvironmentProbe.StartInfo(request.Paths, file.FilePath);
-        info.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"\"";
+        info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"",
+            "python3 -X utf8 pack/jobs/main.py run --request \"$S2A_UI_REQUEST\"");
+        foreach (var (key, value) in request.Secrets ?? new Dictionary<string, string>()) info.Environment[key] = value;
         var reader = new JobEventReader(jobId, request.Operation);
         using var process = EnvironmentProbe.StartProcess(info);
         var stderr = new StringBuilder();
@@ -146,26 +179,30 @@ public static class PackJobClient
             if (await Task.WhenAny(finished, interrupted) != finished)
             {
                 await CancelAsync(request.Paths, file.FilePath, privateRoot, jobId);
-                await Task.WhenAny(finished, Task.Delay(TimeSpan.FromSeconds(3)));
-                throw new OperationCanceledException(cancellationToken);
+                // 点取消时作业恰好已经跑完：照它的真实结局走（产物已生成就是已出好），不一律报已取消（社区贡献者补丁 #7）
+                if (await Task.WhenAny(finished, Task.Delay(TimeSpan.FromSeconds(3))) != finished)
+                    throw new OperationCanceledException(cancellationToken);
             }
             await finished;
         }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\n" + Tail(stderr), error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\n" + Tail(stderr), error);
         }
         finally { KillOwned(process); }
         var output = new ProbeOutput(process.ExitCode, "", Tail(stderr));
         try { return new(reader.Finish(process.ExitCode), output); }
         catch (LibraryProtocolException error)
         {
-            throw new LibraryProtocolException(error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
+            JobSilentExit.LogStderr(request.PrivateRoot, request.Operation, jobId, process.ExitCode, output.StandardError);   // 子进程 stderr 一律落盘
+            if (!reader.AnyEvent && process.ExitCode != 0 && output.StandardError.Trim().Length == 0) throw new JobSilentExit.Exception(request.Operation, process.ExitCode, error);
+            throw new LibraryProtocolException(request.Operation + "：" + error.Message + "\nExit: " + process.ExitCode + "\n" + output.StandardError, error);
         }
     }
 
     // Ask the job control plane first (it verifies the journal's pid / start time), then stop only our own process tree.
-    private static async Task CancelAsync(LauncherPaths paths, string requestFile, string privateRoot, string jobId)
+    //   唯一一份取消（剃刀 W17：LibraryJobClient 原先另抄一份，#7「3 秒内跑完照真实结局」只改到这边）
+    internal static async Task CancelAsync(LauncherPaths paths, string requestFile, string privateRoot, string jobId)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
@@ -173,7 +210,8 @@ public static class PackJobClient
             var control = EnvironmentProbe.StartInfo(paths, requestFile);
             control.Environment["S2A_UI_PRIVATE"] = privateRoot;
             control.Environment["S2A_UI_JOB"] = jobId;
-            control.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py cancel --private-root \"%S2A_UI_PRIVATE%\" --task \"%S2A_UI_JOB%\"\"";
+            control.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py cancel --private-root \"%S2A_UI_PRIVATE%\" --task \"%S2A_UI_JOB%\"",
+                "python3 -X utf8 pack/jobs/main.py cancel --private-root \"$S2A_UI_PRIVATE\" --task \"$S2A_UI_JOB\"");
             await EnvironmentProbe.RunProcessAsync(control, limit.Token);
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or

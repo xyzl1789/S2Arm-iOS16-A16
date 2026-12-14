@@ -24,7 +24,9 @@ SHARED = (
     # 源码包共用下载 + 按 SHA 的共享缓存（docker/prepare.sh、codecs/build.sh、openssl/build.sh、services/*/build.sh 都 source）。
     'android/tools/fetch_source.sh',
     'services/opus/build.sh', 'services/opus/s2a_opus.c',
-    'services/vpx/build.sh', 'services/vpx/s2a_vp8.c',
+    'services/vpx/build.sh', 'services/vpx/s2a_vp8.c', 'services/vpx/s2a_vp9.c',
+    'services/vpx/patches/0001-s2a-vp9-nvdec-hook.patch',
+    'services/dav1d/build.sh', 'services/dav1d/s2a_av1.c',
 )
 REQUIRED = {
     'docker': (
@@ -75,6 +77,12 @@ def safe_file(source, rel):
     return path
 
 
+def names_property(text, name):
+    """这份文件提到属性 name 没有：按完整属性名比（MSBuild 属性名不分大小写，由字母数字 _ - 组成），
+    前后紧挨着名字字符的不算——注释里的 nx_unpack_id 不是 $(Nx)（12-06 仓根 Directory.Build.props 被子串误判成覆盖 Nx，APK 门禁红）"""
+    return re.search(r'(?<![\w-])' + re.escape(name) + r'(?![\w-])', text, re.I) is not None
+
+
 def local_dir_property(source, tracked, rel, xml, name):
     """Resolve a project-local MSBuild directory property defined from $(MSBuildThisFileDirectory), fail closed on overrides.
     Accepted: exactly one definition in the project, either unconditional (S2A.Dsh.csproj $(Ryu)) or a default ('$(Name)' == '', S2A.DirectCompiler.csproj $(RyuGpu))."""
@@ -99,12 +107,12 @@ def local_dir_property(source, tracked, rel, xml, name):
         imp = (node.get('Project') or '').replace('\\', '/')
         target = posixpath.normpath(posixpath.join(posixpath.dirname(rel), imp))
         if (not imp or any(x in imp for x in ('$', '@', '*', ';')) or imp.startswith('/') or target.startswith('../') or target not in tracked
-                or name.lower() in safe_file(source, target).read_text().lower()):
+                or names_property(safe_file(source, target).read_text(), name)):
             raise ValueError(f'unsupported import affecting {name} in {rel}')
     for directory in (PurePosixPath(rel).parent, *PurePosixPath(rel).parent.parents):
         for cfg_name in ('Directory.Build.props', 'Directory.Build.targets'):
             config = str(directory / cfg_name)
-            if config in tracked and name.lower() in safe_file(source, config).read_text().lower():
+            if config in tracked and names_property(safe_file(source, config).read_text(), name):
                 raise ValueError(f'{name} may be overridden in {config}')
     return posixpath.join(posixpath.dirname(rel), suffix)
 

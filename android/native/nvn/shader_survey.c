@@ -13,6 +13,7 @@
 #include <sys/system_properties.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include "../../../graphics/nvn/gfx/nvn/nvn_ctl.h"   // 控制段两种布局（NVN1 / NVN2）的代码长、阶段（与 hle_nvn.c 同一份）
 
 #define TAG "S2Arm"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -23,15 +24,22 @@ extern void *s2a_direct_bound_compile_any(void) __attribute__((weak));
 extern void s2a_source_stats(uint32_t *entries, uint32_t *bytes, uint32_t *dropped) __attribute__((weak));
 extern int s2a_direct_bundle_v1(const void *code, size_t code_len, const void *ctl, size_t ctl_len, int stage, const char *out_dir, int flags) __attribute__((weak));
 
-// main/iOS dsh_stage：图形代码区以 NVN 头魔数 78563412 开头，SPH 字 0（+0x30）第 10..13 位 1 顶点 4 几何 5 像素；
-// 不是图形头的按计算着色器。→ NVN 阶段 0 vs / 3 gs / 4 ps / 5 cs，-1 认不出或长度不对。
+// 阶段按控制段布局读（graphics/nvn/gfx/nvn/nvn_ctl.h nvn_ctl_stage，与 hle_nvn.c 同一份）：Switch 1 图形代码区以 NVN 头魔数 78563412 开头、SPH 字 0（+0x30）定阶段，
+// 不是图形头的按计算着色器；Switch 2 的 NVN2 控制段（0xd8 / 0xe0 字节）代码长在 +0x44、阶段在 +0x56（#2538：原先一律按 Switch 1 读）。
+// → 本入口的阶段号 0 vs / 3 gs / 4 ps / 5 cs，-1 认不出（含外壳 / 域 / 任务 / 网格）或长度不对。
+// *nctl = 控制段字节数：Switch 1 记 +0x20 自报长度（交编译的是整 0x880），Switch 2 记 +0x30 自报长度（0xd8..0xe0，认不出按最短的 0xd8，同 dsh_miss.inc）
 static int dsh_stage(const uint8_t *cd, const uint8_t *ctl, uint32_t *ncode, uint32_t *nctl) {
-    uint32_t w; memcpy(ncode, ctl + 0x704, 4); memcpy(nctl, ctl + 0x20, 4); memcpy(&w, cd + 0x30, 4);
-    static const uint8_t gfx_magic[4] = {0x78, 0x56, 0x34, 0x12};
-    int t = (w >> 10) & 0xf; if (t == 0 && (w & 0x1f) == 1) t = 1;
-    int st = memcmp(cd, gfx_magic, 4) ? 5 : t == 1 ? 0 : t == 5 ? 4 : t == 4 ? 3 : -1;
-    return !*ncode || *ncode >= (1u << 24) || *nctl < 0x100 || *nctl >= (1u << 20) ? -1 : st;
+    int v2 = nvn2_on() && nvn2_ctl(ctl);
+    *ncode = nvn_ctl_code_len(ctl, v2);
+    if (v2) { uint32_t own = nvn_ctl_u32(ctl, 0x30); *nctl = own >= NVN2_CTL_MIN && own <= NVN2_CTL_COPY ? own : NVN2_CTL_MIN; }
+    else *nctl = nvn_ctl_u32(ctl, 0x20);
+    if (!*ncode || *ncode >= (1u << 24) || (!v2 && (*nctl < 0x100 || *nctl >= (1u << 20)))) return -1;
+    static const int8_t survey_of[6] = { 0, 4, 3, -1, -1, 5 };   // 宿主阶段号 → 本入口的阶段号
+    int st = nvn_ctl_stage(ctl, v2 ? *nctl : NVN_KEY_CTL_MAX, v2, cd, *ncode);
+    return st < 0 ? -1 : survey_of[st];
 }
+// 交编译 / 落盘的控制段字节数：Switch 1 按 NVN 记录固定 0x880（0x850 是头部声明长度，Dsh 记录要求 0x880）；Switch 2 只有自报的那么长，多读就读出控制段之外
+static uint32_t survey_ctl_bytes(const uint8_t *ctl, uint32_t nctl) { return nvn2_on() && nvn2_ctl(ctl) ? nctl : NVN_KEY_CTL_MAX; }
 
 // 编译器还没绑定（direct 会话激活晚于部分 SetShaders）时把 code/control 快照排进队列，
 // 等绘制前/编译器就绪后补编。control 只在 SetShaders 期间有效，所以必须当场复制。
@@ -41,6 +49,7 @@ struct survey_pending {
     uint8_t key[8];
     int stage;
     uint32_t ncode;
+    uint32_t nctl;       // ctl 里有效的字节数（survey_ctl_bytes）
     uint8_t *code;
     uint8_t ctl[0x880];
 };
@@ -101,7 +110,8 @@ void dm_shader_survey(const uint8_t key[8], uint64_t code, const void *control) 
             e->code = malloc(ncode);
             if (e->code) {
                 memcpy(e->code, (const void *)(uintptr_t)code, ncode);
-                memcpy(e->ctl, control, 0x880);
+                e->nctl = survey_ctl_bytes((const uint8_t *)control, nctl);
+                memcpy(e->ctl, control, e->nctl);
                 g_npending++;
             }
         }
@@ -127,8 +137,8 @@ void dm_shader_survey(const uint8_t key[8], uint64_t code, const void *control) 
     uint32_t ncode = 0, nctl = 0;
     int st = dsh_stage((const uint8_t *)(uintptr_t)code, (const uint8_t *)control, &ncode, &nctl);
     if (st < 0) { LOGE("【红】direct shader survey: %s 阶段无法判定（code=%u ctl=%u）", k, ncode, nctl); return; }
-    // 控制段按 NVN 记录固定 0x880（0x850 是头部声明长度，Dsh 记录要求 0x880）
-    int rc = s2a_direct_bundle_v1((const void *)(uintptr_t)code, ncode, control, 0x880, st, dir, flags);
+    uint32_t cbytes = survey_ctl_bytes((const uint8_t *)control, nctl);
+    int rc = s2a_direct_bundle_v1((const void *)(uintptr_t)code, ncode, control, cbytes, st, dir, flags);
     if (rc == 0) {
         if (flags) { FILE *m = fopen(marker, "wb"); if (m) fclose(m); }
         else remove(marker);
@@ -142,7 +152,7 @@ void dm_shader_survey(const uint8_t key[8], uint64_t code, const void *control) 
             snprintf(cp, sizeof cp, "%s/%s.code", dump, k);
             snprintf(kp, sizeof kp, "%s/%s.ctl", dump, k);
             FILE *f = fopen(cp, "wb"); if (f) { fwrite((const void *)(uintptr_t)code, 1, ncode, f); fclose(f); }
-            f = fopen(kp, "wb"); if (f) { fwrite(control, 1, 0x880, f); fclose(f); }
+            f = fopen(kp, "wb"); if (f) { fwrite(control, 1, cbytes, f); fclose(f); }
             LOGI("direct shader survey: dumped %s code/ctl to %s", k, dump);
         }
     }
@@ -184,7 +194,7 @@ int dm_shader_survey_flush(void) {
         char path[1200];
         snprintf(path, sizeof path, "%s/%s.program.json", dir, k);
         if (access(path, R_OK) == 0) { free(e->code); e->code = NULL; continue; }
-        int rc = s2a_direct_bundle_v1(e->code, e->ncode, e->ctl, 0x880, e->stage, dir, flags);
+        int rc = s2a_direct_bundle_v1(e->code, e->ncode, e->ctl, e->nctl, e->stage, dir, flags);
         if (rc == 0) {
             done++;
             LOGI("direct shader survey: %s queued compile ok (stage=%d code=%u)", k, e->stage, e->ncode);

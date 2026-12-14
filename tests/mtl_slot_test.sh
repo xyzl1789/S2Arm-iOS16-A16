@@ -31,7 +31,16 @@ int main(int argc, char **argv) {
     return 0;
 }
 C
-clang -O1 -I"$H/graphics/metal" -o "$T/p" "$T/p.c" || { echo "不通 编译"; exit 1; }
+# 非 macOS 宿主（Linux）也跑：名额逻辑全是 POSIX（flock / O_CLOEXEC / fork / exec / kill -9 由内核放锁），被测头文件原样编；
+#   只在测试侧补两样 Apple 头：TargetConditionals.h 给 TARGET_OS_OSX=1（走与 Mac 同一分支），sys/sysctl.h 给返回失败的 sysctlbyname
+#   （头文件按失败取缺省 8 个名额；各项都显式给 S2A_MTL_SLOTS，只有 ⑤ 不给，⑤ 不看名额数）。Mac 上不加，照旧用系统头
+SHIM=()
+if [ "$(uname -s)" != Darwin ]; then
+  mkdir -p "$T/shim/sys"; printf '#define TARGET_OS_OSX 1\n' > "$T/shim/TargetConditionals.h"
+  printf '#include <stddef.h>\nstatic inline int sysctlbyname(const char *n, void *o, size_t *l, void *nv, size_t nl) { (void)n; (void)o; (void)l; (void)nv; (void)nl; return -1; }\n' > "$T/shim/sys/sysctl.h"
+  SHIM=(-I"$T/shim")
+fi
+clang -O1 "${SHIM[@]}" -I"$H/graphics/metal" -o "$T/p" "$T/p.c" || { echo "不通 编译"; exit 1; }
 now() { python3 -c 'import time; print(time.time())'; }
 D=$T/slots
 # ①（11-02 改按事件判：原先三个进程同时起、按相对时刻判；gate-host 负载高时第一个拿到名额、持有 1 秒退出后第三个才起来，不阻塞也拿到，读数「1 0.31 0.00 1…」误红）
@@ -44,14 +53,15 @@ wait_ev '[ -s "$T/o1" ] && [ -s "$T/o2" ]'
 P_READY=$T/ready S2A_MTL_SLOTS=2 S2A_MTL_SLOT_DIR=$D "$T/p" 0 > "$T/o3" & P3=$!
 wait_ev '[ -e "$T/ready" ]'; sleep 0.6; touch "$T/go"; wait
 r=$(cat "$T/o1" "$T/o2" "$T/o3" | tr '\n' ' ')
-ck "① N=2：两个持有者各拿到不同名额且没等（第 3 列 <0.5），第三个在两人都持有时起、take 阻塞 ≥0.5 秒后拿到 1..2（${r}）" "cat '$T/o1' '$T/o2' '$T/o3' | awk '{k[NR]=\$1; w[NR]=\$3} END {exit !(w[1] < 0.5 && w[2] < 0.5 && k[1] != k[2] && k[1] >= 1 && k[1] <= 2 && k[2] >= 1 && k[2] <= 2 && w[3] >= 0.5 && k[3] >= 1 && k[3] <= 2)}'"
+#   「两个持有者没等」不判第 3 列 <0.5 秒：两人都在放行（go）之前就写出了结果 = 同时持有、谁也没等谁（12-07 墙钟判据清单第 57 项：原余量 0.5 秒）
+ck "① N=2：两个持有者各拿到不同名额（放行前都已拿到），第三个在两人都持有时起、take 阻塞 ≥0.5 秒后拿到 1..2（${r}）" "cat '$T/o1' '$T/o2' '$T/o3' | awk '{k[NR]=\$1; w[NR]=\$3} END {exit !(k[1] != k[2] && k[1] >= 1 && k[1] <= 2 && k[2] >= 1 && k[2] <= 2 && w[3] >= 0.5 && k[3] >= 1 && k[3] <= 2)}'"
 # ②
-o=$(S2A_MTL_SLOTS=1 S2A_MTL_SLOT_DIR=$D timeout 5 "$T/p" 0 twice)
+o=$(S2A_MTL_SLOTS=1 S2A_MTL_SLOT_DIR=$D timeout 30 "$T/p" 0 twice)
 ck "② 同一进程两次：第二次 0、不自锁（${o}）" '[ "$o" = "1 0" ]'
 # ③
-o=$(S2A_MTL_SLOTS=2 S2A_MTL_SLOT_DIR=$D timeout 5 "$T/p" 0 exec | awk '{print $1}' | tr '\n' ' ')
+o=$(S2A_MTL_SLOTS=2 S2A_MTL_SLOT_DIR=$D timeout 30 "$T/p" 0 exec | awk '{print $1}' | tr '\n' ' ')
 ck "③ exec：锁随 exec 放掉、新程序重拿到 1（${o}）" '[ "$o" = "1 1 " ]'
-o=$(S2A_MTL_SLOTS=2 S2A_MTL_SLOT_DIR=$D timeout 5 "$T/p" 0 fork | awk '{print $1}' | tr '\n' ' ')
+o=$(S2A_MTL_SLOTS=2 S2A_MTL_SLOT_DIR=$D timeout 30 "$T/p" 0 fork | awk '{print $1}' | tr '\n' ' ')
 ck "③ fork：子进程 pid 不同、另拿到 2（${o}）" '[ "$o" = "1 2 " ]'
 # ④
 o=$(S2A_MTL_SLOTS=0 S2A_MTL_SLOT_DIR=$T/off "$T/p" 0 | awk '{print $1}')
@@ -61,9 +71,10 @@ mkdir -p "$T/home"; o=$(env -u S2A_MTL_SLOT_DIR -u S2A_RUN_ROOT -u S2A_MTL_SLOTS
 ck "⑤ 没有运行区（玩家机器）：返回 0、不建东西（${o}）" '[ "$o" = 0 ] && [ -z "$(ls -A "$T/home")" ]'
 # ⑥
 S2A_MTL_SLOTS=1 S2A_MTL_SLOT_DIR=$T/k "$T/p" 0 hold 30 > /dev/null & h=$!; sleep 0.5; kill -9 $h; wait $h 2> /dev/null
-t=$(now); o=$(S2A_MTL_SLOTS=1 S2A_MTL_SLOT_DIR=$T/k timeout 5 "$T/p" "$t")
+t=$(now); o=$(S2A_MTL_SLOTS=1 S2A_MTL_SLOT_DIR=$T/k timeout 30 "$T/p" "$t")
 # ⑥ 判「拿名额这一步」的阻塞时长（第 3 列），不判从 shell 记时到拿到（第 2 列含起 python + 起被测程序，11-02 gate-host 负载 200+ 时 1.17 秒误红）
-ck "⑥ 持有者 kill -9 后名额放回：拿名额不阻塞（<1 秒）（${o}）" "echo '$o' | awk '\$1==1 && \$3<1 {ok=1} END {exit !ok}'"
+#   名额只有 1 个：拿到 = 被杀那份放了（没放就一直阻塞到 30 秒闹钟、没有输出）；不再判阻塞 <1 秒
+ck "⑥ 持有者 kill -9 后名额放回：拿到名额 1（${o}）" "echo '$o' | awk '\$1==1 {ok=1} END {exit !ok}'"
 # ⑦
 ck "⑦ 接线：nxgal_init 与 mtl_init 都在建设备前拿名额" \
   'grep -B1 "g_gdev = MTLCreateSystemDefaultDevice()" "$H/graphics/metal/gal_core.m" | grep -q s2a_mtl_slot_take && grep -B1 "g_dev = MTLCreateSystemDefaultDevice()" "$H/graphics/nvn/gfx/nvn/nvn_mtl.m" | grep -q s2a_mtl_slot_take'

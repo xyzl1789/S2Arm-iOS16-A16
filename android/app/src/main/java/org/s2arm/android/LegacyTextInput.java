@@ -81,10 +81,10 @@ final class LegacyTextInput {
             input.setText(seed); input.setSelection(seed.length());
             if (maxChars > 0) input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxChars)});
             AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle(title == null || title.isEmpty() ? "Enter text" : title)
+                .setTitle(title == null || title.isEmpty() ? activity.getString(R.string.keyboard_title) : title)
                 .setView(input)
-                .setPositiveButton("OK", (which, button) -> finish(request, input.getText().toString()))
-                .setNegativeButton("Cancel", (which, button) -> finish(request, null)).create();
+                .setPositiveButton(activity.getString(R.string.keyboard_ok), (which, button) -> finish(request, input.getText().toString()))
+                .setNegativeButton(activity.getString(R.string.keyboard_cancel), (which, button) -> finish(request, null)).create();
             request.dialog = dialog;
             dialog.setOnCancelListener(which -> finish(request, null));
             dialog.setOnDismissListener(which -> { request.dialog = null; finish(request, null); });

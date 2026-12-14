@@ -71,7 +71,11 @@ uint64_t s2a_ap_game_ns(void) { return atomic_load(&g_gns); }
 uint64_t s2a_ap_shot_ns(void) { return t_shot_ns; }
 uint32_t s2a_ap_draws(void) { int st = atomic_load(&g_state); return st == GAME ? (!strcmp(g_scn, "lowdraw") ? 30 : 600) : 20; }
 int s2a_ap_nominal_fps(void) { return 30; }
+static _Atomic int g_cut_waited;   // cut：自动玩家已做出「+ 是开关、现在没开着，这次不按、等」的决定（⑲ 要看的那一步）
+static _Atomic int g_pb_judged;    // popback：自动玩家已判完「菜单 A 回到了走过的标题页」（㊸ 要看的那一步）
 void s2a_ap_log(const char *fmt, ...) {
+    if (strstr(fmt, "这次不按")) atomic_store(&g_cut_waited, 1);
+    if (strstr(fmt, "回到走过的第")) atomic_store(&g_pb_judged, 1);
     va_list a; va_start(a, fmt); pthread_mutex_lock(&g_lm); vfprintf(g_log, fmt, a); fputc('\n', g_log); fflush(g_log); pthread_mutex_unlock(&g_lm); va_end(a);
 }
 static _Atomic int g_marked;   // 自动玩家打了 MARK（声音层稳态窗口钩子就在 MARK 那一刻调）：之后的局内帧记 S2A_AP_HOLD 用例的按键事件
@@ -86,6 +90,7 @@ static uint8_t noise(int x, int y) { uint32_t h = (uint32_t)(x * 374761393 + y *
 static uint8_t blur5(int x, int y) { int s = 0; for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) s += noise(x + dx, y + dy); return (uint8_t)(s / 25); }   // pauseb 暂停页：局内画面模糊
 int32_t nxgal_screenshot(void *out, int32_t cap, int32_t *w, int32_t *h) {
     *w = W; *h = H; if (!out) return W * H * 4; if (cap < W * H * 4) return 0;
+    if (!strcmp(g_scn, "noshot")) return 0;   // 出图在涨、截图一直拿不到（取图请求丢了）
     pthread_mutex_lock(&g_fm); t_shot_ns = atomic_load(&g_gns);
     int st = atomic_load(&g_state), cam = atomic_load(&g_cam); uint8_t *p = out;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
@@ -182,7 +187,9 @@ static void *game(void *a) {
         if (!strcmp(g_scn, "cut") && (st == TITLE || st == PAUSE)) { static int played;
             if (down & S2A_AP_PLUS) { set_state(st == TITLE ? PAUSE : TITLE); continue; }
             if (st == TITLE && ++played % 10 == 0) atomic_fetch_add(&g_cam, 7);
-            if (played >= 900) set_state(MENU);
+            // 过场播满 900 帧且自动玩家已经走过一次「这次不按、等」才进菜单（#383：原先只按帧数，机器忙时自动玩家问到第二次之前过场已播完，
+            //   ⑲ 看不到等待那一步、偶发不通）；按事件同步，不按墙钟。自动玩家始终没走到那一步时 20 倍帧数兜底进菜单，⑲ 照实判不通、不卡死
+            if ((played >= 900 && atomic_load(&g_cut_waited)) || played >= 900 * 20) set_state(MENU);
             continue; }
         if (st == TITLE && !strcmp(g_scn, "lang")) { int hl = atomic_load(&g_hl);
             if (hl == 0) { if (down & S2A_AP_A) set_sub(1); else if (down & S2A_AP_DOWN) set_sub(2); }
@@ -204,7 +211,10 @@ static void *game(void *a) {
             else if (down & S2A_AP_A) set_state(TITLE);
             continue; }
         if (!strcmp(g_scn, "popback") && st != GAME) { int hl = atomic_load(&g_hl);
-            if (st == TITLE && hl == 1 && atomic_load(&g_frames) >= atomic_load(&g_state_f) + 30) { atomic_store(&g_hl, 2); s2a_ap_log("[游戏] 又弹出一个同版式弹窗"); set_state(MENU); }
+            // 回标题 30 帧且自动玩家已判完这次回头才弹第二个弹窗（原先只按帧数，机器忙时自动玩家按完 A 还没认页第二个弹窗已弹出，认成菜单页内来回、
+            //   A 被拉黑，㊸ 菜单问答「A 无 无 …」）；按事件同步，不按墙钟。自动玩家始终没判到回头时 20 倍帧数兜底弹出，㊸ 照实判不通、不卡死
+            uint64_t pf = atomic_load(&g_frames) - atomic_load(&g_state_f);
+            if (st == TITLE && hl == 1 && ((pf >= 30 && atomic_load(&g_pb_judged)) || pf >= 30 * 20)) { atomic_store(&g_hl, 2); s2a_ap_log("[游戏] 又弹出一个同版式弹窗"); set_state(MENU); }
             else if (st == TITLE && !hl && (down & S2A_AP_A)) set_state(MENU);
             else if (st == MENU && (down & S2A_AP_A)) { if (hl == 0) { atomic_store(&g_hl, 1); set_state(TITLE); } else if (hl == 2) set_state(GAME); }
             continue; }
@@ -268,14 +278,26 @@ static void *game(void *a) {
     return NULL;
 }
 const char *sp_verdict(double foff, double q, double rho, double moff, const char **why);   // autoplay.c 同局 A/B 判一项
+const char *sp_ab_decide(double m[3][3], double f[3][3], int ok[3][3], const int use[3], int *kk, double rho[3], double q[3], double mon[3], double fon[3], const char *vk[3], const char *why[3]);   // autoplay.c 同局 A/B 合并（项：0 不按键、1 走、2 转镜头）
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "用法：t_autoplay <输出目录> <场景>\n"); return 2; }
     if (!strcmp(argv[2], "pixmove")) { void s2a_ap_pix_selftest(void); s2a_ap_pix_selftest(); return 0; }   // 逐像素判据纯函数（不起游戏）：期望在 autoplay_test.sh 手写
     if (!strcmp(argv[2], "stseen")) { void s2a_ap_stseen_selftest(void); s2a_ap_stseen_selftest(); return 0; }   // 页内状态逐像素第三道纯函数（不起游戏）：期望在 autoplay_test.sh 手写
     if (!strcmp(argv[2], "verdict")) {   // 判据纯函数（不起游戏）：每行「关段帧率 q ρ 关段速度 → 结论 说明」，期望在 autoplay_test.sh 手写
         static const double c[][4] = {{60, 1.0, 1.0, 30}, {30, 1.05, 1.6, 30}, {30, 2.0, 1.0, 0.5}, {30, 2.0, 0.5, 30}, {30, 2.0, 1.2, 30}, {30, 2.0, 1.4, 30},
-                                      {30, 1.5, 1.2, 30}, {30, 1.5, 1.3, 30}, {30, 2.0, 2.0, 30}};
+                                      {30, 1.5, 1.2, 30}, {30, 1.5, 1.3, 30}, {30, 2.0, 2.0, 30}, {30, 2.0, 3.0, 30}, {30, 2.0, 3.01, 30}, {30, 2.0, 4.17, 17.8}};
         for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) { const char *w = ""; const char *v = sp_verdict(c[i][0], c[i][1], c[i][2], c[i][3], &w); printf("%zu %s %s\n", i, v, w); }
+        return 0; }
+    if (!strcmp(argv[2], "abdecide")) {   // 同局 A/B 合并纯函数，喂 11-23 两款真实读数（[段 关 / 开① / 开②][项 不按键 / 走 / 转镜头]），期望在 autoplay_test.sh 手写
+        static const double D[2][2][3][3] = {   // [款][0 速度 / 1 帧率][段][项]
+            {{{0, 52.5, 80.9}, {0, 112.8, 121.4}, {0, 116.1, 87.5}}, {{0, 30, 30}, {0, 60, 60}, {0, 60, 33}}},   // 0：01007EF00011E000（开②转镜头只有 33 帧）
+            {{{0, 17.8, 124.9}, {0, 84.3, 113.8}, {0, 64.1, 108.9}}, {{0, 30, 30}, {0, 60, 60}, {0, 60, 60}}}};  // 1：0100F2C0115B6000（攀爬中量「走」）
+        for (int g = 0; g < 2; g++) {
+            double m[3][3], f[3][3], rho[3], q[3], mon[3], fon[3]; int ok[3][3], use[3] = {0, 1, 1}, k; const char *vk[3], *why[3];
+            for (int p = 0; p < 3; p++) for (int j = 0; j < 3; j++) { m[p][j] = D[g][0][p][j]; f[p][j] = D[g][1][p][j]; ok[p][j] = j > 0; }
+            const char *v = sp_ab_decide(m, f, ok, use, &k, rho, q, mon, fon, vk, why);
+            printf("%d %s 定于项%d｜走 %s ρ %.2f q %.2f｜转 %s ρ %.2f q %.2f\n", g, v, k, vk[1], rho[1], q[1], vk[2], rho[2], q[2]);
+        }
         return 0; }
     snprintf(g_dir, sizeof g_dir, "%s", argv[1]); g_scn = argv[2];
     char p[1100]; snprintf(p, sizeof p, "%s/host.log", g_dir); g_log = fopen(p, "w"); if (!g_log) return 2;

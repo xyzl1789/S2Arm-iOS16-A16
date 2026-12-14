@@ -47,6 +47,13 @@ current=$(root_cur fixture)
 { cmp -s "$T/source/unpack.tsv" "$current/unpack.tsv" && cmp -s "$T/source/direct-profile-input.json" "$current/direct-profile-input.json"; } || { echo "播种没带 unpack.tsv 或直连推导输入" >&2; exit 1; }
 rm "$T/source/unpack.tsv"; bash "$R/pack/seed_root.sh" fixture generic2 "$T/source" > /dev/null
 [ ! -e "$(root_cur fixture)/unpack.tsv" ] || { echo "源里没有 unpack.tsv，旧根的却留下了" >&2; exit 1; }
+# #2833：离线网页（nx_unpack 解出的 html/）播进产物根，资源包源清单（pack/pkg_srcs.py）才带得上；原先 SEED_DIRS 没有 html，真机包里没有页面
+mkdir -p "$T/source/html/html-document/legalterms.htdocs"; printf '<html>tos</html>' > "$T/source/html/html-document/legalterms.htdocs/termsofservice.html"
+bash "$R/pack/seed_root.sh" fixture with-html "$T/source" > /dev/null
+current=$(root_cur fixture)
+cmp "$T/source/html/html-document/legalterms.htdocs/termsofservice.html" "$current/html/html-document/legalterms.htdocs/termsofservice.html" || { echo "播种没带离线网页 html/" >&2; exit 1; }
+python3 "$R/pack/pkg_srcs.py" srcs "$current" | grep -qx "html=$current/html" || { echo "资源包源清单没带 html" >&2; exit 1; }
+rm -rf "$T/source/html"
 # #1233 P1-45: reseeding unchanged main plus changed subsdk/NRO must not inherit rewrite products.
 W=$(root_begin fixture stale-rewrite)
 rewrite_products=(.stage_rewrite .stage_rewrite.deps main.patched.bin subsdk0.patched.bin nro0.patched.bin main.fixups.tsv main.gates.tsv main.sites.tsv main.gaps.tsv nro_modules.tsv)
@@ -114,5 +121,54 @@ fi
 grep -q '【红】' "$T/deleted.log" || { echo "不通：现行解析不出没打【红】行（$(tail -1 "$T/deleted.log")）" >&2; exit 1; }
 ! grep -q '🟢' "$T/deleted.log" || { echo "不通：现行解析不出仍打 🟢（$(grep '🟢' "$T/deleted.log")）" >&2; exit 1; }
 echo 'seed_current_missing: 提交后版本被删 -> 退非0 + 【红】，无 🟢'
+
+# RomFS 镜像 romfs.std（标准 RomFS，与 romfs/ 同级）：源只有镜像 → 现行有逐字节相同的 romfs.std、不建 romfs/（从现行克隆来的存储软链删掉）；
+#   上一版的界面布局覆盖层（ui_overlay/ + 清单）随重播作废；再播目录形态的源 → 旧镜像删掉、romfs/ 回来。期望按夹具手写
+mkdir -p "$T/imgsrc/exefs"; printf 'program' > "$T/imgsrc/exefs/main"; head -c 70001 /dev/urandom > "$T/imgsrc/romfs.std"
+W=$(root_begin fixture overlay); mkdir -p "$W/ui_overlay/romfs/deep"; printf wide > "$W/ui_overlay/romfs/deep/plugin.nro"; printf 'deep/plugin.nro\n' > "$W/ui_overlay.tsv"; root_commit fixture overlay
+bash "$R/pack/seed_root.sh" fixture image "$T/imgsrc" > /dev/null
+current=$(root_cur fixture)
+{ cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std" && [ ! -e "$current/romfs" ] && [ ! -L "$current/romfs" ]; } || { echo "不通 播镜像：现行该有同字节的 romfs.std、没有 romfs（$(ls "$current" | tr '\n' ' ')）" >&2; exit 1; }
+{ [ ! -e "$current/ui_overlay" ] && [ ! -e "$current/ui_overlay.tsv" ]; } || { echo "不通 重播没清掉界面布局覆盖层" >&2; exit 1; }
+W=$(root_begin fixture image-clone); root_commit fixture image-clone
+cmp -s "$T/imgsrc/romfs.std" "$(root_cur fixture)/romfs.std" || { echo "不通 开工 / 提交后镜像字节变了" >&2; exit 1; }
+bash "$R/pack/seed_root.sh" fixture back-to-dir "$T/source" > /dev/null
+current=$(root_cur fixture)
+{ [ ! -e "$current/romfs.std" ] && cmp -s "$T/source/romfs/data" "$current/romfs/data"; } || { echo "不通 再播目录形态：旧镜像该删、romfs/ 回来" >&2; exit 1; }
+echo 'seed_romfs_image: 镜像播种逐字节、不建 romfs/、清覆盖层；开工克隆不变；回到目录形态删旧镜像'
+
+# 一键出包 --consume（S2A_CONSUME=1，手机：没有块克隆、App 建不了硬链接）：播镜像不拷，现行 romfs.std 是指向解包那一份真实路径的绝对软链；
+#   带开关开工 / 提交照抄软链（clonedir 跟随顶层软链，roots.sh 要像 romfs 存储软链一样跳过再照抄）、过「根里不许有软链」安全阀，仍指向解包那一份；
+#   不带开关开工照旧克隆成同字节的真文件（桌面出包不变）。期望按夹具手写
+S2A_CONSUME=1 bash "$R/pack/seed_root.sh" fixture consume "$T/imgsrc" > /dev/null
+current=$(root_cur fixture); want=$(cd -P "$T/imgsrc" && pwd)/romfs.std
+{ [ -L "$current/romfs.std" ] && [ "$(readlink "$current/romfs.std")" = "$want" ]; } || { echo "不通 --consume 播镜像该是指向 $want 的软链（实际 $(ls -l "$current/romfs.std")）" >&2; exit 1; }
+W=$(S2A_CONSUME=1 root_begin fixture consume-clone) || { echo "不通 --consume 开工失败（安全阀拦下？）" >&2; exit 1; }
+S2A_CONSUME=1 root_commit fixture consume-clone
+current=$(root_cur fixture)
+{ [ "$(readlink "$current/romfs.std")" = "$want" ] && cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std"; } || { echo "不通 --consume 开工 / 提交没照抄 romfs.std 软链（实际 $(ls -l "$current/romfs.std")）" >&2; exit 1; }
+# 重放：开工后另一阶段先提交（现行动了），本阶段按 ROOT_REPLAY 从新现行克隆再换（_root_replay），新现行的 romfs.std 软链照样照抄
+W=$(S2A_CONSUME=1 root_begin fixture consume-replay); printf x > "$W/marker"
+W2=$(S2A_CONSUME=1 root_begin fixture consume-other); printf y > "$W2/other"; S2A_CONSUME=1 ROOT_REPLAY='other' root_commit fixture consume-other
+S2A_CONSUME=1 ROOT_REPLAY='marker' root_commit fixture consume-replay
+current=$(root_cur fixture)
+{ [ "$(readlink "$current/romfs.std")" = "$want" ] && [ -f "$current/marker" ] && [ -f "$current/other" ]; } || { echo "不通 --consume 重放提交没照抄 romfs.std 软链或丢了产物（$(ls -l "$current" | tr '\n' ' ')）" >&2; exit 1; }
+W=$(root_begin fixture plain-clone); root_commit fixture plain-clone
+current=$(root_cur fixture)
+{ [ ! -L "$current/romfs.std" ] && cmp -s "$T/imgsrc/romfs.std" "$current/romfs.std"; } || { echo "不通 不带开关开工该克隆成同字节真文件" >&2; exit 1; }
+echo "seed_romfs_consume: 播镜像建绝对软链；带开关开工 / 提交 / 重放照抄软链过安全阀；不带开关克隆成同字节真文件（$(uname -s)）"
+# --consume 带追加内容：播种的 aoc/<序号>/ 里是指向解包那一份的绝对软链（clonedir --link，Linux 克隆路径——手机走的；macOS clonefile 出同字节真文件），
+#   带开关开工 / 提交照抄（clonedir 不跟随深层软链）、过安全阀，字节不变。期望按夹具手写
+S2A_CONSUME=1 S2A_SEED_AOC=1 bash "$R/pack/seed_root.sh" fixture consume-aoc "$T/source" > /dev/null
+current=$(root_cur fixture); want=$(cd -P "$T/source/aoc/1" && pwd)/data
+cmp -s "$T/source/aoc/1/data" "$current/aoc/1/data" || { echo "不通 --consume 播追加内容字节不对" >&2; exit 1; }
+W=$(S2A_CONSUME=1 root_begin fixture consume-aoc-clone) || { echo "不通 --consume 带追加内容开工失败（安全阀拦下？）" >&2; exit 1; }
+S2A_CONSUME=1 root_commit fixture consume-aoc-clone
+current=$(root_cur fixture)
+cmp -s "$T/source/aoc/1/data" "$current/aoc/1/data" || { echo "不通 --consume 开工 / 提交后追加内容字节变了" >&2; exit 1; }
+if [ "$(uname -s)" != Darwin ]; then
+  [ "$(readlink "$current/aoc/1/data")" = "$want" ] || { echo "不通 Linux：追加内容该是指向 $want 的软链（实际 $(ls -l "$current/aoc/1/data")）" >&2; exit 1; }
+fi
+echo "seed_aoc_consume: 追加内容 $([ -L "$current/aoc/1/data" ] && echo 软链到解包那份 || echo 'macOS 克隆成真文件')；开工 / 提交过安全阀、字节不变（$(uname -s)）"
 
 echo 'Seed default layout, explicit DLC cloning, stage replacement, retention and packaging passed'

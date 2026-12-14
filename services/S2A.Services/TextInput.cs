@@ -10,14 +10,15 @@ using System.Threading;
 
 namespace S2A.Services
 {
-    // 系统键盘桥接（11-06 出包速度线，质量线定因 GRID 输入车手名不弹键盘）：游戏的软键盘（前台小程序 / 内嵌键盘）→ 苹果宿主自己的输入框
-    //   （iOS ios/textinput.m：UIAlertController + 系统键盘，可用中文输入法；Mac macos/textinput_mac.m：NSAlert 挂游戏窗口）。
+    // 系统键盘桥接（11-06 定因：GRID 输入车手名不弹键盘）：游戏的软键盘（前台小程序 / 内嵌键盘）→ 宿主自己的输入框
+    //   （iOS ios/textinput.m：UIAlertController + 系统键盘，可用中文输入法；Mac macos/textinput_mac.m：NSAlert 挂游戏窗口；
+    //   安卓 android/core-runtime/AndroidTextInput.cs：经 broker 弹 HostKeyboard 输入框，12-05 补上，原先安卓退回同步应答）。
     //   异步：小程序只发起、不等（Ryujinx IAsyncTextInput），游戏 / 服务线程任何时候都不等玩家；原生在主线程画框，回调转线程池再交回小程序。
     //   原生 C 接口（runtime/include/s2a_text_input.h）：
     //     int s2a_host_text_input(int64 id, const char *json, cb)：1 = 已弹出（之后 cb 恰好一次）；0 = 不交互（无人值守局 S2A_AUTOPLAY / 没有界面）→ 退回自动应答
     //     void s2a_host_text_input_cancel(int64 id)：收起（游戏关键盘 / 会话停）；已答过的忽略
-    //     cb(int64 id, int status, const char *utf8)：status 1 = 确定（utf8 = 玩家输入），0 = 取消（utf8 = NULL）；在原生主线程调
-    //   原生导出在公用核心 runtime/src/text_input.c（Native.cs Imports 直连），平台没登记输入框（安卓 / 开发宿主）回 0 → 退回自动应答（HostUi.DisplayInputDialog）。开着期间输入泵把实体手柄 / 触屏手柄输入清零（InputPump，防误触）
+    //     cb(int64 id, int status, const char *utf8)：status 1 = 确定（utf8 = 玩家输入），0 = 取消（utf8 = NULL）；苹果在原生主线程调、安卓在输入框的等待线程调
+    //   原生导出在公用核心 runtime/src/text_input.c（Native.cs Imports 直连），平台没登记输入框（Mac 开发宿主）回 0 → 退回自动应答（HostUi.DisplayInputDialog）。开着期间输入泵把实体手柄 / 触屏手柄输入清零（InputPump，防误触）
     internal static unsafe class TextInput
     {
         // 单测替身：设了就代替原生（返回同 s2a_host_text_input）
@@ -35,12 +36,13 @@ namespace S2A.Services
             long id = Interlocked.Increment(ref _nextId);
             string json = Json(args);
             Pending[id] = done;   // 先登记再发起：原生回调可能在发起返回前就到
+            Ryujinx.HLE.S2AHooks.AppletOpenAdd(1);   // 输入框开着算「小程序开着」（停帧看门暂停计时，D-Z96G）；登记 +1、撤登记 -1，成对（Drop / Answer）
             int rc;
             try { rc = BeginHook != null ? BeginHook(id, json) : NativeBegin(id, json); }
-            catch { Pending.TryRemove(id, out _); throw; }   // 发起失败不留登记（否则开框标记一直立着，输入泵一直静音手柄）
+            catch { Drop(id); throw; }   // 发起失败不留登记（否则开框标记一直立着，输入泵一直静音手柄）
             if (rc != 1)
             {
-                Pending.TryRemove(id, out _);
+                Drop(id);
                 return null;
             }
 
@@ -52,8 +54,14 @@ namespace S2A.Services
         internal static void Answer(long id, bool ok, string text)
         {
             if (!Pending.TryRemove(id, out Action<bool, string> done)) return;   // 已收起 / 已答过
+            Ryujinx.HLE.S2AHooks.AppletOpenAdd(-1);
             Console.Error.WriteLine($"S2A 系统键盘：{(ok ? "确定" : "取消")}（#{id}，{text?.Length ?? 0} 字）");
             ThreadPool.QueueUserWorkItem(_ => done(ok, ok ? text ?? string.Empty : null));
+        }
+
+        private static void Drop(long id)
+        {
+            if (Pending.TryRemove(id, out _)) Ryujinx.HLE.S2AHooks.AppletOpenAdd(-1);
         }
 
         // 会话停 / 重启：还开着的一律按取消交回（原生同时收框）
@@ -80,6 +88,12 @@ namespace S2A.Services
             using (Utf8JsonWriter w = new(m))
             {
                 w.WriteStartObject();
+                if (a.LocalPlayerNames != null)
+                {
+                    w.WriteStartArray("localPlayers");
+                    foreach (string name in a.LocalPlayerNames) w.WriteStringValue(name);
+                    w.WriteEndArray();
+                }
                 w.WriteString("header", a.HeaderText ?? "");
                 w.WriteString("subtitle", a.SubtitleText ?? "");
                 w.WriteString("guide", a.GuideText ?? "");

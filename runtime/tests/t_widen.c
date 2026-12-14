@@ -12,6 +12,7 @@
 //   ⑪ capsz ldp s8,s9,[x0,#0x50]（0x2d4a2408）未启用、(1280, 720) → q8 = 1280.0、q9 = 720.0；⑫ lytsz 启用但 (1000, 720) 不是 16:9 档 → 原样 1000.0；
 //   ⑬ 负偏移 ldp s0,s1,[x3,#-8]（0x2d7f0460）启用、[x3−8] = (1920, 1080) → q0 = 2346.0。旧代码门里不认种类 7 / 8：装载即 die（红）。
 #include <sys/wait.h>
+#include <math.h>
 #include <unistd.h>
 #include "../src/native.h"
 #include "../include/patch.h"
@@ -53,9 +54,27 @@ static uint64_t load(int i, const char *dir) {
     s2a_widen_load(m, dir);
     return ((uint64_t *)m->base)[WSLOT];
 }
+// 社区宽屏补丁开没开（强定义盖住 widen.c 的弱定义；cpatch.c 的真实判定单测在 t_cpatch*）：T_WS=1 = 本款开着社区宽屏类补丁
+int s2a_cpatch_ws_enabled(const char *dir) { (void)dir; const char *e = getenv("T_WS"); return e && !strcmp(e, "1"); }
 int main(void) {
     char T[] = "/tmp/s2a_t_widen_XXXXXX"; if (!mkdtemp(T)) return 1;
     snprintf(g_tmd, sizeof g_tmd, "%s", T);
+    // 下面这段要在本进程第一次算屏宽 / 屏高之前跑（值只算一次、fork 出去会继承）
+    // D-THHS（近方屏 1920×1814，画幅 1.058）：开着社区宽屏补丁时屏高照报给游戏（补丁按窄屏模板出图，满屏来源顺序补丁优先，维护者定），不过我方名单门；
+    //   没开补丁且不在名单 → 1080（不变）；开着补丁、比 16:9 宽的屏（21:9）屏宽照旧过名单门 → 1920（不变）。期望手写，每例 fork（屏宽 / 高只算一次）
+    { char vt[700]; snprintf(vt, sizeof vt, "%s/widen_verified.tsv", T); unlink(vt);
+      struct { const char *ws, *w, *h; int want_w, want_h; const char *what; } K[] = {
+          {"1", "1920", "1814", 1920, 1814, "补丁开、近方屏：屏高 1814 照报"},
+          {"0", "1920", "1814", 1920, 1080, "补丁关、不在名单：屏高回 1080"},
+          {"1", "2346", "1080", 1920, 1080, "补丁开、21:9 屏：屏宽照旧过名单门回 1920"}};   // 宽高都显式给：安卓编法下没给就读真屏（宿主单测没有设备）
+      for (int k = 0; k < 3; k++) { pid_t ch = fork();
+          if (ch == 0) { setenv("T_WS", K[k].ws, 1); unsetenv("S2A_WIDEN_VERIFIED"); unsetenv("S2A_WIDEN_CAPS");
+              if (K[k].w) setenv("S2A_SCREEN_W", K[k].w, 1); else unsetenv("S2A_SCREEN_W");
+              if (K[k].h) setenv("S2A_SCREEN_H", K[k].h, 1); else unsetenv("S2A_SCREEN_H");
+              int w = s2a_screen_w(), h = s2a_screen_h();
+              printf("%s：期望 %d×%d → 真结果 %d×%d\n", K[k].what, K[k].want_w, K[k].want_h, w, h); fflush(stdout);
+              _exit(w == K[k].want_w && h == K[k].want_h ? 0 : 1); }
+          int st = 0; waitpid(ch, &st, 0); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "D-THHS %s 不对", K[k].what); } }   // 以下测我方满屏机制本身（留给内部对照，S2A_CAPS_OWN=1 才按能力清单 / 已验证名单）
 #if defined(__ANDROID__)
     // Real Android loader path（F1 #1574：安卓撤 opt-in 缺省关、走苹果同一份名单门）：
     // 有 widen_verified.tsv 标记 → 缺省开与显式开等价，2400 屏 1280 × 2400 ÷ 1920 = 1600。
@@ -115,6 +134,24 @@ int main(void) {
                                      "无标记、能力清单开", "无标记、能力清单开、设置关", "有标记、能力清单关（发布包未验）"};
           int on = k == 2 || k == 5 || k == 6;
           CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "ⓥ%d %s：期望屏幕宽 %d、点值 %d", k, nm[k], on ? 2346 : 1920, on ? 1564 : 1280);
+      } }
+    // 满屏来源顺序（维护者 11-15「两者合成一套」）：社区宽屏补丁 → 我方验过的通用满屏 → 16:9。期望手写：
+    //   ⓦ1 有标记、清单 1、无补丁 → 屏幕宽 2346、点值 1564（我方通用满屏铺满；D-6NJ9：运行时原先多一道 S2A_CAPS_OWN 门，这里是 1920 / 1280 → 撤门前红）；
+    //   ⓦ2 同上但显式 S2A_WIDEN_VERIFIED=1（闭环 / 验证局覆盖）→ 2346、1564（照旧放）；
+    //   ⓦ3 有标记、清单 1、开着社区宽屏补丁 → 1920、1280（我方让位，画面由补丁按自身画幅铺满）
+    { char mk[620]; snprintf(mk, sizeof mk, "%s/widen_verified.tsv", T);
+      for (int k = 1; k <= 3; k++) {
+          pid_t c = fork();
+          if (c == 0) { unsetenv("S2A_WIDESCREEN"); unsetenv("S2A_WIDEN_VERIFIED"); unsetenv("T_WS");
+                        FILE *g = fopen(mk, "w"); fprintf(g, "0100000000000000\tabc\n"); fclose(g);
+                        setenv("S2A_WIDEN_CAPS", "1", 1);
+                        if (k == 2) setenv("S2A_WIDEN_VERIFIED", "1", 1);
+                        if (k == 3) setenv("T_WS", "1", 1);
+                        uint64_t x = load(0, T); int sw = s2a_screen_w(); unlink(mk);
+                        _exit(k != 3 ? !(sw == 2346 && x == 1564) : !(sw == 1920 && x == 1280)); }
+          int st = 0; waitpid(c, &st, 0);
+          static const char *nm[] = {"", "有标记、清单 1、无补丁", "同上、显式 S2A_WIDEN_VERIFIED=1", "有标记、清单 1、开着社区宽屏补丁"};
+          CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "ⓦ%d %s：期望屏幕宽 %d、点值 %d", k, nm[k], k != 3 ? 2346 : 1920, k != 3 ? 1564 : 1280);
       } }
     uint64_t v = load(0, T); CHECK(v == 1564, "① 掌机档（缺省）期望 1564 → %llu", (unsigned long long)v);
     CHECK(s2a_widen_game() == 1, "① 掌机档启用 1 点，s2a_widen_game 期望 1");
@@ -277,6 +314,28 @@ int main(void) {
         int st = 0; waitpid(c, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "⑨%c i2h 打包整数宽高的高半按屏高、低半随搭档 movz（退出 %d）", k ? 'p' : 'o', WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     }
+    // ⑨q / ⑨r 搭档认不出（#1180：0.4.0 出包把搭档 MOVZ 让给社区补丁、换成补丁开关跳转）：只有 i2h 0x28（MOVK x8,#1080,LSL#32 = 0xf2c08708），
+    //   0x20 是跳转 B（0x14000008，低 5 位恰是 8 → 配对规则判「别的指令写了 x8」断开）。⑨q 满屏关（启用 0，屏 1920×1080）；⑨r 满屏开（启用 1，屏 2346×1080）。
+    //   期望（手算）：两种都保持原指令结果 = 1080 << 32 | 1920 = 0x0000043800000780。旧代码低半按 0 → 0x0000043800000000，交换链宽 0 黑屏（红）
+    for (int k = 0; k < 2; k++) {
+        fflush(stdout); pid_t c = fork();
+        if (c == 0) {
+            module_t *m = &g_mod[16 + k]; snprintf(m->name, sizeof m->name, "main"); m->key_page_size = 16384; m->key_page_off = 0;
+            m->base = (uint8_t *)mmap(NULL, 0x8000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            m->text_end = 0x4000; m->patch_off = -1; m->file_image_len = 0x8000;
+            uint32_t br = 0x14000008u; memcpy(m->base + 0x20, &br, 4);
+            char q[600]; snprintf(q, sizeof q, "%s/main.widen.tsv", T); FILE *g = fopen(q, "w");
+            fprintf(g, "0\t0x28\ti2h\tf2c08708\n"); fclose(g);
+            snprintf(q, sizeof q, "%s/widen_enable.handheld.tsv", T); g = fopen(q, "w");
+            fprintf(g, "模块\t偏移\t种类\t启用\nmain\t0x28\ti2h\t%d\n", k); fclose(g);
+            unsetenv("S2A_WIDEN_SITES"); unsetenv("S2A_DOCKED");
+            int s2a_screen_switch(int, int); s2a_screen_w(); s2a_screen_h(); s2a_screen_switch(k ? 2346 : 1920, 1080);
+            s2a_widen_load(m, T); uint64_t *sl = (uint64_t *)m->base + WSLOT, w0 = 0x0000043800000780ull;
+            printf("⑨%c i2h 搭档认不出（满屏%s）期望 %#llx → %#llx\n", k ? 'r' : 'q', k ? "开" : "关", (unsigned long long)w0, (unsigned long long)sl[0]); fflush(stdout);
+            _exit(sl[0] == w0 ? 0 : 1); }
+        int st = 0; waitpid(c, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "⑨%c i2h 搭档认不出时整格保持原值（满屏%s），不按 0 写宽（退出 %d）", k ? 'r' : 'q', k ? "开" : "关", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    }
 #endif
     // ⑩–⑬：宿主门 lytsz / capsz
     snprintf(p, sizeof p, "%s/main.widen.tsv", T); f = fopen(p, "w");
@@ -414,6 +473,18 @@ int main(void) {
       }
       char q[700]; snprintf(q, sizeof q, "rm -rf %s/patches %s/main.npdm", T, T); (void)!system(q); unsetenv("S2A_PATCH_DIR"); }
     char c[700]; snprintf(c, sizeof c, "rm -rf %s", T); (void)!system(c);
+    {   // 通用满屏会画坏的款（#2475）：按 main 构建号前 16 位认，大小写不敏感、只比前 16 位；期望按登记手写
+        int s2a_widen_broken_build(const char *mb);
+        CHECK(s2a_widen_broken_build("8ce1ac48e9fa74479051f3520e632df4") == 1 && s2a_widen_broken_build("431E4428F830EA18") == 1,
+              "满屏会画坏：登记的两个构建号（全长 / 前 16 位大写）应认出");
+        CHECK(s2a_widen_broken_build("8ce1ac48e9fa7446ffffffffffffffff") == 0 && s2a_widen_broken_build(NULL) == 0 && s2a_widen_broken_build("") == 0,
+              "满屏会画坏：差一位 / 空指针 / 空串不应认出");
+    }
+    {   // 真屏宽高比（社区补丁画幅；iOS / 安卓装载时同一换算）：宽屏按 宽 ÷ 1080、窄屏按 1920 ÷ 高。期望手算：2376x1080 → 2.2；16:9 → 16/9；Duo 内屏归一 1534x1350 → 1920/1350
+        double s2a_norm_screen_aspect(int w, int h);
+        CHECK(fabs(s2a_norm_screen_aspect(2376, 1080) - 2.2) < 1e-9 && fabs(s2a_norm_screen_aspect(1920, 1080) - 16.0 / 9) < 1e-9
+              && fabs(s2a_norm_screen_aspect(1534, 1350) - 1920.0 / 1350) < 1e-9, "真屏宽高比换算不对");
+    }
     if (bad) { printf("✗ t_widen：%d 项红\n", bad); return 1; }
     printf("✓ t_widen：启用表按档位读 4 项（掌机 1564 / 主机 1280 / 只有旧合并表 1280 / 环境变量覆盖 1564）+ 值槽 8 项（asp 原值 2 / f2w 原值 1 / f2w 加宽 2 / 宽高比上限 3）+ 第三层表 3 项（一行 1 / 一行 0 / 没有表）+ 宿主门 lytsz / capsz 4 项 + 界面布局宽 2 项 + f32 代码段内外 2 项 + 补丁启用行 8 项（同构建开 / 关 / 原字不对、换构建特征定位 / 特征不对 / 没 orig、只有主机段、程序号不对）\n"); return 0;
 }

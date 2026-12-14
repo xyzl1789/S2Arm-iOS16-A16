@@ -90,6 +90,10 @@ static void setup(void) {
     bind_deferred = (bind_deferred_fn)load("nvnCommandBufferBindTexturesDeferred");
     NVNdeviceBuilder db = {{0}}; API(nvnDeviceBuilderSetDefaults)(&db);
     CHECK(API(nvnDeviceInitialize)(&device, &db));
+    int separate_textures = 0, separate_samplers = 0;
+    API(nvnDeviceGetInteger)(&device, NVN_DEVICE_INFO_SEPARATE_TEXTURE_BINDINGS_PER_STAGE, &separate_textures);
+    API(nvnDeviceGetInteger)(&device, NVN_DEVICE_INFO_SEPARATE_SAMPLER_BINDINGS_PER_STAGE, &separate_samplers);
+    CHECK(separate_textures == 128 && separate_samplers == 32);  // 没有加载游戏驱动时采用默认绑定上限。
     NVNqueueBuilder qb = {{0}}; API(nvnQueueBuilderSetDefaults)(&qb);
     API(nvnQueueBuilderSetDevice)(&qb, &device); CHECK(API(nvnQueueInitialize)(&queue, &qb));
     NVNtextureBuilder tb = {{0}}; API(nvnTextureBuilderSetDefaults)(&tb);
@@ -221,9 +225,9 @@ static void nested_commands(void) {
         command *ch = new_command(); API(nvnCommandBufferBeginRecording)(&ch->object); set_pools(ch, 1);
         for (int i = 0; i < 40; i++) record_bind(ch, 4, 2, src, 1);
         NVNcommandHandle h1 = API(nvnCommandBufferEndRecording)(&ch->object);
-        // 设备字节：换池两条不占命令内存（真机驱动写控制内存令牌，hle_nvn.c DEV_CTL，11-06 Outlast 2）、延迟绑定 2 个按记录大小 8+24+16+8 = 56、END 8
+        // 设备字节：换池两条不占命令内存（真机驱动写控制内存令牌，hle_nvn.c DEV_CTL，11-06 Outlast 2）、延迟绑定 2 个按记录大小 8+24+16+8 = 56、END 0（驱动的 EndRecording 只写控制内存）
         size_t child = API(nvnCommandBufferGetCommandMemoryUsed)(&ch->object);
-        CHECK(child == 40 * 56 + 8);
+        CHECK(child == 40 * 56);
         command *parent = new_command();
         API(nvnCommandBufferSetMemoryCallback)(&parent->object, oom_cb);
         API(nvnCommandBufferAddCommandMemory)(&parent->object, &parent->storage->object, 0, 256);   // 游戏给目标的空间小于源录制的已用量
@@ -237,6 +241,24 @@ static void nested_commands(void) {
         CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&parent->object) == 256);
         CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&parent->object) == 0);
         submit(hp); check_handles(find_bind(hp), src, 512, 768);
+    }
+    printf("%s：通过\n", phase); fflush(stdout);
+    phase = "PSO 定长命令内存：六种状态绑定按设备命令下限计（UE4 PSO CommandMemory OOM，11-14 D-HSQE）";
+    {   // 期望手算：每条状态绑定 8 设备字节（hle_nvn.c DEV_STATE），六条 48 ≤ 游戏给的 64 → 不回调、已用 48。改前按宿主记录 40 字节一条，第二条就超 64 → 回调
+        command *pso = new_command();
+        API(nvnCommandBufferSetMemoryCallback)(&pso->object, oom_cb);
+        API(nvnCommandBufferAddCommandMemory)(&pso->object, &pso->storage->object, 0, 64);
+        NVNblendState bs; NVNcolorState cs; NVNchannelMaskState cm; NVNmultisampleState ms; NVNpolygonState ps; NVNdepthStencilState ds;
+        memset(&bs, 0, sizeof bs); memset(&cs, 0, sizeof cs); memset(&cm, 0, sizeof cm); memset(&ms, 0, sizeof ms); memset(&ps, 0, sizeof ps); memset(&ds, 0, sizeof ds);
+        oom_calls = 0;
+        API(nvnCommandBufferBeginRecording)(&pso->object);
+        API(nvnCommandBufferBindBlendState)(&pso->object, &bs); API(nvnCommandBufferBindColorState)(&pso->object, &cs);
+        API(nvnCommandBufferBindChannelMaskState)(&pso->object, &cm); API(nvnCommandBufferBindMultisampleState)(&pso->object, &ms);
+        API(nvnCommandBufferBindPolygonState)(&pso->object, &ps); API(nvnCommandBufferBindDepthStencilState)(&pso->object, &ds);
+        size_t used = API(nvnCommandBufferGetCommandMemoryUsed)(&pso->object);
+        if (oom_calls || used != 48) printf("PSO 状态绑定：回调 %d 次、已用 %zu（期望 0 次、48）\n", oom_calls, used);
+        CHECK(oom_calls == 0 && used == 48);
+        API(nvnCommandBufferEndRecording)(&pso->object);
     }
     printf("%s：通过\n", phase); fflush(stdout);
 }

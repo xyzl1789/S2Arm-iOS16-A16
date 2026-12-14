@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--deps 与当前源码匹配的预构建运行时 DLL 目录（门禁机没有固定的依赖目录）+ --dotnet / --out
+# 门禁输入：compat/tree/src/Ryujinx.Graphics.Vulkan/ compat/tree/src/Ryujinx.Graphics.Gpu/ compat/tree/src/Ryujinx.Graphics.GAL/ compat/tree/src/Ryujinx.Graphics.Shader/ compat/tree/src/Ryujinx.Common/ compat/tree/src/Spv.Generator/ compat/tree/Directory.Packages.props compat/tree/global.json graphics/vulkan/harness_deps.py
 """Actual dispatch slices with controlled endpoints; independent of driver pixel probe."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import harness_deps  # noqa: E402  不给依赖 / 输出目录时离线现编、建临时目录（graphics/vulkan/harness_deps.py）
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 
 def block(text, marker):
@@ -20,12 +26,12 @@ def block(text, marker):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--dotnet', required=True)
-    p.add_argument('--deps', type=Path, required=True)
-    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--dotnet')
+    p.add_argument('--deps', type=Path)
+    p.add_argument('--out', type=Path)
     p.add_argument('--source-root', type=Path)
-    p.add_argument('--mutation', choices=['mask','conditional','format','extent','scissor','usage','capability','pending','bound','reset','barrier','clear','color-bits'])
-    a = p.parse_args()
+    p.add_argument('--mutation', choices=['mask','conditional','format','extent','scissor','usage','capability','pending','bound','reset','barrier','clear','color-bits','filtered'])
+    a = harness_deps.complete(p.parse_args(), 'deps', 'out', 'transfer-clear', dotnet_type=str)
     here = Path(__file__).resolve().parent
     repo = a.source_root or here.parents[3]
     path = repo/'compat/tree/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs'
@@ -49,12 +55,17 @@ def main():
         'clear':('Gd.Api.CmdClearColorImage(CommandBuffer, image, ImageLayout.General, in value, 1, in range);',''),
         'color-bits':('ClearColorValue value = new(color.Red, color.Green, color.Blue, color.Alpha);','ClearColorValue value = new((uint)color.Red, (uint)color.Green, (uint)color.Blue, (uint)color.Alpha);'),
     }
-    if a.mutation:
+    if a.mutation=='filtered':
+        # #468 negative control: without the left-out view the clear of a filtered target is dropped again.
+        assert clear.count('dstTexture ??= filteredOut;')==1
+        clear=clear.replace('dstTexture ??= filteredOut;','')
+    elif a.mutation:
         before,after=controls[a.mutation]
         assert (transfer+reset).count(before)==1
         transfer,reset=transfer.replace(before,after),reset.replace(before,after)
     diagnostic=block(source,'private void LogTransferClearFallback(') if 'private void LogTransferClearFallback(' in source else ''
-    text=(here/'Fixture.cs.in').read_text().replace('// CLEAR_METHOD',clear).replace('// TRANSFER_METHOD',transfer).replace('// DIAGNOSTIC_METHOD',diagnostic).replace('/* FLUSH_RESET */',reset)
+    component=block(source,'private static ComponentType ComponentTypeOf(TextureView view)') if 'private static ComponentType ComponentTypeOf(TextureView view)' in source else ''
+    text=(here/'Fixture.cs.in').read_text().replace('// COMPONENT_TYPE_METHOD',component).replace('// CLEAR_METHOD',clear).replace('// TRANSFER_METHOD',transfer).replace('// DIAGNOSTIC_METHOD',diagnostic).replace('/* FLUSH_RESET */',reset)
     a.out.mkdir(parents=True,exist_ok=False)
     (a.out/'Program.cs').write_text(text)
     refs=''.join(f'<Reference Include="{a.deps.resolve()/ (n+".dll")}" />' for n in ['Ryujinx.Graphics.GAL','Silk.NET.Vulkan','Silk.NET.Core'])
@@ -62,7 +73,7 @@ def main():
     (a.out/'NuGet.Config').write_text('<configuration><packageSources><clear /></packageSources></configuration>')
     results=[]
     for name,cmd in [('build',[a.dotnet,'build',str(a.out/'Proof.csproj'),'-c','Release','--configfile',str(a.out/'NuGet.Config')]),('run',[a.dotnet,str(a.out/'bin/Release/net10.0/Proof.dll')])]:
-        r=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
+        r=subprocess.run(cmd,capture_output=True,text=True,**dotnet_timeout.kw(cmd,60))
         (a.out/(name+'.log')).write_text(r.stdout+r.stderr);results.append({'command':cmd,'exit':r.returncode})
         if r.returncode:print(r.stdout[-1000:]+r.stderr[-1000:]);break
     (a.out/'result.json').write_text(json.dumps({'sourceSha256':hashlib.sha256(path.read_bytes()).hexdigest(),'mutation':a.mutation,'commands':results},indent=2))

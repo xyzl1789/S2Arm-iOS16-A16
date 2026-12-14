@@ -47,9 +47,9 @@ with open(sys.argv[1], 'w') as f: f.write(str(s.server_address[1]))
 s.serve_forever()
 EOF
 python3 -I $T/srv.py $T/port & srv=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s $T/port ] && break; sleep 0.2; done
+for _ in $(seq 1 150); do [ -s $T/port ] && break; sleep 0.2; done   # 只防挂死（30 秒）；原 4 秒，门禁机满载起 python 慢一点就误红（12-07 墙钟判据清单第 6 项）
 P=$(cat $T/port 2> /dev/null); B=http://127.0.0.1:$P
-[ -n "$P" ] || { echo "假源没起来：20 次 × 0.2 秒内没拿到端口"; exit 1; }
+[ -n "$P" ] || { echo "假源没起来：30 秒内没拿到端口"; exit 1; }
 printf 'fixture source bytes\n' > $T/ok.bytes; OK=$(sha $T/ok.bytes)
 DEAD=http://127.0.0.1:9/never.tar.gz   # discard 端口，本机不监听 → 连接被拒
 
@@ -86,9 +86,9 @@ ck "⑤ 下来的字节 SHA 不符：红、不落位（rc=${r}）" '[ $r != 0 ] 
 o=$(s2a_source_fetch none.tar.gz "$B/none.tar.gz" "$S1" 2> $T/e6); r=$?
 ck "⑥ 404：红「下载失败」带 URL（rc=${r}）" '[ $r != 0 ] && grep -q "【红】下载失败 $B/none.tar.gz" $T/e6'
 
-# ⑦ 无代理、源不可达、缓存未命中：明确报红不挂住
+# ⑦ 无代理、源不可达、缓存未命中：明确报红不挂住。拒连是毫秒级、curl 自己退；看守线给 30 / 40 秒（原 5 / 8 秒：停顿 5 秒看守先开火、原因变成「看守杀的」误红）
 t0=$SECONDS
-o=$(S2A_FETCH_STALL_SECS=5 S2A_FETCH_MAX_SECS=8 s2a_source_fetch never.tar.gz "$DEAD" "$S1" 2> $T/e7); r=$?; dt=$((SECONDS - t0))
+o=$(S2A_FETCH_STALL_SECS=30 S2A_FETCH_MAX_SECS=40 s2a_source_fetch never.tar.gz "$DEAD" "$S1" 2> $T/e7); r=$?; dt=$((SECONDS - t0))
 ck "⑦ 不可达 + 未命中：红「下载失败」、原因是 curl 自己退出（不是看守杀的；用时 ${dt} 秒、rc=${r}）" '[ $r != 0 ] && grep -q "【红】下载失败 ${DEAD}：curl：curl 退出码 [0-9]" $T/e7'
 
 # ⑧ github.com：先 gh api、失败退 curl

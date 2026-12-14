@@ -20,8 +20,9 @@ def pin_sources(repo, sources, vpx='1.15.0'):
     for key, rel, line, name in (
             ('vpx', 'services/vpx/build.sh', 'VER=%s; SHA=%s\n', 'libvpx-%s.tar.gz'),
             ('opus', 'services/opus/build.sh', 'VER=%s; SHA=%s\n', 'opus-%s.tar.gz'),
+            ('dav1d', 'services/dav1d/build.sh', 'VER=%s; SHA=%s\n', 'dav1d-%s.tar.xz'),
             ('openssl', 'android/openssl/build.sh', 'version=%s\nsha256=%s\n', 'openssl-%s.tar.gz')):
-        version = {'vpx': vpx, 'opus': '1.6.1', 'openssl': '3.5.9'}[key]
+        version = {'vpx': vpx, 'opus': '1.6.1', 'dav1d': '1.5.4', 'openssl': '3.5.9'}[key]
         data = ('%s-%s source\n' % (key, version)).encode()
         sha = hashlib.sha256(data).hexdigest()
         path = repo / rel
@@ -106,7 +107,7 @@ if args and args[0] == 'run':
         if arg.startswith('type=bind,source=') and arg.endswith(',target=/cache/sources'):
             sources = pathlib.Path(arg.split(',source=', 1)[1].split(',target=', 1)[0])
             names = sorted(p.name for p in sources.glob('*/*'))
-            assert names == ['libvpx-1.15.0.tar.gz', 'openssl-3.5.9.tar.gz', 'opus-1.6.1.tar.gz'], names
+            assert names == ['dav1d-1.5.4.tar.xz', 'libvpx-1.15.0.tar.gz', 'openssl-3.5.9.tar.gz', 'opus-1.6.1.tar.gz'], names
     if '--check-host' in args:
         sys.exit(int(os.environ.get('PROBE_EXIT', '0')))
     if '--prepare-sdk' in args:
@@ -311,7 +312,8 @@ sys.exit(99)
         fake = self.base / 'fake-sources'
         fake.mkdir()
         # 桩按 URL 末段找字节：libvpx 的 GitHub 地址末段是 v<版本>.tar.gz，其余与文件名相同。
-        tails = {'vpx': 'v1.15.0.tar.gz', 'opus': 'opus-1.6.1.tar.gz', 'openssl': 'openssl-3.5.9.tar.gz'}
+        tails = {'vpx': 'v1.15.0.tar.gz', 'opus': 'opus-1.6.1.tar.gz', 'dav1d': 'dav1d-1.5.4.tar.xz',
+                 'openssl': 'openssl-3.5.9.tar.gz'}
         for key, (_, _, data) in self.pins.items():
             (fake / tails[key]).write_bytes(data)
         self.env['FAKE_SOURCE_DIR'] = str(fake)
@@ -320,8 +322,8 @@ sys.exit(99)
         for name, sha, data in self.pins.values():
             self.assertEqual((self.sources / sha / name).read_bytes(), data)
         calls = (self.base / 'net.log').read_text().splitlines()
-        # GitHub 两包走 gh api，opus（xiph）走 curl；各一次。
-        self.assertEqual(sorted(c.split()[0] for c in calls), ['curl', 'gh', 'gh'], calls)
+        # GitHub 两包走 gh api，opus（xiph）与 dav1d（videolan）走 curl；各一次。
+        self.assertEqual(sorted(c.split()[0] for c in calls), ['curl', 'curl', 'gh', 'gh'], calls)
         (self.base / 'net.log').unlink()
         self.assertEqual(self.run_prepare().returncode, 0)
         self.assertFalse((self.base / 'net.log').exists())

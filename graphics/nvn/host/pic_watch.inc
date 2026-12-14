@@ -8,6 +8,9 @@
 #include <stdio.h>
 enum { PW_WIN = 10, PW_BAD = 8, PW_MIN = 50 };
 typedef struct { uint64_t draws[PW_WIN], feat[PW_WIN], err[PW_WIN]; int n, at; } pw_state;   // 最近 PW_WIN 秒的增量
+// 累计计数的一秒增量：计数变小 = 中间清零过（gl_draw.m 新局清 gl_bad_feat 等、vk_session 清 g_bad_feat），增量取当前值。
+//   原先直接相减，无符号下溢成 1.8e19，那一秒被当成「有缺功能丢弃」的坏秒，原因行也写出天文数字（#2283 D-56K2 / D-H5KG）
+static uint64_t pw_delta(uint64_t cur, uint64_t prev) { return cur >= prev ? cur - prev : cur; }
 // 加一秒的增量 → 1 = 判异常（why 填原因），0 = 照常
 static int pw_push(pw_state *w, uint64_t draws, uint64_t feat, uint64_t err, char *why, size_t n) {
     w->draws[w->at] = draws; w->feat[w->at] = feat; w->err[w->at] = err; w->at = (w->at + 1) % PW_WIN; if (w->n < PW_WIN) w->n++;

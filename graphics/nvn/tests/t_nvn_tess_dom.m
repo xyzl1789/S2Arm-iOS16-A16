@@ -13,7 +13,7 @@
 //      没有像素中心落在边上 → 白像素 = #{(i, j) ∈ [0, 7]² : i + j ≤ 6} = 1 + 2 + … + 7 = 28；用错核（等值线核）或跳过都是 0。三角域画出数 +1、跳过数不变、不报红、等值线那份管线不建
 //   ⑧ 统计行（tess_stat_line）：打出画出 / 跳过的总数与分域数
 //   反证：改前代码 ① 拿 allValues.firstObject 的 flags 与 hs->fn 继续画；只跳过不载入的版本 ⑦ 跳过（0 个白像素）；两版 ⑥ 都按三角画、不报红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
@@ -33,7 +33,7 @@ static NvShader *shader(NSString *fn, const char *key, int stage) {
     return s;
 }
 static NSDictionary *var(const char *library) { return @{@"library": @(library), @"flags": @0u, @"output_control_points": @1u}; }
-static NvShader *hull(const char *key, NSDictionary *variants) { NvShader *h = shader(@"h_iso", key, 3); h->tess_ocp = 1; h->tess_variants = variants; return h; }
+static NvShader *hull(const char *key, NSDictionary *variants) { NvShader *h = shader(@"h_iso", key, 3); h->tess_ocp = 1; h->tess_variants = variants; h->pkg_lib = 1; return h; }   // pkg_lib：库来自包（库目录 / 容器）；⑪ 的设备现编外壳改成 0
 static int no_pso(NvShader *h) { return !h->tess_pso[0] && !h->tess_pso[1] && !h->tess_pso[2]; }
 
 // 跑一笔曲面绘制（非索引、3 个控制点一片），返回这一笔打到 stderr 的全部行
@@ -57,6 +57,18 @@ static int count_lines(NSString *text, NSArray<NSString *> *needles) {
         n += all;
     }
     return n;
+}
+
+// 读回 8×8 RGBA8 目标：白像素数，*other = 非黑非白的像素数
+static int white_px(tex_t *rt, int *other) {
+    id<MTLTexture> image = tex_mtl(rt);
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:8 * 8 * 4 options:MTLResourceStorageModeShared]; REQUIRE(rb);
+    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+    int white = 0; *other = 0; const uint8_t *px = rb.contents;
+    for (int i = 0; i < 64; i++) { const uint8_t *p = px + 4 * i; if (p[0] == 255 && p[1] == 255 && p[2] == 255) white++; else if (p[0] || p[1] || p[2]) ++*other; }
+    return white;
 }
 
 int main(void) {
@@ -116,13 +128,7 @@ int main(void) {
         pr->sh[3] = h4; s0 = g_tess_skips; d0 = g_tess_draws; uint64_t t0 = g_tess_dom_draws[1];
         o = one_draw(pr, 1);
         rp_flush(); fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
-        id<MTLTexture> image = tex_mtl(&rt);
-        id<MTLBuffer> rb = [g_dev newBufferWithLength:8 * 8 * 4 options:MTLResourceStorageModeShared]; REQUIRE(rb);
-        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-        [b copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:256];
-        [b endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
-        int white = 0, other = 0; const uint8_t *px = rb.contents;
-        for (int i = 0; i < 64; i++) { const uint8_t *p = px + 4 * i; if (p[0] == 255 && p[1] == 255 && p[2] == 255) white++; else if (p[0] || p[1] || p[2]) other++; }
+        int other = 0, white = white_px(&rt, &other);
         VERIFY(white == 28 && other == 0, "⑦ 三角域请求、核在 _b_t1：画出 28 个白像素、其余全黑（实得白 %d、杂色 %d）", white, other);
         VERIFY(g_tess_draws == d0 + 1 && g_tess_dom_draws[1] == t0 + 1 && g_tess_skips == s0 && count_lines(o, @[]) == 0, "⑦ 三角域画出数 +1、跳过数不变、不报红（本笔 stderr：%s）", o.UTF8String);
         VERIFY(h4->tess_pso[1] && !h4->tess_pso[0], "⑦ 三角那份管线建出，等值线那份（hs->fn）没建");
@@ -155,7 +161,27 @@ int main(void) {
         VERIFY(g_mdi_v == w0 + 1 && g_tess_draws == dr0 + 1, "⑩ 反证 索引区有本提交排队的写：等 GPU 1 次（实得 %llu 次）再画（画出 +%llu；本笔 stderr：%s）",
                (unsigned long long)(g_mdi_v - w0), (unsigned long long)(g_tess_draws - dr0), o.UTF8String);
         rp_flush(); fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+
+        // ⑪ 外壳是设备首遇现编的（D-KZH5，pkg_lib = 0）：三角域的核只在兜底目录 DM_MSL_FALLBACK 的源码 <key>_b_t1.metal 里（现编产物，iOS 存不了 metallib），包的库目录没有。
+        //   期望同 ⑦ 手算：28 个白像素、其余全黑；三角画出 +1、不报红。反证：改前只查包（lib_from_pack 读库目录 <key>_b_t1.metallib，没有）→ 报红、跳过、0 个白像素
+        char fbd[] = "/tmp/t_nvn_tess_dom_fb_XXXXXX"; REQUIRE(mkdtemp(fbd)); setenv("DM_MSL_FALLBACK", fbd, 1);
+        NSString *t1 = @"#include <metal_stdlib>\nusing namespace metal;\n"   // 同 t_nvn_tess_dom_t1.metal：因子全写 1 → 每片 1 个三角形
+            "kernel void main0(device half *tl [[buffer(23)]], constant uint2 &pp [[buffer(24)]], uint g [[thread_position_in_grid]]) { if (g < pp.y) for (uint k = 0; k < 4; k++) tl[g * 4 + k] = half(1); }\n";
+        NSString *t1p = [NSString stringWithFormat:@"%s/5555555555555555_b_t1.metal", fbd]; BOOL t1ok = [t1 writeToFile:t1p atomically:YES encoding:NSUTF8StringEncoding error:nil]; REQUIRE(t1ok);
+        NvShader *h5 = hull("5555555555555555_b", @{@"isolines": var("5555555555555555_b"), @"triangles": var("5555555555555555_b_t1")}); h5->pkg_lib = 0;
+        nvn_be_set_frame(4); nvn_be_sub_begin(); state_reset();
+        { const struct { op_hdr set; p_set_rt_c rt; const tex_t *color0; uint8_t snap[sizeof(tex_t)]; op_hdr clear; p_clear_color color; op_hdr end; } c = {
+              .set = {OP_SET_RT, sizeof(op_hdr) + sizeof(p_set_rt_c) + 8 + sizeof(tex_t)}, .rt = {.n = 1, .cmask = 1}, .color0 = &rt,
+              .clear = {OP_CLEAR_COLOR, sizeof(op_hdr) + sizeof(p_clear_color)}, .color = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}, .end = {OP_END, sizeof(op_hdr)} };
+          nvn_be_exec((const uint8_t *)&c); rp_flush(); }
+        pr->sh[3] = h5; s0 = g_tess_skips; d0 = g_tess_draws; t0 = g_tess_dom_draws[1];
+        o = one_draw(pr, 1);
+        rp_flush(); fence = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+        white = white_px(&rt, &other);
+        VERIFY(white == 28 && other == 0 && h5->tess_pso[1], "⑪ 设备现编的外壳、三角核只在兜底目录源码：画出 28 个白像素、其余全黑、三角管线建出（实得白 %d、杂色 %d）", white, other);
+        VERIFY(g_tess_draws == d0 + 1 && g_tess_dom_draws[1] == t0 + 1 && g_tess_skips == s0 && count_lines(o, @[]) == 0, "⑪ 三角画出 +1、跳过数不变、不报红（本笔 stderr：%s）", o.UTF8String);
+        char rm[96]; snprintf(rm, sizeof rm, "rm -rf '%s'", fbd); system(rm);
     }
     if (failures) { printf("✗ t_nvn_tess_dom：%u 项里 %u 项不符\n", checks, failures); return 1; }   // 原生门禁按「✓ t_ / ✗ t_」逐组判
-    printf("✓ t_nvn_tess_dom：%u 项全过（hull 核按域载入：有该域的核就用那份画、真画出 28 像素；没有的组合跳过、计数、每组合报红一次；域值 3 报红；带索引只在索引区可能被 GPU 写时才等）\n", checks); return 0;
+    printf("✓ t_nvn_tess_dom：%u 项全过（hull 核按域载入：有该域的核就用那份画、真画出 28 像素；没有的组合跳过、计数、每组合报红一次；域值 3 报红；带索引只在索引区可能被 GPU 写时才等；设备现编外壳的其余域核从兜底目录源码载入）\n", checks); return 0;
 }

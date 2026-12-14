@@ -40,7 +40,7 @@ namespace Ryujinx.Audio.Backends.Apple
             bool ch2 = all || Environment.GetEnvironmentVariable("S2A_AUDIO_CH2") == "1";
             bool solo = all || Environment.GetEnvironmentVariable("S2A_AUDIO_SOLO") == "1";
             bool io20 = all || Environment.GetEnvironmentVariable("S2A_AUDIO_IO20") == "1";
-            _supportSurroundConfiguration = !ch2 && TestSurroundSupport();
+            _supportSurroundConfiguration = !ch2 && TestSurroundSupport(AppleOutputModeSelector.FromEnvironment());
             if (ch2) Console.Error.WriteLine("[S2A 声音] 只报 2 声道（S2A_AUDIO_CH2 / STEREO）");
             if (solo || io20) S2AConfigureSession(solo, io20);
 
@@ -49,7 +49,7 @@ namespace Ryujinx.Audio.Backends.Apple
 
         private static unsafe void S2AConfigureSession(bool solo, bool io20)
         {
-            if (!OperatingSystem.IsIOS())
+            if (!(OperatingSystem.IsIOS() || OperatingSystem.IsTvOS()))   // 平台例外：tvOS 与 iOS 走同一分支
             {
                 Console.Error.WriteLine("[S2A 声音] 非 iOS，不设音频会话");
                 return;
@@ -88,7 +88,7 @@ namespace Ryujinx.Audio.Backends.Apple
 
         internal unsafe bool S2AReactivateSession()
         {
-            if (!OperatingSystem.IsIOS())
+            if (!(OperatingSystem.IsIOS() || OperatingSystem.IsTvOS()))   // 平台例外：tvOS 与 iOS 走同一分支
             {
                 return true;
             }
@@ -123,46 +123,181 @@ namespace Ryujinx.Audio.Backends.Apple
             }
         }
 
-        private bool TestSurroundSupport()
+        // S2Arm（#189）：试建 6 声道队列的 callback 不能传 NULL——macOS 27 起 AudioQueueNewOutput 对 NULL callback
+        //   直接回 -50（kAudio_ParamError），与声道数无关（2 声道 + NULL 对照同红、2 声道 + 真实 callback 回 0），
+        //   8 声道 HDMI 设备也会因此只拿到 2 声道。空实现即可（队列不 Start，不会被调）；静态字段持住委托
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void ProbeCallback(nint userData, nint audioQueue, nint buffer);
+
+        private static readonly ProbeCallback _probeCallback = static (_, _, _) => { };
+
+        // S2Arm（#189 后续，5.1 虚拟环绕）：上报几声道按用户显式选择的设备类型（S2A_AUDIO_DEVICE）定——
+        //   builtin / headphones（仅显式选择时）：对应 VS 开关开（S2A_AUDIO_VS_SPEAKERS / S2A_AUDIO_VS_HEADPHONES）
+        //     才上报 6——让游戏出 5.1、折叠在会话侧（AUSM 显式输出类型，.auto 在 5.1 路径上三路由实测全退化为
+        //     ExternalSpeakers 普通平移，见 docs/坑记录.md）；VS 关报 2，游戏按 2ch 渲染（TV Sound 2ch 下混）。
+        //     不看物理设备：VS 开时物理设备可以只有 2 声道（真实折叠在会话侧），VS 关时物理 6 声道也按用户选择报 2。
+        //   未显式选择（Auto）与 external：按设备真实输出声道数判（#577 判据——试建成功不等于设备真能出 5.1，
+        //     2 声道内置扬声器上 6 声道队列照样试建成功，读 kAudioQueueDeviceProperty_NumberChannels，与 HAL
+        //     一致：DisplayPort 显示器 6、内置扬声器 2）：≥6 直通、<6 报 2 下混，永不虚拟环绕。未显式选择走这支
+        //     是保住 5.1 设备玩家的缺省直通（评审 11-16：缺省不能把接 HDMI / DisplayPort 5.1 的玩家降成立体声）。
+        //     真 5.1 设备的运行期 6 声道队列声明布局在会话侧（AppleHardwareDeviceSession.CreateQueue）。
+        //   例外：S2A_AUDIO_OUT=sys / matrix 显式下混（内部 A/B）照报 5.1——渲染器的回落下混不归一化（六路全
+        //     0.9 折到 2.399、3484/4800 采样削波），显式下混让 6 声道混音进会话、由系统 AudioConverter 归一化折叠
+        //     （不削波）；S2A_AUDIO_CH2 / STEREO 仍在构造函数里优先强制立体声
+        private bool TestSurroundSupport(AppleOutputMode outMode)
         {
+            if (outMode != AppleOutputMode.Native)
+            {
+                Console.Error.WriteLine($"[S2A 声音] S2A_AUDIO_OUT 显式下混（{AppleOutputModeSelector.ModeName(outMode)}）：照报 5.1，6 声道混音进会话、在会话侧折成立体声");
+                return true;
+            }
+
+            AppleAudioDeviceType deviceType = AppleAudioDeviceTypeSelector.FromEnvironment();
+
+            // 只有玩家显式选了 builtin / headphones 才跳过探测、按 VS 开关定上报；未选择 = 按设备自动，external 也按设备判
+            if (deviceType is AppleAudioDeviceType.BuiltInSpeakers or AppleAudioDeviceType.Headphones)
+            {
+                bool vs = AppleAudioDeviceTypeSelector.VirtualSurround(deviceType);
+
+                Console.Error.WriteLine($"[S2A 声音] 设备类型 {AppleAudioDeviceTypeSelector.DeviceName(deviceType)}：虚拟环绕 {(vs ? "开" : "关")} → 上报 {(vs ? "6 声道，5.1 混音进会话、AUSM 折成立体声" : "2 声道，游戏 / 渲染器按自己的系数下混")}");
+
+                return vs;
+            }
+
+            return ProbeRealChannels(deviceType);
+        }
+
+        // 单测钩子（产品路径恒 null，只有 InternalsVisibleTo 的测试程序集碰得到）：注入只替换原生调用结果，
+        //   队列 / 布局计数器由与产品路径同一段流程记录；测试先设它再构造驱动、测完清回 null。
+        internal static (int QueueRc, uint Channels, int ChannelsRc, int LayoutRc)? S2ATestProbe;
+        internal static int S2ATestProbeFirstQueueChannels;
+        internal static int S2ATestProbeSurroundQueueChannels;
+        internal static int S2ATestProbeLayoutCalls;
+
+        internal static bool NeedsSurroundProbe(int queueRc, int channelsRc, uint channels) =>
+            queueRc == 0 && channelsRc == 0 && channels >= 6;
+
+        // 真实声道判据（#577）：Auto（未显式选择）与 external 共用。先用 2 声道队列只读设备声道数；
+        //   只有设备确实 ≥6 声道才另建 6 声道队列验布局，避免在 2 声道设备上写 5.1 布局影响自动模式输出。
+        private bool ProbeRealChannels(AppleAudioDeviceType deviceType)
+        {
+            string source = AppleAudioDeviceTypeSelector.DeviceName(deviceType);
+            S2ATestProbeFirstQueueChannels = 0;
+            S2ATestProbeSurroundQueueChannels = 0;
+            S2ATestProbeLayoutCalls = 0;
+
             try
             {
+                int queueRc;
+                uint deviceChannels;
+                int channelsResult;
+                int layoutResult;
+                nint testQueue = 0;
+                var injected = S2ATestProbe;
                 AudioStreamBasicDescription format =
-                    GetAudioFormat(SampleFormat.PcmFloat, Constants.TargetSampleRate, 6);
+                    GetAudioFormat(SampleFormat.PcmFloat, Constants.TargetSampleRate, 2);
+                S2ATestProbeFirstQueueChannels = (int)format.ChannelsPerFrame;
 
-                int result = AudioQueueNewOutput(
-                    ref format,
-                    nint.Zero,
-                    nint.Zero,
-                    nint.Zero,
-                    nint.Zero,
-                    0,
-                    out nint testQueue);
+                queueRc = injected.HasValue
+                    ? injected.Value.QueueRc
+                    : AudioQueueNewOutput(
+                        ref format,
+                        Marshal.GetFunctionPointerForDelegate(_probeCallback),
+                        nint.Zero,
+                        nint.Zero,
+                        nint.Zero,
+                        0,
+                        out testQueue);
 
-                if (result == 0)
+                deviceChannels = 0;
+                channelsResult = -1;
+                layoutResult = -1;
+
+                if (queueRc == 0)
                 {
-                    AudioChannelLayout layout = new AudioChannelLayout
+                    if (injected.HasValue)
                     {
-                        AudioChannelLayoutTag = kAudioChannelLayoutTag_MPEG_5_1_A,
-                        AudioChannelBitmap = 0,
-                        NumberChannelDescriptions = 0
-                    };
-
-                    int layoutResult = AudioQueueSetProperty(
-                        testQueue,
-                        kAudioQueueProperty_ChannelLayout,
-                        ref layout,
-                        (uint)Marshal.SizeOf<AudioChannelLayout>());
-
-                    if (layoutResult == 0)
-                    {
-                        AudioQueueDispose(testQueue, true);
-                        return true;
+                        deviceChannels = injected.Value.Channels;
+                        channelsResult = injected.Value.ChannelsRc;
                     }
-
-                    AudioQueueDispose(testQueue, true);
+                    else
+                    {
+                        uint size = sizeof(uint);
+                        channelsResult = AudioQueueGetProperty(
+                            testQueue,
+                            kAudioQueueDeviceProperty_NumberChannels,
+                            out deviceChannels,
+                            ref size);
+                        AudioQueueDispose(testQueue, true);
+                    }
                 }
 
+                if (NeedsSurroundProbe(queueRc, channelsResult, deviceChannels))
+                {
+                    format = GetAudioFormat(SampleFormat.PcmFloat, Constants.TargetSampleRate, 6);
+                    S2ATestProbeSurroundQueueChannels = (int)format.ChannelsPerFrame;
+                    queueRc = injected.HasValue
+                        ? injected.Value.QueueRc
+                        : AudioQueueNewOutput(
+                            ref format,
+                            Marshal.GetFunctionPointerForDelegate(_probeCallback),
+                            nint.Zero,
+                            nint.Zero,
+                            nint.Zero,
+                            0,
+                            out testQueue);
+
+                    if (queueRc == 0)
+                    {
+                        AudioChannelLayout layout = new AudioChannelLayout
+                        {
+                            AudioChannelLayoutTag = kAudioChannelLayoutTag_MPEG_5_1_A,
+                            AudioChannelBitmap = 0,
+                            NumberChannelDescriptions = 0
+                        };
+
+                        S2ATestProbeLayoutCalls = 1;
+                        if (injected.HasValue)
+                        {
+                            layoutResult = injected.Value.LayoutRc;
+                        }
+                        else
+                        {
+                            layoutResult = AudioQueueSetProperty(
+                                testQueue,
+                                kAudioQueueProperty_ChannelLayout,
+                                ref layout,
+                                (uint)Marshal.SizeOf<AudioChannelLayout>());
+                            AudioQueueDispose(testQueue, true);
+                        }
+                    }
+                }
+
+                if (queueRc != 0)
+                {
+                    Console.Error.WriteLine($"[S2A 声音] {source}：试建探测队列失败：{queueRc}（按立体声上报）");
+                    return false;
+                }
+
+                if (channelsResult != 0)
+                {
+                    Console.Error.WriteLine($"[S2A 声音] {source}：【红】读输出设备声道数失败：{channelsResult}（按立体声上报）");
+                    return false;
+                }
+
+                if (deviceChannels < 6)
+                {
+                    Console.Error.WriteLine($"[S2A 声音] {source}：输出设备 {deviceChannels} 声道：上报立体声，由游戏 / 渲染器按自己的系数下混（不建 6 声道队列、不写 5.1 布局）");
+                    return false;
+                }
+
+                if (layoutResult == 0)
+                {
+                    Console.Error.WriteLine($"[S2A 声音] {source}：输出设备 {deviceChannels} 声道：上报 5.1，运行期 6 声道会话声明 MPEG_5_1_A 布局");
+                    return true;
+                }
+
+                Console.Error.WriteLine($"[S2A 声音] {source}：输出设备 {deviceChannels} 声道：5.1 布局设置 rc={layoutResult}（按立体声上报）");
                 return false;
             }
             catch
@@ -171,7 +306,7 @@ namespace Ryujinx.Audio.Backends.Apple
             }
         }
 
-        public static bool IsSupported => OperatingSystem.IsMacOSVersionAtLeast(10, 5) || OperatingSystem.IsIOS();
+        public static bool IsSupported => OperatingSystem.IsMacOSVersionAtLeast(10, 5) || (OperatingSystem.IsIOS() || OperatingSystem.IsTvOS());   // 平台例外：tvOS 与 iOS 走同一分支
 
         public ManualResetEvent GetUpdateRequiredEvent()
             => _updateRequiredEvent;
@@ -195,12 +330,13 @@ namespace Ryujinx.Audio.Backends.Apple
                     sampleRate = Constants.TargetSampleRate;
                 }
 
-                if (direction != Direction.Output)
+                // S2Arm（#2151）：收音（Switch 2 外部输入流 / audin:u）：AudioQueue 输入，Mac 与 iOS 同一份
+                if (direction == Direction.Input)
                 {
-                    throw new NotImplementedException("Input direction is currently not implemented on Apple backend!");
+                    return new AppleHardwareDeviceSessionInput(this, memoryManager, sampleFormat, sampleRate, channelCount);   // 平台例外：Apple 后端平台实现（收音会话，#2151）
                 }
 
-                AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);
+                AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
 
                 _sessions.TryAdd(session, 0);
 
@@ -268,20 +404,29 @@ namespace Ryujinx.Audio.Backends.Apple
                 lock (_sessionLock)
                 {
                     if (_disposed) return;
-                    foreach (AppleHardwareDeviceSession session in _sessions.Keys)
+                    bool paceAlive = false;
+                    foreach (AppleHardwareDeviceSession session in _sessions.Keys)   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
                     {
                         session.Dispose();
+                        paceAlive |= session.S2APaceThreadAlive;
                     }
 
-                    _updateRequiredEvent.Dispose();
-                    _pauseEvent.Dispose();
+                    // S2Arm (11-19): a session whose pace thread is still stuck in a hung game's buffer stays registered after its own
+                    //   Dispose and may Set these events when it comes back; disposing them here made that Set throw ObjectDisposedException
+                    //   on a background thread and abort the process. Keep them then (the GC collects them after the thread leaves).
+                    if (!paceAlive)
+                    {
+                        _updateRequiredEvent.Dispose();
+                        _pauseEvent.Dispose();
+                    }
+
                     _disposed = true;
                 }
             }
         }
 
         public bool SupportsDirection(Direction direction)
-            => direction != Direction.Input;
+            => direction is Direction.Input or Direction.Output;
 
         public bool SupportsSampleRate(uint sampleRate) => true;
 
@@ -290,5 +435,19 @@ namespace Ryujinx.Audio.Backends.Apple
 
         public bool SupportsChannelCount(uint channelCount)
             => channelCount != 6 || _supportSurroundConfiguration;
+
+        // S2Arm（#189 后续，5.1 虚拟环绕第二片）：游戏看到的 active device 名字按玩家显式选择的设备类型定（VirtualDeviceSessionRegistry）：
+        //   builtin → AudioBuiltInSpeakerOutput、headphones → AudioStereoJackOutput（USB / 蓝牙耳机选 Headphones 也报 StereoJack——
+        //   设备类型语义的简化，不逐设备另报真实接口名）；未显式选择（Auto）与 external 不给名字 → 缺省 AudioTvOutput（缺省路径
+        //   逐字节不变）。声道数不走这里：照旧看 SupportsChannelCount(6)（显式类型 + 虚拟环绕开时报 6，关时报 2）
+        public string? S2AActiveDeviceName()
+        {
+            return AppleAudioDeviceTypeSelector.FromEnvironment() switch
+            {
+                AppleAudioDeviceType.BuiltInSpeakers => "AudioBuiltInSpeakerOutput",
+                AppleAudioDeviceType.Headphones => "AudioStereoJackOutput",
+                _ => null,
+            };
+        }
     }
 }

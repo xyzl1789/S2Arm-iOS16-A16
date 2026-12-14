@@ -24,34 +24,50 @@
 # Usage: vk_shaders.py <SPIR-V dir>... <out dir> [--ios <dir>]   (SPIR-V dirs: the RomFS, capture folders)
 #        vk_shaders.py --header-only <out dir> [--ios <dir>]   a game whose RomFS holds no SPIR-V (it generates them at run time): tables with the header only and no
 #        library, every shader is compiled on the device the first time it is met (hle_vk.m → vk_rt.inc); packing never boots the game to capture them
-import concurrent.futures as cf, os, subprocess, sys, tempfile
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
+import concurrent.futures as cf, os, shutil, subprocess, sys, tempfile
 
 # GL / Vulkan share the resource remapping and MSL backend; defaults match main.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../graphics/tools')))
-from spirv_msl import MAGIC, metal_cmd, red, spirv_files, translate
+from spirv_msl import MAGIC, metal_cmd, metal_run, red, spirv_files, translate
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../graphics/nvn/ios/tools')))
+from ios_metal import IOS16, IOS_FLAGS
 
 VK_LIB_ABI = 3   # = graphics/nvn/gfx/vk/vk_lib.h S2A_VK_LIB_ABI（3：MSL 3.1）
 
-def one(path, tmp, root):
-    return translate(path, tmp, root, stages=('vert', 'frag', 'comp'))
+def one(path, tmp, root, ios16=False):
+    # 单支翻译失败（spirv_msl.red 退出）只剔这一支（v0.3.1 拿不准不停）：返回 ('failed', 原因)，main 计数、打 [RED]
+    try: return translate(path, tmp, root, stages=('vert', 'frag', 'comp'), ios16=ios16)
+    except SystemExit as e: return ('failed', f'{path}: {e}')
 
-def metallib(msls, out, sdk, extra):
+def metallib(msls, out, sdk, extra, work):
+    """work：临时目录（msls 都在它下面）；编译器的输入输出都放在这里（Windows 按相对路径交给编译器，见 spirv_msl.metal_run），库编好再挪进 out"""
     os.makedirs(out, exist_ok=True)
     airs = []
     def comp(m):
         a = m[:-6] + f'.{sdk}.air'
-        r = subprocess.run(metal_cmd(sdk, 'metal', '-c', '-fpreserve-invariance', *extra, m, '-o', a), capture_output=True, text=True)
-        if r.returncode: red(f'{m}: metal compile failed: {r.stderr.strip()[:400]}')
-        return a
-    with cf.ThreadPoolExecutor(os.cpu_count()) as ex: airs = list(ex.map(comp, msls))
-    lib = os.path.join(out, 'vk_shaders.metallib')
+        try: r = metal_run(metal_cmd(sdk, 'metal', '-c', '-fpreserve-invariance', *extra, m, '-o', a), work, capture_output=True, text=True)
+        except ValueError as e: red(str(e))   # 工具链本身起不来：环境问题，照旧停
+        if r.returncode: return None, f'{m}: metal compile failed: {r.stderr.strip()[:400]}'
+        return a, None
+    with cf.ThreadPoolExecutor(cores()) as ex: res = list(ex.map(comp, msls))
+    bad = {m: e for m, (a, e) in zip(msls, res) if e}
+    airs = [a for a, e in res if not e]
+    if not airs: return None, bad
+    lib = os.path.join(work, f'vk_shaders.{sdk}.metallib')
     # .air 清单走响应文件（同 graphics/metal/tools/gal_offline.py link）：11-06 Windows 出包机银河 2 第二包 3795 支，路径全拼在命令行上超 Windows 32767 字符（WinError 206）。
     #   每行一个带引号的路径；Windows 上反斜杠换成正斜杠（响应文件按转义规则读，反斜杠会被吃掉；metallib.exe 认正斜杠，Windows 出包机实测 @响应文件 链出含两函数的库）
-    rsp = os.path.join(out, f'vk_airs.{sdk}.rsp')
-    with open(rsp, 'w', encoding='utf-8') as f: f.write(''.join('"' + (a.replace(os.sep, '/') if os.name == 'nt' else a) + '"\n' for a in airs))
-    try: subprocess.run(metal_cmd(sdk, 'metallib', '@' + rsp, '-o', lib), check=True)
+    #   Windows 上清单里的路径同样写成相对 work（工作目录 = work），理由同 metal_run
+    rsp = os.path.join(work, f'vk_airs.{sdk}.rsp')
+    with open(rsp, 'w', encoding='utf-8') as f: f.write(''.join('"' + (os.path.relpath(a, work).replace(os.sep, '/') if os.name == 'nt' else a) + '"\n' for a in airs))
+    try:
+        if os.name == 'nt': r = metal_run(metal_cmd(sdk, 'metallib', '@' + os.path.basename(rsp), '-o', lib), work)
+        else: r = metal_run(metal_cmd(sdk, 'metallib', '@' + rsp, '-o', lib), work)
+        if r.returncode: red(f'metallib failed (rc={r.returncode})')
+    except ValueError as e: red(str(e))
     finally: os.remove(rsp)
-    return lib
+    dst = os.path.join(out, 'vk_shaders.metallib'); shutil.move(lib, dst)
+    return dst, bad
 
 def main():
     a = sys.argv[1:]
@@ -61,34 +77,55 @@ def main():
     if header_only: a.remove('--header-only')
     if len(a) < (1 if header_only else 2) or (header_only and len(a) != 1): sys.exit('usage: vk_shaders.py <SPIR-V dir>... <out dir> [--ios <dir>] | --header-only <out dir> [--ios <dir>]')
     roots, out = a[:-1], a[-1]
+    if ios and os.path.normcase(os.path.realpath(out)) == os.path.normcase(os.path.realpath(ios)):
+        red('macOS 与 iOS 输出目录不能相同')
     files = [(p, r) for r in roots for p in spirv_files(r)]
     if not files and not header_only: red(f'no SPIR-V files in {" ".join(roots)}')
     with tempfile.TemporaryDirectory() as tmp:
-        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: rows = list(ex.map(lambda pr: one(pr[0], tmp, pr[1]), files))
-        seen, skipped = {}, {}
-        for row in rows:
-            if isinstance(row, str): skipped[row] = skipped.get(row, 0) + 1; continue
-            key, stage, res, msl, src = row
-            if key in seen: continue
-            seen[key] = (stage, res, msl, src)
-        if skipped: print('[RED] skipped shader stages Metal does not have: ' + ', '.join(f'{k} {v}' for k, v in sorted(skipped.items())))
-        msls = [m for v in seen.values() for m in v[2]]
+        def collect(rows, sdk):
+            seen, skipped = {}, {}
+            for row in rows:
+                if isinstance(row, str): skipped[row] = skipped.get(row, 0) + 1; continue
+                if row[0] == 'failed':
+                    why = f'{sdk} {row[1]}' if sdk else row[1]
+                    failed.append(why); print('[RED] ' + why); continue
+                key, stage, res, msl, src = row
+                seen.setdefault(key, (stage, res, msl, src))
+            if skipped: print('[RED] skipped shader stages Metal does not have: ' + ', '.join(f'{k} {v}' for k, v in sorted(skipped.items())))
+            return seen
+        failed = []
+        with cf.ThreadPoolExecutor(cores()) as ex:
+            seen = collect(ex.map(lambda pr: one(pr[0], tmp, pr[1]), files), 'macosx' if IOS16 and ios else '')
+            mobile = collect(ex.map(lambda pr: one(pr[0], tmp, pr[1], ios16=True), files), 'iphoneos') if IOS16 and ios else seen
         tsv = [f'# s2arm-vk-lib {VK_LIB_ABI}', '# Vulkan shaders (dm/gfx/tools/vk_shaders.py): key = sha256(SPIR-V)[:16], Metal function vk_<key>; resources kind:set.binding=slot (u uniform buffer, b storage buffer, t image, s sampler, c combined, p push constants)',
                '# spirv-cross ' + ' '.join((lambda r: r.stdout + r.stderr)(subprocess.run(['spirv-cross', '--revision'], capture_output=True, text=True)).split())]
         tsv += [f'{k}\t{v[0]}\t{" ".join(v[1])}\t{v[3]}' for k, v in sorted(seen.items())]
         dirs = [(os.path.join(out, 'vk'), 'macosx', ['-mmacosx-version-min=15.0'])]   # Mac 目标写明最低版本号（同 gl_shaders.py / NVN 支 Build.cs；不写时 Mac 跟 SDK、Windows metal.exe 缺省 10.15）
-        # The iPhone library is compiled with -fmetal-math-mode=relaxed, as the NVN chain's (dm/ios/tools/ios_metal.py): the default fast mode lets the GPU compiler assume there is
-        # no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above
-        if ios: dirs.append((os.path.join(ios, 'vk'), 'iphoneos', ['-mios-version-min=18.0', '-fmetal-math-mode=relaxed']))
+        # iOS 18+ 使用 relaxed，16.3 使用 -fno-fast-math。两者都要保留 NaN / Inf 判断。
+        if ios: dirs.append((os.path.join(ios, 'vk'), 'iphoneos', IOS_FLAGS))
+        anyok, anybad = set(), set()   # 至少一个目标编成 / 编不过的键（汇总行）
         for d, sdk, extra in dirs:
+            if not header_only:   # Metal 编不过的支剔掉、其余照链（v0.3.1）；每个目标各剔各的（审计 P1-176：原先 Mac 剔掉的键 iOS 编得过也不收，Mac 全灭连 iOS 库一起删）
+                own = dict(mobile if sdk == 'iphoneos' else seen)
+                msls = [m for v in own.values() for m in v[2]]
+                lib, bad = metallib(msls, d, sdk, extra, tmp)
+                for k in [k for k, v in own.items() if any(m in bad for m in v[2])]:
+                    why = next(bad[m] for m in own[k][2] if m in bad); print(f'[RED] {sdk} {k}: {why}'); del own[k]
+                    if k not in anybad: anybad.add(k); failed.append(f'{k}: {why}')
+                anyok |= own.keys()
+                rows = tsv[:3] + [f'{k}\t{v[0]}\t{" ".join(v[1])}\t{v[3]}' for k, v in sorted(own.items())]
+                if lib is None or not own:   # 这个目标一支不剩：同 --header-only，只这个目标出表头、设备首遇现编（另一个目标已链好的库照出）
+                    os.makedirs(d, exist_ok=True); stale = os.path.join(d, 'vk_shaders.metallib')
+                    if os.path.exists(stale): os.remove(stale)
+                    open(os.path.join(d, 'vk_shaders.tsv'), 'w', encoding='utf-8', newline='\n').write('\n'.join(tsv[:3]) + '\n')
+                    print(f'{sdk}: 0 shaders after dropping the ones this target cannot compile, table header only → {d}/vk_shaders.tsv'); continue
+                open(os.path.join(d, 'vk_shaders.tsv'), 'w', encoding='utf-8', newline='\n').write('\n'.join(rows) + '\n')
+                print(f'{sdk}: {len(own)} shaders → {lib}'); continue
             if header_only:   # no library: a stale one left in the folder would be loaded against an empty table
                 os.makedirs(d, exist_ok=True); lib = os.path.join(d, 'vk_shaders.metallib')
                 if os.path.exists(lib): os.remove(lib)
                 open(os.path.join(d, 'vk_shaders.tsv'), 'w', encoding='utf-8', newline='\n').write('\n'.join(tsv) + '\n')
                 print(f'{sdk}: 0 shaders, table header only → {d}/vk_shaders.tsv'); continue
-            lib = metallib(msls, d, sdk, extra)
-            open(os.path.join(d, 'vk_shaders.tsv'), 'w', encoding='utf-8', newline='\n').write(   # 一律 \n：Windows 文本模式缺省写 CRLF（11-05 Windows 出包机实测）
-                '\n'.join(tsv) + '\n')
-            print(f'{sdk}: {len(seen)} shaders → {lib}')
+        if not header_only: print(f'Vulkan 汇总：成功 {len(anyok)}、失败 {len(failed)}')
 
 if __name__ == '__main__': main()

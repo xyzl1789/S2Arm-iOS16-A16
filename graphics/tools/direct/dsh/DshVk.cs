@@ -360,44 +360,68 @@ namespace S2A.Dsh
                 .Select(kv => x.Deco[kv.Key][30]).Distinct().OrderBy(v => v).ToArray();
         }
 
-        // ---------------- 出包的 Vulkan 产物（#783：契约 §4.1 / §11.4 方案 A，直连线 11-01 口径 (a)） ----------------
-        /// <summary>同一个键出 Metal 与 Vulkan 两份，共用 &lt;key&gt;_b.json：先照常 DshCompiler.Compile（写 _b.metal / _b.json），
-        /// 再用同一张答案表、同一 JobFor / 翻译器重出单线程改写之前的 .spv（VulkanSpv），按 json 改写绑定号（BindToArgIds），写 &lt;key&gt;_b.spv。
-        /// 出包（DshCompiler.PackOut）时 Compile 的产物留在 DshCompiler.PackFiles、不落盘：json 从那里取，_b.spv 进 PackSpv，同样不落盘。
-        /// 几何 / 曲面外壳 / 曲面域着色器走另外的路（多拓扑、TessFinish），不出 .spv（报红，不静默）。返回产物名。</summary>
-        public static List<string> CompileWithSpv(string key, string stage, byte[] code, byte[] ctl, string outDir, ISpvCross xc, string tablesDir, string workRoot = null)
+        // ---------------- 出包的 Vulkan 产物：安卓原生绑定约定（12-02，取代 #783 方案 A「借 Metal 的 _b.json」） ----------------
+        /// <summary>vs / ps / cs → &lt;key&gt;_b.json + &lt;key&gt;_b.spv，不经 Metal 编译：只做 Vulkan 那一遍翻译，绑定表直接从 .spv 出（顶点着色器探整数输入那一步照旧经 SPIRV-Cross 看 MSL，同原先 VulkanSpv）——
+        /// 入口用到的资源变量按（原绑定号, 变量 id）先后编参数号（SpvArgs，同几何阶段 CompileGeometry），交 DshCompiler.Reflect 按名字分类
+        /// （cbuf / c1 / sbuf / tex / samp…，名字是翻译器的 OpName），再按参数号改写绑定号（BindToArgIds：参数号 × 6 + 阶段号）。
+        /// json 只写安卓运行时（android/native/direct/libpack_vk.c）读的：stage / dm_ctl / bindings / vertex_inputs / 尺寸表 ABI / 存储窗口。
+        /// 原先先走整条 Metal 编译（翻译 + MSL + 苹果改写）只为借它参数缓冲的成员表，单路占整段约七成；苹果独有的成员（lb / uvx / ubolen / sbsize / 池指针）
+        /// 在 .spv 里本来就没有变量。存储窗口同几何：先带窗口翻，反射出非窗口类存储来源再不带窗口重翻。
+        /// 几何着色器走 CompileGeometry；曲面外壳 / 曲面域不出 .spv（报红，不静默）。返回产物名。</summary>
+        /// <param name="imgLoadRaw">出库目标档案的 shaderStorageImageReadWithoutFormat：false = 最低档案（只读非缓冲图像声明具体格式，
+        /// 任何设备都合法）；按真档案 true 才声明 Unknown。不配设备的库取件在绑定核被拒、退回现编（#1850）。</param>
+        public static List<string> CompileWithSpv(string key, string stage, byte[] code, byte[] ctl, string outDir, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot = null)
         {
-            if (stage is "gs" or "hs" or "ds") throw new DshError("export failed", $"{stage} 着色器不出 .spv（#783 只出 vs / ps / cs）");
+            if (stage is "gs" or "hs" or "ds") throw new DshError("export failed", $"{stage} 着色器不走 CompileWithSpv（vs / ps / cs 在这里，几何走 CompileGeometry，曲面不出）");
             PackSpv = DshCompiler.PackOut ? new Dictionary<string, byte[]>() : null;
-            var written = DshCompiler.Compile(key, stage, code, ctl, outDir, xc, tablesDir, workRoot);
+            DshCompiler.PackFiles = DshCompiler.PackOut ? new Dictionary<string, string>() : null;
+            var (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: true);
+            var bindings = SpvBindings(stage, spv, res);
+            bool storageWindow = HasWindowStorageSources(bindings);
+            if (!storageWindow)
+            {
+                (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: false);
+                bindings = SpvBindings(stage, spv, res);
+            }
+            var json = new JsonObject
+            {
+                ["key"] = key + "_b", ["stage"] = stage, ["dm_ctl"] = key, ["notes"] = res["notes"]?.DeepClone(), ["bindings"] = bindings,
+                ["vertex_inputs"] = new JsonArray(Inputs(spv, stage).Select(l => (JsonNode)new JsonObject { ["location"] = l }).ToArray()),
+            };
+            foreach (var field in DshCompiler.ScaleMetadata(res)) json[field.Key] = JsonNode.Parse(Py.Dumps(field.Value));
+            if (storageWindow) StorageWindowContract(json, bindings, spv);
+            spv = BindToArgIds(spv, bindings, stage);
             string jsonName = key + "_b.json", spvName = key + "_b.spv";
-            string jsonText = !DshCompiler.PackOut ? File.ReadAllText(Path.Combine(outDir, jsonName))
-                : DshCompiler.PackFiles != null && DshCompiler.PackFiles.TryGetValue(jsonName, out var t) ? t
-                : throw new DshError("export failed", "出包模式下 PackFiles 里没有 " + jsonName);
-            var json = JsonNode.Parse(jsonText).AsObject();
-            byte[] spv = BindToArgIds(VulkanSpv(key, stage, code, ctl, xc, tablesDir, workRoot),
-                json["bindings"] as JsonArray ?? throw new DshError("export failed", jsonName + " 没有 bindings"), stage);
-            if (DshCompiler.PackOut) PackSpv[spvName] = spv;
+            if (DshCompiler.PackOut) { DshCompiler.PackFiles[jsonName] = json.ToJsonString(); PackSpv[spvName] = spv; }
             else
             {
-                string p = Path.Combine(outDir, spvName), tmp = p + ".tmp-" + Environment.ProcessId + "-" + Environment.CurrentManagedThreadId;
-                File.WriteAllBytes(tmp, spv); File.Move(tmp, p, true);
+                Directory.CreateDirectory(outDir);
+                foreach (var (name, bytes) in new[] { (jsonName, System.Text.Encoding.UTF8.GetBytes(json.ToJsonString())), (spvName, spv) })
+                {
+                    string p = Path.Combine(outDir, name), tmp = p + ".tmp-" + Environment.ProcessId + "-" + Environment.CurrentManagedThreadId;
+                    File.WriteAllBytes(tmp, bytes); File.Move(tmp, p, true);
+                }
             }
-            written.Add(spvName);
-            return written;
+            return new List<string> { jsonName, spvName };
         }
+
+        /// <summary>.spv 入口用到的资源变量 → 绑定表（DshCompiler.Reflect 的成员表写法见 SpvArgs）</summary>
+        static JsonArray SpvBindings(string stage, byte[] spv, JsonObject res) =>
+            (JsonArray)JsonNode.Parse(Py.Dumps(DshCompiler.Reflect(stage, SpvArgs(spv), res)));
 
         /// <summary>json 对应的那一遍翻译的 .spv，取在单线程改写（SpvSingleLane，Metal 专用）之前。顶点着色器照 Finish 的判据：
         /// 单线程改写后的 MSL 里有答案表没给类型的整数输入，就补进 attr 再译一遍（json 记的是这一遍）；Dsh.cs 在 dmsh_chain 的 FILES 里，这里只调不改。
         /// 工作文件同 Compile 留在本线程的内存表（XIo），不落临时目录（出包时整条路都不碰盘）。</summary>
-        static byte[] VulkanSpv(string key, string stage, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, string workRoot)
+        static (byte[] Spv, JsonObject Res) VulkanSpv(string key, string stage, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, bool storageWindow)
         {
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvkb_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
-            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir) };
+            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw };
             var mem0 = XIo.Mem; XIo.Mem = new Dictionary<string, byte[]>();
             try
             {
                 var (j, _) = c.JobFor(stage, code, ctl);
+                if (stage == "cs") j["ordered_hmma"] = true;
+                if (storageWindow) j["storage_window_mask"] = true;
                 c.TranslateFirst(j);
                 string spv = Path.Combine(w, key + ".spv");
                 if (stage == "vs")
@@ -417,7 +441,7 @@ namespace S2A.Dsh
                         if (rc != 0 || !XIo.Exists(spv)) throw new DshError("translation failed", "integer-input retranslation: " + err.Trim());
                     }
                 }
-                return XIo.ReadAllBytes(spv);
+                return (XIo.ReadAllBytes(spv), JsonNode.Parse(XIo.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject());
             }
             finally { XIo.Mem = mem0; }
         }
@@ -430,6 +454,77 @@ namespace S2A.Dsh
         /// 翻译器总会声明 support_buffer 等资源，入口没用到时 SPIRV-Cross 不放进参数缓冲、json 里就没有它：这类「声明了没用」的变量
         /// 依次放到本阶段所有 arg_id 之后的空号（(最大 arg_id + 1 + k) × 6 + 阶段号；Vulkan 仍要求资源变量带装饰，管线布局不必含它）；「没用到」按保守判定：函数体里任何指令引用了它都算用到。
         /// .spv 里用到的资源变量找不到同名成员、或两个变量落到同一个绑定号 = 红。</summary>
+        /// <summary>指令 op 的第 k 个操作字（不含指令头）是不是字面量（不是 id）：判「函数体里用到了哪个资源变量」时跳过这些位置。
+        /// 原先每个操作字都当 id 比，字面量恰好等于某个资源变量的 id 就误判「用到」→ 报红整支丢：某款 11194 键里 17 键是这样，
+        /// 例如 OpExtInst 的指令号 32（GLSL.std.450 InverseSqrt）撞上 %32「fp_t_tcb_8」，反汇编里这个变量其实一次都没被引用。
+        /// 只列翻译器会出、带字面量的指令；没列的指令照旧每个操作字都当 id（保守：宁可误报红，不把用到的挪去空号）。</summary>
+        static bool LiteralOperand(int op, int k) => op switch
+        {
+            12 => k == 3,                         // OpExtInst：结果类型、结果、扩展集、指令号（字面量）、操作数…
+            79 => k >= 4,                         // OpVectorShuffle：分量下标
+            81 => k >= 3,                         // OpCompositeExtract：下标
+            82 => k >= 4,                         // OpCompositeInsert：下标
+            61 => k >= 3,                         // OpLoad：内存访问掩码与对齐
+            62 => k >= 2,                         // OpStore：内存访问掩码与对齐
+            63 => k >= 2,                         // OpCopyMemory
+            64 => k >= 3,                         // OpCopyMemorySized
+            246 => k >= 2,                        // OpLoopMerge：循环控制
+            247 => k >= 1,                        // OpSelectionMerge：选择控制
+            250 => k >= 3,                        // OpBranchConditional：分支权重
+            251 => k >= 2 && (k - 2) % 2 == 0,    // OpSwitch：选择子、缺省、（字面量值、目标）对
+            87 or 88 or 91 or 92 or 95 or 98 => k == 4,   // 图像采样 / 取 / 读：图像操作数掩码（之后的是 id）
+            89 or 90 or 93 or 94 or 96 or 97 => k == 5,   // 带比较值 / 收集分量的图像指令：图像操作数掩码
+            99 => k == 3,                         // OpImageWrite：图像操作数掩码
+            8 => true,                            // OpLine：文件、行、列
+            _ => false,
+        };
+
+        /// <summary>入口用到的变量，保守判定：函数体（OpFunction … OpFunctionEnd）里任何指令的任何操作字等于该变量 id 都算用到，
+        /// 指针经 OpCopyObject / OpPhi / OpSelect / 原子等传递也算；宁可把真没用的当成用到而报红，不把用到的静默挪到空号</summary>
+        static HashSet<uint> UsedVars(uint[] w, Info x)
+        {
+            var used = new HashSet<uint>();
+            bool inFunction = false;
+            foreach (var (_, op, a) in Insts(w))
+            {
+                if (op == 54) inFunction = true;
+                else if (op == 56) inFunction = false;
+                else if (inFunction) for (int k = 0; k < a.Length; k++) if (!LiteralOperand(op, k) && x.Var.ContainsKey(a[k])) used.Add(a[k]);
+            }
+            return used;
+        }
+
+        // Only NVN storage slots use an aligned-down window in replay.
+        static bool HasWindowStorageSources(JsonArray bindings) =>
+            !bindings.Any(b => (string)b["kind"] is "sbuf_ubo" or "ubo_ptr" or "sbuf_push" or "gmem_map" or "gmem_log" or "geometry");
+
+        // The Vulkan-only retranslation can introduce a c0 read for a base
+        // address that the aligned Metal translation did not need to read.
+        static void StorageWindowContract(JsonObject json, JsonArray bindings, byte[] spv)
+        {
+            const string maskName = "s2a_storage_window_mask";
+            uint[] words = Words(spv);
+            Info info = ReadInfo(words);
+            json["ssbo_window_abi"] = 1;
+            var masks = info.Names.Where(pair => pair.Value == maskName).Select(pair => pair.Key).ToArray();
+            if (masks.Length == 0) return;
+            if (masks.Length != 1 || !Insts(words).Any(inst => inst.Op == 50 && inst.A.Length == 3 &&
+                    inst.A[1] == masks[0] && inst.A[2] == uint.MaxValue))
+                throw new DshError("export failed", "invalid Vulkan storage window mask");
+            json["ssbo_window_mask"] = masks[0];
+            var used = UsedVars(words, info);
+            foreach (var (id, v) in info.Var)
+            {
+                if (v.Class != 2 || !used.Contains(id) || !info.Deco.TryGetValue(id, out var deco) ||
+                    !deco.ContainsKey(33) || !deco.TryGetValue(34, out uint set) || set != 0 ||
+                    !info.Names.TryGetValue(id, out string name) || !name.EndsWith("_c0", StringComparison.Ordinal))
+                    continue;
+                if (bindings.Any(binding => (string)binding["msl_name"] == name)) continue;
+                long argId = bindings.Select(binding => (long)binding["arg_id"]).DefaultIfEmpty(-1).Max() + 1;
+                bindings.Add(new JsonObject { ["msl_name"] = name, ["arg_id"] = argId, ["kind"] = "drvcb", ["bank"] = 0 });
+            }
+        }
+
         public static byte[] BindToArgIds(byte[] spv, JsonArray bindings, string stage)
         {
             if (!StageNo.TryGetValue(stage, out uint stageNo)) throw new DshError("export failed", "未知阶段 " + stage);
@@ -438,16 +533,7 @@ namespace S2A.Dsh
                 if (b is JsonObject o && o["msl_name"] is JsonNode n && o["arg_id"] is JsonNode a) argId[(string)n] = (uint)(long)a;
             uint[] w = Words(spv);
             Info x = ReadInfo(w);
-            // 入口用到的变量，保守判定：函数体（OpFunction … OpFunctionEnd）里任何指令的任何操作字等于该变量 id 都算用到，
-            // 指针经 OpCopyObject / OpPhi / OpSelect / 原子等传递也算；宁可把真没用的当成用到而报红，不把用到的静默挪到空号
-            var used = new HashSet<uint>();
-            bool inFunction = false;
-            foreach (var (_, op, a) in Insts(w))
-            {
-                if (op == 54) inFunction = true;
-                else if (op == 56) inFunction = false;
-                else if (inFunction) foreach (uint v in a) if (x.Var.ContainsKey(v)) used.Add(v);
-            }
+            var used = UsedVars(w, x);
             var target = new Dictionary<uint, uint>(); var idle = new List<uint>();
             foreach (var (vid, vt) in x.Var.OrderBy(v => v.Key))
             {
@@ -467,6 +553,121 @@ namespace S2A.Dsh
                     else if (a[1] == 34) w[at + 3] = 0;    // DescriptorSet：参数缓冲只有一个
                 }
             return WordsBytes(w);
+        }
+
+        // ---------------- 原生几何阶段（安卓离线 Vulkan 库） ----------------
+        /// <summary>离线出的几何着色器输入图元（翻译器 InputTopology 编号）：点 0 / 线 1 / 三角 3。邻接（2 / 4）设备现编也还没接（DirectShaderCompiler 具名拒），这里同样不出；
+        /// 消费端（android/native/direct/libpack_vk.c）按绘制图元挑同号那份，没有就整支 miss</summary>
+        public static readonly int[] GeometryTopologies = { 0, 1, 3 };
+
+        /// <summary>离线不出这支几何着色器的原因（同设备现编 DirectShaderCompiler 的具名拒：几何头阶段号不是 4、直通型几何头），null = 出。
+        /// code / ctl 是着色器包里的原样两段（NVN1 代码区 0x30 前缀之后才是 SPH，NVN2 从头就是）</summary>
+        public static string GeometrySkip(byte[] code, byte[] ctl)
+        {
+            int at = Nvn2.Is(ctl) ? 0 : 0x30;
+            if (code == null || code.Length < at + 4) return "geometry code is shorter than its header";
+            uint h = BitConverter.ToUInt32(code, at);
+            if (((h >> 10) & 15) != 4) return "header stage is not geometry";
+            if ((h & (1u << 24)) != 0) return "passthrough geometry header (the device compiles it)";
+            return null;
+        }
+
+        /// <summary>几何着色器 → 原生 Vulkan 几何阶段的 .spv 与反射，每种输入图元一份：&lt;key&gt;_vg&lt;t&gt;.json + &lt;key&gt;_vg&lt;t&gt;.spv（t 见 GeometryTopologies），返回 名 → 字节（不落盘，调用方写）。
+        /// 同设备现编（DirectShaderCompiler：VS → GS → FS 原生几何）一样不转计算；Metal 那条（GeometryFinish）是几何转计算，产物与这里无关。
+        /// 几何阶段没有 Metal 对应物、SPIRV-Cross 也出不了几何的 MSL，反射就照 .spv 本身写：按入口用到的资源变量（名字 = 翻译器的 OpName，与 Metal 参数缓冲的成员名同源）
+        /// 拼出参数缓冲成员表交 DshCompiler.Reflect（与 vs / ps / cs 的 _b.json 同一套按名字分类：cbuf / c1 / sbuf / tex / samp…），参数号按成员先后编；
+        /// 再按它改写绑定号（BindToArgIds：参数号 × 6 + 3）。输出接口不配片元（翻译器不调 SetNextStage）：几何阶段只写着色器自己写的输出；单独翻的顶点 / 曲面细分求值阶段不同，写到的输出位置一律补满 4 个分量（没写的 (0, 0, 0, 1)，TranslatorContext.S2ASetStandaloneCompleteOutputs）。
+        /// 运行时描述符数组（池）、认不出的资源类型、直通型几何头报 DshError，不出这支（设备现编）。</summary>
+        /// <param name="imgLoadRaw">同 CompileWithSpv：出库目标档案的 shaderStorageImageReadWithoutFormat。</param>
+        public static Dictionary<string, byte[]> CompileGeometry(string key, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot = null)
+        {
+            if (GeometrySkip(code, ctl) is string why) throw new DshError("export failed", why);
+            var outFiles = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            foreach (int t in GeometryTopologies)
+            {
+                var (spv, res) = GeometryXlate(key, code, ctl, t, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: true);
+                var bindings = (JsonArray)JsonNode.Parse(Py.Dumps(DshCompiler.Reflect("gs", SpvArgs(spv), res)));
+                bool storageWindow = HasWindowStorageSources(bindings);
+                if (!storageWindow)
+                {
+                    (spv, res) = GeometryXlate(key, code, ctl, t, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: false);
+                    bindings = (JsonArray)JsonNode.Parse(Py.Dumps(DshCompiler.Reflect("gs", SpvArgs(spv), res)));
+                }
+                var json = new JsonObject
+                {
+                    ["key"] = key + "_vg" + t, ["stage"] = "gs", ["dm_ctl"] = key, ["gs_input_topology"] = t,
+                    ["resolution_scale_abi"] = res["resolution_scale_abi"]?.DeepClone(), ["notes"] = res["notes"]?.DeepClone(), ["bindings"] = bindings,
+                };
+                if (storageWindow) StorageWindowContract(json, bindings, spv);
+                outFiles[key + "_vg" + t + ".json"] = System.Text.Encoding.UTF8.GetBytes(json.ToJsonString());
+                outFiles[key + "_vg" + t + ".spv"] = BindToArgIds(spv, bindings, "gs");
+            }
+            return outFiles;
+        }
+
+        /// <summary>一种输入图元的翻译：同 JobFor / 翻译器，任务带 gs_input_topology（不带 geometry_topology：那个是几何转计算）。工作文件留在本线程的内存表（XIo）</summary>
+        static (byte[] Spv, JsonObject Res) GeometryXlate(string key, byte[] code, byte[] ctl, int topology, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, bool storageWindow)
+        {
+            string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvkg_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
+            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw };
+            var mem0 = XIo.Mem; XIo.Mem = new Dictionary<string, byte[]>();
+            try
+            {
+                var (j, _) = c.JobFor("gs", code, ctl);
+                j["gs_input_topology"] = topology;
+                if (storageWindow) j["storage_window_mask"] = true;
+                c.TranslateFirst(j);
+                return (XIo.ReadAllBytes(Path.Combine(w, key + ".spv")), JsonNode.Parse(XIo.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject());
+            }
+            finally { XIo.Mem = mem0; }
+        }
+
+        /// <summary>.spv 入口用到的资源变量 → Metal 参数缓冲成员表的写法（struct spvDescriptorSetBuffer0 { 类型 名 [[id(N)]]; … }，Reflect 只读这一段）。
+        /// 组合纹理在 Metal 里是「名」+「名Smplr」两个成员（SPIRV-Cross 的拆法），这里同样拆；N 按 (原绑定号, 变量 id) 先后连续编</summary>
+        static string SpvArgs(byte[] spv)
+        {
+            uint[] w = Words(spv);
+            Info x = ReadInfo(w);
+            var used = UsedVars(w, x);
+            var sb = new System.Text.StringBuilder("struct spvDescriptorSetBuffer0\n{\n");
+            int id = 0;
+            foreach (var (vid, vt) in x.Var.Where(v => v.Value.Class is 0 or 2 or 12 && used.Contains(v.Key) && x.Deco.TryGetValue(v.Key, out var d) && d.ContainsKey(33))
+                                             .OrderBy(v => x.Deco[v.Key][33]).ThenBy(v => v.Key))
+            {
+                string name = x.Names.GetValueOrDefault(vid, "");
+                if (name.Length == 0) throw new DshError("export failed", $".spv resource %{vid} has no name");
+                string ty = MslType(x, x.Ptr[vt.Type].Type, vt.Class, name, out bool combined, out uint count);
+                sb.Append($"    {ty} {name} [[id({id++})]];\n");
+                if (combined) sb.Append($"    {(count > 0 ? $"array<sampler, {count}>" : "sampler")} {name}Smplr [[id({id++})]];\n");
+            }
+            return sb.Append("};\n").ToString();
+        }
+
+        /// <summary>资源变量指向的类型 → Reflect 认的 MSL 成员类型（它只看 texture_buffer / texture 前缀 / array&lt; 与名字）。combined = 组合纹理（另有采样器成员），count = 数组长（0 = 不是数组）</summary>
+        static string MslType(Info x, uint tid, uint cls, string name, out bool combined, out uint count)
+        {
+            combined = false; count = 0;
+            if (!x.Types.TryGetValue(tid, out var t)) throw new DshError("export failed", $".spv resource {name}: type %{tid} not declared");
+            if (t.Op == 29) throw new DshError("export failed", $".spv resource {name} is a runtime descriptor array (pool): not emitted");
+            if (t.Op == 28)
+            {
+                if (!x.Consts.TryGetValue(t.A[1], out count) || count == 0) throw new DshError("export failed", $".spv resource {name}: array length is not a constant");
+                return $"array<{MslType(x, t.A[0], cls, name, out combined, out _)}, {count}>";
+            }
+            string Img(uint img, bool storage)
+            {
+                var (op, a) = x.Types[img];
+                if (op != 25) throw new DshError("export failed", $".spv resource {name}: sampled image of a non-image type");
+                return (a[1] == 5 ? "texture_buffer<float" : "texture2d<float") + (storage ? ", access::read_write>" : ">");   // Dim 5 = Buffer
+            }
+            switch (t.Op)
+            {
+                case 27: combined = true; return Img(t.A[0], false);                 // OpTypeSampledImage
+                case 25: return Img(tid, t.A[5] == 2);                                // OpTypeImage：Sampled 2 = 存储图像
+                case 26: return "sampler";
+                case 30: return (cls == 12 ? "device " : "constant ") + "S2AGsBlock_" + name + "&";   // 常量 / 存储块（Reflect 按名字分类）
+                default: throw new DshError("export failed", $".spv resource {name}: type op {t.Op} not mappable");
+            }
         }
 
         // ---------------- 打包（pack_game_shaders.pack） ----------------

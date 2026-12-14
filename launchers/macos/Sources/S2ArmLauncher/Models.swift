@@ -8,14 +8,39 @@ struct NSPPackage: Codable, Identifiable {
     var id: String { sha256 + ":" + titleId + ":" + String(version) }
     var titleId: String; var baseId: String; var version: Int; var type: String; var name: String; var display: String
     var path: String; var size: Int64; var sha256: String; var builds: [String:String]
+    /// 读取器记的本项内容字节（同一原件里装了多项时 size 是整个原件，见 Game.ownBytes）；老记录没有
+    var contentBytes: Int64?
     var kindName: String { ["base":L("本体"),"update":L("更新"),"dlc":"DLC"][type] ?? L("未知内容") }
 }
 struct Game: Codable, Identifiable {
     var id: String; var name: String; var display: String; var packages: [NSPPackage]; var hidden: Bool
     var compatibility: String?; var missing: [String]?; var cover: String?; var ready: Bool?; var needsPreparation: Bool?; var inputConfig:Bool?
     var requirementDiagnostics: [TaskDiagnostic]?
+    var downstream: Downstream?   // 下游深度方案（pack/jobs/downstream.py describe）：命中时导出前弹确认页
     var compatibilityName: String { ["startup":L("仅验证启动"),"verified":L("Mac 已验证"),"experimental":L("实验性"),"unsupported":L("暂不支持")][compatibility ?? "unsupported"] ?? L("实验性") }
     var buildable: Bool { compatibility != "unsupported" && (missing ?? []).isEmpty }
+    /// 这一项自己的字节：同一个原件里装了多项（合集 XCI / NUP 容器）时用本项内容字节，否则用原件大小（同 pack/jobs/report.py own_bytes；#141）
+    func ownBytes(_ p: NSPPackage) -> Int64 {
+        let shared = !p.sha256.isEmpty && packages.filter { $0.sha256 == p.sha256 }.count > 1
+        return shared ? (p.contentBytes.flatMap { $0 > 0 ? $0 : nil } ?? p.size) : p.size
+    }
+    /// 原包合计：同一个原件里的多项只算一次
+    var sourceBytes: Int64 { Dictionary(grouping:packages, by:\.sha256).values.compactMap(\.first).reduce(Int64(0)) { $0 + $1.size } }
+}
+/// 下游深度方案（pack/downstream/schemes.json）：方案、能不能选与原因、确认页文案（按界面语言挑）、玩家上次的选择（nil = 没选过；"" = 仍用原版）
+struct Downstream: Codable {
+    /// 确认页文案：points = 各平台共用，targetPoints = 某个平台专属（ios / android）；界面按玩家这次勾的平台拼
+    struct Copy: Codable {
+        var title: String; var body: String; var points: [String]; var targetPoints: [String: [String]]?; var recommend: String; var original: String
+        func points(for picked: [BuildPlatform]) -> [String] {
+            points + BuildPlatform.allCases.filter { picked.contains($0) }.flatMap { (targetPoints ?? [:])[$0.rawValue] ?? [] }
+        }
+    }
+    var id: String; var name: String; var eligible: Bool; var targets: [String]?; var reason: [String:String]; var copy: [String:Copy]; var choice: String?
+    /// 方案登记了哪些平台的专属方案（ios / android）：勾了其中任何一个才弹确认页
+    var registered: [String] { targets ?? [] }
+    var text: Copy? { copy[Localization.language] ?? copy[String(Localization.language.prefix(2))] ?? copy["zh"] }
+    var why: String { reason[Localization.language] ?? reason[String(Localization.language.prefix(2))] ?? reason["zh"] ?? "" }
 }
 /// 里程碑与它的时间推算在适配层（S2ArmAppleAdapter Milestones.swift），新旧两个前端共用一份
 typealias Milestone = S2ArmAppleAdapter.Milestone
@@ -50,6 +75,8 @@ struct TaskRecord: Codable, Identifiable {
     var target: String?
     // 装到 iPhone：这次推了几个资源包文件（成功句按它写，审计 18:00 P1-58）
     var packFiles: Int?
+    // 装到 iPhone：资源传完但电脑没拉起 App 解开时的那句（作业结果 unpackPending，11-09 #336）；有它就不说「已推到 iPhone」
+    var unpackPending: String?
     var diagnostics: [TaskDiagnostic]?
     var space: SpaceBudget?
     // 里程碑进度（准备任务）：计划、当前里程碑、各里程碑开始时刻（前端收到切换事件时记）
@@ -87,7 +114,7 @@ struct TaskRecord: Codable, Identifiable {
         if let platform = BuildPlatform(rawValue:target ?? ""), operation.hasPrefix("platform") {
             return platform.name + " · " + L(["platformCheck":"检查环境", "platformBuild":"编译", "platformSource":"添加平台支持", "platformSetup":"准备工具链"][operation] ?? operation)
         }
-        return ["saveBackup":L("备份存档"),"saveInspect":L("检查存档备份"),"saveRestore":L("恢复存档"),"catalog":L("读取游戏库"),"saveInput":L("保存映射"),"worker":L("本地任务"),"setup":L("创建游戏库"),"clean":L("清理游戏文件"),"remove":L("移出游戏库"),"delete":L("删除游戏"),"diagnostics":L("导出诊断"),"prepareEngine":L("准备引擎工具"),"downloadMetal":L("下载 Metal 编译组件"),"downloadIosPlatform":L("下载 iOS 平台组件"),"pullDiagnostics":L("拉回 iPhone 诊断"),"ipa":L("编译 iPhone 应用"),"install":L("装到 iPhone"),"installDotnet":L("安装 .NET SDK"),"import":L("导入游戏"),"build":L("编译游戏"),"launch":L("运行游戏"),"keys":L("导入密钥"),"preflight":L("环境检查")][operation] ?? operation }
+        return ["saveBackup":L("备份存档"),"saveInspect":L("检查存档备份"),"saveRestore":L("恢复存档"),"catalog":L("读取游戏库"),"saveInput":L("保存映射"),"worker":L("本地任务"),"setup":L("创建游戏库"),"clean":L("清理游戏文件"),"remove":L("移出游戏库"),"delete":L("删除游戏"),"diagnostics":L("导出诊断"),"prepareEngine":L("准备引擎工具"),"downloadMetal":L("下载 Metal 编译组件"),"downloadIosPlatform":L("下载 iOS 平台组件"),"pullDiagnostics":L("拉回 iPhone 诊断"),"ipa":L("编译 iPhone 应用"),"install":L("推到 iPhone"),"installDotnet":L("安装 .NET SDK"),"import":L("导入游戏"),"build":L("编译游戏"),"launch":L("运行游戏"),"keys":L("导入密钥"),"preflight":L("环境检查")][operation] ?? operation }
 }
 struct ToolCheck: Decodable, Identifiable {
     var id: String { name }; var name: String; var ok: Bool; var message: String

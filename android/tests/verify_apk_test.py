@@ -56,12 +56,14 @@ class VerifyApkTest(unittest.TestCase):
         apk.writestr(info, payload)
         return offset + 30 + len(name.encode()) + len(info.extra) + len(payload)
 
-    def verify(self, headers, compressed=False, aligned=True, abi=JNI_ABI):
+    def verify(self, headers, compressed=False, aligned=True, abi=JNI_ABI, extra=b'', assets=()):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / 'fixture.apk'
             with zipfile.ZipFile(path, 'w') as apk:
-                offset = self.add(apk, LIBRARY, elf(headers, abi), 0, compressed, aligned)
+                offset = self.add(apk, LIBRARY, elf(headers, abi) + extra, 0, compressed, aligned)
                 self.add(apk, CAPPROBE, elf([segment(1, 0x4000, 0x1000)]), offset)
+                for name, payload in assets:
+                    apk.writestr(name, payload)
             return subprocess.run([sys.executable, str(ANDROID / 'verify-apk.py'), str(path)],
                                   capture_output=True, text=True)
 
@@ -141,6 +143,27 @@ class VerifyApkTest(unittest.TestCase):
                 result = self.verify([segment(1, 0x4000, 0x8000)], abi=abi)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('does not carry the JNI ABI', result.stderr)
+
+    def test_rewriter_licenses_follow_marker(self):
+        """游戏库静态链改写器（android/native/nro_rewrite.c 的标记）就必须带 Capstone / LLVM / LZ4 / nxnative 四份许可，逐字节等于 runtime/rewriter/LICENSES/ 原件。
+        负对照：缺一份、改一个字节都拒；不带标记的库不要求"""
+        root = ANDROID.parent / 'runtime/rewriter/LICENSES'
+        licenses = [('assets/licenses/capstone-LICENSE.txt', (root / 'capstone.txt').read_bytes()),
+                    ('assets/licenses/capstone-LLVM-LICENSE.txt', (root / 'capstone-llvm.txt').read_bytes()),
+                    ('assets/licenses/lz4-LICENSE.txt', (root / 'lz4.txt').read_bytes()),
+                    ('assets/licenses/nxnative-MIT-LICENSE.txt', (root / 'nxnative-MIT.txt').read_bytes())]
+        headers, marker = [segment(1, 0x4000, 0x1000)], b'S2ARM_REWRITER_capstone_lz4'
+        result = self.verify(headers, extra=marker, assets=licenses)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        print('【负对照开始】缺一份许可、许可改一个字节 → verify-apk 必须拒', flush=True)
+        result = self.verify(headers, extra=marker, assets=licenses[1:])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('capstone-LICENSE.txt', result.stderr)
+        result = self.verify(headers, extra=marker, assets=[licenses[0], licenses[1], (licenses[2][0], licenses[2][1] + b' '), licenses[3]])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('lz4-LICENSE.txt', result.stderr)
+        print('【负对照结束】', flush=True)
+        self.assertEqual(self.verify(headers).returncode, 0)
 
 
 if __name__ == '__main__':

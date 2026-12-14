@@ -52,7 +52,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
     static class GlobalToStorage
     {
+        private static Operand StorageWindowMask(IGpuAccessor gpuAccessor) =>
+            gpuAccessor.QueryS2ALateStorageBufferAlignment()
+                ? new Operand(OperandType.StorageWindowMask, 0)
+                : Const(-gpuAccessor.QueryHostStorageBufferOffsetAlignment());
+
         private const int DriverReservedCb = 0;
+        private const int AmpereOwnConstantCb = 1;   // NVN2: the shader's own constant segment (nvn_refl NVN_RB_C1)
 
         enum LsMemoryType
         {
@@ -118,7 +124,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             private readonly Dictionary<LsKey, Dictionary<uint, SearchResult>> _sharedEntries;
             private readonly HelperFunctionManager _hfm;
 
-            // S2A：Ampere 代码（ShaderDefinitions.Ampere）：参考实现 的两处改动（统一寄存器相加的源序、追不到存储缓冲的原始指针访问）只对它生效
+            // S2A：Ampere 代码（ShaderDefinitions.Ampere）：参考实现 的统一寄存器相加的源序只对它生效（追不到存储缓冲的原始指针访问 #2320 起 Maxwell 也走）
             public bool Ampere { get; init; }
 
             // S2Arm: the raw pool table search shared by the shader's raw access helpers (GetRawLookup), and the private words of their range cache
@@ -586,9 +592,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (gpuAccessor.QueryHasUnalignedStorageBuffer())
             {
-                int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
-
-                windowStart = context.BitwiseAnd(baseAddressLow, Const(-alignment));
+                windowStart = context.BitwiseAnd(baseAddressLow, StorageWindowMask(gpuAccessor));
             }
 
             Operand offset = context.ISubtract(globalAddressLow, windowStart);
@@ -713,15 +717,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             targetCbs.Sort();
 
+            // S2Arm #2320: Maxwell code too. The hardware's LDG / STG / ATOM take a raw 64-bit address and need no storage buffer, so an address the search cannot trace
+            //   (loaded from memory: a sports game's vertex shader 441121bf63993bb0 reads each indirect draw record's address from a table and resets its header) goes
+            //   through the memory pool table like Ampere code. Dropping the access, as before, lost that reset: the record's count only grew, its instance count stayed 0,
+            //   and the count ran past the record into the next one's arguments (a draw the GPU cannot finish). Addresses in no pool are still read as 0 and not written.
             if (targetCbs.Count == 0)
             {
-                gpuAccessor.Log(gtsContext.Ampere
-                    ? $"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table."
-                    : $"Failed to find storage buffer for global memory operation \"{operation.Inst}\".");
-            }
+                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table.");
 
-            if (targetCbs.Count == 0 && gtsContext.Ampere)
-            {
                 return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, block, operation, out functionId);
             }
 
@@ -786,9 +789,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 SearchResult result = new(sbCbSlot, sbCbOffset);
 
-                int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
-
-                Operand baseAddressMasked = context.BitwiseAnd(baseAddrLow, Const(-alignment));
+                Operand baseAddressMasked = context.BitwiseAnd(baseAddrLow, StorageWindowMask(gpuAccessor));
                 Operand hostOffset = context.ISubtract(globalAddressLow, baseAddressMasked);
 
                 if (!clamp)
@@ -1604,9 +1605,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 Operand baseAddressMasked = Local();
                 Operand hostOffset = Local();
 
-                int alignment = gpuAccessor.QueryHostStorageBufferOffsetAlignment();
-
-                Operation maskOp = new(Instruction.BitwiseAnd, baseAddressMasked, baseAddress, Const(-alignment));
+                Operation maskOp = new(Instruction.BitwiseAnd, baseAddressMasked, baseAddress, StorageWindowMask(gpuAccessor));
                 Operation subOp = new(Instruction.Subtract, hostOffset, globalAddress, baseAddressMasked);
 
                 node.List.AddBefore(node, maskOp);
@@ -1963,7 +1962,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (globalAddress.Type == OperandType.ConstantBuffer)
             {
-                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0);
+                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0, gtsContext.Ampere);
             }
 
             Operation operation = globalAddress.AsgOp as Operation;
@@ -1995,7 +1994,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     offset = src1;
                 }
 
-                SearchResult result = GetBaseAddressCbWithOffset(baseAddr, offset, 0);
+                SearchResult result = GetBaseAddressCbWithOffset(baseAddr, offset, 0, gtsContext.Ampere);
                 if (result.Found)
                 {
                     return result;
@@ -2027,17 +2026,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             if (gtsContext.Ampere && src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer &&
                 src1.GetCbufSlot() == DriverReservedCb && src2.GetCbufSlot() != DriverReservedCb)
             {
-                return GetBaseAddressCbWithOffset(src1, src2, constOffset);
+                return GetBaseAddressCbWithOffset(src1, src2, constOffset, gtsContext.Ampere);
             }
 
             if (src1.Type != OperandType.ConstantBuffer ||
                 (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer) ||
                 (src2.Type == OperandType.ConstantBuffer && src2.GetCbufSlot() == DriverReservedCb))
             {
-                return GetBaseAddressCbWithOffset(src2, src1, constOffset);
+                return GetBaseAddressCbWithOffset(src2, src1, constOffset, gtsContext.Ampere);
             }
 
-            return GetBaseAddressCbWithOffset(src1, src2, constOffset);
+            return GetBaseAddressCbWithOffset(src1, src2, constOffset, gtsContext.Ampere);
         }
 
         private static SearchResult FindBaseAddressCbFromMemory(GtsContext gtsContext, Operation operation, int constOffset, bool needsOffset)
@@ -2064,8 +2063,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return SearchResult.NotFound;
         }
 
-        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset)
+        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool ampere)
         {
+            // Ampere (NVN2): c1 is the shader's own constant segment, compiled into the program, so it never holds a GPU address; a value read from it is
+            //   an offset added to a base held elsewhere (D-94H2: pointer register + c1 0x70 taken as a storage buffer at c1:0, which the host has no slot for).
+            //   Take the other operand when it is a constant buffer, else leave the access to the raw memory path.
+            if (ampere && baseAddress.Type == OperandType.ConstantBuffer && baseAddress.GetCbufSlot() == AmpereOwnConstantCb)
+            {
+                return offset.Type == OperandType.ConstantBuffer && offset.GetCbufSlot() != AmpereOwnConstantCb
+                    ? GetBaseAddressCbWithOffset(offset, baseAddress, constOffset, ampere)
+                    : SearchResult.NotFound;
+            }
+
             if (baseAddress.Type == OperandType.ConstantBuffer)
             {
                 int sbCbSlot = baseAddress.GetCbufSlot();

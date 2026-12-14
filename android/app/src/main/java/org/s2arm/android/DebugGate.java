@@ -17,7 +17,7 @@ import java.util.ArrayList;
  */
 final class DebugGate {
     static final String PROPERTY = "debug.s2a.debug_env";
-    // 调试参数：实验 / 诊断 / 调试前缀，加上测试钩子。玩家路径实际会带的只有 title_id / resume_session / gamemap（App 内部设）
+    // 调试参数：实验 / 诊断 / 调试前缀，加上测试钩子。玩家路径实际会带的只有 title_id / game_name / resume_session / gamemap（App 内部设）
     //   与部署用的 graphics_mode、导入目录（LibraryActivity），都不在这里。
     private static final String[] PREFIXES = {"s2arm.experimental_", "s2arm.diag_", "s2arm.debug_"};
     private static final String[] HOOKS = {"s2arm.lifecycle_test", "s2arm.release_stall_ms", "s2arm.stop_stall_ms",

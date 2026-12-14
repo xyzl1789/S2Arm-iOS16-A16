@@ -1,32 +1,13 @@
 #pragma once
-#include <stdint.h>
-typedef int32_t aaudio_result_t;
-typedef int32_t aaudio_data_callback_result_t;
-typedef struct AAudioStream { int dummy; } AAudioStream;
-typedef struct AAudioStreamBuilder { int dummy; } AAudioStreamBuilder;
-enum { AAUDIO_OK=0, AAUDIO_ERROR_INTERNAL=-5, AAUDIO_ERROR_INVALID_FORMAT=-1, AAUDIO_ERROR_ILLEGAL_ARGUMENT=-2, AAUDIO_ERROR_NO_MEMORY=-3, AAUDIO_ERROR_DISCONNECTED=-4, AAUDIO_FORMAT_PCM_I16=1, AAUDIO_FORMAT_PCM_FLOAT=2, AAUDIO_DIRECTION_OUTPUT=0, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY=0, AAUDIO_SHARING_MODE_EXCLUSIVE=0, AAUDIO_USAGE_GAME=0, AAUDIO_CONTENT_TYPE_SONIFICATION=0, AAUDIO_CALLBACK_RESULT_CONTINUE=0 };
-aaudio_result_t AAudio_createStreamBuilder(AAudioStreamBuilder **);
-void AAudioStreamBuilder_setDirection(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setFormat(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setSampleRate(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setChannelCount(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setPerformanceMode(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setSharingMode(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setUsage(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setContentType(AAudioStreamBuilder *, int);
-void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder *, aaudio_data_callback_result_t (*)(AAudioStream *, void *, void *, int32_t), void *);
-void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *, void (*)(AAudioStream *, void *, aaudio_result_t), void *);
-int AAudioStreamBuilder_openStream(AAudioStreamBuilder *, AAudioStream **);
-void AAudioStreamBuilder_delete(AAudioStreamBuilder *);
-int AAudioStream_getFormat(AAudioStream *);
-int AAudioStream_getSampleRate(AAudioStream *);
-int AAudioStream_getChannelCount(AAudioStream *);
-int AAudioStream_close(AAudioStream *);
-int AAudioStream_getFramesPerBurst(AAudioStream *);
-int AAudioStream_setBufferSizeInFrames(AAudioStream *, int);
-int AAudioStream_requestStart(AAudioStream *);
-int AAudioStream_requestPause(AAudioStream *);
-int AAudioStream_requestStop(AAudioStream *);
-int AAudioStream_getXRunCount(AAudioStream *);
-int AAudioStream_getBufferSizeInFrames(AAudioStream *);
-int AAudioStream_getSharingMode(AAudioStream *);
+// 宿主使用 NDK 真头的 AAudio 枚举、签名和回调。只补宿主的可用性标注和替身对象。
+#ifndef __INTRODUCED_IN
+#define __INTRODUCED_IN(api)
+#endif
+#ifndef __clang__
+#define _Nonnull
+#define _Nullable
+#define _Null_unspecified
+#endif
+#include_next <aaudio/AAudio.h>
+struct AAudioStreamStruct { int unused; };
+struct AAudioStreamBuilderStruct { int unused; };

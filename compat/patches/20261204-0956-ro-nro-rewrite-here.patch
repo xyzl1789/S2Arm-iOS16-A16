@@ -1,0 +1,41 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Ro/IRoInterface.cs b/src/Ryujinx.HLE/HOS/Services/Ro/IRoInterface.cs
+index a2f9e65ecf6cd847f7b9c193faa13a17637bf93c..4f706eac62db61259b06471809ffb463d95211ac 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Ro/IRoInterface.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Ro/IRoInterface.cs
+@@ -313,7 +313,8 @@ namespace Ryujinx.HLE.HOS.Services.Ro
+             nroMappedAddress = mapped;
+ 
+             // S2Arm: not in the package (#8be819: a game keeps its NRO inside its own encrypted archive, which packing cannot read). The game has just
+-            // unpacked it into memory: the native layer keeps that file so the next preparation of the game rewrites it
++            // unpacked it into memory: the native layer keeps that file so the next preparation of the game rewrites it. Android rewrites it on the
++            // spot instead and answers 3: map again, the native layer now has its image (android/native/nro_rewrite.c)
+             if (rc == 1 && S2AHooks.NroKeep != null && S2AHooks.GuestView?.Invoke(info.NroAddress, (int)info.NroSize) is System.Memory<byte> nroView
+                 && System.Security.Cryptography.SHA256.HashData(nroView.Span).AsSpan().SequenceEqual(info.Hash))
+             {
+@@ -321,7 +322,11 @@ namespace Ryujinx.HLE.HOS.Services.Ro
+ 
+                 fixed (byte* hash = info.Hash)
+                 {
+-                    S2AHooks.NroKeep(hash, (byte*)pin.Pointer, info.NroSize);
++                    if (S2AHooks.NroKeep(hash, (byte*)pin.Pointer, info.NroSize) == 3)
++                    {
++                        rc = S2AHooks.NroMap(hash, info.NroSize, info.BssSize, &mapped);
++                        nroMappedAddress = mapped;
++                    }
+                 }
+             }
+ 
+diff --git a/src/Ryujinx.HLE/S2AHooks.cs b/src/Ryujinx.HLE/S2AHooks.cs
+index 13cbed0dc5e12c6e2133a090a8364fea0bd99dd9..3f9137e607804231e61c35ee80dfd0e632c853da 100644
+--- a/src/Ryujinx.HLE/S2AHooks.cs
++++ b/src/Ryujinx.HLE/S2AHooks.cs
+@@ -59,7 +59,8 @@ namespace Ryujinx.HLE
+         public static ulong SnapNrrAddress;
+         public static delegate*<ulong, int> NroUnmap;
+         // NroKeep(sha256[32], nro bytes, size) -> 0 kept, 2 kept before (not prepared again yet), 1 failed: an NRO the package has no image of (NroMap 1) is kept
+-        // as the game unpacked it, for the next preparation to rewrite (runtime/src/loader.c s2a_nro_keep). Null = not kept.
++        // as the game unpacked it, for the next preparation to rewrite (runtime/src/loader.c s2a_nro_keep). 3 (Android) rewritten on the spot: call NroMap again.
++        // Null = not kept.
+         public static delegate*<byte*, byte*, ulong, int> NroKeep;
+         public static bool NroHooked => NroMap != null;
+         public static int NroUnmapAt(ulong mapped) => NroUnmap(mapped);

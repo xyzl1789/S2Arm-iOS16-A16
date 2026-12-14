@@ -8,6 +8,9 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
@@ -20,7 +23,7 @@ def run(out):
     config.write_text('<configuration><packageSources><clear/></packageSources></configuration>')
     build = [dotnet, 'build', str(HERE/'ReadonlyCopy.Tests.csproj'), '--configfile', str(config),
              '--artifacts-path', str(out/'build'), '-p:NuGetAudit=false', '-v:q']
-    result = subprocess.run(build, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+    result = subprocess.run(build, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **dotnet_timeout.kw(build, 180))
     (out/'build.log').write_text(result.stdout)
     if result.returncode:
         print(result.stdout)
@@ -36,7 +39,8 @@ def run(out):
         library = out/'libreadonly_fixture.so'
         native += ['-shared', '-D_GNU_SOURCE']
         sources += [REPO/('android/native/'+name) for name in [
-            'runtime/tracking/platform.c', 'plat_android.c', 'memory.c', 'guest_signal.c', 'tsd.c']]
+            'runtime/tracking/platform.c', 'plat_android.c', 'memory.c', 'guest_signal.c', 'tsd.c',
+            'runtime/vm/backing.c']]   # readonly_copy.c 在 Linux 下读 plat_backing_sequence（换页世代）；共享库链接不查缺符号，缺了要到加载时才 127
     else:
         raise RuntimeError('texture read host gate requires macOS or Linux')
     native += [str(path) for path in sources]+['-o', str(library)]

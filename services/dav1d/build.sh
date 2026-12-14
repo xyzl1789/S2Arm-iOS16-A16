@@ -11,7 +11,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # 源码包按 sha256 进本机共享缓存（S2A_BUILD_CACHE/sources），命中不联网；下载按进展判挂死
 source "$ROOT/android/tools/fetch_source.sh"
 # 产物下限只取统一工具链那两行
-TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE")
+TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE"); MTVOS=$(sed -n 's/^TVOS_DEPLOYMENT_TARGET=//p' "$TCE")
 [ -n "$MMAC" ] && [ -n "$MIOS" ] || { echo "🔴 $(basename "$(dirname "$0")")：$TCE 里没有部署目标" >&2; exit 1; }
 # 构建键：版本 + 本脚本与系统下限 + 垫片，只按内容算、不含路径（发版机与玩家机引擎路径不同；缓存目录、预编库都按它认）；--key 只打印它（发版打包 bundle_engine.py 记进 build.txt）
 H1=$( { cat "$0"; echo "$MMAC $MIOS"; } | shasum -a 256 | cut -c1-12); K=$(cat "$ROOT/services/dav1d/s2a_av1.c" "$0" | shasum -a 256 | cut -c1-12); KEY=$VER-$H1-$K
@@ -23,13 +23,13 @@ C=${S2A_DAV1D_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/dav1d}; mkdir
 # 下限进键：改了就重编
 OUT=$C/$RID-$VER-$H1
 # 几棵树同时编同一键时排队（.tmp 名字不撞）
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 dav1d：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 ARCH=arm64; CPU=aarch64; ASM=true; SUB=macos
 case $RID in
   osx-arm64) MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;
   osx-x64) ARCH=x86_64; CPU=x86_64; ASM=false; MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;
   ios-arm64) MIN=-miphoneos-version-min=$MIOS; SDK=iphoneos; SUB=ios ;;
+  tvos-arm64) MIN=-mtvos-version-min=$MTVOS; SDK=appletvos; SUB=tvos ;;   # Apple TV（11-15）
   *) echo "🔴 dav1d：不认识的平台 $RID" >&2; exit 1 ;;
 esac
 CC="xcrun --sdk $SDK clang -arch $ARCH $MIN"
@@ -80,5 +80,5 @@ if [ ! -s "$L" ]; then
   libtool -static -o "$OUT/s2a-$K.tmp/libs2a_dav1d.a" "$OUT/libdav1d.a" "$OUT/s2a-$K.tmp/s2a_av1.o" 2>/dev/null
   rm -rf "$OUT/s2a-$K"; mv "$OUT/s2a-$K.tmp" "$OUT/s2a-$K"
 fi
-touch "$OUT"   # 取用即更新目录时间：tools/gc.sh 每平台留 2 份、30 分钟内动过的不删，在用的这份不被别的键挤掉
+touch "$OUT"   # 取用即更新目录时间：维护方 gc.sh（${S2A_PRIVATE_TOOLS}，公开仓没有）每平台留 2 份、30 分钟内动过的不删；公开检出没有清理方，旧键目录要手动删
 echo "$L"

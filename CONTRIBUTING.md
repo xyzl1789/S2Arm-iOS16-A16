@@ -10,7 +10,7 @@
 
 从最新 `origin/main` 创建自己的分支，名称可用 `docs/<主题>`、`runtime/<主题>` 等。Android 也从最新 `origin/main` 开始；旧 `android/integration` 已于 10-27 冻结。不要直接推送 `main`，也不要修改他人的分支。
 
-动手前阅读[仓库规范](docs/standards/repository.md)、[代码风格](docs/standards/style.md)和相关模块设计，按问题检索[坑记录](docs/坑记录.md)与研究目录。AI 代理还应先读 [AGENTS.md](AGENTS.md)。性能、能耗或稳定性改动须遵守测量与开发经验。
+动手前阅读[仓库规范](docs/standards/repository.md)、[代码风格](docs/standards/style.md)和相关模块设计，按问题检索研究目录。排查经验写进 PR 正文或代码注释，不另建坑记录、复盘一类的经验文档（仓库不收内部过程文档，公开仓扫描会拒收）。AI 代理还应先读 [AGENTS.md](AGENTS.md)。性能、能耗或稳定性改动须遵守测量与开发经验。
 
 ## 开发环境与构建
 
@@ -24,7 +24,7 @@ bash tools/doctor.sh
 
 | 工具 | 版本与配置来源 |
 | --- | --- |
-| Xcode | 统一使用 Xcode 27.1，路径和部署目标见 [tools/toolchain.env](tools/toolchain.env) |
+| Xcode | 使用本机已安装的 Xcode，不限定固定版本；选择规则及 iOS SDK / Metal 能力检查见 [tools/toolchain.sh](tools/toolchain.sh)，部署目标见 [tools/toolchain.env](tools/toolchain.env) |
 | .NET SDK | 微软官方 .NET 10 SDK，具体版本与滚动策略见 [global.json](compat/tree/global.json)；Homebrew 源码构建版的 NativeAOT 链接限制见环境检查输出 |
 | Python | 3.12 或更新版本；改写器依赖见 [tools/rewriter-requirements.txt](tools/rewriter-requirements.txt) |
 | bash | 5 或更新版本；macOS 自带的 bash 3.2 不满足开发检查要求 |
@@ -88,11 +88,34 @@ Copyright 2026 S2Arm contributors
 | `services/` | `bash services/gate.sh`；改了跨平台接缝还需 `bash tests/platform_scan_test.sh` |
 | `pack/` | `python3 pack/jobs/applenv.py` + `make test`（pack 相关单测） |
 | `launchers/` | `python3 launchers/macos/prepare_build.py` + `build/venv/bin/python3 launchers/macos/build_app.py` |
-| `android/` | `bash android/build.sh check` |
-| `docs/` 或 `*.md` | `python3 tools/check_links.py .` + `python3 tests/docs_consistency_test.py` |
+| `android/` | `bash android/test.sh`（无设备 CPU 测，见 [安卓平台文档](android/README.md)）；Linux 上另跑 `bash android/linux_ctest.sh` |
+| `docs/` 或 `*.md` | `python3 tests/docs_consistency_test.py`；本地链接可用 `make lint` 自查（自愿工具，见下文「验证改动」） |
 | 任意改动 | `bash tools/contrib_check.sh --base origin/main`（一级自检，提 PR 必跑） |
 
 Linux 暂不支持。跑不了的步骤写清原因和未测范围，不省略。
+
+## 安卓两条翻译路（设备现编 / 出包预编库）
+
+安卓直连的两条路共用 Ryujinx 着色器翻译核心。调试包使用设备现编。正式包可先从随包分发的 LibPack 取件，缺件时走设备现编。
+
+| 环节 | 设备现编 | 出包预编库（LibPack） |
+| --- | --- | --- |
+| 回答层 | 从 Vulkan 能力和当前绑定收集请求事实，按设备回答格式、类型和能力查询。[device_caps.c](android/native/direct/device_caps.c)、[compile_request.c](android/native/direct/compile_request.c)、[DirectGpuAccessor.cs](graphics/tools/direct/compiler/DirectGpuAccessor.cs) | 按出包配置档回答查询，由 `DshVk.CompileWithSpv` 生成 `_b.spv` 和 `_b.json`，按阶段键装入 `lib.idx` 和 `lib.*.pak`。[DshVk.cs](graphics/tools/direct/dsh/DshVk.cs)、[VkLib.cs](graphics/tools/direct/vklib/VkLib.cs) |
+| 收编层 | `DirectShaderCompiler` 根据请求输出 `s2a-direct-program`，设备解析结果并建管线。[DirectShaderCompiler.cs](graphics/tools/direct/compiler/DirectShaderCompiler.cs)、[nvk_shader.c](android/native/gfx_plat/nvk_shader.c) | 设备按每阶段 8 字节键取 SPIR-V 和反射数据，核对能力、重建绑定并合成 `s2a-direct-program-v1`，再走共用解析和建管线路径。[libpack_vk.c](android/native/direct/libpack_vk.c)、[nvn_vk_program_result.c](android/native/nvn/nvn_vk_program_result.c) |
+
+两条路的绑定模型在现编结果、LibPack 反射转换以及共用解析和回放之间传递。改动时沿着 guest 槽来源、描述符种类、图像维度与数值类型核到实际绑定。纹素缓冲和普通纹理即使槽号相同，也要保留各自的资源类型。[DirectShaderCompiler.cs](graphics/tools/direct/compiler/DirectShaderCompiler.cs)、[libpack_vk.c](android/native/direct/libpack_vk.c)、[nvn_vk_program_result.c](android/native/nvn/nvn_vk_program_result.c)、[rp_draw.c](graphics/nvn/replay/rp_draw.c)
+
+改回答层、收编层或绑定模型任一处，逐一核对两条路的对应实现。对同一输入，两路的描述符集合与类型、图像声明格式与维度、共享内存与工作组大小、能力与扩展声明、着色阶段输入输出应语义等价。用合成的最小着色器和仓内设备能力档案运行小语料同口径检查，在 PR 写出结果。白名单只减不增。[等价单测 #1849](https://github.com/jhaizhou-ops/S2Arm/pull/1849)
+
+```sh
+bash tests/libpack_device_parity_test.sh
+```
+
+全量检查由出包流程负责，不一致或无法核验的程序须记录程序键和原因，拒绝入库。设备取用时若核对失败，须标记该程序身份并回到现编，避免重复采用同一库件。现编也无法处理时须具名报红。[LibPack 拒收与回退 #1850](https://github.com/jhaizhou-ops/S2Arm/pull/1850)
+
+计算阶段的工作组尺寸和共享内存字节数都受设备上限约束。现编遇到可改写的超限共享内存时，`DirectSharedSpill` 将部分 `Workgroup` 数据转存到按工作组分片的存储缓冲。预编库件保留原始 `Workgroup` 声明，须在出包时按目标设备档案检查，在设备取用时再按实际 `maxComputeSharedMemorySize` 检查。共用装载路径还须在创建模块前按真实设备上限检查最终 SPIR-V 的有效局部尺寸和共享内存总字节数，超限具名拒绝。[DirectSharedSpill.cs](graphics/tools/direct/compiler/DirectSharedSpill.cs)、[backend_vulkan.c](android/native/nvn/backend_vulkan.c)、[#1836](https://github.com/jhaizhou-ops/S2Arm/issues/1836)
+
+曾遇到的差异包括无像素互锁能力的设备收到多余声明、只读按位读的库版声明 `R32ui` 而现编用 `Unknown`、计算程序声明 45,056 字节共享内存而设备上限为 32,768 字节，以及反射无法映射的绑定产生槽 `-1`。正式包验收须带 LibPack 进入可操控场景，确认库打开且有命中，GPU 故障及库件拒收后跳过的计数均为 0。[案例和正式包冒烟判据 #1836](https://github.com/jhaizhou-ops/S2Arm/issues/1836)
 
 ## 验证改动
 
@@ -130,8 +153,8 @@ make lint             # 静态问题、文档链接与日志事件设计
 
 <!-- S2ARM_POLICY:BEGIN -->
 以下内容由 `python3 tools/docs_consistency.py --render` 从实际脚本生成；修改后用同一工具核对。
-- 批上限：快档 `TRAIN_BATCH_MAX` 缺省 10 支；full 档 `TRAIN_FULL_MAX` 缺省 5 支。
-- 红批归责：先按红行/红步定位并隔离相关支；无关支只继承输入未变的检查结论。相关支多于 `TRAIN_BISECT_MIN`（缺省 2）时，实际 `seqchk` 会对半分批，只核红步及两半共路由的步骤；并行深度低于 `TRAIN_PAR_DEPTH`（缺省 2）时两半同时跑，到上限后先后跑；不满足分批条件时逐支核。路由不明则跑整份门禁。
+- 批上限：快档 `TRAIN_BATCH_MAX` 缺省 10 支；full 档 `TRAIN_FULL_MAX` 缺省 10 支。
+- 红批归责：先按红行/红步定位并隔离相关支；无关支只继承输入未变的检查结论。相关支多于 `TRAIN_BISECT_MIN`（缺省 1）时，实际 `seqchk` 会对半分批，只核红步及两半共路由的步骤；并行深度低于 `TRAIN_PAR_DEPTH`（缺省 2）时两半同时跑，到上限后先后跑；不满足分批条件时逐支核。路由不明则跑整份门禁。
 - 自检退出码：`0` 第一层本机已证通过（待宿主/第二层仍单列）；`1` 有红；`2` 不完整或参数/基线错误；`75` 环境未就绪；`130` 被中断。
 <!-- S2ARM_POLICY:END -->
 
@@ -162,6 +185,12 @@ make lint             # 静态问题、文档链接与日志事件设计
 - 新增或升级第三方代码时，保留来源、版本和许可，并更新[第三方依赖](docs/第三方依赖.md)。
 
 AI 辅助贡献见 [LLM_POLICY.md](LLM_POLICY.md)，社区交流见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。内部协调和维护者合入流程继续见[联合开发者指南](docs/贡献指南.md)与协作循环。
+
+## README 多语言
+
+维护方同步维护的 README 是六种：简体中文、繁體中文、English、日本語、Español、Français。改 README 正文（步骤、数字、说明）时，这六份一起改。
+
+社区贡献的其他语种（目前有 Türkçe，`README.tr.md`）照收，但不在同步范围内：页首注明「社区翻译、可能落后、以英文版为准」，并写明译自 `README.md` 的哪个提交，方便看出落后多少；后续由社区按英文版跟进。各语种页首的语言切换行列出全部语种。
 
 ## 从旧仓库改投补丁
 

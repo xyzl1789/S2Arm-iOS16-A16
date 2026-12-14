@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# 门禁手动：当前跑红（适配层与 thread.c 结构体字段 pins / paused_ack 重复），修后接线；见 #1309
 # Copyright 2026 S2Arm contributors
 """Darwin pthread 协议适配器，不是 Android/Bionic 执行。
 直接编译真实 Android 普通上下文的暂停/SVC/条件等待函数体；
@@ -60,7 +59,7 @@ def adapt(root,out):
                       '#if 1\nstatic void pause_diag_boundary_locked')
     start=text.index('#if !defined(__APPLE__)\n#include "../../android/native/runtime/fault/thread_android.inc"')
     end=text.index('#endif',start)+len('#endif')
-    bridge='enum { ANDROID_VM_MAX_THREADS=1024 };\nstatic _Atomic unsigned android_vm_epoch;\nstatic _Atomic(thr_t*) android_vm_owner;\nstatic _Atomic unsigned host_barrier_hits;\nstatic void core_release(thr_t*),core_acquire(thr_t*),thr_free(thr_t*);\nstatic pthread_cond_t g_pause_cv;\nstatic _Atomic int g_frz;\nuint64_t plat_now_ns(void);\nstatic void android_vm_park(thr_t *t) {\n    (void)t; atomic_fetch_add(&host_barrier_hits,1);\n    while (atomic_load(&android_vm_epoch)) usleep(100);\n}\n'
+    bridge='enum { ANDROID_VM_MAX_THREADS=1024 };\nstatic _Atomic unsigned android_vm_epoch;\nstatic _Atomic(thr_t*) android_vm_owner;\nstatic _Atomic int android_vm_current_serial_only;\nstatic _Atomic unsigned host_barrier_hits;\nstatic void core_release(thr_t*),core_acquire(thr_t*),thr_free(thr_t*);\nstatic pthread_cond_t g_pause_cv;\nstatic _Atomic int g_frz;\nuint64_t plat_now_ns(void);\nstatic void android_vm_park(thr_t *t) {\n    (void)t; atomic_fetch_add(&host_barrier_hits,1);\n    while (atomic_load(&android_vm_epoch)) usleep(100);\n}\n'
     bridge+='static void android_vm_park_poll(thr_t *t,void (*poll)(thr_t *)) { atomic_fetch_add(&host_barrier_hits,1); do { if(poll)poll(t);if(!atomic_load(&android_vm_epoch))break;usleep(100); } while(1); }\nstatic void android_futex_wake(_Atomic unsigned *word) { (void)word; }\n'
     text=text[:start]+bridge+extras+android_barrier+'\n'+android_condition+text[end:]
     old=function(text,'static int thread_condition_wait(')
@@ -85,8 +84,9 @@ def adapt(root,out):
     unit=unit.replace('return pause_wait_suite();',
         'if (argc>1 && !strcmp(argv[1],"scope")) return pw_finish("deadline-scope",pw_scope_suite(),0);\n'
         '    if (argc>1 && !strcmp(argv[1],"watchdog")) { pthread_t wd;\n'
+        '        setenv("S2A_SCHED_DIAG","1",1);   /* 测的是空闲期按时醒（调度诊断开时才定时醒；玩家局缺省关时空闲期纯等等核者叫醒，#1842） */\n'
         '        pw_check(!pthread_create(&wd,NULL,preempt_watchdog,NULL),"actual watchdog starts");\n'
-        '        while(pw_watchdog_calls<4)usleep(100);   /* 按事件等满 4 轮（不设墙钟：负载高时 1 秒转不满 4 轮，11-02 假红）；挂死交 run_pause_wait_checks.run() 的 40 秒 */\n'
+        '        while(pw_watchdog_calls<4)usleep(100);   /* 按事件等满 4 轮（不设墙钟：负载高时 1 秒转不满 4 轮，11-02 假红）；挂死交门禁分组超时 */\n'
         '        pw_check(pw_watchdog_calls>=4 && pw_watchdog_changes>=3,"independent watchdog deadlines may change");\n'
         '        return pw_finish("watchdog",0,0); }\n'
         '    return pw_finish("pause-waits",pause_wait_suite(),0);')
@@ -107,7 +107,7 @@ def main():
     rows=[]
     for name,cmd in [('compile',['/usr/bin/clang','-O1','-g','-Wall','-Wextra','-Wno-unused-parameter','-Wno-unused-function','-I'+str(tree/'runtime/include'),str(tree/'test.c'),'-o',str(out/'test')]),
                      ('off',[str(out/'test'),'off']),('on',[str(out/'test'),'on'])]:
-        c=subprocess.run(cmd,cwd=tree,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=45)
+        c=subprocess.run(cmd,cwd=tree,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)  # 不设墙钟超时（同 run_pause_wait_checks.run），挂死交门禁分组超时
         (out/(name+'.log')).write_bytes(c.stdout);rows.append(dict(name=name,exit=c.returncode,command=cmd,fail_rows=len(re.findall(rb'\bFAIL\b',c.stdout))))
         print(name,c.returncode,flush=True)
         if name=='compile' and c.returncode:print(c.stdout.decode());break

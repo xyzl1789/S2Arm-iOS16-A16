@@ -10,6 +10,7 @@
 # 判据：新改写器苹果 / 安卓 0 缺口、退出码 0、window_head 1 / br_tab_open 1 / br 1；② 窗口两段互跳都落在对方副本里（cbnz → 重试头副本的 ldxr，b.eq → 主段副本的 stxr）；
 #   ③ 0x238 的分派目标集 = 手算 0x240,0x248,0x250
 # 指令用 clang 汇编（与被测改写器无关），表项与期望目标手算
+[ "$(uname -s)" = Darwin ] && command -v xcrun > /dev/null || { echo "rewrite_excl_head_jt_adr：要 macOS + Xcode（xcrun / Mac 框架 / Metal），本机 $(uname -s) 没跑（环境未就绪）"; exit 75; }   # 12-08 Linux 影子：需 Mac 声明
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 PY=${PY:-${S2A_PY:-$HOME/.s2arm/venv/bin/python3}}
@@ -113,7 +114,7 @@ rew() { local r=$1 o=$2; shift 2; mkdir -p "$T/$o"; env "$@" $PY "$H/tests/rewri
 ra=$(rew "$REW" apple S2A_TARGET=apple); rn=$(rew "$REW" android S2A_TARGET=android)
 for o in apple android; do
   r=$([ $o = apple ] && echo "$ra" || echo "$rn"); [ "$r" = 0 ] || tail -5 "$T/$o.log"
-  ng=$(grep -c '^GAP' "$T/$o.log"); st=$(grep -oE "'(window_head|br_tab_open|br)': [0-9]+" "$T/$o.log" | sort | tr '\n' ' ')
+  ng=$(grep -c '^GAP' "$T/$o.log"); st=$(grep -oE "'(window_head|br_tab_open|br)': [0-9]+" "$T/$o.log" | LC_ALL=C sort | tr '\n' ' ')
   ck "① ${o}：退出码 ${r}、缺口 ${ng}、${st}" '[ "$r" = 0 ] && [ "$ng" = 0 ] && [ "$st" = "'"'"'br'"'"': 1 '"'"'br_tab_open'"'"': 1 '"'"'window_head'"'"': 1 " ]'
 done
 chk() { $PY - "$T/apple/main.patched.bin" <<'EOF'

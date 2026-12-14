@@ -64,6 +64,14 @@ namespace Ryujinx.Graphics.Nvdec.Apple
         // 真机上「采用值一直不变」有两种原因（硬件不随 slice override / 这条流确实只用更少参考），只有逐帧值能分开
         private static readonly bool ProbeDebug = Environment.GetEnvironmentVariable("S2A_NVDEC_DEBUG") == "1";
         private int _probeLeft = 8;
+        // S2Arm: #2605——slice 头的 active 估计只是下限：片段真实值 4、估计取 3 时 249 帧里 212 帧解错，写 5 / 16 同样错（188 / 221），
+        //   VideoToolbox 的 DPB 上限必须恰好等于真实 max_num_ref_frames。真值来自游戏侧驱动的参考表（元数据 dpb[16] 里标为参考的条目数，
+        //   DpbRefFrames，与安卓 AvcH264Decoder 同一读法）：滑窗只在参考帧数到上限时淘汰，「上一帧是参考帧、这一帧参考数却没涨」那一刻
+        //   就看到了上限；看到之前按 16 解与按真值解逐帧相同。驱动填了参考表就由它定值，中途定值时从上一个 IDR 起按新值重喂缓存的帧
+        //   （新会话从 IDR 起，#529 的中途换参数集问题不出现）；参考表一直全空才沿用 slice 头估计
+        private const int SafeRefFrames = 16;
+        private DpbProbe _dpb;
+        private bool _dpbSeen;
         // S2Arm: diagnostic — S2A_VT_FAULT_FRAME=<n> invalidates the session (handle kept) after the n-th decoded picture, so the next frame
         // fails with kVTInvalidSessionErr exactly as after iOS background; lets the recovery path be exercised on a Mac
         private static readonly long FaultFrame = long.TryParse(Environment.GetEnvironmentVariable("S2A_VT_FAULT_FRAME"), out long f) ? f : -1;
@@ -182,13 +190,36 @@ namespace Ryujinx.Graphics.Nvdec.Apple
                 target = _pendingRefFrames;
             }
 
+            if (idr)
+            {
+                _dpb = default;
+            }
+
+            int dpbTarget = DpbStep(ref _dpb, pictureInfo.DpbRefFrames, IsReference(bitstream), _refFrames);
+            bool replay = false;
+
+            if (_dpb.Max != 0)
+            {
+                _dpbSeen = true;
+            }
+
+            if (_dpbSeen)
+            {
+                // 参考表定值优先于 slice 估计；没新结论就保持当前值（跨 IDR 沿用上一段定下的真值）
+                target = dpbTarget != 0 ? dpbTarget : _refFrames != 0 ? _refFrames : target;
+                source = "驱动参考表";
+                _pendingRefFrames = 0;
+                replay = target != _refFrames && !idr && _refFrames != 0 && _gopValid;
+            }
+
             if (target != _refFrames)
             {
                 // 中途换参数集会让 VideoToolbox 判新 SPS 不可接受（CanAcceptFormatDescription 返回 0）→ 丢会话；而 UpdateParameterSets
                 // 已经把 _gopValid 清空，失败后无法重放 → 整段重复上一张图（30fps 变体 3→9 实测 131 帧里 124 帧重复）。
-                // 是否安全只看一件事：max_num_ref_frames 的 ue 编码长度变不变。3↔4 都是 5 bit，SPS 等长，实测 260 帧 0 冻结；
-                // 3→9 是 5→7 bit，SPS 变长，实测整段冻结。变长的切换一律等 IDR（IDR 本身重建 GOP，切值不欠账）
-                if (idr || _refFrames == 0 || UeBits(target) == UeBits(_refFrames))
+                // 原先认为 ue 编码等长（3↔4 都是 5 bit）就能中途切：#529 Apple M4 / macOS 27.2 上片头第 3 帧 3→4，原会话照样判不可接受
+                //   （CanAccept = 0），新会话收到非 IDR 帧报 -12909、片头停在暗帧。等长与否不决定 VideoToolbox 接不接受：一律等 IDR
+                //   （IDR 本身重建 GOP，切值不欠账；#529 对照：维持会话初值到 IDR，片头 -12909 2 → 0 次、文字亮度 P99 16 → 254）
+                if (RefFramesSwitchNow(idr, _refFrames) || replay)
                 {
                     _refFrames = target;
                     _pendingRefFrames = 0;
@@ -228,6 +259,24 @@ namespace Ryujinx.Graphics.Nvdec.Apple
                 return false;
             }
 
+            if (replay)
+            {
+                // UpdateParameterSets 换参数集时清掉了 _gopValid；缓存的是不含参数集的样本，按新参数集重喂仍然成立
+                _gopValid = true;
+
+                if (!Replay())
+                {
+                    Logger.Error?.Print(LogClass.Nvdec, $"VideoToolbox H.264：参考帧改 {_refFrames} 后重喂上一个 IDR 起的 {_gopCount} 帧失败；丢掉会话，等下一个 IDR（其间重复上一张好图）");
+                    DestroySession();
+                    _gopValid = false;
+                    _waitIdr = true;
+
+                    return RepeatLast(surface);
+                }
+
+                Logger.Info?.Print(LogClass.Nvdec, $"VideoToolbox H.264：参考帧改 {_refFrames}，按新值重喂上一个 IDR 起的 {_gopCount} 帧");
+            }
+
             int avccLen = ToAvcc(bitstream);
 
             if (avccLen == 0)
@@ -265,14 +314,28 @@ namespace Ryujinx.Graphics.Nvdec.Apple
 
             Remember(idr, avccLen);
 
+            nint img = _slot->ImageBuffer;
+            _slot->ImageBuffer = 0;
+            nint keep = CoreFoundation.CFRetain(img);   // 挂上面之后才认作上一张好图
+
+            if (!surface.Attach(img))   // 引用转给面；不是 y420 三平面时面已放掉它
+            {
+                // 审计 P2-198：原先格式不符也回 true，空面被当成解出来的一帧。走同一条失败路径：丢会话、等下一个 IDR，其间重复上一张好图
+                CoreFoundation.CFRelease(keep);
+                Logger.Error?.Print(LogClass.Nvdec, "VideoToolbox H.264：出帧不是 y420 三平面；丢掉会话，等下一个 IDR（其间重复上一张好图）");
+                DestroySession();
+                _gopValid = false;
+                _waitIdr = true;
+
+                return RepeatLast(surface);
+            }
+
             if (_last != 0)
             {
                 CoreFoundation.CFRelease(_last);
             }
 
-            _last = CoreFoundation.CFRetain(_slot->ImageBuffer);
-            surface.Attach(_slot->ImageBuffer);   // 引用转给面
-            _slot->ImageBuffer = 0;
+            _last = keep;
 
             if (_frames == FaultFrame)
             {
@@ -436,20 +499,61 @@ namespace Ryujinx.Graphics.Nvdec.Apple
             return new string(chars);
         }
 
-        // max_num_ref_frames 在 SPS 里是 ue(v)：编码长度 = 2·floor(log2(v+1)) + 1
-        private static int UeBits(int value)
+        // 参考表探测：IDR 起逐帧喂「这一帧解码时驱动参考表里的参考帧数」和「这一帧本身是不是参考帧」，返回新定的参考帧数（0 = 不变）。
+        //   参考数超过当前值 → 先按 16 解（还没淘汰过，与真值等价）；上一帧是参考帧而参考数没涨 → 到顶，最大值就是真值
+        internal struct DpbProbe
         {
-            long n = (long)value + 1;
-            int bits = 1;
+            public uint Max, Last;
+            public bool LastRef, Done;
+            public int Count;
+        }
 
-            while (n > 1)
+        internal static int DpbStep(ref DpbProbe p, uint dpb, bool reference, int current)
+        {
+            int target = 0;
+
+            if (p.Count++ > 0)
             {
-                n >>= 1;
-                bits += 2;
+                p.Max = Math.Max(p.Max, dpb);
+
+                if (p.Max > current)
+                {
+                    target = SafeRefFrames;
+                    p.Done = false;
+                }
+                else if (!p.Done && p.LastRef && dpb <= p.Last && p.Max != 0)
+                {
+                    target = (int)Math.Min(p.Max, SafeRefFrames);
+                    p.Done = true;
+                }
             }
 
-            return bits;
+            p.LastRef = reference;
+            p.Last = dpb;
+
+            return target == current ? 0 : target;
         }
+
+        // 本帧的 slice NAL 带 nal_ref_idc ≠ 0 就是参考帧
+        internal static bool IsReference(ReadOnlySpan<byte> annexB)
+        {
+            int pos = 0;
+
+            while (NextNal(annexB, ref pos, out ReadOnlySpan<byte> nal))
+            {
+                int type = nal.Length > 0 ? nal[0] & 0x1F : 0;
+
+                if (type == 1 || type == 5)
+                {
+                    return (nal[0] & 0x60) != 0;
+                }
+            }
+
+            return false;
+        }
+
+        // 参考帧数（SPS max_num_ref_frames）换值的时机：只在 IDR 或首次定值时切；其余记成待切，等下一个 IDR（#529）
+        public static bool RefFramesSwitchNow(bool idr, int current) => idr || current == 0;
 
         private bool RepeatLast(VideoToolboxSurface surface)
         {
@@ -458,9 +562,7 @@ namespace Ryujinx.Graphics.Nvdec.Apple
                 return false;
             }
 
-            surface.Attach(CoreFoundation.CFRetain(_last));
-
-            return true;
+            return surface.Attach(CoreFoundation.CFRetain(_last));
         }
 
         private static bool HasIdr(ReadOnlySpan<byte> annexB)
@@ -720,7 +822,8 @@ namespace Ryujinx.Graphics.Nvdec.Apple
         public int UvHeight => (Height + 1) >> 1;
         public int UvStride => _uvStride;
 
-        public void Attach(nint buffer)
+        // 接管 buffer 的一份引用；不是 y420 三平面时放掉它、面保持空，回 false（调用方走解码失败路径，审计 P2-198）
+        public bool Attach(nint buffer)
         {
             Release();
 
@@ -728,7 +831,7 @@ namespace Ryujinx.Graphics.Nvdec.Apple
             {
                 Logger.Error?.Print(LogClass.Nvdec, $"VideoToolbox H.264：出帧像素格式 {CoreVideo.CVPixelBufferGetPixelFormatType(buffer):X8} 不是 y420 三平面");
                 CoreFoundation.CFRelease(buffer);
-                return;
+                return false;
             }
 
             CoreVideo.CVPixelBufferLockBaseAddress(buffer, 1 /* kCVPixelBufferLock_ReadOnly */);
@@ -740,6 +843,8 @@ namespace Ryujinx.Graphics.Nvdec.Apple
             _v = (byte*)CoreVideo.CVPixelBufferGetBaseAddressOfPlane(buffer, 2);
             _stride = (int)CoreVideo.CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
             _uvStride = (int)CoreVideo.CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+
+            return true;
         }
 
         private void Release()

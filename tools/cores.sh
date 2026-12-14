@@ -8,7 +8,9 @@
 #   S2A_DIRECT_J  直连库编译路数（pack/refresh.sh 出直连库用；11-04 玩家路径 J）= min(S2A_JOBS, 1 + (本单可用内存 − dsh 主进程 − 1 个 metal 最大峰值) ÷ metal p90)，下限 1。
 #                 原先直连库也用 S2A_CPU_BAKE（每路按 1.5 GB），8 GB 玩家机只开 4 路；实测直连库编译内存 = dsh 主进程 1.7 GB + 每个 metal 编译进程
 #                 p90 0.41 GB / 最大 1.04 GB（11-04 Sifu J=2 冷编 667 个 metal 进程），留一个最大峰值、其余按 p90 → 8 GB / 8 核开满 8 路。
-#                 Sifu 直连库 J=2 → 18：3186 → 851 秒（11-04 本机）。三个量可用 S2A_DIRECT_MAIN_MB / S2A_DIRECT_METAL_PEAK_MB / S2A_DIRECT_METAL_P90_MB 覆盖
+#                 Sifu 直连库 J=2 → 18：3186 → 851 秒（11-04 本机）。metal 两个数 12-10 重量后改为峰值 256 / p90 128 MB：11-04 那次编批库只按键数切批、
+#                 一批源码可到几十 MB；11-05 起每批源码封顶 0.5 MB（DMSH_UNITY_BATCH_MB），同一款 Sifu 重量 1508 个进程 RSS 最大 103、p90 88，
+#                 另一款 1512 个进程最大 189、p90 102（单个 metal 内存跟一批源码字节走，与游戏大小无关），向上取整。三个量可用 S2A_DIRECT_MAIN_MB / S2A_DIRECT_METAL_PEAK_MB / S2A_DIRECT_METAL_P90_MB 覆盖
 # 出包链进程的 malloc 不留大块空闲缓存（10-30 Spare-host 16 GB 实测：Python 已释放的大块被 libmalloc 留着不还，4 路抽取整树 14.6 GB；
 #   MallocLargeCache=0 后 2.2 GB、产物逐文件相同、墙钟在噪声内）
 export MallocLargeCache=${MallocLargeCache:-0}
@@ -22,6 +24,28 @@ s2a_lanes() {   # 本机正在出包的道数（含本道）：登记本道进�
     if kill -0 "$p" 2> /dev/null; then [ "$(cat "$f" 2> /dev/null)" = mac ] || n=$((n + 1)); else rm -f "$f"; fi
   done
   echo $(( n > 0 ? n : 1 ))
+}
+s2a_mem_gb() {   # 本机物理内存（GB，取整），不经 Python：macOS sysctl hw.memsize，Linux /proc/meminfo；都读不到输出空，由调用方报红
+  #   原先用 PATH 上的 python3 调 os.sysconf("SC_PHYS_PAGES")，anaconda 3.9 不认这个名字，整单停在并行度（#447，11-10 Intel Mac 实走）
+  local b k
+  b=$(sysctl -n hw.memsize 2> /dev/null)
+  [ "$b" -gt 0 ] 2> /dev/null && { echo $(( b >> 30 )); return; }
+  k=$(awk '/^MemTotal:/ { print $2; exit }' "${S2A_PROC_MEMINFO:-/proc/meminfo}" 2> /dev/null)   # S2A_PROC_MEMINFO：单测在 Mac 上模拟 Linux 用
+  [ "$k" -gt 0 ] 2> /dev/null && echo $(( k >> 20 ))
+}
+s2a_avail_mb() {   # 此刻可用内存（MB）：macOS vm_stat 的空闲 + 非活跃 + 预读 + 可清除页，Linux /proc/meminfo MemAvailable；读不到输出空（调用方按物理内存算）
+  #   S2A_MEM_AVAIL_MB 覆盖（单测给定）。#1439/#1442：原先只按物理内存估，别的出包 / 玩家的程序已占着的内存不算，两单各按整机开满
+  [ -n "${S2A_MEM_AVAIL_MB:-}" ] && { echo "$S2A_MEM_AVAIL_MB"; return; }
+  local v k
+  v=$(vm_stat 2> /dev/null | awk '/page size of/ { ps = $8 } /^Pages (free|inactive|speculative|purgeable):/ { gsub(/\./, "", $NF); n += $NF } END { if (ps > 0 && n > 0) print int(n * ps / 1048576) }')
+  [ "$v" -gt 0 ] 2> /dev/null && { echo "$v"; return; }
+  k=$(awk '/^MemAvailable:/ { print $2; exit }' "${S2A_PROC_MEMINFO:-/proc/meminfo}" 2> /dev/null)
+  [ "$k" -gt 0 ] 2> /dev/null && echo $(( k >> 10 ))
+}
+s2a_direct_mb() {   # 直连库编译 J 路的内存（MB）= dsh 主进程 + 1 个 metal 最大峰值 + (J − 1) × metal p90（11-04 实测，见文件头 S2A_DIRECT_J）。
+  #   s2a_cores 按它反推 S2A_DIRECT_J；内存准入（tools/mem_admit.sh）给没实测过的直连库按它预留，两边同一组数
+  local j=${1:-1}; [ "$j" -ge 1 ] 2> /dev/null || j=1
+  echo $(( ${S2A_DIRECT_MAIN_MB:-1740} + ${S2A_DIRECT_METAL_PEAK_MB:-256} + (j - 1) * ${S2A_DIRECT_METAL_P90_MB:-128} ))
 }
 s2a_cores() {
   local nc gb ln mj live
@@ -39,18 +63,24 @@ s2a_cores() {
     export S2A_JOBS=$j
   fi
   if [ -z "${S2A_CPU_BAKE:-}" ] || [ -z "${S2A_DIRECT_J:-}" ]; then
-    gb=${S2A_MEM_TOTAL_GB:-$(python3 -c 'import os; print(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 30)' 2> /dev/null)}
-    [ "$gb" -ge 1 ] 2> /dev/null || { echo "【红】并行度：读不出物理内存（sysconf SC_PHYS_PAGES）" >&2; return 1; }
+    gb=${S2A_MEM_TOTAL_GB:-$(s2a_mem_gb)}
+    [ "$gb" -ge 1 ] 2> /dev/null || { echo "【红】并行度：读不出物理内存（sysctl -n hw.memsize、/proc/meminfo 都没读到）；可用 S2A_MEM_TOTAL_GB=<GB> 手动指定" >&2; return 1; }
+  fi
+  # 本单内存预算（MB）= min(物理内存 × 3/4 ÷ 同机道数, 此刻可用内存 ÷ 2)（#1439/#1442：另一单 / 玩家的程序已占着的不再当成本单的；留一半给系统与别的程序）
+  local am=0 av
+  if [ -z "${S2A_CPU_BAKE:-}" ] || [ -z "${S2A_DIRECT_J:-}" ]; then
+    am=$(( gb * 1024 * 3 / 4 / ln )); av=$(s2a_avail_mb)
+    [ "$av" -gt 0 ] 2> /dev/null && [ $(( av / 2 )) -lt "$am" ] && am=$(( av / 2 ))
   fi
   if [ -z "${S2A_CPU_BAKE:-}" ]; then
-    mj=$(( gb * 3 / 4 / ln * 2 / 3 )); [ "$mj" -ge 1 ] || mj=1
+    mj=$(( am / 1536 )); [ "$mj" -ge 1 ] || mj=1   # 每路重活 1.5 GB
     export S2A_CPU_BAKE=$(( S2A_JOBS < mj ? S2A_JOBS : mj ))
   fi
   if [ -z "${S2A_DIRECT_J:-}" ]; then
-    local am=$(( gb * 1024 * 3 / 4 / ln )) dj
-    dj=$(( 1 + (am - ${S2A_DIRECT_MAIN_MB:-1740} - ${S2A_DIRECT_METAL_PEAK_MB:-1065}) / ${S2A_DIRECT_METAL_P90_MB:-420} ))
+    local dj
+    dj=$(( 1 + (am - $(s2a_direct_mb 1)) / ${S2A_DIRECT_METAL_P90_MB:-128} ))
     [ "$dj" -gt "$S2A_JOBS" ] && dj=$S2A_JOBS; [ "$dj" -ge 1 ] || dj=1
     export S2A_DIRECT_J=$dj
   fi
-  [ -n "${S2A_CORES_QUIET:-}" ] || echo "并行度：本机 ${nc} 核、同机 ${ln} 单、出包优先级 nice $(ps -o nice= -p $$ | tr -d ' ')；本单 ${S2A_JOBS} 核，重活 ${S2A_CPU_BAKE} 路、直连库编译 ${S2A_DIRECT_J} 路"
+  [ -n "${S2A_CORES_QUIET:-}" ] || echo "并行度：本机 ${nc} 核、同机 ${ln} 单、出包优先级 nice $(ps -o nice= -p $$ | tr -d ' ')；本单 ${S2A_JOBS} 核${am:+、内存预算 ${am} MB（可用 ${av:-?} MB）}，重活 ${S2A_CPU_BAKE} 路、直连库编译 ${S2A_DIRECT_J} 路"
 }

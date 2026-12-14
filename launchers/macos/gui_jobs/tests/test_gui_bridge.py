@@ -118,13 +118,13 @@ class BridgeTests(unittest.TestCase):
     def test_packaged_bridge_uses_existing_shared_jobs(self):
         resources = self.root / "Resources"
         (resources / "GUIJobs").mkdir(parents=True)
-        (resources / "Jobs").mkdir()
+        (resources / "Engine/pack/jobs").mkdir(parents=True); (resources / "Engine/tools").mkdir()
         import shutil
         shutil.copy2(ENTRY, resources / "GUIJobs/main.py")
-        # 与 launchers/macos/build_app.py 一样：整份 pack/jobs 的 .py + tools/redact.py 进 Resources/Jobs（只拷 core.py 时 core 依赖的 errors / redact 缺失）
+        # 与发版应用一样：作业层只在引擎快照 Resources/Engine/pack/jobs 里一份，core 依赖的 tools/redact.py 在快照的 tools/ 下
         for f in (ROOT / "pack/jobs").glob("*.py"):
-            shutil.copy2(f, resources / "Jobs" / f.name)
-        shutil.copy2(ROOT / "tools/redact.py", resources / "Jobs/redact.py")
+            shutil.copy2(f, resources / "Engine/pack/jobs" / f.name)
+        shutil.copy2(ROOT / "tools/redact.py", resources / "Engine/tools/redact.py")
         result = subprocess.run([sys.executable, "-B", "-I", str(resources / "GUIJobs/main.py"), "--help"],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -144,7 +144,8 @@ class BridgeTests(unittest.TestCase):
         (ndk / "llvm/bin/clang").write_text("#!/bin/sh\nexit 0\n")
         (ndk / "llvm/bin/clang").chmod(0o700)
         marker = self.root / "child-pid"
-        self.script("ohos", 'echo $$ > "' + str(marker) + '"\nwhile true; do sleep 1; done\n')
+        # 先写临时文件再改名（原子）：直接 echo > marker 时 shell 先建空文件再写，测试一见文件存在就读会偶尔读到空串（int('') 偶发红）
+        self.script("ohos", 'echo $$ > "' + str(marker) + '.tmp" && mv "' + str(marker) + '.tmp" "' + str(marker) + '"\nwhile true; do sleep 1; done\n')
         self.request.update(target="ohos")
         import shutil
         (self.source / "tools").mkdir()
@@ -167,7 +168,7 @@ class BridgeTests(unittest.TestCase):
                 events.seek(0)
                 terminal = json.loads(events.read().splitlines()[-1])
                 self.assertEqual(terminal["state"], "cancelled")
-                saved = json.loads((Path(self.request["privateRoot"]) / "jobs/fixture.json").read_text())
+                saved = json.loads((Path(self.request["privateRoot"]) / "logs/jobs/fixture.json").read_text())   # 没有游戏库：任务记录退回 <私有目录>/logs/jobs
                 self.assertEqual(saved["target"], "ohos")
                 self.assertEqual(saved["state"], "cancelled")
             finally:

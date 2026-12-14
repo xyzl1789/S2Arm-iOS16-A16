@@ -6,12 +6,12 @@
 #   非 NSO 原样写出、输入缺位 / ZBIC 数据损坏退出非 0。样本由 ZbicTest --emit 合成落盘（合成、不进仓库）。
 set -u
 H=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$H/.." && pwd); OUT=$ROOT/build/nx_unpack_zbic_test; mkdir -p "$OUT"
-timeout 500 dotnet build "$H/nx_unpack_zbic/ZbicTest.csproj" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build "$H/nx_unpack_zbic/ZbicTest.csproj" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
 B=$(find "$OUT/art/bin" -name ZbicTest.dll | head -1); [ -n "$B" ] || { echo "不通 没找到 ZbicTest.dll"; exit 1; }
 timeout 120 dotnet "$B" || exit 1
 
 # --nso-normalize 子命令（真 nx_unpack + ZbicTest --emit 合成的真 ZBIC 样本）
-timeout 500 dotnet build "$ROOT/pack/nx_unpack/nx_unpack.csproj" -c Release --artifacts-path "$OUT/artx" -v quiet -nologo >> "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 nx_unpack 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build "$ROOT/pack/nx_unpack/nx_unpack.csproj" -c Release --artifacts-path "$OUT/artx" -v quiet -nologo >> "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 nx_unpack 编译（期望编过）"; exit 1; }
 NXD=$(find "$OUT/artx/bin" -name nx_unpack.dll | head -1); [ -n "$NXD" ] || { echo "不通 没找到 nx_unpack.dll"; exit 1; }
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 dotnet "$B" --emit "$W/z.nso" "$W/z-exp.nso" > /dev/null || { echo "不通 --emit 0xBF 样本"; exit 1; }

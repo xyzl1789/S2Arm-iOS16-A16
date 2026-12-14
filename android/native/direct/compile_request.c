@@ -5,16 +5,22 @@
 #include "compile_request.h"
 #include "kind_check.h"
 #include "s2a_direct.h"
-#include "sha256.h"
+#include "../../../runtime/src/s2a_sha256.h"
 #include "json.h"
 #include "w2_single_query.h"
 
+#include <fcntl.h>
+#include <signal.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#if defined(__ANDROID__) || defined(__OHOS__)
+#include <sys/system_properties.h>
+#endif
 
 /* Optional native-only producer seam. Standalone request/worker host links do
  * not need the registry or JSON parser; an absent dependency rejects diagnosis. */
@@ -183,7 +189,8 @@ static int diag_query(const char *message, struct s2a_w2_query *q) {
         {"QuerySamplerType", S2A_W2_QUERY_SAMPLER_TYPE},
         {"QueryTextureIsBuffer", S2A_W2_QUERY_IS_BUFFER},
         {"QueryTextureCoordNormalized", S2A_W2_QUERY_NORMALIZED},
-        {"QueryTextureFormat", S2A_W2_QUERY_FORMAT}
+        {"QueryTextureFormat", S2A_W2_QUERY_FORMAT},
+        {"QueryS2ASampledTextureFormat", S2A_W2_QUERY_SAMPLED_FORMAT}
     };
     const char *p = message;
     memset(q, 0, sizeof *q);
@@ -204,6 +211,59 @@ static int diag_query(const char *message, struct s2a_w2_query *q) {
     if (q->method == S2A_W2_QUERY_FORMAT && !strncmp(p, ",format=", 8) &&
         !diag_literal(&p, ",format=Unknown")) return -1;
     return diag_literal(&p, ")") && !*p ? 0 : -1;
+}
+// 编译失败时 C# 回的 s2a-direct-error-v1（{"schema":…,"code":…,"message":…}）落进摘要 reason：nvk_shader.c compiler_rejected
+//   从摘要里解析它归类拒收原因。原先整段按字节截到 reason 的大小，消息长（如几何阶段折不掉时带的 [ir: …] 中间码）时 JSON 被拦腰截断、
+//   解析不出，整条归成 unclassified，真实的 code 丢了。这里按信封逐字段取：code 原样，message 在转义边界上截到放得下，重新拼一份合法 JSON；
+//   不是这个信封就照旧逐字节抄（非可打印字符记 '?'）。
+static const char *json_str_value(const char *txt, size_t len, const char *key, size_t *vlen) {
+    const size_t kl = strlen(key);
+    for (size_t i = 0; i + kl + 3 <= len; i++) {
+        if (txt[i] != '"' || memcmp(txt + i + 1, key, kl) || txt[i + 1 + kl] != '"') continue;
+        size_t j = i + 2 + kl;
+        while (j < len && (txt[j] == ' ' || txt[j] == ':')) j++;
+        if (j >= len || txt[j] != '"') return NULL;
+        const char *v = txt + j + 1;
+        size_t k = 0;
+        while (j + 1 + k < len && v[k] != '"') k += v[k] == '\\' ? 2 : 1;   // 跳过转义对
+        if (j + 1 + k >= len) return NULL;   // 没有收尾引号
+        *vlen = k;
+        return v;
+    }
+    return NULL;
+}
+static void error_reason(const uint8_t *bytes, size_t len, char *out, size_t cap) {
+    const char *txt = (const char *)bytes;
+    size_t sl = 0, cl = 0, ml = 0;
+    const char *schema = json_str_value(txt, len, "schema", &sl), *code = json_str_value(txt, len, "code", &cl),
+               *msg = json_str_value(txt, len, "message", &ml);
+    if (schema && code && msg && sl == sizeof "s2a-direct-error-v1" - 1 && !memcmp(schema, "s2a-direct-error-v1", sl) && cl < 64) {
+        int ok = 1;
+        for (size_t i = 0; i < cl; i++) if (code[i] < 0x20 || code[i] >= 0x7f || code[i] == '"' || code[i] == '\\') ok = 0;
+        const int head = snprintf(out, cap, "{\"schema\":\"s2a-direct-error-v1\",\"code\":\"%.*s\",\"message\":\"", (int)cl, code);
+        if (ok && head > 0 && (size_t)head + 3 < cap) {
+            size_t k = (size_t)head;
+            for (size_t i = 0; i < ml;) {
+                size_t step = 1;   // 转义整段抄，不在中间截断：\uXXXX 6 个字符，其余转义 2 个
+                if (msg[i] == '\\' && i + 1 < ml) step = msg[i + 1] == 'u' ? 6 : 2;
+                if (i + step > ml) break;
+                if (k + step + 2 >= cap) break;   // 留给收尾的 "} 和 NUL
+                for (size_t t = 0; t < step; t++) {
+                    const unsigned char ch = (unsigned char)msg[i + t];
+                    out[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                }
+                i += step;
+            }
+            out[k++] = '"'; out[k++] = '}'; out[k] = 0;
+            return;
+        }
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < len && k + 1 < cap; i++) {
+        const unsigned char ch = (unsigned char)txt[i];
+        out[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+    }
+    out[k] = 0;
 }
 static void diag_error(struct s2a_compile_diag_attempt *a, int32_t rc,
                        const uint8_t *bytes, size_t len, unsigned emits) {
@@ -396,16 +456,31 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
     if (!in->profile_json || in->profile_bytes < 2 || in->profile_json[0] != '{' ||
         in->profile_json[in->profile_bytes - 1] != '}') return -1;
     if (!in->request_id || !*in->request_id || !in->translator_closure) return -1;
-    if (in->stage_count < 1 || in->stage_count > 2) return -1;
+    if (in->stage_count < 1 || in->stage_count > 5) return -1;
+    static const char *const stage_names[] = {"vs", "fs", "gs", "tcs", "tes"};
+    uint32_t stage_mask = 0;
+    int slot = 0;
     for (int i = 0; i < in->stage_count; i++) {
         const struct s2a_compile_stage_src *s = &in->stages[i];
         if (!s->stage || !s->code || !s->code_bytes || !s->control || !s->control_bytes) return -1;
+        while (slot < 5 && strcmp(s->stage, stage_names[slot])) slot++;
+        if (slot == 5) return -1;
+        stage_mask |= 1u << slot++;
     }
+    const int span = s2a_direct_graphics_stage_span(stage_mask);
+    if (!span) return -1;
+    const int v2 = span >= 3;
+    if (in->requires_linked_varying_interface != 0 && in->requires_linked_varying_interface != 1) return -1;
+    const int linked = s2a_direct_requires_linked_varying_interface(stage_mask);
+    // Preserve the wire protocol stage order independently of the shared policy.
+    if (linked && (strcmp(in->stages[0].stage, "vs") || strcmp(in->stages[1].stage, "fs"))) return -1;
+    if (in->requires_linked_varying_interface && !linked) return -1;
+    if ((in->link_map_diag != 0 && in->link_map_diag != 1) || (in->link_map_diag && !linked)) return -1;
 
     struct sb b;
     memset(&b, 0, sizeof b);
     sb_puts(&b, "{");
-    sb_key_string(&b, "schema", "s2a-direct-compile-v1");
+    sb_key_string(&b, "schema", v2 ? "s2a-direct-compile-v2" : "s2a-direct-compile-v1");
     sb_puts(&b, ",");
     sb_key_u64(&b, "session", in->session);
     sb_puts(&b, ",");
@@ -419,6 +494,12 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
     sb_puts(&b, ",");
     // 与描述符/统一编译器常量同一值（graphics.h S2A_GRAPHICS_RUNTIME_COMPILER_ABI），不另写字面量。
     sb_key_string(&b, "runtimeCompilerABI", "s2a-direct-compile-v1");
+    // The linked interface changes only the Android direct paired VS+FS
+    // program; absent means legacy independent interface semantics.
+    if (linked) {
+        sb_puts(&b, ",\"requiresLinkedVaryingInterface\":true");
+        if (in->link_map_diag) sb_puts(&b, ",\"linkMapDiag\":true");
+    }
     sb_puts(&b, ",");
     sb_key_u32(&b, "sourceParserVersion", 1);
     // 描述符种类校验的调试开关只在这里判一次（debug_gate.h 两道门 + debug.s2a.kind_check），
@@ -438,9 +519,11 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
     sb_json_string(&b, "program");
     sb_puts(&b, ":{\"kind\":\"graphics\",\"stages\":[");
 
-    for (int i = 0; i < in->stage_count; i++) {
-        const struct s2a_compile_stage_src *s = &in->stages[i];
+    const int slots = v2 ? 5 : span;
+    for (int i = 0, src = 0; i < slots; i++) {
         if (i) sb_puts(&b, ",");
+        if (!(stage_mask & (1u << i))) { sb_puts(&b, "null"); continue; }
+        const struct s2a_compile_stage_src *s = &in->stages[src++];
         sb_puts(&b, "{");
         sb_key_string(&b, "stage", s->stage);
         sb_puts(&b, ",");
@@ -479,9 +562,16 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         GS_BOOL("tessCw", 1, (tm & 0x100) != 0);
         GS_STR("tessPatchType", 1, patch[tm & 3]);
         GS_STR("tessSpacing", 1, spacing[(tm >> 4) & 3]);
+    } else if (!(stage_mask & 0x18u)) {
+        // 没有曲面阶段（tcs / tes）：这三项编译器照样必填（DirectProgram.cs），但只有曲面阶段读它，取值不影响结果；
+        //   写固定值 = tess_mode 1（三角、等距、逆时针，同 nvk_shader.c 与 iOS dmsh_xlate 的缺省）。原先记缺口不写，
+        //   NVN2 着色器的控制段没有 +0x744，整笔被编译器按 MISSING_FIELD 拒掉
+        GS_BOOL("tessCw", 1, 0);
+        GS_STR("tessPatchType", 1, "Triangles");
+        GS_STR("tessSpacing", 1, "EqualSpacing");
     } else {
         (void)append_gap(gaps, gaps_size, "graphicsState.tessCw/tessPatchType/tessSpacing",
-                         "控制段 +0x744 的 TessMode");
+                         "域着色器控制段的曲面模式");
     }
     if (in->gfx.has_alpha_to_coverage) {
         GS_BOOL("alphaToCoverageEnable", 1, in->gfx.alpha_to_coverage_enable);
@@ -584,6 +674,8 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         (void)append_gap(gaps, gaps_size, "graphicsState.halvePrimitiveId",
                          "输入拓扑 + 宿主 quad 能力 + 是否有 GS");
     }
+    if (in->gfx.advanced_blend)   // 只在开时写：别的程序请求逐字节不变（编译器 DirectGraphicsFacts.AdvancedBlend，缺省 0）
+        { char t[16]; if (wrote++) sb_puts(&b, ","); sb_json_string(&b, "advancedBlend"); snprintf(t, sizeof t, ":%d", in->gfx.advanced_blend); sb_puts(&b, t); }
     if (in->gfx.has_unaligned_ssbo) {
         GS_BOOL("hasUnalignedStorageBuffer", 1, in->gfx.unaligned_ssbo);
     } else {
@@ -599,7 +691,7 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
 #undef GS_STR
     sb_puts(&b, "},");
     sb_puts(&b, "\"textures\":[");
-    if (in->texture_count < 0 || in->texture_count > 64) { free(b.p); return -1; }
+    if (in->texture_count < 0 || in->texture_count > S2A_COMPILE_TEXTURE_MAX) { free(b.p); return -1; }
     for (int i = 0; i < in->texture_count; i++) {
         const struct s2a_compile_texture_src *t = &in->textures[i];
         if (!t->stage || !t->format || !t->sampler_type || !t->array_length || t->cbuf_slot < -1) {
@@ -645,6 +737,13 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         sb_key_u32(&b, "textureArrayLength", in->texture_array_length);
     } else {
         (void)append_gap(gaps, gaps_size, "program.textureArrayLength", "NVN 纹理描述符池容量");
+    }
+    if (in->handle_table_entries) {
+        sb_puts(&b, ",");
+        sb_json_string(&b, "textureBufferLengths");
+        sb_puts(&b, ":{");
+        sb_key_u32(&b, "2", in->handle_table_entries);
+        sb_puts(&b, "}");
     }
     sb_puts(&b, ",");
     sb_json_string(&b, "transformFeedbackEnabled");
@@ -709,6 +808,95 @@ static void summarize(const uint8_t *bytes, size_t len, char *out, size_t cap) {
              tlen > 0 && tlen < 160 ? (int)tlen : 0, transport ? transport : "");
 }
 
+// 在编槽（#1501 D②）：翻译器在现编时崩了（SIGSEGV 等），把崩溃线程正在编的那份请求原样落盘，
+//   S2A_FRAME_LOG_DIR/compile-inflight-<pid>-<槽>.log：首行头（pid / session / generation / 字节数 / sha256 /
+//   session_uuid），之后是请求 JSON 原文。run_game.py 和 frame-log 一起从私有目录收走。
+//   苹果侧同一件事是 graphics/nvn/host/dsh_miss.inc 的 s2a_dsh_crash_dump（崩溃处理在 crash.c 的非安卓分支里调）；
+//   安卓崩溃处理（crash.c android_crash_fatal）按弱引用调这里的 s2a_compile_inflight_dump。
+//   路径与头在编前拼好；处理函数里只 open / write / close，不分配、不加锁、不格式化。
+//   只落「本线程」正在编的那份（槽号放线程局部，编前已写过，信号里读不会触发 TLS 分配）：别的线程崩了不冒领。
+//   编译器自己接住了这个信号、编译照常返回（NativeAOT 把托管空引用转成异常）时，返回后删掉已落的文件，不留假现场。
+//   正常路径零写盘：每次只多两次原子写和一次 snprintf。
+enum { INFLIGHT_SLOTS = 4 };
+enum { INFLIGHT_FREE, INFLIGHT_CLAIM, INFLIGHT_ARMED };
+static struct inflight_slot {
+    _Atomic int state;
+    volatile sig_atomic_t dumped;
+    const char *json;
+    size_t len, head_len;
+    char head[256];
+    char path[512];
+} g_inflight[INFLIGHT_SLOTS];
+static _Thread_local int t_inflight = -1;
+static pthread_once_t g_inflight_once = PTHREAD_ONCE_INIT;
+static char g_inflight_dir[400], g_inflight_uuid[96];
+
+static void inflight_init(void) {
+    const char *dir = getenv("S2A_FRAME_LOG_DIR");
+    if (dir && dir[0] == '/' && strlen(dir) < sizeof g_inflight_dir) strcpy(g_inflight_dir, dir);
+    strcpy(g_inflight_uuid, "-");
+#if defined(__ANDROID__) || defined(__OHOS__)
+    char uuid[PROP_VALUE_MAX];
+    if (__system_property_get("debug.s2a.session_uuid", uuid) > 0 && strlen(uuid) < sizeof g_inflight_uuid)
+        strcpy(g_inflight_uuid, uuid);
+#endif
+}
+
+static int inflight_arm(uint64_t session, uint64_t generation, const char *json, size_t len, const char *sha) {
+    pthread_once(&g_inflight_once, inflight_init);
+    if (!g_inflight_dir[0] || !json || !len) return -1;
+    for (int k = 0; k < INFLIGHT_SLOTS; k++) {
+        int expect = INFLIGHT_FREE;
+        if (!atomic_compare_exchange_strong(&g_inflight[k].state, &expect, INFLIGHT_CLAIM)) continue;
+        struct inflight_slot *sl = &g_inflight[k];
+        int pn = snprintf(sl->path, sizeof sl->path, "%s/compile-inflight-%ld-%d.log", g_inflight_dir, (long)getpid(), k);
+        int hn = snprintf(sl->head, sizeof sl->head,
+                          "[s2a] compile-inflight v1 pid=%ld session=%llu generation=%llu bytes=%zu sha256=%s uuid=%s\n",
+                          (long)getpid(), (unsigned long long)session, (unsigned long long)generation, len, sha, g_inflight_uuid);
+        if (pn <= 0 || (size_t)pn >= sizeof sl->path || hn <= 0 || (size_t)hn >= sizeof sl->head) {
+            atomic_store(&sl->state, INFLIGHT_FREE);
+            return -1;
+        }
+        sl->json = json; sl->len = len; sl->head_len = (size_t)hn; sl->dumped = 0;
+        t_inflight = k;
+        atomic_store(&sl->state, INFLIGHT_ARMED);
+        return k;
+    }
+    return -1;   // 同时在编的超过 INFLIGHT_SLOTS 支：这支崩了不留输入（照常编）
+}
+
+static void inflight_disarm(int k) {
+    if (k < 0) return;
+    struct inflight_slot *sl = &g_inflight[k];
+    atomic_store(&sl->state, INFLIGHT_CLAIM);
+    t_inflight = -1;
+    if (sl->dumped) unlink(sl->path);   // 编译器接住了信号、照常返回：不是崩溃现场
+    sl->json = NULL; sl->len = 0; sl->dumped = 0;
+    atomic_store(&sl->state, INFLIGHT_FREE);
+}
+
+static void inflight_write_all(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return;
+        p += w; n -= (size_t)w;
+    }
+}
+
+// 崩溃处理里调（异步信号安全）：只落本线程正在编的那份。
+void s2a_compile_inflight_dump(void) {
+    int k = t_inflight;
+    if (k < 0 || k >= INFLIGHT_SLOTS) return;
+    struct inflight_slot *sl = &g_inflight[k];
+    if (atomic_load(&sl->state) != INFLIGHT_ARMED) return;
+    int fd = open(sl->path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    inflight_write_all(fd, sl->head, sl->head_len);
+    inflight_write_all(fd, sl->json, sl->len);
+    close(fd);
+    sl->dumped = 1;
+}
+
 int s2a_compile_request_execute(uint64_t session, uint64_t generation, const char *json, size_t json_len,
                                 struct s2a_compile_outcome *out) {
     int diag_owned = 0;
@@ -729,7 +917,9 @@ int s2a_compile_request_execute(uint64_t session, uint64_t generation, const cha
     // 种类校验开关不再在这里读环境变量/属性：请求 JSON 的 kindCheck 字段由 s2a_compile_request_build
     // 按调试门判一次写进去（C# 从请求读），这里只负责原样把请求交给编译器。
     s2a_direct_bytes request = { (const uint8_t *)json, (uint64_t)json_len };
+    int inflight = inflight_arm(session, generation, json, json_len, req_sha);
     out->rc = compile(session, generation, request, emit_copy, &capture);
+    inflight_disarm(inflight);
     diag_error(diag, out->rc, capture.bytes, capture.len, capture.emits);
     out->bytes = capture.bytes;
     out->bytes_len = capture.len;
@@ -737,16 +927,7 @@ int s2a_compile_request_execute(uint64_t session, uint64_t generation, const cha
         // 编译失败时，C# 侧会用同一个 emit 通道回一段 s2a-direct-error-v1（ABI 只有状态码）。
         // 有就把 code/message 落进摘要：否则日志里只剩 rc=-1，无法判断是校验拦截还是翻译器问题。
         char reason[320] = "";
-        if (out->rc != 0 && capture.bytes && capture.len) {
-            const char *txt = (const char *)capture.bytes;
-            size_t n = capture.len < sizeof reason - 1 ? capture.len : sizeof reason - 1;
-            size_t k = 0;
-            for (size_t i = 0; i < n && k < sizeof reason - 1; i++) {
-                unsigned char ch = (unsigned char)txt[i];
-                reason[k++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
-            }
-            reason[k] = 0;
-        }
+        if (out->rc != 0 && capture.bytes && capture.len) error_reason(capture.bytes, capture.len, reason, sizeof reason);
         snprintf(out->summary, sizeof out->summary,
                  "compile_fn rc=%d 无结果（请求 %zu B sha256=%s）%s%s", out->rc, json_len, req_sha,
                  reason[0] ? " 原因=" : "", reason);

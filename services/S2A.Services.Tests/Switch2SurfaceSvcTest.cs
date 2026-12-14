@@ -131,6 +131,24 @@ namespace S2A.Services.Tests
                     const uint InvalidSize = (1026 << 9) | 22, NotRegistered = (1029 << 9) | 22;
                     Check("ldr:ro Switch 2 NRR：头字节 6 = 0 读成 Switch 1 布局（负对照）/ = 1 登记成功 / 登记过的 NRO 过哈希校验 / 没登记的 NRO",
                         $"0x{InvalidSize:X}、0、0x{RoAlreadyLoaded:X}、0x{NotRegistered:X}", $"0x{loose:X}、{longOk}、0x{hit:X}、0x{miss:X}");
+
+                    // 即时存档重放 LoadNrr（D-RQSP）：消息指向暂存区里的拷贝，S2AHooks.SnapNrrAddress 给存档时的原地址 → 按原地址登记，之后游戏按原地址 UnloadNrr 成功、
+                    //   按暂存区地址卸 NotLoaded；钩子读一次即清。负对照：不给原地址（改前）→ 按原地址卸 NotLoaded（2022-1028）
+                    const uint NotLoaded = (1028 << 9) | 22;
+                    uint UnloadNrr(ulong a) { Msg m = Msg.Cmif(3, Bytes(0UL, a)); m.SendPid = true; return Call(ros, m).Result; }
+                    (uint Load, uint ByOrig, uint ByCopy, ulong Left) Replay(bool hook)
+                    {
+                        byte* orig = Nrr(1), copy = Nrr(1);
+                        if (hook) Ryujinx.HLE.S2AHooks.SnapNrrAddress = (ulong)orig;
+                        uint l = LoadNrr(copy); ulong left = Ryujinx.HLE.S2AHooks.SnapNrrAddress; Ryujinx.HLE.S2AHooks.SnapNrrAddress = 0;
+                        uint byOrig = UnloadNrr((ulong)orig), byCopy = UnloadNrr((ulong)copy);
+                        return (l, byOrig, byCopy, left);
+                    }
+                    var rp = Replay(true); var rn = Replay(false);
+                    Check("ldr:ro 重放 LoadNrr 按原地址登记：登记 / 按原地址卸 / 按暂存区地址卸 / 钩子已清",
+                        $"0x0、0x0、0x{NotLoaded:X}、0", $"0x{rp.Load:X}、0x{rp.ByOrig:X}、0x{rp.ByCopy:X}、{rp.Left}");
+                    Check("ldr:ro 重放 LoadNrr 负对照（不给原地址）：按原地址卸",
+                        $"0x{NotLoaded:X}", $"0x{rn.ByOrig:X}");
                 }
             });
 

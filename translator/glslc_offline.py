@@ -2,7 +2,7 @@
 # 出包期离线编 GLSLC（直连库，「游戏运行时才用 glslc 编着色器」的款）：glslc_offline.py <产物根（已改写：exefs/main + <模块>.fixups.tsv / .patched.bin）> <输出目录>
 # 为什么：这类游戏不带编好的着色器，运行时拿 main 里的 GLSL 源码调游戏自带的 glslcCompile 现编（神之天平 外传 DxLib：main 里 4 个 DxLib 压缩包共 3509 支源码，subsdk0 带编译器）。
 #   直连库按「控制段 + 代码区」的哈希认键，键要和游戏运行时提交的对上，只能用游戏自己的编译器、同样的源码、同样的选项编：这里从 main 找出源码，
-#   交 Mac 宿主的 GLSLC 工具模式（runtime/src/glslc_tool.c，DM_GLSLC_JOB）调游戏的 glslcCompile 编，输出写成 <输出目录>/glslc_<n>.glslc，
+#   交宿主调游戏的 glslcCompile 编（同一协议 DM_GLSLC_JOB：Mac 是 s2arm-host 的 GLSLC 工具模式 runtime/src/glslc_tool.c，Windows / Linux 是 gamedec 的 GLSLC 模式 pack/gamedec/Glslc.cs），输出写成 <输出目录>/glslc_<n>.glslc，
 #   shader_split.py 按 DM_GLSLC_CAPTURE 读（同运行时抓到的输出，glslc_shaders）。设备上的现编只当安全网（漏的、游戏另从数据文件读的源码）。
 # 判要不要编（与 shader_split.py 报「no captured GLSLC outputs」红行同一判据）：main 里有 '#version '、main 导入 glslcCompile、ExeFS 里另有模块定义 glslcCompile；不满足 → 打一行、不出文件、退 0。
 # 源码（main 映像与 RomFS 里的 NRO 模块，不看文件名 / 款号；以撒 忏悔 / 胎衣+：main 只是装载器、导入 glslcCompile，游戏代码与 68 支明文源码在 romfs/.nro/*.nro，
@@ -13,8 +13,9 @@
 #     从每个不是明文源码的 '#version' 往前找能解开、解出来盖住它的包头；解出的包是「偏移表 + NUL 分隔的源码」，取每段 NUL 起头的 '#version …'
 # 阶段：源码自己说（写 gl_Position → 顶点，EmitVertex / EndPrimitive → 几何，layout(vertices…) → 曲面控制，gl_TessCoord → 曲面求值，local_size_x → 计算，其余片元），
 #   先试它、编不过再试顶点 / 片元 / 几何（glslc_tool.c 按候选顺序取第一个编过的）
-# 宿主：DM_GLSLC_HOST（缺省本仓库 build/s2arm-host，S2A_CS=1 make host 编出：工具模式要 C# 服务层）；并行 J 路（每路一个宿主进程编一段源码）
+# 宿主：DM_GLSLC_HOST（缺省本仓库 build/s2arm-host，S2A_CS=1 make host 编出：工具模式要 C# 服务层；Windows / Linux 一键出包设成 gamedec）；并行 J 路（每路一个宿主进程编一段源码）
 # 退出：0 = 不需要 / 编成（末行「GLSLC 离线编：…」）；1 = 要编却编不成（找不到源码、没有宿主、宿主失败、一支都没编成），末行 [RED] 原因
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', 'tools')); from pool_workers import env_jobs  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import concurrent.futures as cf, os, re, shutil, struct, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'graphics', 'nvn', 'tools')); import nso_syms
@@ -59,7 +60,7 @@ def plain_at(d, a, back=0x1000):
     e = d.find(b'\0', a)
     if e < 0: return None
     if TEXT.match(d, s, e).end() != e: return None
-    return d[s:e] if MAIN.search(d, a, e) else None
+    return bytes(d[s:e]) if MAIN.search(d, a, e) else None   # 映像是 bytearray（nso_syms.load），切片也是；源码要进集合去重，出口统一成 bytes
 
 def sources(img, back=0x40000, lab='main', seen=None):
     """模块映像里的 GLSL 源码 → [(来源, 源码)]，同一源码只留第一次（来源 = <模块>@偏移 或 <模块>#DXA@包头偏移+包内偏移）；seen 跨模块共用时去重跨模块"""
@@ -98,7 +99,7 @@ def romfs_nros(root):
     for e in romfs_list.heads(rf).files():
         if e.error is not None or e.head[0x10:0x14] != b'NRO0': continue
         try:
-            with open(e.path, 'rb') as h: out.append(('/' + e.rel.replace('/', os.sep), h.read()))
+            with e.open() as h: out.append(('/' + e.rel.replace('/', os.sep), h.read()))   # e.open()：romfs/ 不在、只有 romfs.std 时从镜像读
         except OSError: pass
     return sorted(out)
 
@@ -116,7 +117,11 @@ def need(exefs, img, nros=()):
         p = os.path.join(exefs, m)
         if m in ('main', 'rtld') or m.endswith('.npdm') or not os.path.isfile(p): continue
         try: syms = nso_syms.dynsyms(nso_syms.load(p))
-        except Exception: continue
+        except Exception as e:   # 不是 NSO 的旁路文件本来就解析不了，照旧跳过；带 NSO 魔数却解析失败 = 判不了它定不定义 glslcCompile，
+            #   走红通道（审计 P2-209：原先一律跳过，扫完没找到就答「不需要」退 0，该编的款没编）
+            with open(p, 'rb') as fh:
+                if fh.read(4) == b'NSO0': red(f'GLSLC 离线编：ExeFS 的 {m} 是 NSO 却解析不了（{type(e).__name__}: {e}），判不了它是否定义 glslcCompile')
+            continue
         if any(s == 'glslcCompile' and defined for s, defined, _ in syms): return m, ''
     return None, 'main 导入 glslcCompile，但 ExeFS 里没有模块定义它（导入不会被绑定）'
 
@@ -159,7 +164,7 @@ def run_host(host, mods, job, n):
 def build(srcs, host, mods, out, J=None):
     """srcs 分 J 段、每段一个宿主进程（mods = 改写模块目录）编 → <out>/glslc_<i>.glslc（第 i 段编成的输出首尾相接）；→ (编成数, 编不过数, {阶段: 数}, J)。宿主失败 → red"""
     os.makedirs(out, exist_ok=True)
-    J = max(1, min(J or int(os.environ.get('J') or os.cpu_count() or 1), len(srcs)))
+    J = max(1, min(J or env_jobs('J'), len(srcs)))
     parts = [srcs[i::J] for i in range(J)]
     jobs = [os.path.join(out, f'job_{i}.dmgj') for i in range(J)]
     for p, items in zip(jobs, parts): job_write(p, items)
@@ -191,8 +196,9 @@ def main():
         print(f'【黄】GLSLC 离线编：main 导入 glslcCompile、{mod} 带编译器，但 main 与 RomFS 的 NRO 里认不出整段 GLSL 源码（只有版本头片段或没有）：这些着色器由设备运行时现编', flush=True)
         print('GLSLC 离线编：不需要（源码不在模块里，运行时现编）', flush=True); return
     host = os.environ.get('DM_GLSLC_HOST') or os.path.normpath(os.path.join(HERE, '..', 'build', 's2arm-host'))
-    if not os.path.isfile(host): red(f'没有 Mac 宿主 {host}（S2A_CS=1 make host 编出，或设 DM_GLSLC_HOST）')
-    if not os.path.isfile(os.path.join(root, 'main.fixups.tsv')): red(f'{root} 里没有改写后的模块（main.fixups.tsv）：先跑改写阶段')
+    if not os.path.isfile(host): red(f'没有 GLSLC 宿主 {host}（Mac：S2A_CS=1 make host 编出；Windows / Linux：设 DM_GLSLC_HOST 为 gamedec；或设 DM_GLSLC_HOST 指定）')
+    # gamedec 直接执行游戏原样的 exefs/main（上面已读过），不要改写后的模块：Windows / Linux 抽取排在改写前面（同 translator/uepak.py oodle_host_find）
+    if not os.path.basename(host).lower().startswith('gamedec') and not os.path.isfile(os.path.join(root, 'main.fixups.tsv')): red(f'{root} 里没有改写后的模块（main.fixups.tsv）：先跑改写阶段')
     ok, fail, by, J = build(srcs, host, root, out)
     if not ok: red(f'{len(srcs)} 支源码一支都没编成（glslc_tool.c 打的编译日志见上）')
     nm = {0: '顶点', 1: '片元', 2: '几何', 3: '曲面控制', 4: '曲面求值', 5: '计算'}

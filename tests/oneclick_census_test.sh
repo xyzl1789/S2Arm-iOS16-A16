@@ -15,27 +15,32 @@
 #   ⑨ --lite（普查精简档，11-07 随通用模式拆掉）：已不是参数 → 报「不认得的参数 --lite」、非零退出、一个阶段都不跑
 #   ⑩b 解包目录只换了 romfs 里的文件 / 只多了追加内容 → 要重播种（审计 #1534 P1-54）
 #   ⑧ 不认得的目标（--target windows）→ 报红、退出 2，一个阶段都不跑；旧的 --mac 不再认（报「不认得的参数」、退出非 0）
+#   ⑪ 多程序合集：Mac 运行版与 iPhone 包都解序号 1、物化 programs/1/，title_id 为 …8001；只给序号 0 的解包目录且无原件 → 报红
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 R=$T/repo; mkdir -p $R/pack/oneclick $R/tools $R/x/exefs
 cp "$H/pack/oneclick/oneclick.sh" "$H/pack/oneclick/cachehits.py" "$H/pack/oneclick/titles.tsv" "$H/pack/oneclick/ipa_mode.py" "$H/pack/oneclick/deliver_pack.py" $R/pack/oneclick/
 cp "$H/pack/direct_profile_input.py" $R/pack/   # 一键出包写直连版本旁注调它（算法只一份，解包阶段也调它）
-cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" $R/pack/
+mkdir -p "$R/pack/jobs" "$R/compat/tree"; cp "$H"/pack/jobs/*.py "$R/pack/jobs/"; cp "$H/compat/tree/global.json" "$R/compat/tree/"   # 一键出包判 .NET SDK 调 pack/jobs/ipa.py dotnet_sdk()（版本按 global.json，全仓一处判法）
+cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$H/pack/multi_program.py" $R/pack/
+mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
 mkdir -p $R/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/   # 播种键盘点 romfs/ 与 aoc/（审计 #1534 P1-54）
+mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$R/tools/"   # romfs_list / 多程序物化与产物根锁
 for f in cores.sh progress.sh machine.sh; do cp "$H/tools/$f" $R/tools/; done
 cat > $R/pack/seed_root.sh <<'EOF'
 #!/bin/bash
 echo $(( $(cat "$(dirname "$S2A_ROOTS")/../seed.n" 2> /dev/null || echo 0) + 1 )) > "$(dirname "$S2A_ROOTS")/../seed.n"   # 播种次数（⑩）：S2A_ROOTS = $T/<输出>/roots
-r=$S2A_ROOTS/$1@$2; mkdir -p "$r" && cp -R "$3/exefs" "$r/" && cp "$3"/*.tsv "$3"/*.json "$r/" 2> /dev/null; ln -sfn "$1@$2" "$S2A_ROOTS/$1@现行"; echo "🟢 播种桩 $r"
+r=$S2A_ROOTS/$1@$2; mkdir -p "$r" && cp -R "$3/exefs" "$r/" && cp "$3"/*.tsv "$3"/*.json "$r/" 2> /dev/null; [ ! -d "$3/romfs" ] || cp -R "$3/romfs" "$r/"; printf '%s\n' "$1@$2" > "$S2A_ROOTS/$1@现行"; echo "🟢 播种桩 $r"
 EOF
 cat > $R/pack/refresh.sh <<EOF
 #!/bin/bash
-[ -z "\${FAKE_AOC_MISS:-}" ] || printf '追加内容缺\t%s\t假原因\n' "\$FAKE_AOC_MISS" > "\$S2A_ROOTS/\$1@现行/aoc.log"   # 追加内容阶段记下没解出的包（审计 P2-30）
-echo "PLAT=\${S2A_PACK_PLAT:-无} WPKG=\${S2A_WIDEN_PKG:-无} WAUTO=\${S2A_WIDEN_AUTO_RUN:-无}" >> $T/refresh.log; echo "LITE=\${S2A_PACK_LITE:-无}" >> $T/lite.log; echo "🟢 刷新桩"
+cur="\$S2A_ROOTS/\$(cat "\$S2A_ROOTS/\$1@现行")"; [ -z "\${FAKE_AOC_MISS:-}" ] || printf '追加内容缺\t%s\t假原因\n' "\$FAKE_AOC_MISS" > "\$cur/aoc.log"   # 追加内容阶段记下没解出的包（审计 P2-30）
+mkdir -p "\$cur/shaders/direct"; printf 'keys.tsv\n' > "\$cur/shaders/direct/keys.tsv"; cp "\$cur/exefs/main.npdm" "\$cur/main.npdm"; cp "\$cur/exefs/main" "\$cur/main"
+echo "CP=\${S2A_CPATCH_DIRS:-无}" >> $T/cpatch.log; echo "PLAT=\${S2A_PACK_PLAT:-无} WPKG=\${S2A_WIDEN_PKG:-无} WAUTO=\${S2A_WIDEN_AUTO_RUN:-无}" >> $T/refresh.log; echo "LITE=\${S2A_PACK_LITE:-无}" >> $T/lite.log; echo "🟢 刷新桩"
 EOF
 cat > $R/pack/ipa.sh <<EOF
 #!/bin/bash
-echo ipa >> $T/ipa.log; c=\$(cd -P "\$S2A_ROOTS/\$1@现行" && pwd); mkdir -p "\$c/pkg/pack"; python3 -c "import os,plistlib,sys,zipfile; m=os.environ.get('FAKE_GM','direct'); z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('Payload/S2Arm.app/Info.plist', plistlib.dumps(dict(S2AGraphicsMode=m, S2AGraphicsModeReason=os.environ.get('FAKE_GR','')) if m else {})); z.close()" "\$c/pkg/\$1.ipa"; echo '{}' > "\$c/pkg/pack/manifest.json"; : > "\$c/pkg/pack/index.tsv"; echo "🟢 出包桩"
+echo ipa >> $T/ipa.log; c=\$(cd -P "\$S2A_ROOTS/\$(cat "\$S2A_ROOTS/\$1@现行")" && pwd); mkdir -p "\$c/pkg/pack"; python3 -c "import os,plistlib,sys,zipfile; m=os.environ.get('FAKE_GM','direct'); z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('Payload/S2Arm.app/Info.plist', plistlib.dumps(dict(S2AGraphicsMode=m, S2AGraphicsModeReason=os.environ.get('FAKE_GR','')) if m else {})); z.close()" "\$c/pkg/\$1.ipa"; echo '{}' > "\$c/pkg/pack/manifest.json"; : > "\$c/pkg/pack/index.tsv"; echo "🟢 出包桩"
 EOF
 chmod +x $R/pack/*.sh
 { head -c 64 /dev/zero; printf 'BUILDIDBUILDID01'; head -c 32 /dev/zero; } > $R/x/exefs/main
@@ -50,7 +55,7 @@ export S2A_NX_UNPACK=$NXU S2A_MACHINE_NO_LOCAL=1 S2A_BEAT_S=3600
 OC() { bash $R/pack/oneclick/oneclick.sh "$@" --keys $T/没有.keys 2>&1; }
 o1=$(OC --from-extract $R/x --target mac --out $T/o1); r1=$?
 ck "① --from-extract --target mac：rc=${r1}、刷新「$(cat $T/refresh.log 2> /dev/null)」、出包桩 $(grep -c . $T/ipa.log 2> /dev/null || echo 0) 次、Mac 产物根 $(cat $T/o1/logs/mac_root.txt 2> /dev/null)" \
-  '[ $r1 = 0 ] && [ "$(cat $T/refresh.log)" = "PLAT=macos WPKG=0 WAUTO=0" ] && [ ! -e $T/ipa.log ] && [ "$(cat $T/o1/logs/mac_root.txt)" = "$(cd -P $T/o1/roots/t0100abcd00001000@现行 && pwd)" ] && [[ "$o1" == *"完成（Mac 产物根）"* ]]'
+  '[ $r1 = 0 ] && [ "$(cat $T/refresh.log)" = "PLAT=macos WPKG=0 WAUTO=0" ] && [ ! -e $T/ipa.log ] && [ "$(cat $T/o1/logs/mac_root.txt)" = "$(cd -P $T/o1/roots/$(cat $T/o1/roots/t0100abcd00001000@现行) && pwd)" ] && [[ "$o1" == *"完成（Mac 产物根）"* ]]'
 dp=$(python3 -c "import json; d = json.load(open('$R/x/direct-profile-input.json')); print(d['title_id'], d['content_version'])" 2> /dev/null)
 ck "① 版本元数据按 unpack.tsv 合成：${dp}" '[ "$dp" = "0100ABCD00001000 2228224" ]'
 rm -f $T/refresh.log
@@ -113,30 +118,20 @@ mkdir -p $R/pack/targets/android
 cat > $R/pack/targets/android/package.py <<'PYFIX'
 import json, os, pathlib, sys
 out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1]) / 'android-delivery'
-out.mkdir()
-(out / 'game.apk').write_bytes(b'apk')
-(out / 'resources').mkdir()
-(out / 'resources/manifest.json').write_text('{}')
-(out / 'artifact.json').write_text('{}')
-print(json.dumps(dict(apk=str(out / 'game.apk'), resources=str(out / 'resources'), artifact=str(out / 'artifact.json'))))
+(out / 'program').mkdir(parents=True)
+(out / 'program/main.patched.bin').write_bytes(b'module')
+(out / 'pack').mkdir()
+(out / 'pack/game.img').write_bytes(b'S2AIMG01')
+(out / 'pack/manifest.json').write_text('{}')
+print(json.dumps(dict(program=str(out / 'program'), pack=str(out / 'pack'), img=str(out / 'pack/game.img'))))
 PYFIX
 rm -f $T/refresh.log $T/ipa.log
 o7a=$(OC --from-extract $R/x --target android --out $T/o7a --events $T/android.events); r7a=$?
-ev7a=$(python3 -c 'import json,sys; a=[json.loads(x) for x in open(sys.argv[1])]; print(a[-1].get("ok") and a[-1].get("apk", "").endswith("game.apk"))' "$T/android.events" 2>/dev/null)
-ck "⑦ Android 使用共享刷新并交付 APK、资源及账本（rc=${r7a}）" '[ $r7a = 0 ] && [ "$(cat $T/refresh.log)" = "PLAT=android WPKG=0 WAUTO=0" ] && [ ! -e $T/ipa.log ] && [ -f $T/o7a/android-delivery/game.apk ] && [ -f $T/o7a/android-delivery/resources/manifest.json ] && [ -f $T/o7a/android-delivery/artifact.json ] && [ "$ev7a" = True ]'
-mkdir -p "$R/android/tools"
-cat > $R/android/tools/deploy_game.py <<'PYFIX'
-import os, pathlib, sys
-pathlib.Path(os.environ['S2A_FAKE_INSTALL_MARKER']).write_text(' '.join(sys.argv[1:]))
-sys.exit(1 if os.environ.get('S2A_FAKE_INSTALL_FAIL') else 0)
-PYFIX
-export S2A_FAKE_INSTALL_MARKER=$T/install.marker
+ev7a=$(python3 -c 'import json,sys; a=[json.loads(x) for x in open(sys.argv[1])]; r=a[-1]; print(r.get("ok") and r.get("program", "").endswith("program") and r.get("pack", "").endswith("pack") and r.get("img", "").endswith("pack/game.img") and "apk" not in r)' "$T/android.events" 2>/dev/null)
+ck "⑦ Android 使用共享刷新并交付程序与 IMG 形态资源包（rc=${r7a}）" '[ $r7a = 0 ] && [ "$(cat $T/refresh.log)" = "PLAT=android WPKG=0 WAUTO=0" ] && [ ! -e $T/ipa.log ] && [ -f $T/o7a/android-delivery/program/main.patched.bin ] && [ -f $T/o7a/android-delivery/pack/game.img ] && [ "$ev7a" = True ]'
 rm -f $T/refresh.log $T/ipa.log
-ok_install=$(OC --from-extract $R/x --target android --out $T/install-ok --install-serial fixture); ri=$?
-ck "⑦ 安卓可选安装调用统一部署入口且不自动启动（rc=${ri}）" '[ $ri = 0 ] && grep -q -- "--serial fixture" $T/install.marker && grep -q -- "--resources " $T/install.marker && grep -q -- "--no-start" $T/install.marker'
-rm -f $T/install.marker
-failed_install=$(S2A_FAKE_INSTALL_FAIL=1 OC --from-extract $R/x --target android --out $T/install-fail --install-serial fixture); rif=$?
-ck "⑦ 安卓安装失败报非零（rc=${rif}）" '[ $rif != 0 ] && [ -f $T/install.marker ] && [[ "$failed_install" == *"设备安装或导入失败"* ]]'
+o7s=$(OC --from-extract $R/x --target android --out $T/o7s --install-serial fixture); r7s=$?
+ck "⑦ 一键出包不再装每款 APK：--install-serial 不认得（rc=${r7s}）、没刷新" '[ $r7s != 0 ] && [[ "$o7s" == *"不认得的参数 --install-serial"* ]] && [ ! -e $T/refresh.log ]'
 rm -f $T/refresh.log $T/ipa.log
 o8=$(OC --from-extract $R/x --target windows --out $T/o8); r8=$?; o8b=$(OC --from-extract $R/x --mac --out $T/o8b); r8b=$?
 ck "⑧ --target windows：rc=${r8}（2）、报红；--mac：rc=${r8b}、报不认得；都没刷新" '[ $r8 = 2 ] && [[ "$o8" == *"不认得的目标「windows」"* ]] && [ $r8b != 0 ] && [[ "$o8b" == *"不认得的参数 --mac"* ]] && [ ! -e $T/refresh.log ] && [ ! -e $T/o8 ]'
@@ -154,4 +149,38 @@ printf 'BBBB' > $R/x/romfs/a.bin; OC --from-extract $R/x --target mac --out $T/o
 OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k3=$(cat $T/o10b/.seeded)
 mkdir -p $R/x/aoc/0; printf 'dlc' > $R/x/aoc/0/d.bin; OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k4=$(cat $T/o10b/.seeded); rm -rf $R/x/romfs $R/x/aoc
 ck "⑩b 只换 romfs 文件 / 只多追加内容要重播种：播种桩 $(cat $T/seed.n 2> /dev/null || echo 0) 次（期望 3）、键 ${k1} → 换 romfs ${k2} → 不变 ${k3} → 加 aoc ${k4}" '[ "$(cat $T/seed.n)" = 3 ] && [ "$k1" != "$k2" ] && [ "$k2" = "$k3" ] && [ "$k3" != "$k4" ]'
+# ⑪ 多程序合集：两条苹果交付路都调用共享构建器；假读取器按 --program-index 写序号 1 的合成 NSO。
+mkdir -p "$T/multi-src" "$T/multi-x"; cp -R "$R/x/exefs" "$T/multi-x/"; printf 'synthetic' > "$T/multi-src/game.nsp"; printf 'header_key = %064d\n' 0 > "$T/multi.keys"
+printf 'title_id\t0100C6F01C4F8000\nname\tMulti Fixture\ndisplay_version\t1.3.0\nbase\t4096\nprograms\t2\nprogram_index\t0\n' > "$T/multi-x/unpack.tsv"
+cat > "$T/multi-nxu" <<'PY'
+#!/usr/bin/env python3
+import os, pathlib, sys
+a=sys.argv[1:]
+if a[0]=='--npdm-isa': print('aarch64'); raise SystemExit(0)
+out=pathlib.Path(a[1]); out.mkdir(parents=True, exist_ok=True)
+i=int(next(x.split('=',1)[1] for x in a if x.startswith('--program-index=')))
+tid=f'{int(os.environ["FAKE_MAIN_TID"],16)+i:016X}'
+for d in ('exefs','ctl','romfs'): (out/d).mkdir(exist_ok=True)
+(out/'exefs/main').write_bytes(f'main-{i}'.encode()); (out/'exefs/main.npdm').write_bytes(f'META-{i}'.encode())
+(out/'ctl/control.nacp').write_bytes(f'nacp-{i}'.encode()); (out/'romfs/data').write_bytes(f'romfs-{i}'.encode())
+(out/'unpack.tsv').write_text(f'title_id\t{tid}\nname\tMulti Fixture\ndisplay_version\t1.3.0\nbase\t4096\nprograms\t2\nprogram_index\t{i}\n')
+PY
+chmod +x "$T/multi-nxu"
+MOC() { local target=$1 out=$2; shift 2; env FAKE_MAIN_TID=0100C6F01C4F8000 S2A_SUBPROGRAM_SOURCES="$T/multi-src" S2A_NX_UNPACK="$T/multi-nxu" \
+  bash "$R/pack/oneclick/oneclick.sh" --from-extract "$T/multi-x" --keys "$T/multi.keys" --out "$out" --target "$target" "$@" 2>&1; }
+rm -f "$T/refresh.log" "$T/ipa.log"; o11m=$(MOC mac "$T/o11m"); r11m=$?; root11m=$(cat "$T/o11m/logs/mac_root.txt" 2>/dev/null)
+ck "⑪ Mac 多程序：rc=${r11m}、序号 1 的 title_id …8001、RomFS 已物化" '[ $r11m = 0 ] && [ -f "$root11m/programs/1/main.npdm" ] && grep -q "title_id.*0100C6F01C4F8001" "$root11m/programs/1/unpack.tsv" && [ ! -L "$root11m/programs/1/romfs" ]'
+rm -f "$T/refresh.log" "$T/ipa.log"; o11i=$(MOC ios "$T/o11i"); r11i=$?; root11i=$(cat "$T/o11i/roots/t0100c6f01c4f8000@现行" 2>/dev/null)
+ck "⑪ iPhone 多程序：rc=${r11i}、出包前已有 programs/1、IPA 桩调用 1 次" '[ $r11i = 0 ] && [ -f "$T/o11i/roots/$root11i/programs/1/main.npdm" ] && [ "$(grep -c . "$T/ipa.log")" = 1 ]'
+o11x=$(env -u S2A_SUBPROGRAM_SOURCES FAKE_MAIN_TID=0100C6F01C4F8000 S2A_NX_UNPACK="$T/multi-nxu" bash "$R/pack/oneclick/oneclick.sh" --from-extract "$T/multi-x" --keys "$T/multi.keys" --out "$T/o11x" --target mac 2>&1); r11x=$?
+ck "⑪ 只给序号 0 的解包目录且无原件：rc=${r11x}、明确报红、不交缺程序包" '[ $r11x != 0 ] && [[ "$o11x" == *"原件没一起给"* ]] && [ ! -e "$T/o11x/logs/mac_root.txt" ]'
+# ⑫ --patches（12-04 Mac 出包机道补取社区补丁）：解包后调 pack/orch/community_env.py，输出的 export 行进本进程环境、刷新阶段收到；期望手写：
+#   带 --patches → 刷新收到桩给的 S2A_CPATCH_DIRS（含空格的路径原样）；不带 → 收不到；取补丁的脚本自己失败 → 照常出完（rc 0）、说一句黄字
+mkdir -p "$R/pack/orch"; printf '#!/usr/bin/env python3\nimport os,sys\nif os.environ.get("FAKE_CE_FAIL"): print("假失败", file=sys.stderr); sys.exit(3)\nprint("社区补丁：桩 1 类索引", file=sys.stderr); print("export S2A_CPATCH_DIRS=\x27/x y/idx\x27")\n' > "$R/pack/orch/community_env.py"
+rm -f $T/cpatch.log; o12=$(OC --from-extract $R/x --target mac --out $T/o12 --patches); r12=$?
+ck "⑫ 带 --patches：rc=${r12}、刷新收到「$(tail -1 $T/cpatch.log 2> /dev/null)」" '[ $r12 = 0 ] && [ "$(tail -1 $T/cpatch.log)" = "CP=/x y/idx" ] && [[ "$o12" == *"社区补丁：桩 1 类索引"* ]]'
+rm -f $T/cpatch.log; o12b=$(OC --from-extract $R/x --target mac --out $T/o12b); r12b=$?
+ck "⑫ 不带 --patches：rc=${r12b}、刷新收到「$(tail -1 $T/cpatch.log 2> /dev/null)」" '[ $r12b = 0 ] && [ "$(tail -1 $T/cpatch.log)" = "CP=无" ]'
+rm -f $T/cpatch.log; o12c=$(FAKE_CE_FAIL=1 OC --from-extract $R/x --target mac --out $T/o12c --patches); r12c=$?
+ck "⑫ 取补丁失败：rc=${r12c}、照常出完、黄字、刷新收不到" '[ $r12c = 0 ] && [[ "$o12c" == *"社区补丁：取不成"* ]] && [ "$(tail -1 $T/cpatch.log)" = "CP=无" ]'
 [ $bad = 0 ] && echo "oneclick_census 单测全过" || { echo "oneclick_census 单测有不通"; exit 1; }

@@ -7,6 +7,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..', 'tools'))
+import dotnet_timeout  # noqa: E402  # dotnet build-class time limits start once the same-tree C# lock is held
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--dotnet', type=Path, required=True)
@@ -17,7 +20,7 @@ here = Path(__file__).resolve().parent
 repo = here.parents[3]
 out = a.out.resolve()
 out.mkdir(parents=True, exist_ok=False)
-clang = a.toolchain.resolve() / 'aarch64-linux-android29-clang'
+clang = a.toolchain.resolve() / 'aarch64-linux-android34-clang'
 commands = [
     [clang, '-O2', '-fPIC', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections',
      '-shared', '-Wl,--gc-sections,--no-undefined', here/'native_fixture.c', '-ldl', '-o', out/'libepoch_native.so'],
@@ -38,7 +41,7 @@ status = 0
 try:
     for i, command in enumerate(commands):
         with (out/f'build-{i}.log').open('w') as log:
-            r = subprocess.run([str(x) for x in command], cwd=repo, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+            r = subprocess.run([str(x) for x in command], cwd=repo, stdout=log, stderr=subprocess.STDOUT, **dotnet_timeout.kw(command, 600, environment))
         record['commands'].append({'args':[str(x) for x in command], 'exit':r.returncode})
         if r.returncode:
             status=1; break

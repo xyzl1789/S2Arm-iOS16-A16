@@ -14,7 +14,7 @@ enum { GL_POINTS = 0, GL_LINES = 1, GL_LINE_STRIP = 3, GL_TRIANGLES = 4, GL_TRIA
        GL_UNSIGNED_INT_2_10_10_10_REV = 0x8368, GL_INT_2_10_10_10_REV = 0x8D9F,
        GL_FLOAT = 0x1406, GL_DEPTH_BUFFER_BIT = 0x100, GL_STENCIL_BUFFER_BIT = 0x400, GL_COLOR_BUFFER_BIT = 0x4000, GL_FRONT = 0x0404, GL_BACK = 0x0405, GL_FRONT_AND_BACK = 0x0408, GL_CW = 0x0900,
        GL_INVALID_ENUM = 0x0500, GL_INVALID_VALUE = 0x0501, GL_INVALID_OPERATION = 0x0502, GL_OUT_OF_MEMORY = 0x0505 };
-#define CTX(ret) do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
+#define CTX(ret) GL_LOCK(); do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
 void s2a_direct_gpu_error(const char *desc);   // graphics/nvn/host_adapt.m：GPU 报错 → 直连异常（打红行，不切换）
 int mtl_gpu_go(void); int mtl_gpu_cb_error(NSError *e, const char *where, uint64_t seq);   // nvn_mtl.m：GPU 安全停的门与唯一判定点（11-07）
 
@@ -274,6 +274,9 @@ uint64_t gl_commit(void) {
     gl_end_enc();
     id<MTLCommandBuffer> cb = gl_cmd(); uint64_t v = ++g_ev_val;
     [cb encodeSignalEvent:gl_ev value:v];
+    // GPU 安全停：先判再挂回调（D-TMM9）。原先先 enter + 挂完成回调、停了再手动 leave，可不交的命令缓冲释放时 Metal 照样调完成回调，
+    //   同一次 enter 被 leave 两次 → dispatch_group_leave 陷阱（信号 5）。停了就不进组、不挂回调、不交
+    if (!mtl_gpu_go()) { g_cb = nil; return v; }
     dispatch_group_t completions = g_completions;
     dispatch_group_enter(completions);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
@@ -284,13 +287,14 @@ uint64_t gl_commit(void) {
         while (done < v && !atomic_compare_exchange_weak_explicit(&g_done, &done, v, memory_order_release, memory_order_relaxed)) {}
         dispatch_group_leave(completions);
     }];
-    if (mtl_gpu_go()) [cb commit]; else dispatch_group_leave(completions);   // GPU 安全停：不交，完成回调不会来
+    [cb commit];
     g_cb = nil;
     return v;
 }
 _Atomic uint64_t gl_wait_n, gl_wait_ns;
 void gl_wait(uint64_t v) {
     if (!v || gl_ev.signaledValue >= v) return;
+    GL_UNLOCK_SCOPE();   // 等 GPU 时放开 GL 锁（完成回调不拿锁；别的线程照常录制 / 提交）
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     while (!gl_session_stopping() && gl_ev.signaledValue < v && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 5000000000ull)
         [gl_ev waitUntilSignaledValue:v timeoutMS:50];
@@ -473,9 +477,9 @@ static id<MTLRenderCommandEncoder> setup(MTLPrimitiveType primitive, uint32_t ve
     if (!p || !p->linked) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return nil; }
     if (!gl_prog_fns(p)) { gl_bad_err++; return nil; }   // 现编的阶段第一次画：等它那一支 Metal 编完（坏了不画，红已在现编处报）
     struct gl_vao *v = gl_vao_cur(); if (!v) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return nil; }
-    for (int i = 0; i < p->nattr; i++) {   // 规范：绘制读映射着的缓冲是 GL_INVALID_OPERATION（不画）
+    for (int i = 0; i < p->nattr; i++) {   // 规范：绘制读映射着的缓冲是 GL_INVALID_OPERATION（不画）；持久映射除外（GL 4.5 §6.3.2）
         const gl_attrib *a = &v->a[p->attr[i].loc]; struct gl_buffer *b = a->enabled && a->buf ? gl_name_get(&gl_buffers, a->buf) : NULL;
-        if (b && b->map_access) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return nil; }
+        if (b && b->map_access && !(b->map_bits & 0x40)) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return nil; }
     }
     // 组 mip / cube 要开 blit；必须在本笔的渲染编码器和任何绘制状态之前准备。
     if (p->nsmp && !gl_tex_prepare(p)) { gl_bad_feat++; return nil; }
@@ -514,8 +518,22 @@ static id<MTLRenderCommandEncoder> setup(MTLPrimitiveType primitive, uint32_t ve
     for (int k = 0; k < p->nblk; k++) {   // 命名统一块：绑定点上 glBindBufferBase 给的缓冲（存储随 BufferData / SubData 换新，已编码的绘制持有旧存储）
         struct gl_buffer *b = gl_name_get(&gl_buffers, gl_cur->ubo[p->blk[k].binding]);
         if (!b || !b->buf) { GLRED1("统一块 %s 的绑定点 %u 上没有缓冲（游戏没 glBindBufferBase）：不画", p->blk[k].name, p->blk[k].binding); gl_bad_feat++; return nil; }
-        size_t off = (size_t)gl_cur->ubo_off[p->blk[k].binding];
-        if (off + (size_t)p->blk[k].size > b->size) GLRED1("统一块 %s 要 %d 字节，绑定点缓冲只有 %zu 字节", p->blk[k].name, p->blk[k].size, b->size - off);
+        size_t off = (size_t)gl_cur->ubo_off[p->blk[k].binding], need = (size_t)p->blk[k].size;
+        if (off + need > b->size) {   // 绑的缓冲比块短（#2123 一款 2D 游戏：块 300、缓冲 288）：Switch 上越界读常量缓冲得 0；Metal 把小缓冲按 512 字节切片子分配，
+            //   越过长度读到的是切片里上一个被释放缓冲的残留（12-09 实测 M6：288 字节缓冲尾部 12 字节 199 / 200 次非 0）——按块大小补 0、拷本笔当时内容交给着色器
+            size_t have = off < b->size ? b->size - off : 0, mtl = (need + 15) & ~(size_t)15;   // MSL 结构按最大成员对齐取整（≤ 16）：块 20 字节在 Metal 里是 32
+            static int once_; if (!once_) { once_ = 1; GLOG("【黄】 统一块 %s 要 %zu 字节，绑定点缓冲只有 %zu 字节：按块大小补 0（同 Switch 越界读 0）", p->blk[k].name, need, have); }
+            id<MTLBuffer> tb = mtl > 4096 ? [gl_dev newBufferWithLength:mtl options:MTLResourceStorageModeShared] : nil;
+            uint8_t small[4096], *dst = tb ? (uint8_t *)tb.contents : small;
+            if (mtl > 4096 && !tb) { GLOG("【红】 统一块 %s 补 0 的临时缓冲分配失败（%zu 字节）：不画", p->blk[k].name, mtl); gl_bad_err++; return nil; }
+            memset(dst, 0, mtl); if (have) memcpy(dst, (const uint8_t *)b->buf.contents + off, have);
+            for (int st = 0; st < 2; st++) if (p->blk[k].slot[st] >= 0) {
+                NSUInteger at = (NSUInteger)p->blk[k].slot[st];
+                if (tb) { if (st) [re setFragmentBuffer:tb offset:0 atIndex:at]; else [re setVertexBuffer:tb offset:0 atIndex:at]; }
+                else if (st) [re setFragmentBytes:small length:mtl atIndex:at]; else [re setVertexBytes:small length:mtl atIndex:at];
+            }
+            continue;
+        }
         gl_buffer_ref(b);
         if (p->blk[k].slot[0] >= 0) [re setVertexBuffer:b->buf offset:off atIndex:(NSUInteger)p->blk[k].slot[0]];
         if (p->blk[k].slot[1] >= 0) [re setFragmentBuffer:b->buf offset:off atIndex:(NSUInteger)p->blk[k].slot[1]];
@@ -579,10 +597,12 @@ static uint64_t prim_count(GLenum mode, GLsizei count) {
                     case GL_TRIANGLES: return n / 3; case GL_TRIANGLE_STRIP: case GL_TRIANGLE_FAN: return n >= 3 ? n - 2 : 0; }
     return 0;
 }
-GLB(glDrawArrays, void, GLenum mode, GLint first, GLsizei count) { @autoreleasepool {
-    CTX(); MTLPrimitiveType t; if (first < 0 || count < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+// glDrawArrays / glDrawArraysInstanced 共用：instances 个实例
+static void draw_arrays(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    MTLPrimitiveType t; if (first < 0 || count < 0 || instances < 0) { gl_set_error(GL_INVALID_VALUE); return; }
     if (!prim(mode, &t)) { GLRED1("图元 %#x 没实现", mode); gl_bad_feat++; return; }
-    if (!count || (mode == GL_TRIANGLE_FAN && count < 3)) return;
+    if (!count || !instances || (mode == GL_TRIANGLE_FAN && count < 3)) return;
+    NSUInteger ni = (NSUInteger)instances;
     if (mode == GL_TRIANGLE_FAN) { @autoreleasepool {
         if (g_array_fan_count < count) {
             NSUInteger limit = gl_dev.maxBufferLength / (3 * sizeof(uint32_t)) + 2;
@@ -593,32 +613,36 @@ GLB(glDrawArrays, void, GLenum mode, GLint first, GLsizei count) { @autoreleasep
             id<MTLBuffer> indices = fan_indices(NULL, 0, (GLsizei)capacity); if (!indices) return;
             g_array_fan = indices; g_array_fan_count = (GLsizei)capacity;
         }
-        id<MTLRenderCommandEncoder> re = setup(MTLPrimitiveTypeTriangle, (uint32_t)first + (uint32_t)count, 1); if (!re) return;
-        [re drawIndexedPrimitives:t indexCount:((NSUInteger)count - 2) * 3 indexType:MTLIndexTypeUInt32 indexBuffer:g_array_fan indexBufferOffset:0 instanceCount:1 baseVertex:(NSInteger)first baseInstance:0]; gl_n_draws++; g_prims += prim_count(mode, count);
+        id<MTLRenderCommandEncoder> re = setup(MTLPrimitiveTypeTriangle, (uint32_t)first + (uint32_t)count, (uint32_t)instances); if (!re) return;
+        [re drawIndexedPrimitives:t indexCount:((NSUInteger)count - 2) * 3 indexType:MTLIndexTypeUInt32 indexBuffer:g_array_fan indexBufferOffset:0 instanceCount:ni baseVertex:(NSInteger)first baseInstance:0]; gl_n_draws++; g_prims += prim_count(mode, count) * ni;
     } return; }
-    id<MTLRenderCommandEncoder> re = setup(t, (uint32_t)first + (uint32_t)count, 1); if (!re) return;
-    [re drawPrimitives:t vertexStart:(NSUInteger)first vertexCount:(NSUInteger)count]; gl_n_draws++; g_prims += prim_count(mode, count);
-}}
-// glDrawElements / glDrawElementsInstanced 共用：instances 个实例（gl_InstanceID 0..instances−1，有除数的属性按实例步进）
-static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances) {
+    id<MTLRenderCommandEncoder> re = setup(t, (uint32_t)first + (uint32_t)count, (uint32_t)instances); if (!re) return;
+    [re drawPrimitives:t vertexStart:(NSUInteger)first vertexCount:(NSUInteger)count instanceCount:ni]; gl_n_draws++; g_prims += prim_count(mode, count) * ni;
+}
+GLB(glDrawArrays, void, GLenum mode, GLint first, GLsizei count) { @autoreleasepool { CTX(); draw_arrays(mode, first, count, 1); }}
+GLB(glDrawArraysInstanced, void, GLenum mode, GLint first, GLsizei count, GLsizei instances) { @autoreleasepool { CTX(); draw_arrays(mode, first, count, instances); }}
+// glDrawElements / glDrawElementsInstanced / glDrawElementsBaseVertex 共用：instances 个实例（gl_InstanceID 0..instances−1，有除数的属性按实例步进）；
+//   bv：每个索引加上的基准顶点（GL 3.2 BaseVertex，LÖVE 画四边形批用它）
+static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances, GLint bv) {
     MTLPrimitiveType t; if (count < 0 || instances < 0) { gl_set_error(GL_INVALID_VALUE); return; }
     if (!prim(mode, &t)) { GLRED1("图元 %#x 没实现", mode); gl_bad_feat++; return; }
     if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) { gl_set_error(GL_INVALID_ENUM); return; }
     if (!count || !instances || (mode == GL_TRIANGLE_FAN && count < 3)) return;
     struct gl_vao *v = gl_vao_cur(); struct gl_buffer *ib = v ? gl_name_get(&gl_buffers, v->ebo) : NULL;
-    if (ib && ib->map_access) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return; }   // 映射着的元素数组缓冲不许画（规范）
+    if (ib && ib->map_access && !(ib->map_bits & 0x40)) { gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return; }   // 映射着的元素数组缓冲不许画（规范；持久映射除外）
+    if (ib && (ib->map_bits & 0x40)) { ib->idx16 = nil; ib->fan32_cache = nil; }   // 持久映射着：游戏随时改索引，按内容缓存的副本不能沿用
     NSUInteger ni = (NSUInteger)instances;
     size_t esz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
     if (!ib || !ib->buf) { @autoreleasepool {   // 没绑元素数组缓冲 = 客户端内存索引（indices 是游戏内存地址）：每笔拷成临时索引缓冲（三角扇照样展开、ubyte 扩成 ushort）
         const uint8_t *src = indices; if (!src) { GLRED1("glDrawElements：客户端内存索引地址为空"); gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return; }
-        uint32_t vend = 0; if (client_attrs()) for (GLsizei i = 0; i < count; i++) vend = MAX(vend, fan_index(src, type, (NSUInteger)i) + 1);
+        uint32_t vend = 0; if (client_attrs()) for (GLsizei i = 0; i < count; i++) vend = MAX(vend, (uint32_t)((int64_t)fan_index(src, type, (NSUInteger)i) + bv + 1));
         id<MTLBuffer> ix; NSUInteger n = (NSUInteger)count; MTLIndexType it = type == GL_UNSIGNED_INT ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
         if (mode == GL_TRIANGLE_FAN) { ix = fan_indices(src, type, count); n = ((NSUInteger)count - 2) * 3; it = MTLIndexTypeUInt32; }
         else if (type == GL_UNSIGNED_BYTE) { ix = [gl_dev newBufferWithLength:n * sizeof(uint16_t) options:MTLResourceStorageModeShared]; uint16_t *d = ix.contents; for (NSUInteger i = 0; d && i < n; i++) d[i] = src[i]; }
         else ix = [gl_dev newBufferWithBytes:src length:n * esz options:MTLResourceStorageModeShared];
         if (!ix) { GLOG("【红】 glDrawElements 客户端内存索引拷贝分配失败（%d 个）", count); gl_bad_err++; return; }
         id<MTLRenderCommandEncoder> re = setup(t, vend, (uint32_t)instances); if (!re) return;
-        [re drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ix indexBufferOffset:0 instanceCount:ni]; gl_n_draws++; g_prims += prim_count(mode, count) * ni;
+        [re drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ix indexBufferOffset:0 instanceCount:ni baseVertex:bv baseInstance:0]; gl_n_draws++; g_prims += prim_count(mode, count) * ni;
     } return; }
     @autoreleasepool {
         id<MTLBuffer> indexBuffer = ib->buf; NSUInteger offset = (NSUInteger)(uintptr_t)indices;
@@ -659,17 +683,18 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *i
         if (client_attrs()) {   // 客户端内存顶点数组配元素数组缓冲：从缓冲里的索引算顶点范围
             size_t o = (size_t)(uintptr_t)indices;
             if (o > ib->size || (size_t)count > (ib->size - o) / esz) { GLRED1("glDrawElements：索引范围超出元素数组缓冲"); gl_set_error(GL_INVALID_OPERATION); gl_bad_err++; return; }
-            for (GLsizei i = 0; i < count; i++) vend = MAX(vend, fan_index((const uint8_t *)ib->buf.contents + o, type, (NSUInteger)i) + 1);
+            for (GLsizei i = 0; i < count; i++) vend = MAX(vend, (uint32_t)((int64_t)fan_index((const uint8_t *)ib->buf.contents + o, type, (NSUInteger)i) + bv + 1));
         }
         id<MTLRenderCommandEncoder> re = setup(t, vend, (uint32_t)instances); if (!re) return;
         if (type != GL_UNSIGNED_BYTE && mode != GL_TRIANGLE_FAN) gl_buffer_ref(ib);   // 转换的原 EBO 只在上面被 CPU 读取。
         // 普通 commandBuffer 保留编码时引用的资源，临时索引或失效缓存均活到本次 GPU 提交完成。
-        [re drawIndexedPrimitives:t indexCount:indexCount indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset instanceCount:ni];
+        [re drawIndexedPrimitives:t indexCount:indexCount indexType:indexType indexBuffer:indexBuffer indexBufferOffset:offset instanceCount:ni baseVertex:bv baseInstance:0];
         gl_n_draws++; g_prims += prim_count(mode, count) * ni;
     }
 }
-GLB(glDrawElements, void, GLenum mode, GLsizei count, GLenum type, const void *indices) { @autoreleasepool { CTX(); draw_elements(mode, count, type, indices, 1); }}
-GLB(glDrawElementsInstanced, void, GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances) { @autoreleasepool { CTX(); draw_elements(mode, count, type, indices, instances); }}
+GLB(glDrawElements, void, GLenum mode, GLsizei count, GLenum type, const void *indices) { @autoreleasepool { CTX(); draw_elements(mode, count, type, indices, 1, 0); }}
+GLB(glDrawElementsInstanced, void, GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances) { @autoreleasepool { CTX(); draw_elements(mode, count, type, indices, instances, 0); }}
+GLB(glDrawElementsBaseVertex, void, GLenum mode, GLsizei count, GLenum type, const void *indices, GLint bv) { @autoreleasepool { CTX(); draw_elements(mode, count, type, indices, 1, bv); }}
 
 // ---------- 查询对象（glGenQueries / glBeginQuery / glEndQuery / glGetQueryObject*） ----------
 // 遮挡（SAMPLES_PASSED / ANY_SAMPLES_PASSED(_CONSERVATIVE)）：Metal 可见性计数，结果 = 起止之间各计数格之和（ANY 类回 0 / 1）；
@@ -797,7 +822,7 @@ uint64_t gl_sync_from_event(void *ev, uint64_t val) {
 }
 // GL 同步对象 → 要等的共享事件与值（本层栅栏 = 本层共享事件与提交序号）；句柄无效回 0。*committed：本层栅栏所在的命令缓冲已提交（没提交时别的队列要等到 GL 下次提交）
 int gl_sync_event(uint64_t h, void **ev, uint64_t *val, int *committed) {
-    gl_dev_init(); gl_sync *f = h <= 0xFFFFFFFFu ? gl_name_get(&g_syncs, (GLuint)h) : NULL; if (!f) return 0;
+    GL_LOCK(); gl_dev_init(); gl_sync *f = h <= 0xFFFFFFFFu ? gl_name_get(&g_syncs, (GLuint)h) : NULL; if (!f) return 0;
     if (f->ev) { *ev = f->ev; *val = f->val; *committed = 1; } else { *ev = (__bridge void *)gl_ev; *val = f->seq; *committed = f->seq < gl_seq_ref(); }
     return 1;
 }
@@ -818,22 +843,24 @@ GLB(glClientWaitSync, GLenum, GLsync sync, GLbitfield flags, GLuint64 timeout) {
     if (flags & ~(GLbitfield)GL_SYNC_FLUSH_COMMANDS_BIT) { gl_set_error(GL_INVALID_VALUE); return GL_WAIT_FAILED; }
     if (f->ev) {   // 别的队列的栅栏：CPU 上等它的共享事件
         id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)f->ev; if (e.signaledValue >= f->val) return GL_ALREADY_SIGNALED; if (!timeout) return GL_TIMEOUT_EXPIRED;
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        while (e.signaledValue < f->val && !gl_session_stopping()) {
+        uint64_t want = f->val, t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        GL_UNLOCK_SCOPE();   // 等别的队列时放开 GL 锁（那边可能正要进 gl_sync_event）；f 可能被别的线程删，只用拷出来的 want 与 e
+        while (e.signaledValue < want && !gl_session_stopping()) {
             uint64_t el = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; if (el >= timeout) return GL_TIMEOUT_EXPIRED;
-            uint64_t ms = (timeout - el) / 1000000 + 1; [e waitUntilSignaledValue:f->val timeoutMS:ms > 50 ? 50 : ms];
+            uint64_t ms = (timeout - el) / 1000000 + 1; [e waitUntilSignaledValue:want timeoutMS:ms > 50 ? 50 : ms];
         }
-        return e.signaledValue >= f->val ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
+        return e.signaledValue >= want ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
     }
     if (!gl_seq_busy(f->seq)) return GL_ALREADY_SIGNALED;
     if (f->seq >= gl_seq_ref()) gl_commit();
     if (!timeout) return gl_seq_busy(f->seq) ? GL_TIMEOUT_EXPIRED : GL_ALREADY_SIGNALED;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    while (gl_ev.signaledValue < f->seq && !gl_session_stopping()) {
+    uint64_t seq = f->seq, t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    GL_UNLOCK_SCOPE();   // 等 GPU 时放开 GL 锁；f 可能被别的线程删，只用拷出来的 seq
+    while (gl_ev.signaledValue < seq && !gl_session_stopping()) {
         uint64_t el = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; if (el >= timeout) return GL_TIMEOUT_EXPIRED;
-        uint64_t left = timeout - el, ms = left / 1000000 + 1; [gl_ev waitUntilSignaledValue:f->seq timeoutMS:ms > 50 ? 50 : ms];
+        uint64_t left = timeout - el, ms = left / 1000000 + 1; [gl_ev waitUntilSignaledValue:seq timeoutMS:ms > 50 ? 50 : ms];
     }
-    return gl_ev.signaledValue >= f->seq ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
+    return gl_ev.signaledValue >= seq ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
 }}
 // 服务端等：之后的命令要在栅栏之后执行。本层栅栏：本层只有一条按序执行的队列，栅栏前的命令必然先完成，无需编码等待（等自己所在的命令缓冲会死锁）；
 //   别的队列的栅栏（NVN）：收掉开着的编码器，在本层命令缓冲里编码等它的共享事件，之后编码的命令在 GPU 上排在它后面（之前编码的不受影响）
@@ -844,3 +871,60 @@ GLB(glWaitSync, void, GLsync sync, GLbitfield flags, GLuint64 timeout) { @autore
     id<MTLSharedEvent> e = (__bridge id<MTLSharedEvent>)f->ev; if (e.signaledValue >= f->val) return;
     gl_end_enc(); [gl_cmd() encodeWaitForEvent:e value:f->val];
 }}
+
+// 查同步对象属性（GL 4.6 §4.1.3）：类型 = SYNC_FENCE、条件 = GPU_COMMANDS_COMPLETE、标志 = 0、状态 = 到没到。
+//   状态只查不等；栅栏还在当前命令缓冲里就先提交（同 glClientWaitSync：游戏轮询状态不 flush 的话永远等不到）。
+//   原先落在空实现上什么都不写，游戏读到自己栈上的旧值
+GLB(glGetSynciv, void, GLsync sync, GLenum what, GLsizei count, GLsizei *length, GLint *values) { @autoreleasepool {
+    CTX(); gl_sync *f = gl_name_get(&g_syncs, (GLuint)(uintptr_t)sync);
+    if (!f) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+    GLint v;
+    switch (what) {
+        case 0x9112: v = 0x9116; break;                       // OBJECT_TYPE → SYNC_FENCE
+        case 0x9113: v = GL_SYNC_GPU_COMMANDS_COMPLETE; break; // SYNC_CONDITION
+        case 0x9115: v = 0; break;                            // SYNC_FLAGS
+        case 0x9114: {                                        // SYNC_STATUS → SIGNALED 0x9119 / UNSIGNALED 0x9118
+            int done;
+            if (f->ev) done = ((__bridge id<MTLSharedEvent>)f->ev).signaledValue >= f->val;
+            else { if (gl_seq_busy(f->seq) && f->seq >= gl_seq_ref()) gl_commit(); done = !gl_seq_busy(f->seq) || gl_ev.signaledValue >= f->seq; }   // 同 glClientWaitSync：事件到了就算到（完成回调记 g_done 稍后）
+            v = done ? 0x9119 : 0x9118; break; }
+        default: GLRED1("glGetSynciv 参数 %#x 没实现", what); gl_set_error(GL_INVALID_ENUM); return;
+    }
+    if (count >= 1 && values) { values[0] = v; if (length) *length = 1; } else if (length) *length = 0;
+}}
+
+// ---------- 即时存档：排空 + 查询 / 同步对象 ----------
+int gl_snap_drain(void) {
+    if (!g_q) return 1;
+    uint64_t v = gl_commit(); gl_wait(v);
+    if (gl_ev.signaledValue < v) return 0;
+    return !g_completions || !dispatch_group_wait(g_completions, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+}
+// 查询：存档时全部结算（排空后都能结算），存目标与结果；进行中的查询（开着没结束）恢复后照原样算「开着」，计数从恢复后重新累计
+// 同步对象：排空后全部已到，恢复成「已到」（本层栅栏 seq 0；别的队列的栅栏不再引用那个事件）
+enum { GQ_NAME = 1, GQ_TARGET, GQ_ACTIVE, GQ_RESULT, GY_NAME = 1, GQ_ACT = 1 };
+int gl_draw_snap_save(FILE *f) {
+    sfw w; sfw_sec(&w, f, "gl.query", 1);
+    for (GLuint i = 1; i < g_queries.n; i++) { gl_query *q = g_queries.v[i]; if (!q) continue; if (!q->active) q_settle(q);
+        sfw_rec(&w); GLSF_W(&w, GQ_NAME, i); GLSF_W(&w, GQ_TARGET, q->target); GLSF_W(&w, GQ_ACTIVE, q->active); GLSF_W(&w, GQ_RESULT, q->result); sfw_end_rec(&w); }
+    if (sfw_end(&w)) return -1;
+    sfw_sec(&w, f, "gl.qact", 1); sfw_rec(&w); GLSF_W(&w, GQ_ACT, g_qactive); sfw_end_rec(&w); if (sfw_end(&w)) return -1;
+    sfw_sec(&w, f, "gl.sync", 1);
+    for (GLuint i = 1; i < g_syncs.n; i++) if (g_syncs.v[i]) { sfw_rec(&w); GLSF_W(&w, GY_NAME, i); sfw_end_rec(&w); }
+    return sfw_end(&w);
+}
+int gl_draw_snap_restore(FILE *f) {
+    sfr r; int bad = sfr_sec(&r, f, "gl.query", 1) != 0;
+    while (!bad && sfr_rec(&r) == 1) { GLuint nm = 0; GLSF_R(&r, GQ_NAME, nm); gl_query *q = calloc(1, sizeof *q); if (!nm || !q) { free(q); continue; }
+        GLSF_R(&r, GQ_TARGET, q->target); GLSF_R(&r, GQ_ACTIVE, q->active); GLSF_R(&r, GQ_RESULT, q->result); q->done = !q->active;
+        if (q->active) { q->s0 = q->s1 = g_vis_next; }
+        if (!gl_name_put(&g_queries, nm, q)) { free(q); bad = 1; } }
+    sfr_done(&r);
+    if (!bad && !sfr_sec(&r, f, "gl.qact", 1)) { while (sfr_rec(&r) == 1) GLSF_R(&r, GQ_ACT, g_qactive); } else bad = 1;
+    sfr_done(&r);
+    if (!bad && sfr_sec(&r, f, "gl.sync", 1)) bad = 1;
+    while (!bad && sfr_rec(&r) == 1) { GLuint nm = 0; GLSF_R(&r, GY_NAME, nm); gl_sync *y = calloc(1, sizeof *y); if (!nm || !y) { free(y); continue; } if (!gl_name_put(&g_syncs, nm, y)) { free(y); bad = 1; } }
+    sfr_done(&r);
+    return bad ? -1 : 0;
+}

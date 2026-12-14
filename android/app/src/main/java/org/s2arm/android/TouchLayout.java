@@ -92,7 +92,78 @@ final class TouchLayout {
         this.sticks = Collections.unmodifiableList(new ArrayList<>(sticks));
     }
 
+    /**
+     * Android's built-in pad as F01, recomputed for each pad box like iOS defaultForSafeRect.
+     * Positions are the historical TouchPad table (fractions of the box; offsets in u = min(w, h) / 10),
+     * sizes are diameters in short-side units. The D-pad is four 0.08 keys 0.08 from its centre, so the
+     * derived D-pad disc (reach + half key, see dpad()) keeps the old 0.12 radius. A stick's activation
+     * is a radius-sized square on the fixed stick centre (Android sticks do not float).
+     */
+    static TouchLayout androidDefault(double width, double height) {
+        viewport(0, 0, width, height);
+        double unit = Math.min(width, height), ux = unit / 10 / width, uy = unit / 10 / height;
+        List<Button> buttons = new ArrayList<>();
+        double px = 0.27, py = 0.82, pd = 0.08, ps = 0.08;
+        buttons.add(new Button("UP", px, py - pd * unit / height, ps, ps, ps / 2));
+        buttons.add(new Button("DOWN", px, py + pd * unit / height, ps, ps, ps / 2));
+        buttons.add(new Button("LEFT", px - pd * unit / width, py, ps, ps, ps / 2));
+        buttons.add(new Button("RIGHT", px + pd * unit / width, py, ps, ps, ps / 2));
+        Object[][] keys = {
+            {"A", 0.93, 0.56, 0.55}, {"B", 0.87, 0.56 + 1.15 * uy, 0.55},
+            {"X", 0.87, 0.56 - 1.15 * uy, 0.55}, {"Y", 0.81, 0.56, 0.55},
+            {"LS", 0.13 + 1.9 * ux, 0.56 - 1.3 * uy, 0.38}, {"RS", 0.73 - 1.7 * ux, 0.80 - 1.1 * uy, 0.38},
+            {"L", 0.17, 0.15, 0.50}, {"R", 0.83, 0.15, 0.50}, {"ZL", 0.07, 0.15, 0.50}, {"ZR", 0.93, 0.15, 0.50},
+            {"PLUS", 0.58, 0.12, 0.40}, {"MINUS", 0.42, 0.12, 0.40}};
+        for (Object[] k : keys) {
+            double side = (double) k[3] / 5;   // diameter 2r * u, in units of 10u
+            buttons.add(new Button((String) k[0], (double) k[1], (double) k[2], side, side, side / 2));
+        }
+        List<Stick> sticks = new ArrayList<>();
+        sticks.add(fixedStick("left", 0.13, 0.56, 0.145, unit, width, height));
+        sticks.add(fixedStick("right", 0.73, 0.80, 0.12, unit, width, height));
+        return new TouchLayout("default", "default", buttons, sticks);
+    }
+
+    private static Stick fixedStick(String id, double cx, double cy, double radius,
+                                    double unit, double width, double height) {
+        double w = radius * unit / width, h = radius * unit / height;
+        return new Stick(id, cx - w / 2, cy - h / 2, w, h, radius);
+    }
+
+    /** Centre of the stick's activation region, in viewport pixels (where Android's fixed stick sits). */
+    double[] stickCentre(String id, double left, double top, double width, double height) {
+        viewport(left, top, width, height);
+        Rect a = stick(id).activation;
+        return new double[] {left + (a.x + a.width / 2) * width, top + (a.y + a.height / 2) * height};
+    }
+
+    /**
+     * One disc over the four direction keys (iOS dpadDirectionsAt): centre = mean of their centres,
+     * radius = farthest centre + half the widest key side. Returns {x, y, radius} in viewport pixels.
+     */
+    double[] dpad(double left, double top, double width, double height) {
+        String[] ids = {"UP", "DOWN", "LEFT", "RIGHT"};
+        double sx = 0, sy = 0, reach = 0, half = 0;
+        Rect[] frames = new Rect[4];
+        for (int i = 0; i < 4; i++) {
+            frames[i] = frameForButton(ids[i], left, top, width, height);
+            sx += frames[i].x + frames[i].width / 2;
+            sy += frames[i].y + frames[i].height / 2;
+        }
+        double cx = sx / 4, cy = sy / 4;
+        for (Rect f : frames) {
+            reach = Math.max(reach, Math.hypot(f.x + f.width / 2 - cx, f.y + f.height / 2 - cy));
+            half = Math.max(half, Math.max(f.width, f.height) / 2);
+        }
+        return new double[] {cx, cy, reach + half};
+    }
+
     static TouchLayout read(byte[] data) {
+        return fromDocument(document(data));
+    }
+
+    /** The parsed JSON object of an F01 file (size and UTF-8 checked); fields are not checked yet. */
+    static Map<String, Object> document(byte[] data) {
         require(data != null && data.length <= MAX_BYTES, "layout must be at most 64 KiB");
         String text;
         try {
@@ -101,7 +172,12 @@ final class TouchLayout {
         } catch (CharacterCodingException error) {
             throw new IllegalArgumentException("F01: invalid UTF-8", error);
         }
-        Map<String, Object> doc = fields(Json.parseStrict(text), "schemaVersion", "id", "name", "buttons", "sticks");
+        return Json.object(Json.parseStrict(text), "F01 document");
+    }
+
+    /** Exactly the F01 fields, nothing else (iOS reads the same files and rejects unknown fields). */
+    static TouchLayout fromDocument(Map<String, Object> document) {
+        Map<String, Object> doc = fields(document, "schemaVersion", "id", "name", "buttons", "sticks");
         range(number(doc, "schemaVersion"), 1, 1);
         List<Button> buttons = new ArrayList<>();
         for (Object item : Json.array(doc.get("buttons"), "buttons")) {
@@ -119,6 +195,14 @@ final class TouchLayout {
         return new TouchLayout(string(doc, "id"), string(doc, "name"), buttons, sticks);
     }
 
+    /** Validates one F01 key frame (same rules as a layout's buttons); used by preset behaviour pages. */
+    static void checkButton(String id, double x, double y, double width, double height, double cornerRadius) {
+        new Button(id, x, y, width, height, cornerRadius);
+    }
+
+    /** Whether id names an F01 key (the 14 required ones, LS or RS). */
+    static boolean buttonId(String id) { return REQUIRED.contains(id) || "LS".equals(id) || "RS".equals(id); }
+
     Button button(String id) {
         for (Button b : buttons) if (b.id.equals(id)) return b;
         throw new IllegalArgumentException("F01: unknown button " + id);
@@ -133,6 +217,26 @@ final class TouchLayout {
         List<Button> edited = new ArrayList<>(buttons);
         edited.set(edited.indexOf(button(id)), new Button(id, x, y, width, height, cornerRadius));
         return new TouchLayout(identifier, name, edited, sticks);
+    }
+
+    /** Scale button geometry uniformly, preserving centres, aspect ratios and F01 limits. */
+    TouchLayout withButtonScale(double factor) {
+        require(Double.isFinite(factor) && factor > 0, "invalid button scale");
+        double lower = 0, upper = Double.POSITIVE_INFINITY;
+        for (Button b : buttons) {
+            lower = Math.max(lower, Math.max(0.04 / b.width, 0.04 / b.height));
+            upper = Math.min(upper, Math.min(0.4 / b.width, 0.4 / b.height));
+        }
+        factor = Math.max(lower, Math.min(upper, factor));
+        List<Button> resized = new ArrayList<>();
+        for (Button b : buttons) {
+            // Clamp multiplication roundoff at the existing schema boundaries.
+            double width = Math.max(0.04, Math.min(0.4, b.width * factor));
+            double height = Math.max(0.04, Math.min(0.4, b.height * factor));
+            double corner = Math.min(Math.min(width, height) / 2, b.cornerRadius * factor);
+            resized.add(new Button(b.id, b.x, b.y, width, height, corner));
+        }
+        return new TouchLayout(identifier, name, resized, sticks);
     }
 
     TouchLayout withStick(String id, double x, double y, double width, double height, double radius) {
@@ -163,11 +267,49 @@ final class TouchLayout {
                 left, top, width, height);
     }
 
-    private static Rect project(double x, double y, double normalizedWidth, double normalizedHeight,
-                                double left, double top, double width, double height) {
+    /**
+     * Editor save (iOS layoutWithButtonCenters): dragged button centres in viewport pixels back to F01.
+     * Centres are clamped to [0, 1]; sizes, corners, sticks and buttons without a new centre are kept.
+     * Unlike iOS, an unknown id or a non-finite point is rejected instead of ignored.
+     */
+    TouchLayout withButtonCenters(Map<String, double[]> centres, double left, double top, double width, double height,
+                                  String id, String displayName) {
+        require(centres != null, "centres are required");
+        viewport(left, top, width, height);
+        for (String key : centres.keySet()) button(key);
+        List<Button> edited = new ArrayList<>(buttons.size());
+        for (Button b : buttons) {
+            double[] p = centres.get(b.id);
+            if (p == null) { edited.add(b); continue; }
+            require(p.length == 2 && Double.isFinite(p[0]) && Double.isFinite(p[1]), "invalid centre");
+            edited.add(new Button(b.id, clamp01((p[0] - left) / width), clamp01((p[1] - top) / height),
+                    b.width, b.height, b.cornerRadius));
+        }
+        return new TouchLayout(identifier, name, edited, sticks).copyAs(id, displayName);
+    }
+
+    /** Editor hit test (iOS buttonAt:safeRect:slop:): first button whose frame grown by slop contains the point. */
+    String buttonAt(double px, double py, double left, double top, double width, double height, double slop) {
+        require(Double.isFinite(px) && Double.isFinite(py) && Double.isFinite(slop) && slop >= 0, "invalid hit point");
+        for (Button b : buttons) {
+            Rect f = frameForButton(b.id, left, top, width, height);
+            if (px >= f.x - slop && px < f.x + f.width + slop && py >= f.y - slop && py < f.y + f.height + slop)
+                return b.id;
+        }
+        return null;
+    }
+
+    private static double clamp01(double value) { return Math.max(0, Math.min(1, value)); }
+
+    private static void viewport(double left, double top, double width, double height) {
         require(Double.isFinite(left) && Double.isFinite(top) && Double.isFinite(width)
                 && Double.isFinite(height) && width > 0 && height > 0
                 && Double.isFinite(left + width) && Double.isFinite(top + height), "invalid viewport");
+    }
+
+    private static Rect project(double x, double y, double normalizedWidth, double normalizedHeight,
+                                double left, double top, double width, double height) {
+        viewport(left, top, width, height);
         double unit = Math.min(width, height), w = normalizedWidth * unit, h = normalizedHeight * unit;
         return new Rect(Math.max(left, Math.min(left + x * width - w / 2, left + width - w)),
                 Math.max(top, Math.min(top + y * height - h / 2, top + height - h)), w, h);

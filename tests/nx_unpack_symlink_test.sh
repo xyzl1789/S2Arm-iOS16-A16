@@ -5,7 +5,7 @@
 #   旧代码（FileInfo(src).Length 取链接自身长度）两条都错：① 报没有 HEAD、② 不报 0 字节。产物在 <仓库根>/build/nx_unpack_symlink_test。退出 0 = 全过
 set -u
 H=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$H/.." && pwd); OUT=$ROOT/build/nx_unpack_symlink_test; mkdir -p "$OUT"
-timeout 500 dotnet build -c Release "$ROOT/pack/nx_unpack" -o "$OUT/bin" > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build -c Release "$ROOT/pack/nx_unpack" -o "$OUT/bin" > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
 D=$OUT/case; rm -rf "$D"; mkdir -p "$D/src" "$D/link" "$D/out"; : > "$D/prod.keys"
 python3 -c "import sys; b=bytearray(0x400); b[0x100:0x104]=b'HEAD'; open(sys.argv[1],'wb').write(b)" "$D/src/fake.xci"
 : > "$D/src/empty.nsp"

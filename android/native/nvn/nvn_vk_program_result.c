@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #include "nvn_vk_program_result.h"
+#include "../direct/jv.h"   // #1434 共用跨度 JSON（原内嵌实现）
 #include "../direct/spirv_storage.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,140 +42,6 @@ static int b64_decode(const char *text, size_t length, uint8_t **out, size_t *ou
 // ---- 结果 JSON 的跨度扫描器 ----
 // 结果里的 SPIR-V base64 单条就有 7–15 KB；通用 s2a_json 解析器把每个字符串解码进 256 B，
 // 会拒绝这种合法结果。这里只做跨度扫描（字符串不复制），长字符串按原样交给 base64 解码。
-struct jv { const char *p; size_t n; };
-
-static const char *jv_ws(const char *p, const char *end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-    return p;
-}
-
-static int jv_scan(const char *p, const char *end, const char **out_end) {
-    p = jv_ws(p, end);
-    if (p >= end) return -1;
-    if (*p == '"') {
-        p++;
-        while (p < end) {
-            if (*p == '\\') { p += 2; continue; }
-            if (*p == '"') { *out_end = p + 1; return 0; }
-            p++;
-        }
-        return -1;
-    }
-    if (*p == '{' || *p == '[') {
-        char open = *p, close = open == '{' ? '}' : ']';
-        int depth = 0;
-        while (p < end) {
-            if (*p == '"') {
-                p++;
-                while (p < end && *p != '"') { if (*p == '\\') p++; p++; }
-                if (p < end) p++;
-                continue;
-            }
-            if (*p == open) depth++;
-            else if (*p == close) { depth--; if (!depth) { *out_end = p + 1; return 0; } }
-            p++;
-        }
-        return -1;
-    }
-    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-    *out_end = p;
-    return 0;
-}
-
-static int jv_is_object(struct jv v) { return v.n >= 2 && v.p[0] == '{' && v.p[v.n - 1] == '}'; }
-static int jv_is_array(struct jv v) { return v.n >= 2 && v.p[0] == '[' && v.p[v.n - 1] == ']'; }
-static int jv_is_null(struct jv v) { return v.n == 4 && !memcmp(v.p, "null", 4); }
-static int jv_is_string(struct jv v) { return v.n >= 2 && v.p[0] == '"'; }
-
-static int jv_str(struct jv v, char *out, size_t cap) {
-    if (!jv_is_string(v) || cap == 0) return -1;
-    size_t n = 0;
-    for (size_t i = 1; i + 1 < v.n; i++) {
-        char c = v.p[i];
-        if (c == '\\' && i + 2 < v.n) {
-            char e = v.p[++i];
-            c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
-        }
-        if (n + 1 >= cap) return -1;
-        out[n++] = c;
-    }
-    out[n] = 0;
-    return 0;
-}
-
-static int jv_u32(struct jv v, uint32_t *out) {
-    char buf[24];
-    if (v.n == 0 || v.n >= sizeof buf) return -1;
-    memcpy(buf, v.p, v.n); buf[v.n] = 0;
-    char *end = NULL;
-    unsigned long value = strtoul(buf, &end, 10);
-    if (!end || *end || end == buf) return -1;
-    *out = (uint32_t)value;
-    return 0;
-}
-
-static int jv_bool(struct jv v, int *out) {
-    if (v.n == 4 && !memcmp(v.p, "true", 4)) { *out = 1; return 0; }
-    if (v.n == 5 && !memcmp(v.p, "false", 5)) { *out = 0; return 0; }
-    return -1;
-}
-
-static int obj_find(struct jv obj, const char *key, struct jv *out) {
-    if (!jv_is_object(obj)) return -1;
-    const char *p = obj.p + 1, *end = obj.p + obj.n - 1;
-    while (p < end) {
-        p = jv_ws(p, end);
-        if (p >= end || *p == '}') break;
-        struct jv k;
-        const char *kend = NULL;
-        if (*p != '"' || jv_scan(p, end, &kend)) return -1;
-        k.p = p; k.n = (size_t)(kend - p);
-        char name[64];
-        if (jv_str(k, name, sizeof name)) return -1;
-        p = jv_ws(kend, end);
-        if (p >= end || *p != ':') return -1;
-        const char *vstart = NULL, *vend = NULL;
-        if (jv_scan(p + 1, end, &vend)) return -1;
-        vstart = jv_ws(p + 1, end);
-        if (!strcmp(name, key)) { out->p = vstart; out->n = (size_t)(vend - vstart); return 0; }
-        p = jv_ws(vend, end);
-        if (p < end && *p == ',') p++;
-    }
-    return -1;
-}
-
-static int arr_count(struct jv arr) {
-    if (!jv_is_array(arr)) return -1;
-    const char *p = arr.p + 1, *end = arr.p + arr.n - 1;
-    int n = 0;
-    while (p < end) {
-        p = jv_ws(p, end);
-        if (p >= end || *p == ']') break;
-        const char *vend = NULL;
-        if (jv_scan(p, end, &vend)) return -1;
-        n++;
-        p = jv_ws(vend, end);
-        if (p < end && *p == ',') p++;
-    }
-    return n;
-}
-
-static int arr_item(struct jv arr, int index, struct jv *out) {
-    if (!jv_is_array(arr) || index < 0) return -1;
-    const char *p = arr.p + 1, *end = arr.p + arr.n - 1;
-    int n = 0;
-    while (p < end) {
-        p = jv_ws(p, end);
-        if (p >= end || *p == ']') break;
-        const char *vend = NULL;
-        if (jv_scan(p, end, &vend)) return -1;
-        if (n++ == index) { out->p = p; out->n = (size_t)(vend - p); return 0; }
-        p = jv_ws(vend, end);
-        if (p < end && *p == ',') p++;
-    }
-    return -1;
-}
-
 int nvn_vk_program_graphics_stage_index(const char *name) {
     if (!name) return -1;
     if (!strcmp(name, "vs")) return 0;
@@ -186,33 +53,155 @@ int nvn_vk_program_graphics_stage_index(const char *name) {
     return -1;
 }
 
-int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd_program *out, char *why, size_t why_size) {
-    struct jv top = { (const char *)bytes, length };
-    if (!jv_is_object(top)) return fail(why, why_size, "program result is not a JSON object");
-    struct jv schema;
-    if (obj_find(top, "schema", &schema)) return fail(why, why_size, "result has no schema");
-    char schema_text[32];
-    if (jv_str(schema, schema_text, sizeof schema_text) || strcmp(schema_text, "s2a-direct-program-v1"))
-        return fail(why, why_size, "not a s2a-direct-program-v1 result");
-    struct jv content;
-    if (obj_find(top, "content", &content) || !jv_is_object(content))
-        return fail(why, why_size, "result has no content object");
+static int compute_unique_fields(struct s2a_jv object);
+static int compute_u32(struct s2a_jv v, uint32_t *out);
 
-    struct jv stages;
-    if (obj_find(content, "stages", &stages) || !jv_is_array(stages))
+#include "nvn_vk_image_index.inc"
+
+const struct fd_image_declaration *nvn_vk_image_declaration(struct fd_stage *stage, uint32_t set, uint32_t binding) {
+    const struct image_slot *s = stage_image_slot(stage, set, binding);
+    return s && s->decl.known ? &s->decl : NULL;
+}
+
+static int texture_classify(struct s2a_jv binding, struct fd_stage *stage,
+                            struct fd_binding *out, char *why, size_t why_size) {
+    struct s2a_jv source;
+    char kind[32] = "";
+    int has_source = !s2a_jv_obj_find(binding, "source", &source);
+    if (has_source && s2a_jv_str(source, kind, sizeof kind)) return fail(why, why_size, "texture source invalid");
+    if (has_source && strcmp(kind, "texture") && strcmp(kind, "buffer-texture"))
+        return fail(why, why_size, "unknown texture source");
+    const struct image_slot *slot = stage_image_slot(stage, (uint32_t)out->set, (uint32_t)out->binding);
+    int actual = slot ? slot->sampled_buffer : -1;
+    // 不堵门：SPIR-V 能证就以它为准（它就是要绑的描述符）；证不出（结果列了着色器没声明的描述符、同号多变量等）
+    // 不拒整段程序，按 source 走，没有 source 就照合入前当普通纹理。
+    if (actual < 0) actual = has_source && !strcmp(kind, "buffer-texture");
+    out->texel_buffer = actual == 1;
+    if (out->texel_buffer && out->count != 1) return fail(why, why_size, "buffer texture arrays are unsupported");
+    return 0;
+}
+
+// 存储图像是不是缓冲贴图（imageBuffer，编译器 source = "buffer-image"，DirectGpuAccessor 按 SamplerType.TextureBuffer 出）。
+//   同 texture_classify：SPIR-V 证得出就以它为准（它就是要绑的描述符：Dim=Buffer 要 STORAGE_TEXEL_BUFFER，否则 STORAGE_IMAGE），
+//   证不出按 source；没有 source 的老结果照旧当普通存储图像。
+static int image_classify(struct s2a_jv binding, struct fd_stage *stage,
+                          struct fd_binding *out, char *why, size_t why_size) {
+    struct s2a_jv source;
+    char kind[32] = "";
+    int has_source = !s2a_jv_obj_find(binding, "source", &source);
+    if (has_source && s2a_jv_str(source, kind, sizeof kind)) return fail(why, why_size, "image source invalid");
+    if (has_source && strcmp(kind, "image") && strcmp(kind, "buffer-image"))
+        return fail(why, why_size, "unknown image source");
+    const struct image_slot *slot = stage_image_slot(stage, (uint32_t)out->set, (uint32_t)out->binding);
+    int actual = slot ? slot->storage_buffer : -1;
+    if (actual < 0) actual = has_source && !strcmp(kind, "buffer-image");
+    out->texel_buffer = actual > 0;   // 写法与 texture_classify 那行不同：libpack_tbuf_withdraw_test.py 按那一行做负控，锚点要唯一
+    if (out->texel_buffer && out->count != 1) return fail(why, why_size, "buffer image arrays are unsupported");
+    return 0;
+}
+
+// v1 句柄字来源 {"slot":0..15,"offset":0..65535[,"sid":bool][,"pair":{"slot","offset","sid"}]}（libpack_vk.c lp_uword_emit；iOS nvn_refl.h TEXU / SAMPU）
+static int ubo_word_parse(struct s2a_jv o, struct fd_ubo_word *w) {
+    struct s2a_jv f = { NULL, 0 }, pr = { NULL, 0 }; uint32_t v = 0; int b = 0;
+    memset(w, 0, sizeof *w);
+    if (compute_unique_fields(o)) return -1;
+    if (s2a_jv_obj_find(o, "slot", &f) || s2a_jv_u32(f, &v) || v >= 16) return -1;
+    w->slot = (uint8_t)v;
+    if (s2a_jv_obj_find(o, "offset", &f) || s2a_jv_u32(f, &v) || v > 0xffff) return -1;
+    w->offset = (uint16_t)v;
+    if (!s2a_jv_obj_find(o, "sid", &f)) { if (s2a_jv_bool(f, &b)) return -1; w->sid = (uint8_t)(b != 0); }
+    if (!s2a_jv_obj_find(o, "pair", &pr)) {
+        if (compute_unique_fields(pr)) return -1;
+        if (s2a_jv_obj_find(pr, "slot", &f) || s2a_jv_u32(f, &v) || v >= 16) return -1;
+        w->pair_slot = (uint8_t)v;
+        if (s2a_jv_obj_find(pr, "offset", &f) || s2a_jv_u32(f, &v) || v > 0xffff) return -1;
+        w->pair_offset = (uint16_t)v;
+        if (s2a_jv_obj_find(pr, "sid", &f) || s2a_jv_bool(f, &b)) return -1;
+        w->pair_sid = (uint8_t)(b != 0); w->pair = 1;
+    }
+    return 0;
+}
+// texture 的 uboHandle / sampler（句柄在用户常量缓冲里，见 fd_binding.tex_ubo）。没有 uboHandle 返回 0、什么都不填
+static int ubo_texture_parse(struct s2a_jv b, struct fd_binding *dst, char *why, size_t why_size) {
+    struct s2a_jv u = { NULL, 0 }, sm = { NULL, 0 }, f = { NULL, 0 };
+    int has_u = !s2a_jv_obj_find(b, "uboHandle", &u), has_s = !s2a_jv_obj_find(b, "sampler", &sm);
+    // 现编结果（直连编译器 #1189）的平铺写法：uboSlot（NVN UBO 号 = cbuf − 3）+ uboOffset（组合句柄字的字节偏移），没有 slot。
+    //   组合句柄一个字里低 20 位是贴图号、高 12 位是采样器号，所以采样器取同一个字（FD_SAMP_UBO，samp_u = tex_u；回放按 >> 20 取）
+    struct s2a_jv us = { NULL, 0 }, uo = { NULL, 0 };
+    if (!has_u && dst->kind == 2 && !s2a_jv_obj_find(b, "uboSlot", &us)) {   // 存储绑定也带 uboSlot（地址来源），只认贴图
+        uint32_t sl = 0, off = 0;
+        if (has_s) return fail(why, why_size, "texture uboSlot form takes no separate sampler object");
+        if (dst->slot >= 0 || dst->count != 1) return fail(why, why_size, "texture uboSlot only on a single texture without slot");
+        if (s2a_jv_u32(us, &sl) || sl >= 16) return fail(why, why_size, "texture uboSlot outside 0..15");
+        if (s2a_jv_obj_find(b, "uboOffset", &uo) || s2a_jv_u32(uo, &off) || off > 0xffff || (off & 3)) return fail(why, why_size, "texture uboOffset missing / not a word offset");
+        memset(&dst->tex_u, 0, sizeof dst->tex_u); dst->tex_u.slot = (uint8_t)sl; dst->tex_u.offset = (uint16_t)off;
+        dst->tex_ubo = 1; dst->samp_src = FD_SAMP_UBO; dst->samp_u = dst->tex_u;
+        return 0;
+    }
+    if (!has_u) return has_s ? fail(why, why_size, "texture sampler source without uboHandle") : 0;
+    if (dst->kind != 2 || dst->slot >= 0 || dst->count != 1) return fail(why, why_size, "uboHandle only on a single texture without slot");
+    if (ubo_word_parse(u, &dst->tex_u) || dst->tex_u.sid) return fail(why, why_size, "texture uboHandle invalid");
+    dst->tex_ubo = 1; dst->samp_src = FD_SAMP_NONE;
+    if (!has_s) return 0;
+    char src[8] = ""; uint32_t v = 0;
+    if (compute_unique_fields(sm) || s2a_jv_obj_find(sm, "source", &f) || s2a_jv_str(f, src, sizeof src)) return fail(why, why_size, "texture sampler source invalid");
+    if (!strcmp(src, "ubo")) {
+        if (s2a_jv_obj_find(sm, "handle", &f) || ubo_word_parse(f, &dst->samp_u)) return fail(why, why_size, "texture sampler handle invalid");
+        dst->samp_src = FD_SAMP_UBO;
+    } else if (!strcmp(src, "id")) {
+        if (s2a_jv_obj_find(sm, "id", &f) || s2a_jv_u32(f, &v) || v > 0xffff) return fail(why, why_size, "texture sampler id invalid");
+        dst->samp_src = FD_SAMP_ID; dst->samp_val = (uint16_t)v;
+    } else if (!strcmp(src, "slot")) {
+        if (s2a_jv_obj_find(sm, "slot", &f) || s2a_jv_u32(f, &v) || v >= 128) return fail(why, why_size, "texture sampler slot outside 0..127");
+        dst->samp_src = FD_SAMP_SLOT; dst->samp_val = (uint16_t)v;
+    } else return fail(why, why_size, "unknown texture sampler source");
+    return 0;
+}
+
+static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program *out, int allow_vs_only, char *why, size_t why_size);
+int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd_program *out, char *why, size_t why_size) {
+    return parse_graphics(bytes, length, out, 0, why, why_size);
+}
+int nvn_vk_program_parse_graphics_stages(const uint8_t *bytes, size_t length, struct fd_program *out, int allow_vs_only, char *why, size_t why_size) {
+    return parse_graphics(bytes, length, out, allow_vs_only, why, why_size);
+}
+static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program *out, int allow_vs_only, char *why, size_t why_size) {
+    struct s2a_jv top = { (const char *)bytes, length };
+    if (!s2a_jv_is_object(top)) return fail(why, why_size, "program result is not a JSON object");
+    struct s2a_jv schema;
+    if (s2a_jv_obj_find(top, "schema", &schema)) return fail(why, why_size, "result has no schema");
+    char schema_text[32];
+    if (compute_unique_fields(top) || s2a_jv_str(schema, schema_text, sizeof schema_text))
+        return fail(why, why_size, "invalid result schema");
+    int v2 = !strcmp(schema_text, "s2a-direct-program-v2");
+    if (!v2 && strcmp(schema_text, "s2a-direct-program-v1"))
+        return fail(why, why_size, "unknown result schema");
+    struct s2a_jv content;
+    if (s2a_jv_obj_find(top, "content", &content) || compute_unique_fields(content))
+        return fail(why, why_size, "result content invalid or duplicate");
+    if (v2) {
+        struct s2a_jv contract; char text[40];
+        if (s2a_jv_obj_find(content, "contract", &contract) || s2a_jv_str(contract, text, sizeof text) ||
+            strcmp(text, "s2a-direct-program-content-v2")) return fail(why, why_size, "v2 content contract mismatch");
+    }
+
+    struct s2a_jv stages;
+    if (s2a_jv_obj_find(content, "stages", &stages) || !s2a_jv_is_array(stages))
         return fail(why, why_size, "result has no stages array");
-    int count = arr_count(stages);
+    int count = s2a_jv_arr_count(stages);
     if (count <= 0 || count > FD_MAX_STAGES) return fail(why, why_size, "result stage count outside 1..2");
+    struct s2a_jv_it stages_it; s2a_jv_arr_begin(stages, &stages_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < count; i++) {
-        struct jv st;
-        if (arr_item(stages, i, &st)) return fail(why, why_size, "stage element span failed");
-        struct jv name, spirv;
+        struct s2a_jv st;
+        if (s2a_jv_arr_next(&stages_it, &st) != 1 || compute_unique_fields(st)) return fail(why, why_size, "stage fields invalid or duplicate");
+        struct s2a_jv name, spirv;
         char name_text[8];
-        if (obj_find(st, "stage", &name) || jv_str(name, name_text, sizeof name_text))
+        if (s2a_jv_obj_find(st, "stage", &name) || s2a_jv_str(name, name_text, sizeof name_text))
             return fail(why, why_size, "stage has no name");
         int idx = nvn_vk_program_graphics_stage_index(name_text);
         if (idx < 0) return fail(why, why_size, "stage name is not a supported NVN stage");
-        if (obj_find(st, "spirv", &spirv) || !jv_is_string(spirv))
+        if (out->stage[idx].present) return fail(why, why_size, "duplicate result stage");
+        if (s2a_jv_obj_find(st, "spirv", &spirv) || !s2a_jv_is_string(spirv))
             return fail(why, why_size, "stage has no spirv");
         uint8_t *words = NULL; size_t word_bytes = 0;
         if (b64_decode(spirv.p + 1, spirv.n - 2, &words, &word_bytes))
@@ -224,33 +213,59 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
         out->stage[idx].present = 1;
         out->stage[idx].spirv = words;
         out->stage[idx].spirv_bytes = word_bytes;
-        struct jv mask;
+        struct s2a_jv mask;
         uint32_t mask_value = 0;
-        if (!obj_find(st, "attributeReadMask", &mask) && !jv_u32(mask, &mask_value))
+        if (!s2a_jv_obj_find(st, "attributeReadMask", &mask) && !s2a_jv_u32(mask, &mask_value))
             out->stage[idx].attr_mask = mask_value;
+        // 两份读集均逐范围校验；缺字段 / null 是未知，不能当成不读。
+        for (int variant = 0; variant < 2; variant++) {
+            struct s2a_jv reads;
+            const char *field = variant ? "c0ReadsStatic" : "c0Reads";
+            if (s2a_jv_obj_find(st, field, &reads)) continue;
+            if (variant) out->stage[idx].binst_static_present = 1;
+            if (s2a_jv_is_null(reads)) continue;
+            int rn = s2a_jv_arr_count(reads), hit = 0;
+            if (rn < 0) return fail(why, why_size, "stage c0 reads must be an array or null");
+            struct s2a_jv_it reads_it; s2a_jv_arr_begin(reads, &reads_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
+            for (int r = 0; r < rn; r++) {
+                struct s2a_jv pair, off, size; uint32_t o = 0, z = 0;
+                if (s2a_jv_arr_next(&reads_it, &pair) != 1 || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) ||
+                    s2a_jv_arr_item(pair, 1, &size) || compute_u32(off, &o) || compute_u32(size, &z) || !z)
+                    return fail(why, why_size, "stage c0 read range is invalid");
+                if ((uint64_t)o < FD_C0_BASE_INSTANCE + 4 && (uint64_t)o + z > FD_C0_BASE_INSTANCE) hit = 1;
+            }
+            if (variant) out->stage[idx].binst_unread_static = !hit;
+            else out->stage[idx].binst_unread = !hit;
+        }
+        // 片元着色器的输出映射（每个颜色目标 4 位、RGBA 各 1 位）：在阶段的 info 里；读不到 = 全 1（不屏蔽）
+        out->stage[idx].fragment_output_map = 0xffffffffu;
+        { struct s2a_jv info = { NULL, 0 }, om = { NULL, 0 }; uint32_t om_v = 0;
+          if (!s2a_jv_obj_find(st, "info", &info) && s2a_jv_is_object(info) && !s2a_jv_obj_find(info, "fragmentOutputMap", &om) && !s2a_jv_u32(om, &om_v))
+              out->stage[idx].fragment_output_map = om_v; }
     }
 
-    struct jv bindings;
-    if (!obj_find(content, "bindings", &bindings) && jv_is_array(bindings)) {
-        int n = arr_count(bindings);
+    struct s2a_jv bindings;
+    if (!s2a_jv_obj_find(content, "bindings", &bindings) && s2a_jv_is_array(bindings)) {
+        int n = s2a_jv_arr_count(bindings);
+        struct s2a_jv_it bindings_it; s2a_jv_arr_begin(bindings, &bindings_it);   // 顺序取（见 jv.h s2a_jv_arr_next）
         for (int i = 0; i < n; i++) {
-            struct jv b;
-            if (arr_item(bindings, i, &b)) return fail(why, why_size, "binding element span failed");
-            // 所有跨度先初始化：查找失败时绝不读未初始化的 p/n（旧代码对 "slot" 忽略了 obj_find
+            struct s2a_jv b;
+            if (s2a_jv_arr_next(&bindings_it, &b) != 1 || compute_unique_fields(b)) return fail(why, why_size, "binding fields invalid or duplicate");
+            // 所有跨度先初始化：查找失败时绝不读未初始化的 p/n（旧代码对 "slot" 忽略了 s2a_jv_obj_find
             // 的结果，没 slot 的 support binding 会拿栈垃圾当跨度，是可疑的 SIGSEGV 来源）。
-            struct jv kind = { NULL, 0 }, stage = { NULL, 0 }, set = { NULL, 0 }, binding = { NULL, 0 },
+            struct s2a_jv kind = { NULL, 0 }, stage = { NULL, 0 }, set = { NULL, 0 }, binding = { NULL, 0 },
                       slot = { NULL, 0 };
             char kind_text[16], stage_text[8];
-            if (obj_find(b, "kind", &kind) || jv_str(kind, kind_text, sizeof kind_text)) continue;
+            if (s2a_jv_obj_find(b, "kind", &kind) || s2a_jv_str(kind, kind_text, sizeof kind_text)) return fail(why, why_size, "binding kind missing");
             uint32_t set_v = 0, binding_v = 0, slot_v = 0;
-            if (obj_find(b, "set", &set) || jv_u32(set, &set_v)) return fail(why, why_size, "binding without set");
-            if (obj_find(b, "binding", &binding) || jv_u32(binding, &binding_v))
+            if (s2a_jv_obj_find(b, "set", &set) || s2a_jv_u32(set, &set_v) || set_v > 3) return fail(why, why_size, "binding set outside 0..3");
+            if (s2a_jv_obj_find(b, "binding", &binding) || s2a_jv_u32(binding, &binding_v) || binding_v > 0x7fffffffu)
                 return fail(why, why_size, "binding without binding");
             // slot 可以合法省略（support/storage 等没有 guest 槽位）；省略是“没有”，不是槽 0。
             // 写了但不是无符号整数则明确拒绝，不静默当省略。
             int has_slot = 0;
-            if (!obj_find(b, "slot", &slot)) {
-                if (jv_u32(slot, &slot_v)) return fail(why, why_size, "binding slot is not an unsigned integer");
+            if (!s2a_jv_obj_find(b, "slot", &slot)) {
+                if (s2a_jv_u32(slot, &slot_v) || slot_v > INT32_MAX) return fail(why, why_size, "binding slot is not an unsigned integer");
                 has_slot = 1;
             }
             if (out->binding_count >= FD_MAX_BINDINGS) {
@@ -259,12 +274,12 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
                 // 少绑一个资源（错阴影 / 缺贴图），没有红行，是这类问题里最难查的一种。
                 // 守卫必须放在取 dst 之前——`dst = &out->bindings[count]` 在 count==cap 时已经越界，
                 // 紧随其后的 memset 会改写结构体里 binding_count 本身（复现过：17 条 → count 变 1）。
-                // FD_MAX_BINDINGS 现在是 producer 合同上限（support 1 + vs/fs 各 18+16+64+16 = 229）：
+                // FD_MAX_BINDINGS 现在是 producer 合同上限（support 1 + vs/fs/gs 各 18+16+64+16 = 343）：
                 // 越过它就是结果损坏/合同被违反，不是“再把数组调大”能掩盖的事。
                 char msg[224];
                 snprintf(msg, sizeof msg,
                          "program declares %d bindings, cap is %d: refusing to drop bindings "
-                         "(cap is the contract maximum: support 1 + 2x(18+16+64+16); more means a corrupt result)",
+                         "(cap is the contract maximum: support 1 + 3x(18+16+64+16); more means a corrupt result)",
                          n, FD_MAX_BINDINGS);
                 return fail(why, why_size, msg);
             }
@@ -276,55 +291,149 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
             if (!strcmp(kind_text, "support") || !strcmp(kind_text, "uniform")) dst->kind = 0;
             else if (!strcmp(kind_text, "storage")) dst->kind = 1;
             else if (!strcmp(kind_text, "texture")) dst->kind = 2;
+            else if (!strcmp(kind_text, "framebuffer")) { dst->kind = 2; dst->fb_color = 1; }   // 高级混合的目标快照（见 fb_color）
             else if (!strcmp(kind_text, "image")) dst->kind = 3;
-            else continue;
-            if (!obj_find(b, "stage", &stage) && !jv_str(stage, stage_text, sizeof stage_text))
+            else return fail(why, why_size, "unknown binding kind");
+            for (int j = 0; j < out->binding_count; ++j)
+                if (out->bindings[j].set == dst->set && out->bindings[j].binding == dst->binding)
+                    return fail(why, why_size, "duplicate descriptor binding");
+            if (!s2a_jv_obj_find(b, "stage", &stage) && !s2a_jv_str(stage, stage_text, sizeof stage_text))
                 snprintf(dst->stage, sizeof dst->stage, "%s", stage_text);
+            { struct s2a_jv pool = { NULL, 0 }; char pool_text[16];
+              if (!s2a_jv_obj_find(b, "pool", &pool)) {
+                  // 整池数组（编译器 ResolvePoolSlots）：按池编号读整个 NVN 贴图池 / 采样器池。只认 v2 的贴图绑定，不能同时带任何槽位来源；
+                  //   count 是池长，上限 65534（布局项 count 16 位，还要一项表尾 dummy）。形状不对整份拒，不退化成「从槽 0 起的数组」
+                  struct s2a_jv cnt = { NULL, 0 }, tmp; uint32_t cnt_v = 0;
+                  if (s2a_jv_str(pool, pool_text, sizeof pool_text) || (strcmp(pool_text, "texture") && strcmp(pool_text, "sampler")) ||
+                      !v2 || dst->kind != 2 || has_slot || !s2a_jv_obj_find(b, "samp_slot", &tmp) || !s2a_jv_obj_find(b, "constSampler", &tmp) ||
+                      !s2a_jv_obj_find(b, "uboSlot", &tmp) || s2a_jv_obj_find(b, "count", &cnt) || s2a_jv_u32(cnt, &cnt_v) || cnt_v < 2 || cnt_v > 0xfffe ||
+                      nvn_vk_program_graphics_stage_index(dst->stage) < 0 || nvn_vk_program_graphics_stage_index(dst->stage) > 4)   // 只认图形阶段（计算分发不建池快照）
+                      return fail(why, why_size, "invalid pool array binding");
+                  dst->pool = (uint8_t)(strcmp(pool_text, "texture") ? 2 : 1);
+                  dst->count = (uint16_t)cnt_v;
+                  dst->stage_idx = (int8_t)nvn_vk_program_graphics_stage_index(dst->stage);
+                  dst->tex_slot = -1; dst->samp_slot = -1;
+                  out->binding_count++;
+                  continue;
+              } }
+            if (dst->fb_color) {   // 目标快照：只认片元阶段的单张、没有任何客体来源字段；形状不对整份拒
+                struct s2a_jv cnt = { NULL, 0 }, tmp; uint32_t cnt_v = 1;
+                if (has_slot || strcmp(dst->stage, "fs") || (!s2a_jv_obj_find(b, "count", &cnt) && (s2a_jv_u32(cnt, &cnt_v) || cnt_v != 1)) ||
+                    !s2a_jv_obj_find(b, "samp_slot", &tmp) || !s2a_jv_obj_find(b, "constSampler", &tmp) || !s2a_jv_obj_find(b, "uboSlot", &tmp) ||
+                    !s2a_jv_obj_find(b, "uboHandle", &tmp))
+                    return fail(why, why_size, "invalid framebuffer binding");
+                dst->count = 1; dst->stage_idx = (int8_t)nvn_vk_program_graphics_stage_index(dst->stage);
+                dst->tex_slot = -1; dst->samp_slot = -1; dst->texel_buffer = 0;   // 普通 2D 采样贴图（翻译器 s2a_fb_color）
+                out->binding_count++;
+                continue;
+            }
+            dst->count = 1;
+            { struct s2a_jv cnt = { NULL, 0 }; uint32_t cnt_v = 0;
+              if (!s2a_jv_obj_find(b, "count", &cnt)) {
+                  if (s2a_jv_u32(cnt, &cnt_v) || !cnt_v) return fail(why, why_size, "binding count is not a positive unsigned integer");
+                  if (cnt_v > FD_MAX_ARRAY_ELEMENTS) {
+                      if (why && why_size) snprintf(why, why_size, "stage %s descriptor array length=%u exceeds %u", dst->stage[0] ? dst->stage : "unknown", cnt_v, FD_MAX_ARRAY_ELEMENTS);
+                      return NVK_PROGRAM_ARRAY_UNSUPPORTED;
+                  }
+                  dst->count = (uint16_t)cnt_v;
+              } }
             // 一次算好逐笔要用的派生值（原来每笔都要重做 strcmp 和槽位换算）。
             dst->stage_idx = (int8_t)nvn_vk_program_graphics_stage_index(dst->stage);
             dst->is_support = (uint8_t)(dst->kind == 0 && !strcmp(dst->stage, "program"));
             dst->ubo_slot = (int16_t)(dst->slot >= 3 ? dst->slot - 3 : 0);
-            dst->tex_slot = -1;
-            if (dst->kind == 2 && dst->slot >= 0) {
-                int byte_off = dst->slot * 4;
-                if (byte_off >= 0x20 && byte_off < 0x120) dst->tex_slot = (int8_t)((byte_off - 0x20) / 8);
-                else if (byte_off >= 0x168 && byte_off < 0x568) dst->tex_slot = (int8_t)(128 + (byte_off - 0x168) / 8);
-                if (dst->tex_slot >= 32) dst->tex_slot = -1;
+            dst->tex_slot = -1; dst->samp_slot = -1;
+            if (ubo_texture_parse(b, dst, why, why_size)) return -1;
+            struct s2a_jv samp = { NULL, 0 }, csamp = { NULL, 0 }; uint32_t samp_v = 0, csamp_v = 0;
+            int has_samp = !s2a_jv_obj_find(b, "samp_slot", &samp);
+            int has_csamp = !s2a_jv_obj_find(b, "constSampler", &csamp);
+            if (has_csamp) {
+                // #1594：类型 3 句柄，采样器是着色器里的立即数采样器池下标 constSampler（0..4095，句柄高 12 位的范围；下标 0 是真下标）。
+                //   采样器来源记成 FD_SAMP_ID / samp_val，samp_pool = 1（池下标，回放要加采样器池起点），
+                //   不进 samp_slot（那是 c2 采样器表的槽）、也不是「取同字高位」。贴图字有两种来源，都只认 v2 的单个贴图：
+                //     * c2 分离贴图表（片 2）：slot 90..344 偶 → 分离贴图槽 128 + k，没有 UBO 来源；
+                //     * 游戏 UBO（片 3）：平铺的 uboSlot / uboOffset（ubo_texture_parse 已保证没有 slot、没有 sampler 对象），贴图字在 tex_u 处；
+                //       uboHandle 对象写法（离线库那一套，采样器另有 sampler 对象）不接。
+                //   缺来源 / 奇字 / 表外 / 数组 / 同时给 samp_slot 或 uboHandle / 不是贴图：一律拒，
+                //   不退化成只填贴图来源（平铺 UBO 的默认是「采样器取同一个字的高 12 位」，那里不是采样器号，会静默绑错）。
+                struct s2a_jv uh = { NULL, 0 };
+                int ubo_flat = dst->tex_ubo && s2a_jv_obj_find(b, "uboHandle", &uh);   // 找不到 uboHandle = 平铺写法
+                int c2_form = !dst->tex_ubo && dst->slot >= 90 && dst->slot < 346 && !(dst->slot & 1);
+                if (!v2 || dst->kind != 2 || has_samp || s2a_jv_u32(csamp, &csamp_v) || csamp_v > 4095 ||
+                    dst->count != 1 || !(c2_form || ubo_flat))
+                    return fail(why, why_size, "invalid constant sampler source");
+                if (c2_form) dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
+                else memset(&dst->samp_u, 0, sizeof dst->samp_u);   // 平铺写法把采样器字默认成贴图字本身；常量采样器不读任何字
+                dst->samp_src = FD_SAMP_ID; dst->samp_val = (uint16_t)csamp_v; dst->samp_pool = 1;
+            } else if (has_samp) {
+                if (!v2 || dst->kind != 2 || s2a_jv_u32(samp, &samp_v) || samp_v >= 128 ||
+                    dst->count != 1 || dst->slot < 90 || dst->slot >= 346 || (dst->slot & 1))
+                    return fail(why, why_size, "invalid separate sampler source");
+                dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
+                dst->samp_slot = (int16_t)samp_v;
+            } else if (dst->kind == 2 && dst->slot >= 8 && dst->slot < 72 && !(dst->slot & 1)) {
+                dst->tex_slot = (int16_t)((dst->slot - 8) / 2);
+            } else if (dst->kind == 2 && dst->count == 1 && dst->slot >= 72 && dst->slot < 88 && !(dst->slot & 1)) {
+                // c2 图像表字 72..86 同组合槽 32..39，回放按 iOS tex_slot_h 取有效句柄。
+                dst->tex_slot = (int16_t)(32 + (dst->slot - 72) / 2);
+            } else if (dst->kind == 2 && dst->count == 1 && dst->slot >= 90 && dst->slot < 346 && !(dst->slot & 1)) {
+                // 立即句柄直接读 c2 分离贴图表的字（无分离采样器：取尺寸 / texelFetch，采样器取同字高位，同组合槽）：分离贴图槽 128 + k
+                dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
+            } else if (v2 && dst->kind == 2 && !dst->tex_ubo && !(dst->count > 1 && dst->slot == 0)) {
+                return fail(why, why_size, "invalid texture source");
             }
+            // 存储图像（#999）：句柄字在 c2 图像句柄表 72..86（偶），NVN 图像槽 = (字 − 72) / 2，放进 tex_slot（同计算阶段，见 parse_compute）；
+            //   回放按这一阶段 BindImage 的槽取（rp_draw NVN_RB_IMG）。表外 / 奇字 / 数组 / 没有字不填，保持 -1：layout_ent 具名拒（binding_kind_3_slot_N），不猜槽位。
+            if (dst->kind == 3 && dst->count == 1 && dst->slot >= 72 && dst->slot < 88 && !(dst->slot & 1))
+                dst->tex_slot = (int16_t)((dst->slot - 72) / 2);
+            if (dst->kind == 2 && texture_classify(b,
+                    dst->stage_idx >= 0 && dst->stage_idx < FD_MAX_STAGES ? &out->stage[dst->stage_idx] : NULL,
+                    dst, why, why_size)) return -1;
+            if (dst->kind == 3 && image_classify(b,
+                    dst->stage_idx >= 0 && dst->stage_idx < FD_MAX_STAGES ? &out->stage[dst->stage_idx] : NULL,
+                    dst, why, why_size)) return -1;
             if (dst->kind == 1) {
                 // Storage buffer address provenance. These fields are optional for
                 // older results; a missing mapping stays explicit and the runtime
                 // reports the unsupported combination instead of guessing a slot.
-                struct jv f = { NULL, 0 };
+                struct s2a_jv f = { NULL, 0 };
                 uint32_t cb_slot = 0, cb_off = 0, nvn = 0, ubo_ptr = 0, ubo_slot = 0, ubo_off = 0;
                 int has_cb_slot = 0, has_cb_off = 0, has_nvn = 0, has_ubo_ptr = 0;
                 int has_ubo_slot = 0, has_ubo_off = 0, rw = 0, has_rw = 0;
-                if (!obj_find(b, "cbSlot", &f)) {
-                    if (jv_u32(f, &cb_slot)) return fail(why, why_size, "storage cbSlot is not an unsigned integer");
+                uint32_t push_slot = 0, push_off = 0; int has_push_slot = 0, has_push_off = 0;
+                if (!s2a_jv_obj_find(b, "cbSlot", &f)) {
+                    if (s2a_jv_u32(f, &cb_slot)) return fail(why, why_size, "storage cbSlot is not an unsigned integer");
                     has_cb_slot = 1;
                 }
-                if (!obj_find(b, "cbOffset", &f)) {
-                    if (jv_u32(f, &cb_off)) return fail(why, why_size, "storage cbOffset is not an unsigned integer");
+                if (!s2a_jv_obj_find(b, "cbOffset", &f)) {
+                    if (s2a_jv_u32(f, &cb_off)) return fail(why, why_size, "storage cbOffset is not an unsigned integer");
                     has_cb_off = 1;
                 }
-                if (!obj_find(b, "nvnSlot", &f)) {
-                    if (jv_u32(f, &nvn) || nvn >= 16) return fail(why, why_size, "storage nvnSlot is outside 0..15");
+                if (!s2a_jv_obj_find(b, "nvnSlot", &f)) {
+                    if (s2a_jv_u32(f, &nvn) || nvn >= 16) return fail(why, why_size, "storage nvnSlot is outside 0..15");
                     has_nvn = 1;
                 }
-                if (!obj_find(b, "uboPtr", &f)) {
-                    if (jv_u32(f, &ubo_ptr)) return fail(why, why_size, "storage uboPtr is not an unsigned integer");
+                if (!s2a_jv_obj_find(b, "uboPtr", &f)) {
+                    if (s2a_jv_u32(f, &ubo_ptr)) return fail(why, why_size, "storage uboPtr is not an unsigned integer");
                     has_ubo_ptr = 1;
                 }
-                if (!obj_find(b, "uboSlot", &f)) {
-                    if (jv_u32(f, &ubo_slot)) return fail(why, why_size, "storage uboSlot is not an unsigned integer");
+                if (!s2a_jv_obj_find(b, "uboSlot", &f)) {
+                    if (s2a_jv_u32(f, &ubo_slot)) return fail(why, why_size, "storage uboSlot is not an unsigned integer");
                     has_ubo_slot = 1;
                 }
-                if (!obj_find(b, "uboOffset", &f)) {
-                    if (jv_u32(f, &ubo_off)) return fail(why, why_size, "storage uboOffset is not an unsigned integer");
+                if (!s2a_jv_obj_find(b, "uboOffset", &f)) {
+                    if (s2a_jv_u32(f, &ubo_off)) return fail(why, why_size, "storage uboOffset is not an unsigned integer");
                     has_ubo_off = 1;
                 }
-                if (!obj_find(b, "rw", &f)) {
-                    if (jv_bool(f, &rw)) return fail(why, why_size, "storage rw is not a boolean");
+                if (!s2a_jv_obj_find(b, "pushSlot", &f)) {
+                    if (s2a_jv_u32(f, &push_slot)) return fail(why, why_size, "storage pushSlot is not an unsigned integer");
+                    has_push_slot = 1;
+                }
+                if (!s2a_jv_obj_find(b, "pushOffset", &f)) {
+                    if (s2a_jv_u32(f, &push_off)) return fail(why, why_size, "storage pushOffset is not an unsigned integer");
+                    has_push_off = 1;
+                }
+                if (!s2a_jv_obj_find(b, "rw", &f)) {
+                    if (s2a_jv_bool(f, &rw)) return fail(why, why_size, "storage rw is not a boolean");
                     has_rw = 1;
                 }
                 if (!has_rw) return fail(why, why_size, "storage rw fact is missing");
@@ -343,6 +452,14 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
                 } else if (has_ubo_ptr) {
                     dst->storage_kind = 3;
                     dst->storage_slot = ubo_ptr < 16 ? (int8_t)ubo_ptr : -1;
+                } else if (has_push_slot || has_push_off) {
+                    // NVN2 推常量槽 k（c[24 + k]）里的 {地址, 大小}：槽 0..7、偏移 4 字节对齐且地址 8 字节落在 256 字节槽内，cbSlot / cbOffset 必须与之一致
+                    if (!has_push_slot || !has_push_off || push_slot >= 8 || (push_off & 3) || push_off + 8 > 256 ||
+                        (has_cb_slot && cb_slot != 24 + push_slot) || (has_cb_off && cb_off != push_off))
+                        return fail(why, why_size, "storage push slot/offset mapping is invalid");
+                    dst->storage_kind = 4;
+                    dst->storage_slot = (int8_t)push_slot;
+                    dst->storage_cb_offset = (int32_t)push_off;
                 }
             }
             out->binding_count++;
@@ -350,20 +467,79 @@ int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd
     }
 
     out->support_bytes = SUPPORT_DEFAULT_BYTES;
-    struct jv support;
-    if (!obj_find(content, "supportLayout", &support) && jv_is_object(support)) {
-        struct jv required;
+    struct s2a_jv support;
+    if (!s2a_jv_obj_find(content, "supportLayout", &support) && s2a_jv_is_object(support)) {
+        struct s2a_jv required;
         uint32_t required_v = 0;
-        if (!obj_find(support, "requiredSize", &required) && !jv_u32(required, &required_v) && required_v)
+        if (!s2a_jv_obj_find(support, "requiredSize", &required) && !s2a_jv_u32(required, &required_v) && required_v)
             out->support_bytes = required_v;
     }
     if (out->support_bytes < SUPPORT_DEFAULT_BYTES) return fail(why, why_size, "support layout is smaller than the compiler layout");
-    if (!out->stage[0].present || !out->stage[1].present) return fail(why, why_size, "program is not a vs+fs program");
+    if (!out->stage[0].present) return fail(why, why_size, "program has no vertex stage");
+    if (!out->stage[1].present && !allow_vs_only) return fail(why, why_size, "program is not a vs+fs program");
+    return 0;
+}
+
+// SPIR-V 里某种存储类（1 Input / 3 Output）的用户接口变量占的 Location 位（位 i = Location i）。0 = 认得全；-1 = 认不全；NVK_LINK_NOMEM = 内存不足。
+//   内建（变量自己带 BuiltIn，或指向的结构体成员带 BuiltIn，如 gl_PerVertex）不算用户接口。
+static int spv_io_locations(const uint8_t *spv, size_t bytes, uint32_t storage, uint64_t *mask) {
+    enum { OP_TYPE_MATRIX = 24, OP_TYPE_ARRAY = 28, OP_TYPE_RTARRAY = 29, OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32,
+           OP_VARIABLE = 59, OP_DECORATE = 71, OP_MEMBER_DECORATE = 72, DEC_BUILTIN = 11, DEC_LOCATION = 30 };
+    *mask = 0;
+    if (!spv || bytes < 20 || bytes % 4) return -1;
+    const size_t n = bytes / 4;
+    uint32_t w0; memcpy(&w0, spv, 4);
+    if (w0 != 0x07230203u) return -1;
+    uint32_t bound; memcpy(&bound, spv + 12, 4);
+    if (!bound || bound > (1u << 22)) return -1;
+    // 每个 id 一个字节的性质：位 0 BuiltIn，位 1 带内建成员的结构体，位 2 数组 / 矩阵 / 结构体（复合接口），位 3 有 Location；loc 存位置号
+    uint8_t *f = calloc(bound, 1); uint32_t *loc = calloc(bound, sizeof *loc); uint32_t *pointee = calloc(bound, sizeof *pointee);
+    if (!f || !loc || !pointee) { free(f); free(loc); free(pointee); return NVK_LINK_NOMEM; }
+    int rc = 0;
+    for (size_t i = 5; i < n;) {
+        uint32_t ins; memcpy(&ins, spv + 4 * i, 4);
+        uint32_t wc = ins >> 16, op = ins & 0xffffu;
+        if (!wc || i + wc > n) { rc = -1; break; }
+        uint32_t a[4] = {0, 0, 0, 0};
+        for (uint32_t k = 1; k < wc && k <= 4; k++) memcpy(&a[k - 1], spv + 4 * (i + k), 4);
+        if (op == OP_DECORATE && wc >= 3 && a[0] < bound) {
+            if (a[1] == DEC_BUILTIN) f[a[0]] |= 1;
+            else if (a[1] == DEC_LOCATION && wc >= 4) { f[a[0]] |= 8; loc[a[0]] = a[2]; }
+        } else if (op == OP_MEMBER_DECORATE && wc >= 4 && a[0] < bound && a[2] == DEC_BUILTIN) f[a[0]] |= 2;
+        else if ((op == OP_TYPE_ARRAY || op == OP_TYPE_RTARRAY) && wc >= 3 && a[0] < bound && a[1] < bound) {
+            f[a[0]] |= 4 | (f[a[1]] & 2); pointee[a[0]] = a[1];
+        } else if ((op == OP_TYPE_STRUCT || op == OP_TYPE_MATRIX) && wc >= 2 && a[0] < bound) f[a[0]] |= 4;
+        else if (op == OP_TYPE_POINTER && wc >= 4 && a[0] < bound && a[2] < bound) pointee[a[0]] = a[2];
+        else if (op == OP_VARIABLE && wc >= 4 && a[0] < bound && a[1] < bound && a[2] == storage) {
+            const uint32_t var = a[1], ty = pointee[a[0]];
+            if (f[var] & 1) { i += wc; continue; }                          // 内建变量
+            if (ty && ty < bound && (f[ty] & 2)) { i += wc; continue; }    // 内建块（gl_PerVertex，含其数组）
+            if (!(f[var] & 8) || loc[var] >= 64 || (ty && ty < bound && (f[ty] & 4))) { rc = -1; break; }   // 没位置号 / 超范围 / 复合接口：认不全
+            *mask |= 1ull << loc[var];
+        }
+        i += wc;
+    }
+    free(f); free(loc); free(pointee);
+    return rc;
+}
+
+int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const uint8_t *fragment, size_t fragment_bytes, uint64_t *missing) {
+    uint64_t out = 0, in = 0;
+    if (missing) *missing = 0;
+    int rc = spv_io_locations(producer, producer_bytes, 3, &out);
+    if (!rc) rc = spv_io_locations(fragment, fragment_bytes, 1, &in);
+    if (rc) return rc == NVK_LINK_NOMEM ? NVK_LINK_NOMEM : 1;
+    if (!(in & ~out)) return 1;
+    if (missing) *missing = in & ~out;
     return 0;
 }
 
 void nvn_vk_program_free(struct fd_program *p) {
-    for (int i = 0; i < FD_MAX_STAGES; i++) { free(p->stage[i].spirv); p->stage[i].spirv = NULL; }
+    for (int i = 0; i < FD_MAX_STAGES; i++) {
+        free(p->stage[i].images); p->stage[i].images = NULL;
+        p->stage[i].images_scanned = 0;
+        free(p->stage[i].spirv); p->stage[i].spirv = NULL;
+    }
 }
 
 /* The graphics reader above is deliberately unchanged. Compute validates the
@@ -372,29 +548,29 @@ void nvn_vk_program_free(struct fd_program *p) {
 #include "direct/json.h"
 #include <limits.h>
 
-static int compute_unique_fields(struct jv object) {
-    if (!jv_is_object(object)) return -1;
+static int compute_unique_fields(struct s2a_jv object) {
+    if (!s2a_jv_is_object(object)) return -1;
     char keys[S2A_JSON_MAX_FIELDS][64];
     int count = 0;
     const char *p = object.p + 1, *end = object.p + object.n - 1;
-    while ((p = jv_ws(p, end)) < end) {
+    while ((p = s2a_jv_ws(p, end)) < end) {
         const char *key_end, *value_end;
-        if (count == S2A_JSON_MAX_FIELDS || jv_scan(p, end, &key_end)) return -1;
-        struct jv key = {p, (size_t)(key_end - p)};
-        if (jv_str(key, keys[count], sizeof keys[count])) return -1;
+        if (count == S2A_JSON_MAX_FIELDS || s2a_jv_scan(p, end, &key_end)) return -1;
+        struct s2a_jv key = {p, (size_t)(key_end - p)};
+        if (s2a_jv_str(key, keys[count], sizeof keys[count])) return -1;
         /* Escaped field names are not emitted by the compiler. Reject rather
          * than compare a partially decoded Unicode spelling as another key. */
         if (memchr(key.p, '\\', key.n)) return -1;
         for (int i = 0; i < count; ++i) if (!strcmp(keys[i], keys[count])) return -1;
         count++;
-        p = jv_ws(key_end, end);
-        if (p >= end || *p != ':' || jv_scan(p + 1, end, &value_end)) return -1;
-        p = jv_ws(value_end, end);
+        p = s2a_jv_ws(key_end, end);
+        if (p >= end || *p != ':' || s2a_jv_scan(p + 1, end, &value_end)) return -1;
+        p = s2a_jv_ws(value_end, end);
         if (p < end && *p == ',') p++;
     }
     return 0;
 }
-static int compute_u32(struct jv v, uint32_t *out) {
+static int compute_u32(struct s2a_jv v, uint32_t *out) {
     if (!v.n || (v.n > 1 && v.p[0] == '0')) return -1;
     uint64_t value = 0;
     for (size_t i = 0; i < v.n; ++i) {
@@ -405,13 +581,13 @@ static int compute_u32(struct jv v, uint32_t *out) {
     *out = (uint32_t)value;
     return 0;
 }
-static int compute_string_is(struct jv object, const char *key, const char *expected) {
-    struct jv v;
+static int compute_string_is(struct s2a_jv object, const char *key, const char *expected) {
+    struct s2a_jv v;
     char text[64];
-    return !obj_find(object, key, &v) && !jv_str(v, text, sizeof text) && !strcmp(text, expected);
+    return !s2a_jv_obj_find(object, key, &v) && !s2a_jv_str(v, text, sizeof text) && !strcmp(text, expected);
 }
-static int compute_spirv(struct jv v, struct fd_stage *stage) {
-    if (!jv_is_string(v) || v.n < 6) return -1;
+static int compute_spirv(struct s2a_jv v, struct fd_stage *stage) {
+    if (!s2a_jv_is_string(v) || v.n < 6) return -1;
     const char *p = v.p + 1;
     size_t n = v.n - 2, pad = 0;
     if (n % 4) return -1;
@@ -430,24 +606,31 @@ static int compute_spirv(struct jv v, struct fd_stage *stage) {
 }
 void nvn_vk_program_free_compute(struct nvn_vk_compute_program *p) {
     if (!p) return;
+    free(p->stage.images);
     free(p->stage.spirv);
     memset(p, 0, sizeof *p);
 }
 /* Compute-only source mapping. Do not interpret translator allocation order as an NVN slot. */
-static int compute_storage(struct jv b, struct nvn_vk_compute_storage *s) {
-    struct jv v;
+static int compute_storage(struct s2a_jv b, struct nvn_vk_compute_storage *s) {
+    struct s2a_jv v;
     uint32_t nvn = 0, ptr = 0, ubo = 0, off = 0;
-    if (obj_find(b, "rw", &v)) return -1;
+    if (s2a_jv_obj_find(b, "rw", &v)) return -1;
     if (v.n == 4 && !memcmp(v.p, "true", 4)) s->writable = 1;
     else if (v.n != 5 || memcmp(v.p, "false", 5)) return -1;
-    if (obj_find(b, "cbSlot", &v) || compute_u32(v, &s->cb_slot) || s->cb_slot > 255 ||
-        obj_find(b, "cbOffset", &v) || compute_u32(v, &s->cb_offset) || s->cb_offset > 65535u * 4u)
+    if (s2a_jv_obj_find(b, "cbSlot", &v) || compute_u32(v, &s->cb_slot) || s->cb_slot > 255 ||
+        s2a_jv_obj_find(b, "cbOffset", &v) || compute_u32(v, &s->cb_offset) || s->cb_offset > 65535u * 4u)
         return -1;
-    int hn = !obj_find(b, "nvnSlot", &v); if (hn && compute_u32(v, &nvn)) return -1;
-    int hp = !obj_find(b, "uboPtr", &v); if (hp && compute_u32(v, &ptr)) return -1;
-    int hu = !obj_find(b, "uboSlot", &v); if (hu && compute_u32(v, &ubo)) return -1;
-    int ho = !obj_find(b, "uboOffset", &v); if (ho && compute_u32(v, &off)) return -1;
-    if (hn + hp + hu != 1 || hu != ho || (s->cb_offset & 3u)) return -1;
+    int hn = !s2a_jv_obj_find(b, "nvnSlot", &v); if (hn && compute_u32(v, &nvn)) return -1;
+    int hp = !s2a_jv_obj_find(b, "uboPtr", &v); if (hp && compute_u32(v, &ptr)) return -1;
+    int hu = !s2a_jv_obj_find(b, "uboSlot", &v); if (hu && compute_u32(v, &ubo)) return -1;
+    int ho = !s2a_jv_obj_find(b, "uboOffset", &v); if (ho && compute_u32(v, &off)) return -1;
+    uint32_t q = 0, qo = 0;
+    int hq = !s2a_jv_obj_find(b, "pushSlot", &v); if (hq && compute_u32(v, &q)) return -1;
+    int hqo = !s2a_jv_obj_find(b, "pushOffset", &v); if (hqo && compute_u32(v, &qo)) return -1;
+    if (hn + hp + hu + hq != 1 || hu != ho || hq != hqo || (s->cb_offset & 3u)) return -1;
+    if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256) {   // NVN2 推常量槽 q 内 {地址, 大小}（c[24 + q]）
+        s->mapping = NVK_STORAGE_PUSH; s->index = q; s->offset = qo; return 0;
+    }
     if (hn && s->cb_slot == 0 && s->cb_offset >= 0x310 && s->cb_offset < 0x410 &&
         !(s->cb_offset & 15u) && nvn == (s->cb_offset - 0x310) / 16u) {
         s->mapping = NVK_STORAGE_NVN; s->index = nvn; return 0;
@@ -461,43 +644,93 @@ static int compute_storage(struct jv b, struct nvn_vk_compute_storage *s) {
     }
     return -1;
 }
+/* #1594 片 7 / 片 10：计算阶段的类型 3 句柄（采样器池下标是着色器里的立即数 constSampler）。贴图字两种来源，合同与图形片 2 / 片 3 同一份：
+ *   * c2 分离贴图表（片 7）：slot = 偶数字 90..344，不带 uboSlot / uboOffset；
+ *   * 游戏 UBO（片 10）：平铺的 uboSlot 0..15 + uboOffset（4 字节对齐、不超过 0xFFFF），不带 slot；
+ * 两种都要：v2、单个贴图、constSampler 0..4095（csamp 是它的值），且不带 samp_slot / uboHandle / sampler（贴图字来源要唯一、采样器来源要唯一）。
+ * 返回 0 = c2 来源成立；1 = 游戏 UBO 来源成立（*ubo_slot / *ubo_off 填好）；-1 = 形态不接，调用方具名拒——
+ * 缺来源 / 两种来源并存 / 奇字 / 越界 / 不是贴图。只给 uboSlot / uboOffset 不带 constSampler（组合句柄的 UBO 来源）不进这里，计算侧仍拒（见调用处的存储来源字段检查）。 */
+static int compute_const_sampler(struct s2a_jv b, struct s2a_jv csamp, int v2, int kind, uint32_t *imm, uint32_t *ubo_slot, uint32_t *ubo_off) {
+    struct s2a_jv v, sv, us, uo;
+    uint32_t slot;
+    *ubo_slot = *ubo_off = 0;
+    if (!v2 || kind != 2 || compute_u32(csamp, imm) || *imm > 4095u) return -1;
+    if (!s2a_jv_obj_find(b, "samp_slot", &v) || !s2a_jv_obj_find(b, "uboHandle", &v) || !s2a_jv_obj_find(b, "sampler", &v)) return -1;
+    const int has_slot = !s2a_jv_obj_find(b, "slot", &sv);
+    const int has_ubo = !s2a_jv_obj_find(b, "uboSlot", &us);
+    const int has_off = !s2a_jv_obj_find(b, "uboOffset", &uo);
+    if (has_slot == has_ubo || has_ubo != has_off) return -1;   // 恰好一种来源；uboSlot 与 uboOffset 成对
+    if (has_slot) return compute_u32(sv, &slot) || slot < 90 || slot >= 346 || (slot & 1u) ? -1 : 0;
+    if (compute_u32(us, ubo_slot) || *ubo_slot >= 16u || compute_u32(uo, ubo_off) || *ubo_off > 0xffffu || (*ubo_off & 3u)) return -1;
+    return 1;
+}
+/* 整池数组绑定（pool = "texture" / "sampler"）：整个 NVN 贴图池 / 采样器池当一个描述符数组（编译器 ResolvePoolSlots，
+ * 着色器按运行时下标取句柄、追不到槽时的回退）。合同与图形阶段同一份（nvn_vk_program_parse 的 pool 分支）：只认 v2 的贴图绑定、
+ * 不带任何槽位来源，count 是池长 2..0xfffe（布局项 count 是 16 位，还要一项表尾 dummy）；计算侧另要求 stage 是 cs，
+ * 且不带存储来源字段 / 每组字节数。形状不对整份拒，不退化成「从槽 0 起的数组」。返回 NULL = 已填好 dst，否则是拒绝原因。 */
+static const char *compute_pool_binding(struct s2a_jv b, struct s2a_jv pool, int v2, uint32_t count, struct fd_binding *dst) {
+    static const char *const forbidden[] = {
+        "slot", "samp_slot", "constSampler", "uboSlot", "uboOffset", "uboHandle",   /* 槽位 / 句柄来源 */
+        "rw", "cbSlot", "cbOffset", "nvnSlot", "uboPtr", "pushSlot", "pushOffset",    /* 存储来源 */
+        "bytesPerGroup" };                                                            /* spill */
+    char text[16];
+    struct s2a_jv extra;
+    if (s2a_jv_str(pool, text, sizeof text) || (strcmp(text, "texture") && strcmp(text, "sampler")))
+        return "compute pool array: pool is neither texture nor sampler";
+    if (!v2) return "compute pool array needs a v2 result";
+    if (dst->kind != 2 || dst->is_support) return "compute pool array on a non-texture binding";
+    if (!compute_string_is(b, "stage", "cs")) return "compute pool array binding stage is not cs";
+    if (count < 2 || count > 0xfffe) return "compute pool array length is outside 2..65534";
+    for (unsigned k = 0; k < sizeof forbidden / sizeof forbidden[0]; ++k)
+        if (!s2a_jv_obj_find(b, forbidden[k], &extra)) return "compute pool array binding carries a slot or storage source field";
+    dst->pool = (uint8_t)(strcmp(text, "texture") ? 2 : 1);
+    dst->count = (uint16_t)count;
+    snprintf(dst->stage, sizeof dst->stage, "cs");
+    dst->stage_idx = 5;   /* NVN CS index, same as the other compute bindings. */
+    dst->slot = -1; dst->ubo_slot = -1; dst->tex_slot = -1; dst->samp_slot = -1;
+    return NULL;
+}
 int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     struct nvn_vk_compute_program *out, char *why, size_t why_size) {
     if (!bytes || !out) return fail(why, why_size, "compute result arguments are missing");
     memset(out, 0, sizeof *out);
     s2a_json_object *syntax = malloc(sizeof *syntax);
     if (!syntax) return fail(why, why_size, "compute JSON allocation failed");
-    int rc = s2a_json_parse_object(bytes, length, syntax, why, why_size);
+    // 计算结果是「程序」级文档：大核（空轨 2nd 运行时那支约 9800 条指令的计算核）的 SPIR-V base64 加依赖列表超过 1 MiB 是正常体量。
+    //   上限取跨局程序缓存单条上限（program_cache.c PCACHE_MAX_PAYLOAD 64 MiB）：缓存装得下的结果就要解析得了。图形结果解析本来就不走这道校验。
+    int rc = s2a_json_parse_object_max(bytes, length, NVK_PROGRAM_RESULT_MAX_BYTES, syntax, why, why_size);
     free(syntax);
     if (rc) return -1;
-    struct jv top = {(const char *)bytes, length}, content, stages, st, spirv, bindings, support;
+    struct s2a_jv top = {(const char *)bytes, length}, content, stages, st, spirv, bindings, support;
 #define CS_FAIL(text) do { nvn_vk_program_free_compute(out); return fail(why, why_size, text); } while (0)
-    if (!compute_string_is(top, "schema", "s2a-direct-program-v1")) CS_FAIL("compute result schema mismatch");
-    if (obj_find(top, "content", &content) || compute_unique_fields(content)) CS_FAIL("compute content fields invalid");
-    if (!compute_string_is(content, "contract", "s2a-direct-program-content-v1") ||
+    int v2 = compute_string_is(top, "schema", "s2a-direct-program-v2");
+    if (!v2 && !compute_string_is(top, "schema", "s2a-direct-program-v1")) CS_FAIL("compute result schema mismatch");
+    if (s2a_jv_obj_find(top, "content", &content) || compute_unique_fields(content)) CS_FAIL("compute content fields invalid");
+    if (!compute_string_is(content, "contract", v2 ? "s2a-direct-program-content-v2" : "s2a-direct-program-content-v1") ||
         !compute_string_is(content, "kind", "compute")) CS_FAIL("result is not compute content");
-    struct jv alignment;
-    if (obj_find(content, "hasUnalignedStorageBuffer", &alignment)) CS_FAIL("compute storage alignment fact missing");
+    struct s2a_jv alignment;
+    if (s2a_jv_obj_find(content, "hasUnalignedStorageBuffer", &alignment)) CS_FAIL("compute storage alignment fact missing");
     if (alignment.n == 4 && !memcmp(alignment.p, "true", 4)) out->has_unaligned_storage_buffer = 1;
     else if (alignment.n != 5 || memcmp(alignment.p, "false", 5)) CS_FAIL("compute storage alignment fact must be boolean");
-    struct jv reads;
-    if (obj_find(content, "c0Reads", &reads)) CS_FAIL("compute c0 reads are missing");
+    struct s2a_jv reads;
+    if (s2a_jv_obj_find(content, "c0Reads", &reads)) CS_FAIL("compute c0 reads are missing");
     int read_count;
-    if (jv_is_null(reads)) {
+    if (s2a_jv_is_null(reads)) {
         // 分析器给不出读集：运行时按完整驱动 c0 布局填（dispatch 尺寸 + UBO 表 + storage 表），
         // 这些表的值全都来自本次 dispatch 的真实状态，不需要“猜”。
         out->c0_reads_unknown = 1;
         read_count = 0;
     } else {
-        read_count = arr_count(reads);
+        read_count = s2a_jv_arr_count(reads);
         if (read_count < 0 || read_count > NVK_COMPUTE_C0_MAX_READS)
             CS_FAIL("compute c0 reads are unknown or excessive");
     }
+    struct s2a_jv_it reads_it2; s2a_jv_arr_begin(reads, &reads_it2);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < read_count; ++i) {
-        struct jv pair, off, size;
+        struct s2a_jv pair, off, size;
         struct nvn_vk_c0_read *r = &out->c0_reads[i];
-        if (arr_item(reads, i, &pair) || arr_count(pair) != 2 ||
-            arr_item(pair, 0, &off) || arr_item(pair, 1, &size) ||
+        if (s2a_jv_arr_next(&reads_it2, &pair) != 1 || s2a_jv_arr_count(pair) != 2 ||
+            s2a_jv_arr_item(pair, 0, &off) || s2a_jv_arr_item(pair, 1, &size) ||
             compute_u32(off, &r->offset) || compute_u32(size, &r->size) || !r->size)
             CS_FAIL("compute c0 read range is invalid");
         uint32_t begin = 0;
@@ -510,26 +743,38 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         }
     }
     out->c0_read_count = (uint32_t)read_count;
-    if (obj_find(content, "stages", &stages) || arr_count(stages) != 1 ||
-        arr_item(stages, 0, &st) || compute_unique_fields(st) ||
+    if (s2a_jv_obj_find(content, "stages", &stages) || s2a_jv_arr_count(stages) != 1 ||
+        s2a_jv_arr_item(stages, 0, &st) || compute_unique_fields(st) ||
         !compute_string_is(st, "stage", "cs")) CS_FAIL("compute requires exactly one CS stage");
-    if (obj_find(st, "spirv", &spirv) || compute_spirv(spirv, &out->stage)) CS_FAIL("compute SPIR-V is invalid");
-    struct jv mask;
-    if (!obj_find(st, "attributeReadMask", &mask) &&
+    if (s2a_jv_obj_find(st, "spirv", &spirv) || compute_spirv(spirv, &out->stage)) CS_FAIL("compute SPIR-V is invalid");
+    struct s2a_jv mask;
+    if (!s2a_jv_obj_find(st, "attributeReadMask", &mask) &&
         (compute_u32(mask, &out->stage.attr_mask) || out->stage.attr_mask)) CS_FAIL("compute vertex attribute mask is invalid");
-    if (obj_find(content, "bindings", &bindings)) CS_FAIL("compute bindings are missing");
-    int count = arr_count(bindings);
+    if (s2a_jv_obj_find(content, "bindings", &bindings)) CS_FAIL("compute bindings are missing");
+    int count = s2a_jv_arr_count(bindings);
     if (count < 0 || count > FD_MAX_BINDINGS) CS_FAIL("compute binding count exceeds limit");
+    struct s2a_jv_it bindings_it2; s2a_jv_arr_begin(bindings, &bindings_it2);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < count; ++i) {
-        struct jv b, value;
-        if (arr_item(bindings, i, &b) || compute_unique_fields(b)) CS_FAIL("compute binding fields invalid");
+        struct s2a_jv b, value;
+        if (s2a_jv_arr_next(&bindings_it2, &b) != 1 || compute_unique_fields(b)) CS_FAIL("compute binding fields invalid");
         struct fd_binding *dst = &out->bindings[i];
         uint32_t u;
-        if (obj_find(b, "set", &value) || compute_u32(value, &u) || u > 3) CS_FAIL("compute descriptor set invalid");
+        if (s2a_jv_obj_find(b, "set", &value) || compute_u32(value, &u) || u > 3) CS_FAIL("compute descriptor set invalid");
         dst->set = (int)u;
-        if (obj_find(b, "binding", &value) || compute_u32(value, &u) || u > INT_MAX) CS_FAIL("compute binding number invalid");
+        if (s2a_jv_obj_find(b, "binding", &value) || compute_u32(value, &u) || u > INT_MAX) CS_FAIL("compute binding number invalid");
         dst->binding = (int)u;
-        if (obj_find(b, "count", &value) || compute_u32(value, &u) || u != 1) CS_FAIL("compute descriptor arrays are unsupported");
+        if (s2a_jv_obj_find(b, "count", &value) || compute_u32(value, &u) || !u) CS_FAIL("compute binding count is invalid");
+        // 整池数组（带 pool 字段）的 count 是池长，不走下面「普通数组」的上限；它的形状在后面 compute_pool_binding 里整体核
+        struct s2a_jv pool_v = { NULL, 0 };
+        const int has_pool = !s2a_jv_obj_find(b, "pool", &pool_v);
+        if (!has_pool && u > FD_MAX_ARRAY_ELEMENTS) {
+            char message[128]; snprintf(message, sizeof message, "stage cs descriptor array length=%u exceeds %u", u, FD_MAX_ARRAY_ELEMENTS);
+            nvn_vk_program_free_compute(out);
+            fail(why, why_size, message);
+            return NVK_PROGRAM_ARRAY_UNSUPPORTED;
+        }
+        if (!has_pool && u != 1) CS_FAIL("compute descriptor arrays are unsupported");
+        dst->count = 1;
         for (int j = 0; j < i; ++j)
             if (out->bindings[j].set == dst->set && out->bindings[j].binding == dst->binding) CS_FAIL("duplicate compute binding");
         dst->is_support = (uint8_t)compute_string_is(b, "kind", "support");
@@ -537,7 +782,33 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         else if (compute_string_is(b, "kind", "storage")) dst->kind = 1;
         else if (compute_string_is(b, "kind", "texture")) dst->kind = 2;
         else if (compute_string_is(b, "kind", "image")) dst->kind = 3;
+        else if (compute_string_is(b, "kind", "spill")) dst->kind = 4;
         else CS_FAIL("unknown compute binding kind");
+        if (has_pool) {   // 整池数组（计算分发按池建快照绑整表，回放 rp_dispatch）：形状整体核、自己收口，不进下面的槽位 / 来源检查，也不当成普通贴图数组
+            const char *bad = compute_pool_binding(b, pool_v, v2, u, dst);
+            if (bad) CS_FAIL(bad);
+            out->binding_count++;
+            continue;
+        }
+        // #1594 片 7 / 片 10：类型 3 句柄（采样器池下标是着色器里的立即数）。计算侧接两种贴图字来源——c2 分离贴图表（片 7）与游戏 UBO（片 10），
+        //   合同同图形片 2 / 片 3（compute_const_sampler）；别的形态——两种来源并存、缺来源、越界、奇字、与 samp_slot 并存、不是贴图——一律拒，
+        //   带 constSampler 的计算绑定不能被当成「没有 samp_slot = 采样器取同字高位」绑成错的采样器。
+        //   放在 slot 等检查之前，原因才不会被别的拒绝盖住。
+        uint32_t csamp_v = 0, csamp_ubo_slot = 0, csamp_ubo_off = 0; int has_csamp = 0, csamp_ubo = 0;
+        { struct s2a_jv csamp;
+          if (!s2a_jv_obj_find(b, "constSampler", &csamp)) {
+              const int form = compute_const_sampler(b, csamp, v2, dst->kind, &csamp_v, &csamp_ubo_slot, &csamp_ubo_off);
+              if (form < 0) CS_FAIL("compute constant sampler source is invalid");
+              has_csamp = 1; csamp_ubo = form == 1;
+          } }
+        {   // 每线程组字节数只属于 spill；spill 必须带、且 4 字节对齐、不超过客体上限 48 KiB；整个程序最多一个
+            struct s2a_jv per; int has_per = !s2a_jv_obj_find(b, "bytesPerGroup", &per);
+            if (dst->kind == 4) {
+                if (!has_per || compute_u32(per, &u) || !u || (u & 3) || u > 48u * 1024u) CS_FAIL("compute spill bytesPerGroup is missing or invalid");
+                if (out->spill_bytes) CS_FAIL("compute program has more than one spill binding");
+                out->spill_bytes = u;
+            } else if (has_per) CS_FAIL("compute non-spill binding carries bytesPerGroup");
+        }
         // texture (kind 2) 是 compute 的一等资源：slot 就是 NVN c2 组合纹理表里的 handleIndex，
         // 下面按 8+2*slot 校验并换算出 NVN 纹理槽。存储图像（kind 3）还没接：显式拒绝并把
         // set/binding/handleIndex 写进原因（不绑定占位图像、不静默丢一条描述符）。
@@ -545,10 +816,12 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         // 不能“忽略多余字段”放行（否则编译期的地址映射和运行期绑定的对象会不是同一个）。
         if (dst->kind != 1) {
             static const char *const storage_only[] = {
-                "rw", "cbSlot", "cbOffset", "nvnSlot", "uboPtr", "uboSlot", "uboOffset" };
+                "rw", "cbSlot", "cbOffset", "nvnSlot", "uboPtr", "uboSlot", "uboOffset", "pushSlot", "pushOffset" };
             for (unsigned k = 0; k < sizeof storage_only / sizeof storage_only[0]; ++k) {
-                struct jv extra;
-                if (!obj_find(b, storage_only[k], &extra))
+                struct s2a_jv extra;
+                // 片 10：游戏 UBO 来源的类型 3 句柄带平铺的 uboSlot / uboOffset，已在 compute_const_sampler 里成对核过；没带 constSampler 的仍按拼错的绑定拒
+                if (csamp_ubo && (!strcmp(storage_only[k], "uboSlot") || !strcmp(storage_only[k], "uboOffset"))) continue;
+                if (!s2a_jv_obj_find(b, storage_only[k], &extra))
                     CS_FAIL("compute non-storage binding carries a storage mapping field");
             }
         }
@@ -557,31 +830,44 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         snprintf(dst->stage, sizeof dst->stage, "%s", stage);
         dst->stage_idx = dst->is_support ? -1 : 5; /* NVN CS index, not identity texture enum. */
         dst->slot = -1;
-        if (!obj_find(b, "slot", &value)) {
+        if (!s2a_jv_obj_find(b, "slot", &value)) {
             if (compute_u32(value, &u) || u > INT_MAX) CS_FAIL("compute guest slot invalid");
             dst->slot = (int)u;
         }
-        if (!dst->is_support && dst->kind != 1 && dst->slot < 0) CS_FAIL("compute binding has no reflected guest slot");
-        if (dst->kind == 3) {
+        if (dst->kind == 4 && dst->slot >= 0) CS_FAIL("compute spill binding carries a guest slot");
+        if (!dst->is_support && dst->kind != 1 && dst->kind != 4 && dst->slot < 0 && !csamp_ubo) CS_FAIL("compute binding has no reflected guest slot");   // 片 10：游戏 UBO 来源的类型 3 句柄没有槽，来源由 compute_const_sampler 核过
+        // 图像（kind 3）：handleIndex 指驱动 c2 图像句柄表（字节 0x120 起 8 槽 × 8 字节 = 4 字节字下标 72..86 偶数，
+        //   同 iOS nvn_mtl.m C2_IMG / tex_slot_h），NVN 图像槽 = (handleIndex − 72) / 2；回放按 BindImage 的槽取（rp_draw NVN_RB_IMG）
+        if (dst->kind == 3 && (dst->slot < 72 || dst->slot >= 88 || (dst->slot & 1))) {
             char message[160];
             snprintf(message, sizeof message,
-                "compute descriptor unsupported: set=%d binding=%d kind=image handleIndex=%d",
+                "compute image handleIndex outside the c2 image slots: set=%d binding=%d handleIndex=%d",
                 dst->set, dst->binding, dst->slot);
             CS_FAIL(message);
         }
         dst->ubo_slot = -1;
-        dst->tex_slot = -1;
+        dst->tex_slot = -1; dst->samp_slot = -1;
+        struct s2a_jv samp;
+        int has_samp = !s2a_jv_obj_find(b, "samp_slot", &samp);
+        if (has_samp) {
+            uint32_t sv;
+            if (!v2 || dst->kind != 2 || compute_u32(samp, &sv) || sv >= 128 ||
+                dst->slot < 90 || dst->slot >= 346 || (dst->slot & 1)) CS_FAIL("compute separate sampler source invalid");
+            dst->samp_slot = (int16_t)sv;
+        }
+        if (has_csamp) {   // 采样器 = 着色器里的立即数池下标；samp_slot 仍为 -1，不进 c2 采样器表（回放：采样器号 = 贴图字高 12 位 | 池下标，再加池起点）
+            dst->samp_src = FD_SAMP_ID; dst->samp_val = (uint16_t)csamp_v; dst->samp_pool = 1;
+        }
+        if (csamp_ubo) {   // 片 10：贴图字在游戏 UBO（NVN UBO 号 = uboSlot、字节偏移 = uboOffset，同图形片 3 的 tex_u）；没有槽，采样器字不读（samp_u 清零）
+            memset(&dst->tex_u, 0, sizeof dst->tex_u); memset(&dst->samp_u, 0, sizeof dst->samp_u);
+            dst->tex_u.slot = (uint8_t)csamp_ubo_slot; dst->tex_u.offset = (uint16_t)csamp_ubo_off;
+            dst->tex_ubo = 1;
+        }
         if (dst->kind == 0 && !dst->is_support) {
             // NVN cbuf 语义（与图形侧 nvn_vk_first_draw.c 同一套）：0 = c0/support、1 = c1 常量段、
-            // 2 = 纹理句柄表（还没实现）、3..18 = 用户 uniform（NVN 槽 = cbuf−3）。
-            if (dst->slot == 2) {
-                char message[160];
-                snprintf(message, sizeof message,
-                    "compute c2 texture-handle bank used as a uniform buffer is not implemented: set=%d binding=%d",
-                    dst->set, dst->binding);
-                CS_FAIL(message);
-            }
-            if (dst->slot != 0 && dst->slot != 1 && (dst->slot < 3 || dst->slot > 18)) {
+            // 2 = 驱动句柄表、3..18 = 用户 uniform（NVN 槽 = cbuf−3）、24..31 = NVN2 推常量槽 cbuf−24（nvn2_cmd.h NVN2_PUSH_BANK；计算推常量区由 Ampere 前端映到 c[24]，layout_ent 映 NVN_RB_PUSH）。
+            // slot 2 = 驱动句柄表 c2 被当常量缓冲读（同图形：layout_ent 映射成 NVN_RB_DRV2，回放按完整驱动表 0xA00 填）。
+            if (dst->slot != 0 && dst->slot != 1 && dst->slot != 2 && (dst->slot < 3 || dst->slot > 18) && (dst->slot < 24 || dst->slot > 31)) {
                 // 越界必须能定位：槽号 + set/binding。
                 char message[160];
                 snprintf(message, sizeof message,
@@ -593,45 +879,66 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         }
         if (dst->kind == 1 && (dst->slot != -1 || compute_storage(b, &out->storage[i])))
             CS_FAIL("compute storage source mapping is unknown or inconsistent");
+        if (dst->kind == 3) {
+            dst->tex_slot = (int16_t)((dst->slot - 72) / 2);   // 图像槽（复用 tex_slot 字段，见上）
+            if (image_classify(b, &out->stage, dst, why, why_size)) {
+                nvn_vk_program_free_compute(out);
+                return -1;
+            }
+        }
         if (dst->kind == 2) {
-            if (dst->slot < 8 || dst->slot >= 72 || (dst->slot & 1)) CS_FAIL("compute texture slot outside recorded range");
-            dst->tex_slot = (int8_t)((dst->slot - 8) / 2);
+            if (csamp_ubo) dst->tex_slot = -1;   // 句柄在游戏 UBO 里：没有 NVN 贴图槽（回放按 tex_u 逐笔读字）
+            else if (has_samp) dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);
+            else if (dst->slot >= 72 && dst->slot < 88 && !(dst->slot & 1)) {
+                // 按贴图采样 c2 图像句柄表的字（字节 0x120 + 8k）：贴图槽 32 + k，回放取图像槽 k 绑着的句柄
+                //   （同 iOS nvn_mtl.m tex_slot_h：C2_TEX_SLOTS = 41，寄存器 32..39 落在图像表）
+                dst->tex_slot = (int16_t)(32 + (dst->slot - 72) / 2);
+            } else {
+                if (dst->slot >= 90 && dst->slot < 346 && !(dst->slot & 1))
+                    dst->tex_slot = (int16_t)(128 + (dst->slot - 90) / 2);   // 直接读 c2 分离贴图表的字（同图形）
+                else if (dst->slot < 8 || dst->slot >= 72 || (dst->slot & 1)) CS_FAIL("compute texture slot outside recorded range");
+                else dst->tex_slot = (int16_t)((dst->slot - 8) / 2);
+            }
+            if (texture_classify(b, &out->stage, dst, why, why_size)) {
+                nvn_vk_program_free_compute(out);
+                return -1;
+            }
         }
         out->binding_count++;
     }
-    if (obj_find(content, "supportLayout", &support) || compute_unique_fields(support)) CS_FAIL("compute support layout is missing");
-    struct jv required;
-    if (obj_find(support, "requiredSize", &required) || compute_u32(required, &out->support_bytes) ||
+    if (s2a_jv_obj_find(content, "supportLayout", &support) || compute_unique_fields(support)) CS_FAIL("compute support layout is missing");
+    struct s2a_jv required;
+    if (s2a_jv_obj_find(support, "requiredSize", &required) || compute_u32(required, &out->support_bytes) ||
         !out->support_bytes) CS_FAIL("compute support layout is empty");
-    if (obj_find(content, "supportReads", &reads)) CS_FAIL("compute support reads missing");
+    if (s2a_jv_obj_find(content, "supportReads", &reads)) CS_FAIL("compute support reads missing");
     // null = 编译器静态分析给不出读集（SPIR-V 模式超出分析器能力）。这不是“没有读”，
     // 运行时按恒等值填满整个 SupportBuffer（所有 render scale = 1.0，flags 位为 0），
     // 并把这个事实记进程序对象；不是数组也不是 null 仍然拒绝。
-    if (jv_is_null(reads)) {
+    if (s2a_jv_is_null(reads)) {
         out->support_reads_unknown = 1;
         read_count = 0;
     } else {
-        read_count = arr_count(reads);
+        read_count = s2a_jv_arr_count(reads);
         if (read_count < 0 || read_count > NVK_COMPUTE_C0_MAX_READS)
             CS_FAIL("compute support reads unknown or excessive");
     }
     if (!read_count) return 0; /* proven no actual load: no layout fact is needed */
-    struct jv scales;
-    if (obj_find(content, "supportScaleRanges", &scales) || arr_count(scales) != 2)
+    struct s2a_jv scales;
+    if (s2a_jv_obj_find(content, "supportScaleRanges", &scales) || s2a_jv_arr_count(scales) != 2)
         CS_FAIL("compute support scale ranges are missing or invalid");
     unsigned scale_seen = 0;
     for (int i = 0; i < 2; ++i) {
-        struct jv item, v;
-        if (arr_item(scales, i, &item) || compute_unique_fields(item)) CS_FAIL("compute support scale fields invalid");
+        struct s2a_jv item, v;
+        if (s2a_jv_arr_item(scales, i, &item) || compute_unique_fields(item)) CS_FAIL("compute support scale fields invalid");
         int index = compute_string_is(item, "name", "render_scale") ? 0 :
                     compute_string_is(item, "name", "render_scale_y") ? 1 : -1;
         if (index < 0 || (scale_seen & (1u << index))) CS_FAIL("compute support scale name unknown or duplicate");
         scale_seen |= 1u << index;
         struct nvn_vk_support_scale *r = &out->support_scales[index];
-        if (obj_find(item, "offset", &v) || compute_u32(v, &r->offset) ||
-            obj_find(item, "stride", &v) || compute_u32(v, &r->stride) || r->stride < 4 ||
-            obj_find(item, "count", &v) || compute_u32(v, &r->count) || !r->count ||
-            obj_find(item, "elementBytes", &v) || compute_u32(v, &r->element_bytes) || r->element_bytes != 4 ||
+        if (s2a_jv_obj_find(item, "offset", &v) || compute_u32(v, &r->offset) ||
+            s2a_jv_obj_find(item, "stride", &v) || compute_u32(v, &r->stride) || r->stride < 4 ||
+            s2a_jv_obj_find(item, "count", &v) || compute_u32(v, &r->count) || !r->count ||
+            s2a_jv_obj_find(item, "elementBytes", &v) || compute_u32(v, &r->element_bytes) || r->element_bytes != 4 ||
             (r->offset & 3u) || (r->stride & 3u) ||
             (uint64_t)r->offset + (uint64_t)(r->count - 1) * r->stride + r->element_bytes > out->support_bytes)
             CS_FAIL("compute support scale extent invalid");
@@ -640,10 +947,11 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     uint64_t a_end = (uint64_t)a->offset + (uint64_t)(a->count - 1) * a->stride + a->element_bytes;
     uint64_t b_end = (uint64_t)b->offset + (uint64_t)(b->count - 1) * b->stride + b->element_bytes;
     if (a->offset < b_end && b->offset < a_end) CS_FAIL("compute support scale ranges overlap");
+    struct s2a_jv_it reads_it3; s2a_jv_arr_begin(reads, &reads_it3);   // 顺序取（见 jv.h s2a_jv_arr_next）
     for (int i = 0; i < read_count; ++i) {
-        struct jv pair, off, size;
+        struct s2a_jv pair, off, size;
         struct nvn_vk_c0_read *r = &out->support_reads[i];
-        if (arr_item(reads, i, &pair) || arr_count(pair) != 2 || arr_item(pair, 0, &off) || arr_item(pair, 1, &size) ||
+        if (s2a_jv_arr_next(&reads_it3, &pair) != 1 || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &off) || s2a_jv_arr_item(pair, 1, &size) ||
             compute_u32(off, &r->offset) || compute_u32(size, &r->size) || !r->size)
             CS_FAIL("compute support read range invalid");
         int known = 0;
@@ -668,31 +976,3 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     return 0;
 }
 
-// SPIR-V ExecutionModel per stage slot; slots 0/1 feed the vs/fs draw paths,
-// slots 2-4 only feed the pre-raster storage scan below.
-static const uint32_t FD_STAGE_MODEL[FD_MAX_STAGES] = { 0, 4, 3, 1, 2, 5 };
-static const char *const FD_STAGE_LABEL[FD_MAX_STAGES] = {
-    "vertex", "fragment", "geometry", "tessellation control", "tessellation evaluation", "compute" };
-// Pre-raster stages covered by the writeStages 0x1d admission mask: vs, gs, tcs, tes.
-static const int FD_SCAN_STAGES[4] = { 0, 2, 3, 4 };
-int nvn_vk_program_vertex_storage_safe(const uint8_t *bytes, size_t length, char *why, size_t why_size) {
-    struct fd_program p;
-    memset(&p, 0, sizeof p);
-    int rc = nvn_vk_program_parse_graphics(bytes, length, &p, why, why_size);
-    if (!rc) {
-        for (int s = 0; s < 4 && !rc; s++) {
-            int idx = FD_SCAN_STAGES[s];
-            if (!p.stage[idx].present) continue;
-            int need = s2a_spirv_storage_need(p.stage[idx].spirv, p.stage[idx].spirv_bytes,
-                                              FD_STAGE_MODEL[idx]);
-            if (need != 0) {
-                char text[160];
-                snprintf(text, sizeof text, need < 0 ? "%s SPIR-V storage check invalid" :
-                         "%s program requires vertexPipelineStoresAndAtomics", FD_STAGE_LABEL[idx]);
-                rc = fail(why, why_size, text);
-            }
-        }
-    }
-    nvn_vk_program_free(&p);
-    return rc;
-}

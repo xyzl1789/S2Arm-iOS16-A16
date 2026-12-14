@@ -1,0 +1,224 @@
+diff --git a/apps/plumesign/src/commands/account.rs b/apps/plumesign/src/commands/account.rs
+index f58c09a..0977456 100644
+--- a/apps/plumesign/src/commands/account.rs
++++ b/apps/plumesign/src/commands/account.rs
+@@ -1,11 +1,15 @@
+-use std::io::Write;
++use std::io::{IsTerminal, Write};
+ use std::path::PathBuf;
+ 
+ use anyhow::{Ok, Result};
+ use clap::{Args, Subcommand};
+ use dialoguer::Select;
+ 
+-use plume_core::{AnisetteConfiguration, auth::Account, developer::DeveloperSession};
++use plume_core::{
++    AnisetteConfiguration,
++    auth::Account,
++    developer::{DeveloperSession, pick_team},
++};
+ use plume_store::AccountStore;
+ 
+ use crate::get_data_path;
+@@ -294,20 +298,47 @@ async fn register_device(args: RegisterDeviceArgs) -> Result<()> {
+ }
+ 
+ pub async fn teams(session: &DeveloperSession) -> Result<String> {
+-    let teams = session.qh_list_teams().await?.teams;
+-
+-    if teams.len() == 1 {
+-        return Ok(teams[0].team_id.clone());
+-    }
++    teams_or(session, None).await
++}
+ 
+-    let team_names: Vec<String> = teams
++// S2Arm (patch 0007): upstream asked with a menu whenever the Apple ID is in several teams; run by the launcher (no terminal) that menu failed with
++// "IO error: not a terminal". Without a terminal the team is picked (pick_team); with one the menu is asked as before, unless --team names a team.
++pub async fn teams_or(session: &DeveloperSession, want: Option<&str>) -> Result<String> {
++    let teams = session.qh_list_teams().await?.teams;
++    let list: Vec<(String, String)> = teams
+         .iter()
+-        .map(|t| format!("{} ({})", t.name, t.team_id))
++        .map(|t| (t.team_id.clone(), t.name.clone()))
+         .collect();
+ 
+-    let selection = Select::new().items(&team_names).default(0).interact()?;
++    if want.is_none() && list.len() > 1 && std::io::stderr().is_terminal() {
++        let names: Vec<String> = list.iter().map(|t| format!("{} ({})", t.1, t.0)).collect();
++        let selection = Select::new().items(&names).default(0).interact()?;
++        return Ok(list[selection].0.clone());
++    }
++
++    let stored = AccountStore::load(&Some(get_settings_path()))
++        .await?
++        .selected_account()
++        .map(|a| a.team_id().clone());
++    let team = pick_team(&list, want, stored.as_deref(), &keyed_teams())
++        .map_err(|e| anyhow::anyhow!(e))?;
++    if list.len() > 1 {
++        log::info!("S2A_TEAM_PICKED {team} of {} teams", list.len());
++    }
++    Ok(team)
++}
+ 
+-    Ok(teams[selection].team_id.clone())
++// Teams this machine holds a signing key for: keys/<team>/key.pem under the data directory.
++fn keyed_teams() -> Vec<String> {
++    let mut out: Vec<String> = std::fs::read_dir(get_data_path().join("keys"))
++        .into_iter()
++        .flatten()
++        .flatten()
++        .filter(|e| e.path().join("key.pem").is_file())
++        .filter_map(|e| e.file_name().into_string().ok())
++        .collect();
++    out.sort();
++    out
+ }
+ 
+ pub async fn app_ids(args: AppIdsArgs) -> Result<()> {
+diff --git a/apps/plumesign/src/commands/device.rs b/apps/plumesign/src/commands/device.rs
+index feb1226..bead30e 100644
+--- a/apps/plumesign/src/commands/device.rs
++++ b/apps/plumesign/src/commands/device.rs
+@@ -1,4 +1,4 @@
+-use std::path::PathBuf;
++use std::{io::IsTerminal, path::PathBuf};
+ 
+ use anyhow::{Error, Ok, Result};
+ use clap::Args;
+@@ -113,6 +113,11 @@ pub async fn execute(args: DeviceArgs) -> Result<()> {
+     Ok(())
+ }
+ 
++// S2Arm (patch 0007): a menu without a terminal says which answer is missing, instead of "IO error: not a terminal".
++fn no_terminal(what: &str) -> anyhow::Error {
++    anyhow::anyhow!("S2A_PROMPT_NO_TERMINAL: {what}")
++}
++
+ pub async fn select_device(device_udid: Option<String>) -> Result<Device> {
+     if let Some(udid) = device_udid {
+         return Ok(get_device_for_id(&udid).await?);
+@@ -133,6 +138,10 @@ pub async fn select_device(device_udid: Option<String>) -> Result<Device> {
+ 
+     let device_names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+ 
++    if !std::io::stderr().is_terminal() {
++        return Err(no_terminal("which device to use (--udid)"));
++    }
++
+     let selection = Select::new()
+         .with_prompt("Select a device to register and install to")
+         .items(&device_names)
+@@ -160,6 +169,10 @@ async fn apps(device: &Device) -> Result<String, Error> {
+ 
+     let app_names: Vec<String> = ia.keys().cloned().collect();
+ 
++    if !std::io::stderr().is_terminal() {
++        return Err(no_terminal("which installed app to use"));
++    }
++
+     let selection = Select::new()
+         .items(&app_names)
+         .default(0)
+diff --git a/apps/plumesign/src/commands/mod.rs b/apps/plumesign/src/commands/mod.rs
+index a04719b..f25783f 100644
+--- a/apps/plumesign/src/commands/mod.rs
++++ b/apps/plumesign/src/commands/mod.rs
+@@ -9,8 +9,9 @@ pub mod sign;
+ #[command(
+     name = "plumesign",
+     author,
+-    // S2Arm: "+s2a-keycert" tells the launcher this build reuses any account certificate whose key it has (patch 0006)
+-    version = concat!(env!("CARGO_PKG_VERSION"), "+s2a-keycert"),
++    // S2Arm: "+s2a-keycert" tells the launcher this build reuses any account certificate whose key it has (patch 0006);
++    // "+s2a-team" that `sign` takes --team and picks a team without asking (patch 0007)
++    version = concat!(env!("CARGO_PKG_VERSION"), "+s2a-keycert", "+s2a-team"),
+     about = "iOS code signing and inspection tool",
+     disable_help_subcommand = true,
+     arg_required_else_help = true
+diff --git a/apps/plumesign/src/commands/sign.rs b/apps/plumesign/src/commands/sign.rs
+index bdeacf3..ca4967b 100644
+--- a/apps/plumesign/src/commands/sign.rs
++++ b/apps/plumesign/src/commands/sign.rs
+@@ -8,7 +8,7 @@ use plume_utils::{Bundle, Package, Signer, SignerMode, SignerOptions};
+ 
+ use crate::{
+     commands::{
+-        account::{get_authenticated_account, teams},
++        account::{get_authenticated_account, teams_or},
+         device::select_device,
+     },
+     get_data_path,
+@@ -26,6 +26,9 @@ pub struct SignArgs {
+     /// Use Apple ID credentials for signing
+     #[arg(long = "apple-id")]
+     pub apple_id: bool,
++    /// Team ID to sign with when the Apple ID is in several teams (S2Arm, patch 0007)
++    #[arg(long = "team", value_name = "TEAM_ID", requires = "apple_id")]
++    pub team_id: Option<String>,
+     /// Provisioning profile files to embed
+     #[arg(long = "provision", value_name = "PROVISION")]
+     pub provisioning_files: Option<PathBuf>,
+@@ -92,7 +95,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
+         (Signer::new(Some(cert_identity), options), None)
+     } else if args.apple_id {
+         let session = get_authenticated_account().await?;
+-        let team_id = teams(&session).await?;
++        let team_id = teams_or(&session, args.team_id.as_deref()).await?;
+         let cert_identity = CertificateIdentity::new_with_session(
+             &session,
+             get_data_path(),
+diff --git a/crates/plume_core/src/developer/mod.rs b/crates/plume_core/src/developer/mod.rs
+index b68d1d9..49e7ceb 100644
+--- a/crates/plume_core/src/developer/mod.rs
++++ b/crates/plume_core/src/developer/mod.rs
+@@ -1,8 +1,10 @@
+ pub mod qh;
+ mod session;
++mod team_pick;
+ pub mod v1;
+ 
+ pub use session::{DeveloperSession, RequestType};
++pub use team_pick::pick_team;
+ 
+ #[macro_export]
+ macro_rules! developer_endpoint {
+diff --git a/crates/plume_core/src/developer/team_pick.rs b/crates/plume_core/src/developer/team_pick.rs
+new file mode 100644
+index 0000000..06d8c74
+--- /dev/null
++++ b/crates/plume_core/src/developer/team_pick.rs
+@@ -0,0 +1,32 @@
++// S2Arm (patch 0007): which team of the Apple ID to use when there is no terminal to ask on.
++/// `teams` = (team id, name) of every team the Apple ID is in. `want` = the team the caller named (`--team`), `stored` = the one kept with the
++/// saved account (accounts.json; Impactor's window writes it), `keyed` = teams this machine holds a signing key for (keys/<team>/key.pem).
++/// One team: that one, as before. Several: the first of want, stored, the only keyed one that is in the list. None fits: Err lists the teams.
++/// A named or stored team that is not in the list is passed over (the account left it, or another account's).
++pub fn pick_team(
++    teams: &[(String, String)],
++    want: Option<&str>,
++    stored: Option<&str>,
++    keyed: &[String],
++) -> Result<String, String> {
++    if teams.is_empty() {
++        return Err("S2A_NO_TEAM: this Apple ID is in no team".into());
++    }
++    if teams.len() == 1 {
++        return Ok(teams[0].0.clone());
++    }
++    let has = |id: &str| teams.iter().any(|t| t.0 == id);
++    if let Some(id) = [want, stored].into_iter().flatten().find(|id| has(id)) {
++        return Ok(id.to_string());
++    }
++    let mine: Vec<&String> = keyed.iter().filter(|id| has(id)).collect();
++    if mine.len() == 1 {
++        return Ok(mine[0].clone());
++    }
++    let names: Vec<String> = teams.iter().map(|t| format!("{} ({})", t.1, t.0)).collect();
++    Err(format!(
++        "S2A_TEAM_NOT_CHOSEN: this Apple ID is in {} teams and none is chosen: {}",
++        teams.len(),
++        names.join("; ")
++    ))
++}

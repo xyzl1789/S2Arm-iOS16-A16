@@ -45,7 +45,25 @@ int main(void) {
     CHECK(s.adv_mode == 0x2E && s.adv_overlap == 2 && s.adv_premul == 1 && s.adv_normdst == 1,
           "改既有字段后 adv_* 变了");
 
-    printf("%s t_nvn_blend：blend_st %zu 字节，adv_* 与既有字段不别名、范围可容纳\n",
+    {   // 深度 / 模板状态缓存键（nvn_obj.h nvn_dss_key_of，#2393）：Metal 描述里不出现的东西不许让键不同，出现的必须让键不同
+        uint32_t vm[2] = {0xff, 0xff}, wm[2] = {0xff, 0xff}, vm2[2] = {0x0f, 0xff}, wm2[2] = {0x12, 0x34};
+        ds_st a; memset(&a, 0, sizeof a); a.dt = 1; a.dw = 1; a.df = 4;   // 深度测试开、模板关
+        ds_st b = a; uint64_t raw; memcpy(&raw, &b, 8); raw |= 0xABCDull << 40; memcpy(&b, &raw, 8);   // 只改 25 位填充
+        ds_st c = a; c.sf_f = 3; c.zpass_b = 5;                                                     // 模板关着时改模板字段
+        nvn_dss_key ka = nvn_dss_key_of(a, vm, wm, 1, 1), kb = nvn_dss_key_of(b, vm, wm, 1, 1), kc = nvn_dss_key_of(c, vm2, wm2, 1, 1);
+        CHECK(!memcmp(&ka, &kb, sizeof ka), "dss 键：只差填充位的两份状态键不同");
+        CHECK(!memcmp(&ka, &kc, sizeof ka), "dss 键：模板关着时模板字段 / 掩码不同，键却不同");
+        ds_st d = a; d.dt = 0; ds_st e = d; e.df = 7; e.dw = 0;                                   // 深度测试关：比较函数 / 写入不进键
+        nvn_dss_key kd = nvn_dss_key_of(d, vm, wm, 1, 0), ke = nvn_dss_key_of(e, vm, wm, 1, 0);
+        CHECK(!memcmp(&kd, &ke, sizeof kd), "dss 键：深度测试关着时比较函数 / 写入不同，键却不同");
+        nvn_dss_key kf = nvn_dss_key_of(a, vm, wm, 0, 0), kg = nvn_dss_key_of(d, vm, wm, 1, 1);  // 本遍没深度附件 = 与深度测试关同一个描述
+        CHECK(!memcmp(&kf, &kg, sizeof kf), "dss 键：本遍没有深度附件时深度字段仍进了键");
+        ds_st f = a; f.df = 5; nvn_dss_key kh = nvn_dss_key_of(f, vm, wm, 1, 1);                   // 生效字段变了：键必须变
+        CHECK(memcmp(&ka, &kh, sizeof ka), "dss 键：深度比较函数不同，键却相同");
+        ds_st g = a; g.st = 1; g.sf_f = 3; nvn_dss_key ki = nvn_dss_key_of(g, vm, wm, 1, 1), kj = nvn_dss_key_of(g, vm2, wm, 1, 1);
+        CHECK(memcmp(&ki, &kj, sizeof ki) && memcmp(&ki, &ka, sizeof ki), "dss 键：模板开着时读掩码 / 模板开关不同，键却相同");
+    }
+    printf("%s t_nvn_blend：blend_st %zu 字节，adv_* 与既有字段不别名、范围可容纳；深度 / 模板状态键只含生效字段\n",
            bad ? "✗" : "✓", sizeof(blend_st));
     return bad != 0;
 }

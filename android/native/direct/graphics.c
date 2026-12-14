@@ -3,7 +3,7 @@
 
 #include "json.h"
 #include "s2a_direct.h"
-#include "sha256.h"
+#include "../../../runtime/src/s2a_sha256.h"
 
 #include <stdio.h>
 #include <string.h>

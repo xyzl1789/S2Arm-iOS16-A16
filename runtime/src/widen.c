@@ -22,7 +22,7 @@ void s2a_widen_abort_boot_inputs(void) {
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdatomic.h>
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 #include "../../android/native/screen_metrics.h"
 #endif
 #if defined(__APPLE__)
@@ -38,8 +38,8 @@ static wmod_t *g_w;   // 按模块下标，g_mod_cap 项（本局第一次装宽
 static pthread_t g_scanner;
 static int g_scanner_started;
 static _Atomic int g_scanner_stop;
-static int g_full = -1, g_setting_on = -1, g_default_narrow;
-#if defined(__ANDROID__)
+static int g_full = -1, g_setting_on = -1, g_default_narrow, g_ws_yield = -1;
+#if (defined(__ANDROID__) || defined(__OHOS__))
 static int g_android_widen_active;
 // Authenticated source tables are copied before the source lease is released.
 static char *g_android_policy[5];
@@ -88,7 +88,7 @@ static const char *enable_name(void) { const char *d = getenv("S2A_DOCKED"); ret
 static char g_dir[1024];   // 模块目录（首个带宽屏候选表的模块装载时记下）：第三层表也在这里
 // 启用表：环境变量整表覆盖 > 当前档位的 widen_enable.<档位>.tsv
 static int enabled(const char *mod, uint32_t off, const char *dir) {
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (!g_android_widen_active) return 0;
 #endif
     const char *e = getenv("S2A_WIDEN_SITES"); char key[64]; snprintf(key, sizeof key, "%s:%#x", mod, off);
@@ -96,7 +96,7 @@ static int enabled(const char *mod, uint32_t off, const char *dir) {
         while ((p = strstr(p, key))) { if ((p == e || p[-1] == ',' || p[-1] == ' ') && (p[kl] == 0 || p[kl] == ',' || p[kl] == ' ')) return 1; p += kl; }
         return 0; }
     char path[1100]; snprintf(path, sizeof path, "%s/%s", dir, enable_name()); FILE *f;
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     f = g_android_source ? android_policy_open(enable_name()) : fopen(path, "r");
 #else
     f = fopen(path, "r");
@@ -110,6 +110,14 @@ static int enabled(const char *mod, uint32_t off, const char *dir) {
 int s2a_ios_screen_w(void);   // app.m：1080 × 横屏宽 ÷ 高（取偶）
 int s2a_ios_screen_h(void);   // app.m：1920 × 横屏高 ÷ 宽（取偶）；屏幕不比 16:9 窄时 1080
 int s2a_ios_screen_known(void);   // app.m：窗口场景已连上、比例取自实际所在的屏
+// 弱链接[host]：s2a_ios_split_active（ios/play_layout.m；旧宿主未提供时仍按普通整屏模式）
+int s2a_ios_split_active(void) __attribute__((weak_import));   // play_layout.m；旧宿主无入口时为普通整屏模式
+static int g_split_at_load;
+static int split_active(void) { return s2a_ios_split_active && s2a_ios_split_active(); }
+// 弱链接[host]：s2a_ios_split_hinge（ios/play_layout.m；旧宿主没有入口时按非折痕分屏）
+int s2a_ios_split_hinge(void) __attribute__((weak_import));   // play_layout.m：当前分屏按折痕（Duo 半折）；旧宿主没有入口按非折痕
+// 普通竖屏分屏（没有折痕）：起局时这样，我方通用满屏不放（widen_verified）
+static int split_manual(void) { return split_active() && !(s2a_ios_split_hinge && s2a_ios_split_hinge()); }
 #endif
 // 宽屏已验证名单（10-26 维护者 拍板，覆盖同日上午「直连宽屏缺省开」）：没验证过宽屏的游戏一律 16:9 原比例加黑边，验证过的才开宽屏，不出现半宽半窄。
 //   名单在仓库 graphics/widen/tables/verified.tsv（程序号 + main 构建号，入表条件 = Mac 闭环 + 真机截图量化过）；出包改写阶段（pack/stage_rewrite.sh）命中的款
@@ -130,12 +138,50 @@ static int widen_setting_on(void) {
     if (!on) LOG("宽屏：设置未启用，整局 16:9 原比例加黑边");
     return on;
 }
+// 补丁优先（11-13 维护者「补丁的优先级比咱们自己的高，满画幅是一样的」）：本款开着社区宽屏类补丁（runtime/src/cpatch.c s2a_cpatch_ws_enabled）→ 我方满屏整体让位
+//   （屏幕宽按 1920、各层宽屏不开，游戏按补丁画幅画、上屏按补丁画幅铺满），压过 S2A_WIDEN_VERIFIED / 满屏明确开，不拉宽两次。装载前不知道、不缓存
+__attribute__((weak)) int s2a_cpatch_ws_enabled(const char *dir) { (void)dir; return 0; }   // cpatch.c 强定义；只链 widen.c 的单测用这个
+#if (defined(__ANDROID__) || defined(__OHOS__))
+__attribute__((weak)) int s2a_cpatch_ws_source_enabled(void) { return 0; }   // cpatch.c 强定义（读面那张补丁表的结论，-1 = 还没读到）；只链 widen.c 的单测用这个
+#endif
+static int ws_yield(void) {
+    if (g_ws_yield >= 0) return g_ws_yield;
+    int y;
+#if (defined(__ANDROID__) || defined(__OHOS__))
+    // APK 读面起局没有模块目录：补丁表在读面里，loader.c 装模块前已按同一口径扫好（cpatch.c s2a_cpatch_ws_source）；还没读到 = 不知道，不缓存
+    if (g_android_source) { y = s2a_cpatch_ws_source_enabled(); if (y < 0) return 0; } else
+#endif
+    { const char *d = s2a_module_dir(); if (!d || !d[0]) return 0; y = s2a_cpatch_ws_enabled(d); }
+    g_ws_yield = y;
+    if (g_ws_yield) LOG("宽屏：开着社区宽屏补丁，S2Arm 满屏让位（补丁优先），整局按补丁画幅铺满");
+    return g_ws_yield;
+}
+// 我方通用满屏会画坏的款（按 main 构建号前 16 位登记）：设置里明确开 / S2A_WIDEN_VERIFIED=1 也不放，整局 16:9。
+//   #2475 程序号 0100A00019DE0000（1.0.137848 / 1.0.131497）：iPhone 与 Mac（19.5:9 强开）同帧比 16:9，中间人物区涂黑、左右场景拆开错位，玩家局自检不退回。
+//   通用满屏对 2D 分层游戏的画法与玩家局自检（内容错误自动退回 16:9）根修后撤掉对应行，用这款证自检能自己退回
+static const char *const k_widen_broken[] = {"8ce1ac48e9fa7447", "431e4428f830ea18"};
+int s2a_widen_broken_build(const char *mb) {   // 纯函数，t_widen 测
+    if (!mb) return 0;
+    for (unsigned i = 0; i < sizeof k_widen_broken / sizeof *k_widen_broken; i++) if (!strncasecmp(mb, k_widen_broken[i], 16)) return 1;
+    return 0;
+}
 static int widen_verified(void) {
+    if (ws_yield()) return 0;
+    if (s2a_widen_broken_build(s2a_main_build_id())) return 0;
     const char *e = getenv("S2A_WIDEN_VERIFIED"); if (e) return !strcmp(e, "1");
     if (!widen_setting_on()) return 0;
+    // 满屏来源顺序（维护者 11-15「两者合成一套」）：社区宽屏补丁（上面 ws_yield，补丁铺满）→ 我方验过的通用满屏 → 16:9。出包侧 tools/caps_policy.py 只给
+    //   已验证名单里、没有社区满屏补丁的款写 widen 1，其余写 0；这里照能力清单 / 已验证标记放。同日早 4 小时那版（d05d45fb4）在这里加过一道
+    //   「S2A_CAPS_OWN=1 才认」的门，「两者合成一套」之后没撤，已验证名单的款运行时一直 16:9（D-6NJ9，12-01 撤）
     // 包内能力清单（runtime/src/caps.c：1 = 开、0 = 发布包能力卡未验按 16:9）：在用户设置之后、名单之前（审计 #854 F-caps-beats-settings）
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // 起局时在普通竖屏分屏（没有折痕）：我方通用满屏不放、按 16:9。跨分屏模式起局后不重算屏宽（s2a_screen_reaspect，e82f9a81b），竖着起局按上半区比例
+    //   定的满屏（如 1920×1790）转横屏后跟不上，横屏里左右大黑边，比 16:9 还差（D-6NJ9，12-01）。Duo 半折（按折痕分屏）照旧放开、同模式跟屏；
+    //   社区宽屏补丁那条路（上面 ws_yield）不在这里管
+    if (split_manual()) return 0;
+#endif
     const char *c = getenv("S2A_WIDEN_CAPS"); if (c) return !strcmp(c, "1");
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (g_android_source) return g_android_policy[4] != NULL;
 #endif
     const char *d = s2a_module_dir(); char p[1100]; struct stat st;
@@ -144,22 +190,35 @@ static int widen_verified(void) {
 }
 // 放 / 不放的来源，按 widen_verified 的判定顺序（10-30 #996：原先能力清单开也写「本款在宽屏已验证名单」，读日志的人当成验证过，丝之歌没验证就被宽屏放开）
 static const char *widen_src(void) {
+    if (ws_yield()) return "开着社区宽屏补丁（补丁优先）";
+    if (s2a_widen_broken_build(s2a_main_build_id())) return "这一版通用满屏会画坏（按构建号登记），强制 16:9";
     const char *e = getenv("S2A_WIDEN_VERIFIED"); if (e) return !strcmp(e, "1") ? "S2A_WIDEN_VERIFIED=1 覆盖" : "S2A_WIDEN_VERIFIED=0 覆盖";
     if (!widen_setting_on()) return "设置里宽屏关";
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (split_manual()) return "起局时在竖屏分屏（没有折痕），我方通用满屏按 16:9";
+#endif
     const char *c = getenv("S2A_WIDEN_CAPS"); if (c) return !strcmp(c, "1") ? "包内能力清单开（发布缺省开，未必验证过）" : "包内能力清单关";
     return "已验证名单（graphics/widen/tables/verified.tsv）";
 }
 // 名单门（屏幕宽 / 屏幕高共用）：要放（宽 > 1920 或高 > 1080）时看本款在不在宽屏已验证名单。返回 1 = 放，0 = 不放（16:9 原比例加黑边），-1 = 还没装载、不知道
+//   安卓 s2a_screen_w / h 不缓存（旋转靠每次新读），游戏每帧读屏幕尺寸就每帧走到这里：判定照旧每次做，日志只在（结论, 读的是什么, 值）变了时打一行
+//   （#1581 附带：一局 249 秒 4418 行、50 帧局 5.7 万行，且每次重算 widen_src）
+static _Atomic uint64_t g_gate_logged;
+static int gate_log_new(const char *what, int v, int ok) {
+    uint64_t k = (uint64_t)(uint32_t)v | (uint64_t)(ok & 3) << 32 | (uint64_t)((uintptr_t)what & 0x3fffffffu) << 34;
+    return atomic_exchange(&g_gate_logged, k) != k;
+}
 static int widen_gate(const char *what, int v) {
     int ok = widen_verified();
     if (ok < 0) { LOG("【红】宽屏：装载前就读了%s，还不知道本款在不在宽屏已验证名单，这次按 16:9 且不记住", what); return -1; }
-    if (!ok) { LOG("宽屏：不放（来源：%s），整局按 16:9 原比例加黑边（%s %d 不放）", widen_src(), what, v);
+    if (!ok) { if (gate_log_new(what, v, 0)) LOG("宽屏：不放（来源：%s），整局按 16:9 原比例加黑边（%s %d 不放）", widen_src(), what, v);
                if (!getenv("S2A_WIDEN_NARROW")) {
                    if (setenv("S2A_WIDEN_NARROW", "1", 0)) die("宽屏：设置窄屏标记失败");
                    g_default_narrow = 1;
                }
                return 0; }   // 通用上屏层的满屏判据据此不报黑边（graphics/metal/gal_present.m fit_narrow）
-    LOG("宽屏：放开（来源：%s），%s %d", widen_src(), what, v); return 1;
+    if (gate_log_new(what, v, 1)) LOG("宽屏：放开（来源：%s），%s %d", widen_src(), what, v);
+    return 1;
 }
 // 屏幕宽唯一来源（原生层宽屏点与 C# 宽屏包装层同读这里）：S2A_SCREEN_W 优先，iOS 没给时按实际屏幕算；不在宽屏已验证名单时按 1920（见 widen_verified）；只算一次
 //   窗口场景连上前（s2a_ios_screen_known() == 0）只读不缓存，与屏幕高同一做法
@@ -167,7 +226,7 @@ static _Atomic int g_sw, g_sh; static _Atomic unsigned g_sgen;   // 屏幕宽 / 
 int s2a_screen_w(void) {
     int w = g_sw;
     if (!w) { const char *e = getenv("S2A_SCREEN_W"); int v = e ? atoi(e) : 1920, known = 1;
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
         if (!e) { int aw, ah; if (!s2a_android_screen_metrics(&aw, &ah)) return 0; v = aw; known = 0; }   // 安卓真屏宽也过名单门（F1 #1574：名单外 16:9）；不缓存——安卓没有 reaspect 热切，旋转靠每次新读
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
         if (!e) { known = s2a_ios_screen_known(); v = s2a_ios_screen_w(); }   // 窗口场景连上前（装载期、主线程）只能拿主屏原生尺寸：Duo 上一直是外屏，先不缓存，场景连上后再定
@@ -191,9 +250,10 @@ int s2a_screen_w_after_load(void) {
 // 比 16:9 窄的真屏（iPhone Duo 外屏 1.455 / 内屏 1.42、iPad 4:3）照真屏加高（Vert+）。11-02 起：竖向遮罩外推 / 叠影 / EFB 竖向晋升修完，
 //   Duo 外屏真机自动验收（丝之歌、银河2 局内满屏、满屏判据 0 红）与 Mac 1920×1318 / 1920×1440 局过，撤掉原先压回 1080 的上限
 int s2a_screen_h(void) {
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (!getenv("S2A_SCREEN_H")) { int w, h; if (!s2a_android_screen_metrics(&w, &h)) return 0;
-        if (h > 1080) { int ok = widen_gate("屏幕高", h); if (ok < 0) return 1080; if (!ok) h = 1080; }   // F1 #1574：真屏高也过名单门（窄屏 Vert+ 名单外回 16:9）；不缓存
+        if (h > 1080 && ws_yield()) { if (gate_log_new("屏幕高", h, 1)) LOG("宽屏：开着社区宽屏补丁，屏幕高 %d 照报给游戏（补丁按窄屏模板出图，不过名单门）", h); }   // D-THHS，同下面苹果那支
+        else if (h > 1080) { int ok = widen_gate("屏幕高", h); if (ok < 0) return 1080; if (!ok) h = 1080; }   // F1 #1574：真屏高也过名单门（窄屏 Vert+ 名单外回 16:9）；不缓存
         return h; }
 #endif
     int h = g_sh;
@@ -203,7 +263,10 @@ int s2a_screen_h(void) {
 #endif
         if (v < 1080 || v > 8192) { if (v > 1080) LOG("宽屏：屏幕高 %d 不在 1080–8192，按 1080（不加高）", v); v = 1080; }
         if (v > 1080 && s2a_screen_w() > 1920) { LOG("【红】宽屏：屏幕宽 %d、高 %d 同时超出 16:9，按高 1080", s2a_screen_w(), v); v = 1080; }   // 只会有一边多出
-        if (v > 1080) { int ok = widen_gate("屏幕高", v); if (ok < 0) return 1080; if (!ok) v = 1080; }
+        // 社区宽屏补丁开着（ws_yield）：满屏来源顺序 社区补丁 → 移植补丁 → 我方通用满屏 → 16:9（维护者定），补丁按窄屏模板要的屏高不过我方名单门（D-THHS）；
+        //   只放屏高（比 16:9 窄的屏），屏宽（21:9 等）照旧
+        if (v > 1080 && ws_yield()) LOG("宽屏：开着社区宽屏补丁，屏幕高 %d 照报给游戏（补丁按窄屏模板出图，不过名单门）", v);
+        else if (v > 1080) { int ok = widen_gate("屏幕高", v); if (ok < 0) return 1080; if (!ok) v = 1080; }
         if (!known) return v;
         g_sh = h = v; }
     return h;
@@ -228,14 +291,31 @@ static _Atomic int g_force_native, g_force_w, g_force_h;   // s2a_widen_force_na
 // 按窗口像素尺寸跟屏（审计 P1-83：Mac 壳从不换屏幕宽，窗口拉宽 / 全屏后逻辑分辨率仍是 1920×1080、两侧黑边；维护者 任何比例都满屏，Mac 一样）：
 //   与 iOS 同一口径（ios/app.m s2a_ios_screen_w / h）：比 16:9 宽 → 宽 = 1080 × 宽高比（取偶）、高 1080；比 16:9 窄 → 宽 1920、高 = 1920 ÷ 宽高比（取偶）。
 //   经 s2a_screen_switch 热切（名单门、范围夹取同它）；玩家选了退回原生 16:9（钉住）或环境变量给定屏幕（判定局 / 模拟换屏）时不跟。变了返回 1
+__attribute__((weak)) void s2a_cpatch_aspect(double A) { (void)A; }   // runtime/src/cpatch.c 强定义：自适应画幅补丁按窗口 / 屏幕比例重选模板、重算值（不过宽屏名单门：社区补丁自己改画幅）；只链 widen.c 的单测用这个空的
 int s2a_screen_fit(int pw, int ph) {
+    if (pw > 0 && ph > 0 && !getenv("S2A_CPATCH_ASPECT")) s2a_cpatch_aspect((double)pw / ph);
     if (g_force_native || pw <= 0 || ph <= 0 || getenv("S2A_SCREEN_W") || getenv("S2A_SCREEN_H")) return 0;
     double r = (double)pw / ph;
     return s2a_screen_switch(((int)(1080.0 * r)) & ~1, r * 9 < 16 ? ((int)(1920.0 / r)) & ~1 : 1080);
 }
+// 真屏宽高比（社区补丁画幅用，cpatch.c 装载时与下面换屏时同一口径）：w 是「1080 高对应的宽」、h 是「1920 宽对应的高」（比 16:9 宽时 1080；
+//   iOS s2a_ios_screen_w / h 与安卓 s2a_android_screen_metrics 都按这个归一）。两者口径不同不能直接相除（Duo 内屏 1534 ÷ 1350 = 1.136，真屏 1.42）：
+//   窄屏按 1920 ÷ 高、宽屏按 宽 ÷ 1080。纯函数，t_widen 测
+double s2a_norm_screen_aspect(int w, int h) { return h > 1080 ? 1920.0 / h : w / 1080.0; }
+#if TARGET_OS_IPHONE
+double s2a_ios_screen_aspect(void) { return s2a_norm_screen_aspect(s2a_ios_screen_w(), s2a_ios_screen_h()); }   // iOS 当前屏
+#endif
+#if (defined(__ANDROID__) || defined(__OHOS__))
+// 安卓 / 鸿蒙当前屏（同 iOS s2a_ios_screen_aspect）：Surface 尺寸还没报上来回 0
+double s2a_android_screen_aspect(void) { int w, h; return s2a_android_screen_metrics(&w, &h) ? s2a_norm_screen_aspect(w, h) : 0; }
+#endif
 int s2a_screen_reaspect(void) {
     if (g_force_native) return 0;   // 玩家选了退回原生 16:9：App 壳布局回调不许把屏宽改回真屏
 #if TARGET_OS_IPHONE
+    // 只保护跨分屏模式的变化；普通合上 / 展开沿用主线的满屏热切策略。
+    // 对比装载时的模式，重复布局回调不能绕过；切回原模式后自然恢复跟屏。
+    if (g_on > 0 && split_active() != g_split_at_load) return 0;
+    if (s2a_ios_screen_known() && s2a_ios_screen_h() > 0 && !getenv("S2A_CPATCH_ASPECT")) s2a_cpatch_aspect(s2a_ios_screen_aspect());
     if (getenv("S2A_SCREEN_W") || getenv("S2A_SCREEN_H") || !s2a_ios_screen_known()) return 0;   // 环境变量给定的（Mac 模拟 / 判定局）不跟屏
     return s2a_screen_switch(s2a_ios_screen_w(), s2a_ios_screen_h());   // 运行中换到窄屏（Duo 合上 / 展开）按新屏加高
 #else
@@ -297,7 +377,7 @@ void s2a_frame_replay_screen(int w, int h, int game, int layout, int full) {
 int s2a_widen_full(void) {
     if (g_full >= 0) return g_full;
     const char *e = getenv("S2A_WIDEN_FULL");
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     const char *verified = getenv("S2A_WIDEN_VERIFIED");
     if (!widen_setting_on() && !(verified && !strcmp(verified, "1"))) return g_full = 0;
     int allowed = widen_gate("宽屏改写", 1);
@@ -308,14 +388,14 @@ int s2a_widen_full(void) {
     const char *d = getenv("S2A_DOCKED"); char path[1200], line[64];
     int pf = s2a_patch_widen_full(d && !strcmp(d, "1")); if (pf >= 0) return g_full = pf;   // 补丁 [widen.full.<档位>] 压过包内表
     g_full = 1;
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (!g_dir[0] && !g_android_source) return g_full;
 #else
     if (!g_dir[0]) return g_full;
 #endif
     snprintf(path, sizeof path, "%s/%s", g_dir, d && !strcmp(d, "1") ? "widen_full.docked.tsv" : "widen_full.handheld.tsv");
     FILE *f;
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     f = g_android_source ? android_policy_open(d && !strcmp(d, "1") ? "widen_full.docked.tsv" : "widen_full.handheld.tsv") : fopen(path, "r");
 #else
     f = fopen(path, "r");
@@ -387,7 +467,7 @@ static int patch_enable(module_t *m, wmod_t *w) {
 }
 static void widen_load_stream(module_t *m, const char *dir, const char *path, FILE *f) {
     g_boot_file = f;
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     // Disabled sites still need original-value key slots: rewritten guest code
     // reads them even when no experimental widening is enabled.
     const char *verified = getenv("S2A_WIDEN_VERIFIED");
@@ -397,6 +477,9 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
     g_H = g_android_widen_active ? s2a_screen_h() : 1080;
 #else
     g_W = s2a_screen_w(); g_H = s2a_screen_h();
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (!g_on) g_split_at_load = split_active();
+#endif
 #endif
     if (g_H < 1080) g_H = 1080;   // 读不到屏高（安卓 0）按 16:9
     if (!g_dir[0]) snprintf(g_dir, sizeof g_dir, "%s", dir);
@@ -406,12 +489,12 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
     char line[256], k[16]; unsigned idx; unsigned long off, word; int non = 0;
     while (fgets(line, sizeof line, f)) {
         if (w->n >= WMAX) {
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
             if (g_android_source) die("%s：宽屏点超过槽容量", path);
 #endif
             break;
         }
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
         if (g_android_source) {
             char extra;
             if (sscanf(line, "%u %lx %15s %lx %c", &idx, &off, k, &word, &extra) != 4 ||
@@ -482,10 +565,15 @@ static void widen_load_stream(module_t *m, const char *dir, const char *path, FI
                 uint32_t z = *(const uint32_t *)(m->base + o);
                 if ((z & 0xffe0001f) == ((fl ? 0xd2a00000u : 0xd2800000u) | (s->word & 31))) { lo = fl ? ((z >> 5) & 0xffff) << 16 : (z >> 5) & 0xffff; have = 1; break; }
                 if (si < 0 && (z & 31) == (s->word & 31)) break; }
-            if (!have) LOG("【红】宽屏：%s+%#x %s 找不到配对的 MOVZ，低半按 0", m->name, s->off, kname(s->kind));
             for (int i = 0; i < 8; i++) if (fl ? fh == (float)k_hcls[i] : imm == k_hcls[i]) c = i;
-            if (s->on && c >= 0) hv = fl ? fbits((float)scale_h(k_hcls[c])) : (uint32_t)scale_h(k_hcls[c]);
-            else if (s->on) LOG("【红】宽屏：%s+%#x %s 高 %g 不是 16:9 档高，按原值", m->name, s->off, kname(s->kind), fl ? (double)fh : (double)imm);
+            // 找不到搭档（0.4.0 起搭档那条让给社区补丁、被换成补丁开关跳转，满屏开关开不开都认不出，#1180）：整格保持原值、不放大。
+            //   扫描器只在 (宽, 高) 是同一 16:9 档时出 f2h / i2h（graphics/widen/scan/wide_scan.py CLS，与 k_cls / k_hcls 同序），原宽 = 高所在档的宽；
+            //   原来按 0 写低半 → 交换链宽 0 → 黑屏
+            if (!have && c >= 0) { lo = fl ? fbits((float)k_cls[c]) : k_cls[c]; have = 2; LOG("宽屏：%s+%#x %s 找不到配对的 MOVZ，按档位原宽 %u、高不改", m->name, s->off, kname(s->kind), k_cls[c]);
+                if (s->on) { s->on = 0; non--; g_hsize--; } }   // 没真放大：不算启用的显示高度点（宿主据此判游戏自己出高图）
+            if (!have) LOG("【红】宽屏：%s+%#x %s 找不到配对的 MOVZ，高也不是 16:9 档，低半按 0", m->name, s->off, kname(s->kind));
+            if (s->on && c >= 0 && have == 1) hv = fl ? fbits((float)scale_h(k_hcls[c])) : (uint32_t)scale_h(k_hcls[c]);
+            else if (s->on && have == 1) LOG("【红】宽屏：%s+%#x %s 高 %g 不是 16:9 档高，按原值", m->name, s->off, kname(s->kind), fl ? (double)fh : (double)imm);
             *slot = (uint64_t)hv << 32 | lo;
         }
         else if (s->kind == 5 && s->on) {   // f32：16:9 浮点分辨率表的锚点（1920.0, 1080.0）。表里各档（如 960×540 … 3840×2160）一起按屏幕宽放大：
@@ -551,7 +639,7 @@ void s2a_widen_load(module_t *m, const char *dir) {
     char path[1100]; snprintf(path, sizeof path, "%s/%s.widen.tsv", dir, m->name);
     FILE *f = fopen(path, "r"); if (f) widen_load_stream(m, dir, path, f);
 }
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 void s2a_widen_load_source(module_t *m, const void *bytes, size_t length) {
     for (unsigned i = 0; i < sizeof m->key_idx / sizeof m->key_idx[0]; i++)
         if (m->key_idx[i] >= WSLOT && m->key_idx[i] < WHIT + WMAX)
@@ -612,6 +700,21 @@ void s2a_widen_gate(int idx, uint64_t *regs, uint64_t orig) {
         }
     } else die("宽屏门：%s+%#x 种类 %s 不走门", m->name, s->off, kname(s->kind));
 }
+// 即时存档恢复（runtime/src/snapshot.c 写回游戏内存前后各调一次）：第二层宽屏点的槽值（键页 WSLOT 起）是本局装载时按本局屏幕宽 / 高与启用表算定的宿主值，
+//   快照整页写回会把它变成存档那一局的（Mac 窗口大小不同、Duo 合上 / 展开、换机恢复就错）。写回前记下、写回后原样还回；命中标记（WHIT 起）是跳板写的运行记录，留快照里的
+static uint64_t *g_wsnap; static size_t g_wsnap_n;
+void s2a_widen_snap_hold(void) {
+    free(g_wsnap); g_wsnap = NULL; g_wsnap_n = 0; size_t n = 0;
+    for (int i = 0; g_w && i < g_nmod; i++) n += (size_t)g_w[i].n;
+    if (!n || !(g_wsnap = malloc(n * sizeof *g_wsnap))) return;
+    for (int i = 0; i < g_nmod; i++) for (int j = 0; j < g_w[i].n; j++) g_wsnap[g_wsnap_n++] = g_w[i].page[WSLOT + j];
+}
+void s2a_widen_snap_reapply(void) {
+    size_t k = 0; int fix = 0;
+    for (int i = 0; g_wsnap && g_w && i < g_nmod; i++) for (int j = 0; j < g_w[i].n && k < g_wsnap_n; j++, k++) if (g_w[i].page[WSLOT + j] != g_wsnap[k]) { g_w[i].page[WSLOT + j] = g_wsnap[k]; fix++; }
+    if (g_wsnap_n) LOG("即时存档恢复：宽屏点槽 %zu 个按本局装载值还原（与快照不同 %d 个）", g_wsnap_n, fix);
+    free(g_wsnap); g_wsnap = NULL; g_wsnap_n = 0;
+}
 // 扫命中槽（跳板点）；收局前也调
 void s2a_widen_scan(void) {
     for (int i = 0; g_w && i < g_nmod; i++) { wmod_t *w = &g_w[i];
@@ -645,8 +748,8 @@ int s2a_widen_session_reset(void) {
     free(g_w); g_w = NULL;
     g_W = 1920; g_H = 1080; g_any = g_on = g_lyt = g_size = g_hsize = 0; g_dir[0] = 0;
     atomic_store(&g_sw, 0); atomic_store(&g_sh, 0); atomic_fetch_add(&g_sgen, 1);
-    g_full = g_setting_on = -1;
-#if defined(__ANDROID__)
+    g_full = g_setting_on = g_ws_yield = -1;
+#if (defined(__ANDROID__) || defined(__OHOS__))
     g_android_widen_active = 0;
     for (unsigned i = 0; i < 5; i++) { free(g_android_policy[i]); g_android_policy[i] = NULL; g_android_policy_len[i] = 0; }
     g_android_source = 0;

@@ -32,7 +32,10 @@
 #include <mach/mach_time.h>
 #else
 #include "../../android/native/runtime/fault/fault.h"
+// OHOS musl signal.h already provides these AArch64 context records.
+#if !defined(__OHOS__)
 #include <asm/sigcontext.h>
+#endif
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
@@ -82,6 +85,7 @@ void s2a_thread_stop_point(void);
 // G 内采样的唤醒目标身份；不跨锁保留 thr 指针，id 防句柄代际回绕后误认新线程。
 typedef struct { uint32_t handle; uint64_t id, nsvc; } peer_wait_t;
 
+struct snap_mach_ctx { uint64_t regs[34]; uint8_t neon[32 * 16]; uint32_t fpsr, fpcr; };   // 即时存档：Mach 挂住的线程现场（x0–x28、fp、lr、sp、pc、cpsr；向量寄存器；浮点状态）
 typedef struct thr {
     uint32_t handle; uint64_t id;
     uint64_t entry, arg, stack_top; int prio, core; uint64_t mask;
@@ -96,6 +100,8 @@ typedef struct thr {
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
+    // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
+    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）
     // 停稳 ack（同安卓同名字段，审计 P1-49）：持 G 写。目标自己进 pause_park 时置；pwait = 暂停方代置（目标在系统调用里 / Mach 挂在游戏代码里），恢复方收回
     _Atomic int paused_ack; int pwait;
 #else
@@ -118,6 +124,15 @@ typedef struct thr {
     uint64_t wseq;                     // 登记等待的先后：同优先级先到先醒（同 Horizon KThread 等待树）
     struct thr *next, *all;            // 等待链 / 全部线程链
     int last_svc; uint64_t last_lr, last_fp, nsvc;
+    // 交给 C# 服务层处理的系统调用（s2a_svc_ctx_fill / s2a_svc_cs_returned）：号、会话句柄、开始时刻、回来次数。
+    //   即时存档：同步 IPC 在 C# 里阻塞（等网络、等别的服务）时线程不会回门，冻结把它当「入口」安全点（恢复后重发这次请求），见 snap_cs_blocked
+    int cs_svc; uint32_t cs_h; uint64_t cs_t0; _Atomic uint32_t cs_ret;
+    int cs_seq, snap_cs_seq;   // 正在 C# 里处理的这条请求在服务请求日志里的序号（不进日志的 / 没在处理 < 0）；冻结判齐那一刻另存一份
+    int snap_cs; uint32_t snap_cs_ret; uint8_t snap_cs_frame[832], snap_cs_msg[256];   // 冻结判齐那一刻另存的门帧与请求消息（C# 写回复之前）
+    // 最近 8 次同步类系统调用（0x1a–0x1d / 0x34 / 0x35）：号、参数、地址处的值（调前 / 调后）、返回码、返回地址。
+    //   停帧现场只打「在跑」线程的：同步原语每圈都掉进系统调用的空转（11-14 #35fdbb 166 号 SignalToAddress 11 万次、162 号对空闲锁 ArbitrateLock 2.6 万次）
+    //   要看游戏给了什么、我们回了什么，光有最后一个调用号判不了是哪个输入错
+    struct { uint64_t a[4], lr; uint32_t num, pre, post, ret; } sv_ring[8]; uint32_t sv_n;
     uint64_t tr_ret_t, tr_cpu_ns, tr_wake_t, tr_waker, tr_lastwake_t; int tr_ret_svc;   // 唤醒追踪（S2A_WAKE_TRACE，见 wt_on）：上次回游戏的时刻与当时的线程 CPU、被唤醒时刻与唤醒方、自己最近一次唤醒别人的时刻
     _Atomic uint64_t nsvc_all;                 // 全部系统调用次数（svc_thread 入口计；nsvc 只计线程类）：让步退避判「两次让步之间有没有别的系统调用」
     uint64_t yrun_blk, yrun_sig, yrun_t0, nblk, y_lr, y_ret;   // Yield runs reset after an actual blocking wait, or changed guest state at another call site / after > SPIN_GAP_NS of guest code (y_lr / y_ret).
@@ -131,10 +146,17 @@ typedef struct thr {
     uint64_t wait_t0;                  // 诊断：这次开始等待的时刻（mach 时基），线程表打「已等多久」
     _Atomic int in_svc;                // 此刻在系统调用里（含阻塞在等待里）
     _Atomic int pause; int pmach;
+    int park_at;                       // 即时存档：最近一次停进 pause_park 的位置（1 系统调用入口、2 出口、3 宿主函数回客体、0 其他）
 #if defined(__APPLE__)
     arm_thread_state64_t pst; arm_neon_state64_t pns;
 #endif   // SetThreadActivity：在系统调用里的在出入口挂起；在游戏代码里的 Mach 挂起
     uint64_t *svc_regs; uint64_t svc_pc;   // 当前系统调用的门帧与原 svc 指令地址
+#if !defined(__APPLE__)   // 读的一端在 android/native/runtime/fault/thread_android.inc（停世界到期的线程明细），苹果不编、不付这份开销
+    _Atomic uint64_t sig_pc, sig_lr;   // 诊断：最近一次 SIGURG 落点（宿主区也记）
+    _Atomic uint64_t sig_bt[4];          // 诊断：落点往上 4 层帧指针链返回地址（只沿本栈 1 MiB 内的 fp 走）
+    _Atomic uint64_t blk_ra;   // 诊断：最外层 DM_BLOCK 的调用点（停世界到期时报出线程在哪段宿主活里）
+    _Atomic uint32_t ipc_handle; _Atomic int32_t ipc_cmd;   // 诊断：正在进行的服务调用（会话句柄 + 命令号，0 = 不在服务里；gate.c 进出 C# 时写）
+#endif
     uint64_t tsd;                      // 本宿主线程 TSD 基址：别的线程据此读本线程的 K18 / KTLS / KTLR 槽
     void *tlr;                         // ThreadLocalRegion（窗口 TLS/IO 区，svc_mem.c 分配）
     const uint32_t *wh; int wn;        // WaitSynchronization 在等的句柄数组与个数（现场导出用）
@@ -142,8 +164,11 @@ typedef struct thr {
     _Atomic int preempting;            // 时钟抢占：已被看门狗发信号、让核未完（看门狗不重复发）
     _Atomic int restoring;             // 时钟抢占（方案 d）：tramp 已让核、等二次信号覆盖 mcontext 回原
     _Atomic int off_guest;             // 放了核在宿主侧干活（IPC 进 C#、写跟踪 touch、抢占 tramp）：调度计数不算「在跑客体」
+    _Atomic uint64_t soft_keeps;       // 本线程「回客体时原核还在、免锁」次数（只本线程写；退出时并进 g_soft_keeps，热路径不碰共享计数）
+    _Atomic int csoft;                 // 宿主侧可借（S2A_VCORE_SOFT）：0 = 硬持 / 不持；1 = 持着核但在宿主代码里，等核者可直接取走；2 = 已被取走（回客体走取核慢路）
 #if defined(__APPLE__)
     _STRUCT_MCONTEXT porig;            // 时钟抢占：被抢点原 mcontext（客体区 sig1 存、二次信号恢复）
+    void *pstk;                        // 时钟抢占：tramp 专用栈（PSTK_SIZE，线程起来时在普通上下文分配、thr_free 释放；见 on_preempt）
     sigset_t pmask;
 #endif                    // 时钟抢占：被抢前的信号掩码（sig1 存、二次信号写回 uc_sigmask）
     uint32_t ss_nocore;                // 调度计数：本线程被采到「在跑客体却不持核」的次数（收局按线程列前 5，定位违规来源）
@@ -162,8 +187,12 @@ typedef struct thr {
     uint64_t trace_pause; unsigned trace_pause_conditions; // G 内请求身份
 #endif
 } thr_t;
+static _Atomic uint64_t g_soft_keeps, g_soft_steals;   // 宿主侧可借：退出线程并进来的「免锁拿回」次数 / 被等核者取走的次数（活着的线程各自记 soft_keeps）
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
+#ifdef S2A_UNIT_TEST
+void s2a_test_glock_hold(int on) { if (on) pthread_mutex_lock(&G); else pthread_mutex_unlock(&G); }   // t_thread：ArbitrateLock 快路径（持着 G 也能回）
+#endif
 // 诊断：全局锁 G 的争用（S2A_DIAG_STAMP 设了才计；没设直接加锁，不多一次原子操作）。trylock 拿到不计时；拿不到就计等了多久，按量级计数
 static _Atomic uint64_t g_gl_try, g_gl_wait, g_gl_b[7], g_gl_max;
 static int lw_on(void) { static int v = -1; if (v < 0) v = getenv("S2A_DIAG_STAMP") != NULL; return v; }   // 诊断开关：没设不计数
@@ -198,6 +227,15 @@ static void sleep_wait_boundary(thr_t *);
 #if !defined(__APPLE__)
 #include "../../android/native/runtime/fault/thread_android.inc"
 #endif
+// 本线程正在进行的服务调用（gate.c 进 C# 前记、回来后清 0）：停世界到期时点名卡在哪个服务的哪条命令（#2817：日志只看得出「在宿主回调里」）
+void s2a_thread_ipc_now(uint32_t handle, int cmd) {
+#if !defined(__APPLE__)
+    thr_t *t = thread_current_or_null(); if (!t) return;
+    atomic_store_explicit(&t->ipc_cmd, cmd, memory_order_relaxed); atomic_store_explicit(&t->ipc_handle, handle, memory_order_release);
+#else
+    (void)handle; (void)cmd;
+#endif
+}
 static int thread_condition_wait(thr_t *t, pthread_cond_t *cv, const struct timespec *deadline) {
 #if defined(__APPLE__)
     (void)t;
@@ -246,7 +284,281 @@ static uint16_t g_gen;
 int s2a_det_mode(void), s2a_det_in_turn(void);
 #endif
 static uint16_t g_gen_async __attribute__((unused));
-static uint32_t h_new(uint32_t kind, void *obj, uint64_t cookie) {   // 持 G；满了返回 0（调用方报红回 OutOfHandles）
+// ---------- 即时存档：句柄创建 / 关闭的有序日志（存档模式）与恢复时的强制分配 ----------
+// 日志项：类型（0 建、1 关）、句柄值、种类、上下文（≥0 = 服务请求日志序号；-2 = 服务层在请求外建的（初始化 / 宿主线程）；-1 = 游戏系统调用在原生层建的）、
+//   关的时候记「此前最后一条记过日志的请求序号」，恢复重放时按这个次序穿插执行关闭
+// pin（原填充位）：建的那条被几条留在请求日志里的请求递过（钉住的建 / 关两条不成对删：重放那些请求要靠它把句柄建出来）；uid（原填充位）：建的那条的编号（解钉按它找，句柄值会复用）
+typedef struct { uint8_t op, cs; uint16_t pin; uint32_t h, kind; int32_t ctx, after; uint64_t a, b; uint32_t c, uid; } snap_hlog_t;
+static snap_hlog_t *g_hlog; static int g_nhlog, g_caphlog; static _Atomic int g_snap_lastseq = -1; static uint32_t g_huid;
+static int hlog_last_create(uint32_t h) { for (int i = g_nhlog - 1; i >= 0; i--) if (g_hlog[i].op == 0 && g_hlog[i].h == h) return i; return -1; }
+static void hlog_del(int i) { memmove(&g_hlog[i], &g_hlog[i + 1], sizeof *g_hlog * (size_t)(g_nhlog - i - 1)); g_nhlog--; }
+static __thread int t_cs_h, t_snap_ctx = -2;
+static __thread int t_close_cs;   // 本线程这次关句柄是服务层（C#，s2a_handle_close）关的：关的那条日志记 cs = 1，恢复重放时留给服务自己关（snap_apply_closes）
+static uint32_t g_proxy_closed[256]; static int g_nproxy;   // 即时存档恢复替服务关掉的句柄（snap_apply_closes，苹果端）：服务之后自己再关（异步收尾）时当已关、不报红（s2a_handle_close）；别的平台恒空
+static __thread const uint32_t *t_force; static __thread int t_nforce, t_iforce;
+int s2a_snap_mode(void); int s2a_snap_logging(void);
+// 单独链本文件的线程单测（t_thread / t_thread_plat / t_thread_wait_diag，含安卓适配层那份）没有快照引擎：弱缺省 = 快照关、不记；
+//   放在苹果专属段外面（安卓适配层把那段整个关掉，hlog_add / svc_thread 照样引用）。宿主 / iOS 壳链进 snapshot.c / snapsw.c 的真定义
+__attribute__((weak)) void s2a_snap_mark_old(void) {}
+__attribute__((weak)) int s2a_snap_restoring(void) { return 0; }
+__attribute__((weak)) int s2a_snap_logging(void) { return 0; }
+void s2a_snap_hctx(int seq) { t_snap_ctx = seq; thr_t *t = thread_current_or_null(); if (t) t->cs_seq = seq; }   // C# 请求开始时设本线程的请求序号（结束设 -2）
+// 请求日志收住用的四个导出：安卓快照恒关不调，安卓那份由 snapsw.c 给空实现（两边都定义会重复）
+#if defined(__APPLE__)
+// 恢复局接着记：快照里的句柄日志整份当开头，只接一次（读进快照日志后第一次用到时接）。
+//   服务层重建请求表（SnapLog.cs RebuildTable，在重放收尾里、早于 snapshot.c snap_live_after_restore）就要问「第 N 条建的句柄还活着吗」、
+//   删掉的请求要连它的句柄日志一起删：原先这时还没接，问的是空日志，一律答「没活着的」——已关会话上建过活句柄的请求被收掉
+//   （一款生活模拟游戏：关掉的字体服务会话上取字体共享内存那条），删的也没删在要接的日志里；再存一次再恢复，那个句柄格就空着（玩家诊断六份）。
+//   恢复期间不记日志（s2a_snap_live_set(saving && !restoring)），早接、晚接接到的是同一份
+static snap_hlog_t *g_rhlog; static int g_nrhlog;   // 快照里读进来的句柄日志（s2a_snap_hlog_load）
+static int g_hlog_taken = 1;   // 0 = 读进了快照日志、还没接
+#ifdef S2A_UNIT_TEST
+static uint64_t g_hlog_scan_steps;
+uint64_t s2a_test_hlog_scans(void) { return g_hlog_scan_steps; }
+void s2a_test_hlog_scans_reset(void) { g_hlog_scan_steps = 0; }
+#define HLOG_SCAN_STEP() (g_hlog_scan_steps++)
+#else
+#define HLOG_SCAN_STEP() ((void)0)
+#endif
+// 请求号 / 活跃句柄索引（全在持 G 下与 g_hlog 同步维护）：
+//   g_hseq 按请求序号（ctx >= 0）记仍留在 g_hlog 里的建项数（total）与未关项数（live）；
+//   g_hopen 按句柄值 h 记当前尚未关闭的请求号（-1 = 非请求创建）。
+//   ReqTable 每收掉一个关闭对象就对每个关联请求调 s2a_snap_seq_live / s2a_snap_hlog_forget，原先每次持 G 全表线性扫 g_hlog，
+//   在高频请求下引发 O(M*N) 全局锁争抢；查索引后未建句柄或无活句柄的请求 O(1) 返回。
+enum { HIDX_EMPTY = 0, HIDX_USED = 1, HIDX_TOMB = 2 };
+typedef struct { int32_t seq; uint32_t total, live; uint8_t state; } hseq_ent_t;
+typedef struct { uint32_t h; int32_t ctx; uint8_t state; } hopen_ent_t;
+static hseq_ent_t *g_hseq; static size_t g_hseq_cap, g_hseq_cnt, g_hseq_used;
+static hopen_ent_t *g_hopen; static size_t g_hopen_cap, g_hopen_cnt, g_hopen_used;
+static inline uint32_t hidx_hash(uint32_t k) { return k * 2654435761u; }
+static void hseq_rehash(size_t new_cap) {
+    hseq_ent_t *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) die("句柄请求索引分配失败");
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < g_hseq_cap; i++) {
+        if (g_hseq[i].state != HIDX_USED) continue;
+        size_t pos = hidx_hash((uint32_t)g_hseq[i].seq) & mask;
+        while (nt[pos].state == HIDX_USED) pos = (pos + 1) & mask;
+        nt[pos] = g_hseq[i];
+    }
+    free(g_hseq); g_hseq = nt; g_hseq_cap = new_cap; g_hseq_used = g_hseq_cnt;
+}
+static hseq_ent_t *hseq_find(int32_t seq) {
+    if (!g_hseq_cnt || !g_hseq) return NULL;
+    size_t mask = g_hseq_cap - 1, pos = hidx_hash((uint32_t)seq) & mask;
+    for (;;) {
+        if (g_hseq[pos].state == HIDX_EMPTY) return NULL;
+        if (g_hseq[pos].state == HIDX_USED && g_hseq[pos].seq == seq) return &g_hseq[pos];
+        pos = (pos + 1) & mask;
+    }
+}
+static hseq_ent_t *hseq_get_or_add(int32_t seq) {
+    if (!g_hseq) hseq_rehash(256);
+    else if ((g_hseq_used + 1) * 2 >= g_hseq_cap) hseq_rehash(g_hseq_cnt * 4 < g_hseq_cap ? g_hseq_cap : g_hseq_cap * 2);
+    size_t mask = g_hseq_cap - 1, pos = hidx_hash((uint32_t)seq) & mask, first_tomb = (size_t)-1;
+    for (;;) {
+        if (g_hseq[pos].state == HIDX_EMPTY) {
+            size_t dst = first_tomb != (size_t)-1 ? first_tomb : pos;
+            if (g_hseq[dst].state == HIDX_EMPTY) g_hseq_used++;
+            g_hseq[dst] = (hseq_ent_t){.seq = seq, .total = 0, .live = 0, .state = HIDX_USED};
+            g_hseq_cnt++;
+            return &g_hseq[dst];
+        }
+        if (g_hseq[pos].state == HIDX_USED && g_hseq[pos].seq == seq) return &g_hseq[pos];
+        if (g_hseq[pos].state == HIDX_TOMB && first_tomb == (size_t)-1) first_tomb = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+static void hseq_del_if_empty(hseq_ent_t *e) {
+    if (e && e->state == HIDX_USED && e->total == 0 && e->live == 0) { e->state = HIDX_TOMB; if (g_hseq_cnt) g_hseq_cnt--; }
+}
+static void hopen_rehash(size_t new_cap) {
+    hopen_ent_t *nt = calloc(new_cap, sizeof *nt);
+    if (!nt) die("活跃句柄索引分配失败");
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < g_hopen_cap; i++) {
+        if (g_hopen[i].state != HIDX_USED) continue;
+        size_t pos = hidx_hash(g_hopen[i].h) & mask;
+        while (nt[pos].state == HIDX_USED) pos = (pos + 1) & mask;
+        nt[pos] = g_hopen[i];
+    }
+    free(g_hopen); g_hopen = nt; g_hopen_cap = new_cap; g_hopen_used = g_hopen_cnt;
+}
+static void hopen_set(uint32_t h, int32_t ctx) {
+    if (!g_hopen) hopen_rehash(256);
+    else if ((g_hopen_used + 1) * 2 >= g_hopen_cap) hopen_rehash(g_hopen_cnt * 4 < g_hopen_cap ? g_hopen_cap : g_hopen_cap * 2);
+    size_t mask = g_hopen_cap - 1, pos = hidx_hash(h) & mask, first_tomb = (size_t)-1;
+    for (;;) {
+        if (g_hopen[pos].state == HIDX_EMPTY) {
+            size_t dst = first_tomb != (size_t)-1 ? first_tomb : pos;
+            if (g_hopen[dst].state == HIDX_EMPTY) g_hopen_used++;
+            g_hopen[dst] = (hopen_ent_t){.h = h, .ctx = ctx, .state = HIDX_USED};
+            g_hopen_cnt++;
+            return;
+        }
+        if (g_hopen[pos].state == HIDX_USED && g_hopen[pos].h == h) { g_hopen[pos].ctx = ctx; return; }
+        if (g_hopen[pos].state == HIDX_TOMB && first_tomb == (size_t)-1) first_tomb = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+static int hopen_take(uint32_t h, int32_t *out_ctx) {
+    if (!g_hopen_cnt || !g_hopen) return 0;
+    size_t mask = g_hopen_cap - 1, pos = hidx_hash(h) & mask;
+    for (;;) {
+        if (g_hopen[pos].state == HIDX_EMPTY) return 0;
+        if (g_hopen[pos].state == HIDX_USED && g_hopen[pos].h == h) {
+            *out_ctx = g_hopen[pos].ctx; g_hopen[pos].state = HIDX_TOMB; if (g_hopen_cnt) g_hopen_cnt--; return 1;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+static void hopen_clear_if(uint32_t h, int32_t ctx) {
+    if (!g_hopen_cnt || !g_hopen) return;
+    size_t mask = g_hopen_cap - 1, pos = hidx_hash(h) & mask;
+    for (;;) {
+        if (g_hopen[pos].state == HIDX_EMPTY) return;
+        if (g_hopen[pos].state == HIDX_USED && g_hopen[pos].h == h) {
+            if (g_hopen[pos].ctx == ctx) { g_hopen[pos].state = HIDX_TOMB; if (g_hopen_cnt) g_hopen_cnt--; }
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+static void hseq_clear(void) {
+    if (g_hseq && g_hseq_cap) memset(g_hseq, 0, g_hseq_cap * sizeof *g_hseq);
+    if (g_hopen && g_hopen_cap) memset(g_hopen, 0, g_hopen_cap * sizeof *g_hopen);
+    g_hseq_cnt = g_hseq_used = 0; g_hopen_cnt = g_hopen_used = 0;
+}
+static void hseq_on_create(uint32_t h, int32_t ctx) {
+    hseq_ent_t *e = hseq_get_or_add(ctx);
+    e->total++; e->live++;
+    hopen_set(h, ctx);
+}
+static void hseq_on_non_cs_create(uint32_t h) { int32_t dummy = 0; (void)hopen_take(h, &dummy); }
+static void hseq_on_close(uint32_t h) {
+    int32_t ctx = -1;
+    if (!hopen_take(h, &ctx) || ctx < 0) return;
+    hseq_ent_t *e = hseq_find(ctx);
+    if (e && e->live > 0) e->live--;
+}
+static void hseq_rebuild(void) {
+    hseq_clear();
+    for (int i = 0; i < g_nhlog; i++) {
+        const snap_hlog_t *x = &g_hlog[i];
+        if (x->op == 0) { if (x->cs && x->ctx >= 0) hseq_on_create(x->h, x->ctx); else hseq_on_non_cs_create(x->h); }
+        else hseq_on_close(x->h);
+    }
+}
+static void hlog_take_restored(void) {   // 持 G
+    if (g_hlog_taken) return;
+    g_hlog_taken = 1;
+    if (g_nrhlog > g_caphlog) { g_caphlog = g_nrhlog + 4096; g_hlog = realloc(g_hlog, sizeof *g_hlog * (size_t)g_caphlog); }
+    if (g_nrhlog) memcpy(g_hlog, g_rhlog, sizeof *g_hlog * (size_t)g_nrhlog);
+    g_nhlog = g_nrhlog; int last = -1; for (int i = 0; i < g_nrhlog; i++) { if (g_rhlog[i].ctx > last) last = g_rhlog[i].ctx; if (g_rhlog[i].uid > g_huid) g_huid = g_rhlog[i].uid; }
+    if (last >= 0) atomic_store(&g_snap_lastseq, last);
+    hseq_rebuild();
+}
+// 请求日志要删第 seq 条之前问：它建的句柄还有活着的吗（活着的要靠重放这条建，不能删）
+int s2a_snap_seq_live(int seq) {
+    glock(); hlog_take_restored();
+    int live = 0;
+    if (seq >= 0) {
+        hseq_ent_t *e = hseq_find(seq);
+        live = (e && e->live > 0) ? 1 : 0;
+    } else {
+        for (int i = 0; i < g_nhlog && !live; i++) {
+            HLOG_SCAN_STEP();
+            if (g_hlog[i].op == 0 && g_hlog[i].cs && g_hlog[i].ctx == seq) {
+                live = 1; for (int j = i + 1; j < g_nhlog; j++) if (g_hlog[j].op == 1 && g_hlog[j].h == g_hlog[i].h) { live = 0; break; }
+            }
+        }
+    }
+    pthread_mutex_unlock(&G); return live;
+}
+// 请求日志删掉了第 seq 条：它建的句柄（都已关）建 / 关两条一起删
+void s2a_snap_hlog_forget(int seq) {
+    glock(); hlog_take_restored();
+    hseq_ent_t *e = seq >= 0 ? hseq_find(seq) : NULL;
+    if (seq >= 0 && (!e || e->total == 0)) { pthread_mutex_unlock(&G); return; }
+    for (int i = 0; i < g_nhlog; ) {
+        HLOG_SCAN_STEP();
+        if (g_hlog[i].op == 0 && g_hlog[i].cs && g_hlog[i].ctx == seq && !g_hlog[i].pin) {
+            uint32_t h = g_hlog[i].h; hlog_del(i);
+            int closed = 0;
+            for (int j = i; j < g_nhlog; j++) if (g_hlog[j].op == 1 && g_hlog[j].h == h) { hlog_del(j); closed = 1; break; }
+            if (e) {
+                if (e->total > 0) e->total--;
+                if (!closed) { hopen_clear_if(h, seq); if (e->live > 0) e->live--; }
+            }
+        } else i++;
+    }
+    hseq_del_if_empty(e);
+    pthread_mutex_unlock(&G);
+}
+// 一条要留在请求日志里的请求在消息里递了句柄 h（复制 / 移交）：钉住建 h 的那条（之后 h 关了也不成对删，重放这条时要靠它把 h 建出来）。
+//   回建 h 的请求序号（是游戏系统调用 / 服务层请求外建的回 -1），*uid = 那条的编号（解钉用）；日志里没有建 h 的那条回 -1、*uid = 0
+int s2a_snap_handle_use(uint32_t h, uint32_t *uid) {
+    glock(); hlog_take_restored(); int c = hlog_last_create(h), seq = -1; *uid = 0;
+    if (c >= 0) { if (g_hlog[c].pin < UINT16_MAX) g_hlog[c].pin++; *uid = g_hlog[c].uid; if (g_hlog[c].cs && g_hlog[c].ctx >= 0) seq = g_hlog[c].ctx; }
+    pthread_mutex_unlock(&G); return seq;
+}
+// 递 h 的那条请求从日志删了（或当时失败）：解钉；钉数归零、h 已关、又不靠请求重放建的，建 / 关两条成对删（同 hlog_add）
+void s2a_snap_handle_unuse(uint32_t uid) {
+    if (!uid) return;
+    glock(); hlog_take_restored();
+    for (int i = 0; i < g_nhlog; i++) if (g_hlog[i].op == 0 && g_hlog[i].uid == uid) {
+        if (g_hlog[i].pin) g_hlog[i].pin--;
+        if (!g_hlog[i].pin && (!g_hlog[i].cs || g_hlog[i].ctx < 0))
+            for (int j = i + 1; j < g_nhlog; j++) if (g_hlog[j].op == 1 && g_hlog[j].h == g_hlog[i].h) { hlog_del(j); hlog_del(i); break; }
+        break;
+    }
+    pthread_mutex_unlock(&G);
+}
+#else   // 没有即时存档句柄日志的构建（安卓等）：空实现，有的平台用不到 hseq_clear，标 unused 免 -Werror=unused-function
+static inline __attribute__((unused)) void hseq_clear(void) {}
+static inline void hseq_on_create(uint32_t h, int32_t ctx) { (void)h; (void)ctx; }
+static inline void hseq_on_non_cs_create(uint32_t h) { (void)h; }
+static inline void hseq_on_close(uint32_t h) { (void)h; }
+#endif
+void s2a_snap_hcommit(int seq) { if (seq >= 0) atomic_store(&g_snap_lastseq, seq); }   // C# 请求完成、追加进日志时设：此后的关闭记在它之后（日志按完成先后，SnapLog.cs）
+void s2a_snap_force(const uint32_t *v, int n) { t_force = v; t_nforce = n; t_iforce = 0; }        // 恢复重放：本线程接下来服务层建的句柄按这串值分
+int s2a_snap_force_left(void) { return t_nforce - t_iforce; }
+// 句柄日志按「此刻活着的」有界（维护者 11-19：不能随游玩时长增长）：一个句柄的建 / 关两条，在建它的是游戏系统调用或服务层请求外（不靠请求重放建）时，
+//   关的那一刻成对删掉；服务层请求里建的，跟那条请求同进退——请求从请求日志里删掉时（services SnapLog.cs ReqTable）调 s2a_snap_hlog_forget 一起删
+static void hlog_add(int op, uint32_t h, uint32_t kind, int cs, void *obj) {   // 持 G
+    if (!s2a_snap_logging()) return;
+    if (g_nhlog == g_caphlog) { g_caphlog = g_caphlog ? g_caphlog * 2 : 4096; g_hlog = realloc(g_hlog, sizeof *g_hlog * (size_t)g_caphlog); }
+    // 关：记在哪条之后。服务层在处理第 N 条请求的过程中关的（本线程 t_snap_ctx = N）记在 N 之后：恢复重放 N 时它自己会再关一次，
+    //   重放完按「还在才关」就跳过；N 当时失败没重放的，这里照样关。原先一律记「此前最后完成的那条」（N−1）：重放 N−1 后先关一次、
+    //   重放 N 时服务又关同一个句柄，回 InvalidHandle、恢复中止（大乱斗第 187 条关 AudioDevice 会话）
+    int after = op == 1 && t_snap_ctx >= 0 ? t_snap_ctx : atomic_load(&g_snap_lastseq);   // 关调用不带 cs（是不是服务层建的由重放时查建的那条）
+    if (op == 1) { int c = hlog_last_create(h); if (c >= 0 && !g_hlog[c].pin && (!g_hlog[c].cs || g_hlog[c].ctx < 0)) { hlog_del(c); return; } }   // 不靠请求重放建的、没被留下的请求递过：建 / 关成对删
+    snap_hlog_t x = {(uint8_t)op, (uint8_t)cs, 0, h, kind, op == 0 ? (cs ? t_snap_ctx : -1) : 0, after, 0, 0, 0, op == 0 ? ++g_huid : 0};
+    if (op == 0 && (kind & 15) == S2A_OBJ_TMEM && obj) { tmem_t *tm = obj; x.a = tm->addr; x.b = tm->size; x.c = tm->perm; }
+    if (op == 0 && ((kind & 15) == S2A_OBJ_EVENT_R || (kind & 15) == S2A_OBJ_EVENT_W)) x.a = (uint64_t)(uintptr_t)obj;   // 事件：A 里的事件对象身份
+    g_hlog[g_nhlog++] = x;
+    if (op == 0) { if (x.cs && x.ctx >= 0) hseq_on_create(x.h, x.ctx); else hseq_on_non_cs_create(x.h); }
+    else hseq_on_close(x.h);
+}
+static uint32_t h_new_raw(uint32_t kind, void *obj, uint64_t cookie);
+static uint32_t h_new(uint32_t kind, void *obj, uint64_t cookie) {
+    if (t_cs_h && t_iforce < t_nforce) {   // 恢复重放：按 A 的值放
+        uint32_t v = t_force[t_iforce++], i = v & 0x7fff; uint16_t g = (uint16_t)(v >> 15);
+        if (i && i < MAX_H && !g_h[i].kind) {
+            g_h[i].kind = kind; g_h[i].gen = g; g_h[i].obj = obj; g_h[i].cookie = cookie; g_h_used++; g_kcnt[kind & 15]++;
+            return v;
+        }
+        LOG("【红】即时存档恢复：强制分配句柄 %#x 时格已占（种类 %u），改按常规分配", v, i < MAX_H ? g_h[i].kind : 0);
+    }
+    uint32_t h = h_new_raw(kind, obj, cookie);
+    if (h) hlog_add(0, h, kind, t_cs_h, obj);
+    return h;
+}
+static uint32_t h_new_cs(uint32_t kind, void *obj, uint64_t cookie) { t_cs_h = 1; uint32_t h = h_new(kind, obj, cookie); t_cs_h = 0; return h; }
+// 存档：句柄日志写出
+int s2a_snap_hlog_save(FILE *f) { glock(); int e = fwrite(&g_nhlog, sizeof g_nhlog, 1, f) != 1 || (g_nhlog && fwrite(g_hlog, sizeof *g_hlog, (size_t)g_nhlog, f) != (size_t)g_nhlog); int n = g_nhlog; pthread_mutex_unlock(&G);
+    LOG("即时存档：句柄日志 %d 项", n); return e ? -1 : 0; }
+static uint32_t h_new_raw(uint32_t kind, void *obj, uint64_t cookie) {   // 持 G；满了返回 0（调用方报红回 OutOfHandles）
     // 确定性档：游戏线程持串行锁时分配的（游戏可见、顺序确定）用前半表与 g_gen；宿主线程异步分配的用后半表与另一个代数——
     // 否则异步分配插队，游戏拿到的句柄号每局不同（10-20 重放第 101 项 ConnectToNamedPort 分叉）
     int lo = 1, hi = MAX_H; uint16_t *gen = &g_gen;
@@ -284,6 +596,13 @@ static void __attribute__((unused)) ev_expose(event_t *e) {   // 持 G；确定�
 #endif
 }
 static event_t *evmap_get(uint32_t did) { for (uint32_t i = did % EVMAP, k = 0; k < EVMAP; i = (i + 1) % EVMAP, k++) if (g_evmap[i] && g_evmap[i]->did == did) return g_evmap[i]; return NULL; }
+// 句柄来源（gate.c s2a_gate_handle_origin：IPC 应答交出这个句柄的会话 / 命令）→「（来自 服务名 会话 0x.. 命令 N）」；按名字取（只链 thread.c 的单测没有 gate.c）→ 取不到空串
+static void horig_desc(uint32_t h, char *out, size_t n) {
+    static int (*f)(uint32_t, uint32_t *, int *, const char **); static int looked;
+    if (!looked) { f = (int (*)(uint32_t, uint32_t *, int *, const char **))dlsym(RTLD_DEFAULT, "s2a_gate_handle_origin"); looked = 1; }
+    uint32_t sess = 0; int cmd = -1; const char *nm = "?"; out[0] = 0;
+    if (f && f(h, &sess, &cmd, &nm)) snprintf(out, n, "（来自 %s 会话 %#x 命令 %d）", nm, sess, cmd);
+}
 static int h_idx(uint32_t h) {   // 持 G；无效返回 0
     unsigned i = h & 0x7fff, gen = h >> 15;
     if (!i || i >= MAX_H || !g_h[i].kind || g_h[i].gen != gen) return 0;
@@ -567,7 +886,16 @@ void s2a_cs_thread_exit(uint32_t thread);                                  // ga
 #define TLS_SIZE 8192
 #define THREAD_OBJ_SIZE 0x400
 static pthread_key_t g_own_key;
-static void own_free(void *p) { void **b = p; if (!b) return; if (!b[2]) { free(b[0]); free(b[1]); } free(b); }
+// 线程退出时还它的 TLS 块 / 线程对象：宿主 calloc 的直接 free；即时存档档从确定性 arena 分的挂回空闲表复用（#ef04e6：原先不回收，线程起落多的游戏把 TLS/IO 区吃光后
+//   「确定性：TLS/IO 区放不下 TLS 块」致命退出）；确定性诊断档（S2A_DET ≥ 2）照旧不回收，保证每局地址相同
+static void own_free(void *p) {
+    void **b = p; if (!b) return;
+    if (!b[2]) { free(b[0]); free(b[1]); }
+#ifndef S2A_UNIT_TEST
+    else if (s2a_det_mode() < 2) { void s2a_det_arena_free(void *, size_t); s2a_det_arena_free(b[0], TLS_SIZE); s2a_det_arena_free(b[1], THREAD_OBJ_SIZE); }
+#endif
+    free(b);
+}
 static pthread_once_t thread_keys_once = PTHREAD_ONCE_INIT;
 static int thread_keys_error;
 static void thread_keys_create(void) {
@@ -591,12 +919,14 @@ static int thread_keys_init(void) {
 // TLR+0x1F8 = 当前线程对象指针：SDK 内部临界区从这里取，主线程与宿主借建的线程没人填，给一块零初始化对象（旧库同做法）
 // TLR+0x110 = 当前线程句柄：Horizon 内核建线程时无条件写（主线程起进程时 / svcCreateThread）；Switch 2 SDK 的
 // InternalCriticalSection::IsLockedByCurrentThread 拿它比互斥锁属主，留 0 则没人持的锁读成「本线程持有」直接 abort（火纹 Fortune's Weave）
+uint64_t s2a_guest_x18_now(void) { return (uint64_t)(uintptr_t)pthread_getspecific(g_key18); }   // 本线程游戏 x18 的槽值（crash.c 崩溃现场打，诊断#ff9a04）
 static void guest_thread_init(thr_t *t) {
     pthread_setspecific(g_keygate, (void *)sw_gate);
     pthread_setspecific(g_key18, 0);
     void **blk = calloc(3, sizeof *blk);
 #ifndef S2A_UNIT_TEST
-    if (s2a_det_mode() >= 2) { void *s2a_det_arena_alloc(size_t); blk[0] = s2a_det_arena_alloc(TLS_SIZE); blk[1] = s2a_det_arena_alloc(THREAD_OBJ_SIZE); blk[2] = (void *)1; } else
+    int s2a_snap_mode(void);
+    if (s2a_det_mode() >= 2 || s2a_snap_mode()) { void *s2a_det_arena_alloc(size_t); blk[0] = s2a_det_arena_alloc(TLS_SIZE); blk[1] = s2a_det_arena_alloc(THREAD_OBJ_SIZE); blk[2] = (void *)1; } else
 #endif
     { blk[0] = calloc(1, TLS_SIZE); blk[1] = calloc(1, THREAD_OBJ_SIZE); }
     t->tlr = s2a_tlr_alloc();
@@ -632,11 +962,36 @@ static qos_class_t other_qos(void) {
     else if (v && *v) LOG("【红】S2A_GUEST_QOS=%s 不认（只认 interactive / initiated / utility），按缺省", v);
     done = 1; return q;
 }
+// 核掩码只给 3 号核的游戏线程降 UTILITY：v0.3.1 起缺省关（S2A_SYSCORE_QOS=utility 才开旧行为）。
+//   11-12 一款 Switch 2 游戏 0400486024DEC000（M5 Max）：游戏把工作线程挪到 3 号核再挪回，宿主跟着在 USER_INTERACTIVE / UTILITY 之间切，
+//   UTILITY 那条被排到能效核、低优先级，等这组工作线程的游戏主逻辑被拖住，>100 ms 长帧全在宿主外、GPU 只忙四成。
+//   「3 号核 = Horizon 系统核」只是 Switch 1 的约定，Switch 2 不成立，Switch 1 游戏放在 3 号核的也常是要按帧做完的活。
+//   每次现读环境（不缓存）：线程起 / 改核掩码时才调，A/B 与单测同进程切换
+//   按性能核数分（11-12 手机 A/B：Duo 上同档后帧率、p99 持平、能耗约 +5%，没有 Mac 的改善）：性能核 ≥ 4（Mac、M 系列 iPad，同 S2A_QOS_GAME_OTHER 的判法）同档，
+//   不足 4 个（iPhone）维持 UTILITY——性能核少时多一条 USER_INTERACTIVE 线程只是多抢那两个性能核。S2A_SYSCORE_QOS=utility / same 强制旧 / 新行为（A/B 用）
+static int syscore_utility(void) {
+    const char *v = getenv("S2A_SYSCORE_QOS");
+    if (v && !strcmp(v, "utility")) return 1;
+    if (v && !strcmp(v, "same")) return 0;
+    return perf_cores() < 4;
+}
 static qos_class_t guest_qos(int main_thread, uint64_t mask) {
     if (main_thread) return main_qos();
-    if (mask == 1ull << 3) return s2a_qos(S2A_QOS_GAME_SYSCORE);
+    if (mask == 1ull << 3 && syscore_utility()) return s2a_qos(S2A_QOS_GAME_SYSCORE);
     if (other_qos() != QOS_CLASS_UNSPECIFIED) return other_qos();
     return s2a_qos(S2A_QOS_GAME_OTHER);   // 性能核 ≥ 4 USER_INTERACTIVE、< 4 USER_INITIATED（表内同一判法）
+}
+qos_class_t s2a_test_guest_qos(int main_thread, uint64_t mask) { return guest_qos(main_thread, mask); }   // 单测入口（t_thread.c）
+// 游戏主线程此刻的调度（Mac 心跳读，D-JSGK 11-22：Mac 局整局只用到 0.02–0.27 个性能核、游戏在等不在算，判不了是不是系统把线程降了档）：
+//   cur = 内核眼里的当前优先级（USER_INTERACTIVE 约 47；App Nap / 后台节流会压到个位数），base = 基础优先级；返回 0 = 取到
+static _Atomic mach_port_t g_main_mach;
+int s2a_guest_main_sched(int *cur, int *base) {
+    mach_port_t p = atomic_load(&g_main_mach); if (!p) return -1;
+    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(p, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) != KERN_SUCCESS) return -1;
+    struct policy_timeshare_info ti; n = POLICY_TIMESHARE_INFO_COUNT;
+    if (bi.policy != POLICY_TIMESHARE || thread_info(p, THREAD_SCHED_TIMESHARE_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) return -1;
+    *cur = ti.cur_priority; *base = ti.base_priority; return 0;
 }
 // 设 QoS 并读回核对：设不上（如 .NET 建的线程 EPERM）或读回不符就报红一次
 static void set_qos(qos_class_t want) {
@@ -644,6 +999,19 @@ static void set_qos(qos_class_t want) {
     pthread_get_qos_class_np(pthread_self(), &got, &rp);
     if (rc || got != want) { static _Atomic int n; if (!atomic_fetch_add(&n, 1)) LOG("【红】游戏线程 QoS 设 %#x 失败：rc=%d 读回 %#x", want, rc, got); }
 }
+#elif defined(__ANDROID__)
+int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
+#endif
+#if defined(__APPLE__)
+// 时钟抢占 tramp 的专用栈（#515）：tramp 是 C 代码，原先跑在被抢线程的游戏栈上、只从原 sp 往下让 256 字节。游戏可以把活数据留在 sp 以下
+//   （一款第一方动作游戏：开变长数组后 mov sp, x29 收回 sp，之后照读写数组，数组大小随元素数涨），超出 256 字节的部分被 tramp 的栈帧盖掉 →
+//   下标成垃圾、野指针段错误（崩在同一函数，随抢占时机偶发）。改为每条线程一块自己的栈，tramp 一律在上面跑，不碰游戏栈
+#define PSTK_SIZE (64u << 10)
+static void preempt_stack_init(thr_t *t) {
+    if (!t->pstk && !(t->pstk = malloc(PSTK_SIZE))) die("时钟抢占：tramp 栈分配失败（%u 字节）", PSTK_SIZE);
+}
+#else
+static void preempt_stack_init(thr_t *t) { (void)t; }
 #endif
 static void thread_bind_host(thr_t *t) {
 #if !defined(__APPLE__)
@@ -661,6 +1029,10 @@ static void thread_bind_host(thr_t *t) {
     pthread_setname_np(nm);
 #else
     pthread_setname_np(pthread_self(), nm);
+    extern void s2a_capacity_pin_guest_cluster(void) __attribute__((weak));
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (!t->is_main && t->mask == (1ull << 3) && s2a_capacity_pin_little) s2a_capacity_pin_little();
+    else if (s2a_capacity_pin_guest_cluster) s2a_capacity_pin_guest_cluster();
 #endif
  }   // 线程名 = 游戏线程 id（同线程表）：能耗 / sample 拆账直接对上游戏线程
 #if defined(__APPLE__)
@@ -668,6 +1040,7 @@ static void thread_bind_host(thr_t *t) {
 #endif
     t->tsd = plat_tsd_base();
     s2a_crash_thread_init();
+    preempt_stack_init(t);
     guest_thread_init(t);
 }
 static void svc_exit(thr_t *t);
@@ -676,6 +1049,8 @@ static void *thread_main(void *p) {
     thr_t *t = p;
 #if defined(__APPLE__)
     set_qos(guest_qos(0, t->mask));
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->mask == (1ull << 3) ? 4 : 2);
 #endif
     thread_bind_host(t);
     glock(); while (!t->started && !atomic_load(&g_session_stop)) thread_condition_wait(t, &t->cv, NULL); pthread_mutex_unlock(&G);
@@ -684,9 +1059,15 @@ static void *thread_main(void *p) {
     uint64_t here = ((uint64_t)__builtin_frame_address(0) - 0x400) & ~0xfull;
     sw_xstack_thread_init(here, hostent ? 0 : t->stack_top);
     s2a_thread_stop_point();
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     int s2a_android_runtime_enter_guest_thread(void);
-    if (s2a_android_runtime_enter_guest_thread()) die("Android guest线程准入失败");
+    int admit = s2a_android_runtime_enter_guest_thread();
+    if (admit == S2A_GUEST_ADMIT_STOPPING) {   // 玩家正在退出：宿主已请求停局，服务层不收新线程。等停局标志立起来，照常收掉本线程，不当故障停
+        void s2a_thread_terminal_stop_point(void);
+        while (!atomic_load(&g_session_stop)) usleep(1000);
+        s2a_thread_terminal_stop_point();   // 不返回
+    }
+    if (admit) die("Android guest线程准入失败 %d", admit);
 #endif
     // S2A_CORES：进游戏代码前先取核（同 Horizon：线程被调度上核才开始跑）；原先到第一次系统调用才取，期间不持核在跑、同核可 ≥2（调度计数 / t_thread ⑯ 抓到）。
     // 走系统调用出口同一条路：等核期间算在系统调用里（暂停方不去 Mach 挂起它），出来前认暂停
@@ -751,17 +1132,21 @@ static void thr_free(thr_t *t) {   // 持 G。被系统调用钉着（pins）就
     if (s2a_test_thr_freed) s2a_test_thr_freed(t);
 #endif
     for (thr_t **p = &g_all; *p; p = &(*p)->all) if (*p == t) { *p = t->all; break; }
-    pthread_cond_destroy(&t->cv); free(t);
+    pthread_cond_destroy(&t->cv);
+#if defined(__APPLE__)
+    free(t->pstk);
+#endif
+    free(t);
 }
 static void core_release(thr_t *t);
 #if defined(__APPLE__)
 static void wg_leave_self(void);   // 帧间隔工作组：线程退出前离开（见 wg_join_self）
 #endif
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 extern void s2a_capacity_leave(int) __attribute__((weak));
 #endif
 static void thread_exit(thr_t *t) {
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (t->is_main && s2a_capacity_leave) s2a_capacity_leave(0);
 #endif
 #if defined(__APPLE__)
@@ -770,7 +1155,7 @@ static void thread_exit(thr_t *t) {
     core_release(t);   // 0x0A 里 svc_exit 会重取核：退出前放开，否则带着核退出、同核线程永远等（S2A_CORES 单测抓到）
     s2a_cs_thread_exit(t->handle);
     glock();
-    t->exited = 1; wake_sync_waiters();
+    t->exited = 1; atomic_fetch_add_explicit(&g_soft_keeps, atomic_exchange(&t->soft_keeps, 0), memory_order_relaxed); wake_sync_waiters();
     pthread_setspecific(g_keythr, NULL);
     void *tlr = t->tlr; t->tlr = NULL; void *hstk = t->hstk;
     if (t->closed) thr_free(t);
@@ -813,7 +1198,7 @@ static void thread_exit(thr_t *t) {
 #endif
     sw_xstack_thread_fini();
     glock();
-    t->exited = 1; wake_sync_waiters();
+    t->exited = 1; atomic_fetch_add_explicit(&g_soft_keeps, atomic_exchange(&t->soft_keeps, 0), memory_order_relaxed); wake_sync_waiters();
     pthread_setspecific(g_keythr, NULL);
     if (t->closed) thr_free(t);
     pthread_mutex_unlock(&G);
@@ -908,7 +1293,7 @@ void s2a_wg_frame(int fps) {
 #endif
 
 // 主线程登记，返回其句柄（nnosInitialize 的 x0）
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 extern void s2a_capacity_enter(int) __attribute__((weak));
 extern void s2a_capacity_leave(int) __attribute__((weak));
 #endif
@@ -924,25 +1309,38 @@ uint32_t s2a_thread_main_init(void) {
     if (!t->handle) die("主线程句柄分配失败");
 #if defined(__APPLE__)
     set_qos(guest_qos(1, 7));
+    atomic_store(&g_main_mach, pthread_mach_thread_np(pthread_self()));   // 心跳读它的调度档 / 当前优先级（s2a_guest_main_sched）
     if (wg_on() && g_wg_mode != 2) wg_join_self("游戏主线程");
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
     thread_bind_host(t);
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
     if (s2a_capacity_enter) s2a_capacity_enter(0);
 #endif
 #if defined(__APPLE__)
     atomic_store(&g_join_verified, 0);
     atomic_fetch_add(&g_live_threads, 1);
-    LOG("线程调度档：性能核 %d 个 → 游戏主线程 %s，其余游戏线程 %s", perf_cores(), main_qos() == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : main_qos() == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY", guest_qos(0, 7) == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : guest_qos(0, 7) == QOS_CLASS_USER_INITIATED ? "USER_INITIATED（核掩码只含 3 号核的为 UTILITY）" : "UTILITY");
+    LOG("线程调度档：性能核 %d 个 → 游戏主线程 %s，其余游戏线程 %s", perf_cores(), main_qos() == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : main_qos() == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY", guest_qos(0, 7) == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : guest_qos(0, 7) == QOS_CLASS_USER_INITIATED ? "USER_INITIATED" : "UTILITY");
+    { const char *v = getenv("S2A_SYSCORE_QOS"); LOG("线程调度档：核掩码只含 3 号核的游戏线程 %s（%s）", syscore_utility() ? "UTILITY" : "与其余游戏线程同档", v && (!strcmp(v, "utility") || !strcmp(v, "same")) ? "S2A_SYSCORE_QOS 强制" : perf_cores() >= 4 ? "性能核 ≥ 4 缺省" : "性能核不足 4 个缺省"); }
 #endif
     return t->handle;
 }
+// 主线程的客体栈顶：主线程不经 CreateThread，栈顶由 guest_main 交给切栈槽，线程对象原先一直是 0。即时存档把它记成 0，恢复后切栈槽 gtop = 0，
+//   sw_xstack_stop_boundary 恒为假：会话停止（打开存档管理 / 退回游戏库）取消它的等待后它停不下来，带着 0xEC01 回游戏，游戏 Abort（D-2T89）
+void s2a_thread_main_stack(uint64_t top) { thr_t *t = cur(); if (t && t->is_main) t->stack_top = top; }
 
 // ---------- 系统调用出入口（门帧登记、SetThreadActivity 的挂起点）----------
 static pthread_cond_t g_pause_cv = PTHREAD_COND_INITIALIZER;
 // 进后台冻结（iOS 失去前台，app.m）：全部游戏线程在系统调用出入口停住，回前台放开。与游戏自己的 SetThreadActivity 暂停（t->pause）各管各的，互不覆盖；
 // 正在游戏代码里算的线程跑到下一次系统调用才停（不 Mach 挂起：停在宿主代码里可能持 malloc 锁，卡住主线程）
+//   g_frz 是合成的「现在冻着」：生命周期冻结（g_life_frz：前后台 / 失焦 / 提示页，s2a_guest_freeze）或即时存档冻结（g_snap_frz）任一在就冻；
+//   两方各自只放自己那份（持 G 改、改完重算 g_frz）。原先 s2a_guest_freeze(0) 直接清 g_frz：存档冻结期间回到焦点，游戏线程半途被放开、
+//   和存档改内存权限撞上（游戏代码里页对齐地址 SIGBUS）；反过来存档存完也会把进了后台的游戏放开
 static _Atomic int g_frz;
+static _Atomic int g_life_frz;   // 生命周期冻结（s2a_guest_freeze）
+static _Atomic int g_snap_frz;   // 即时存档冻结中（只在门里停：入口 / 出口 / 等待 / 睡眠）
+static void frz_recalc_locked(void) { int on = atomic_load(&g_life_frz) || atomic_load(&g_snap_frz); atomic_store(&g_frz, on); if (!on) pthread_cond_broadcast(&g_pause_cv); }   // 持 G 调
 static void preempt_init(void);   // 时钟抢占（S2A_CORES）：cores_on 首次开时注册信号 + 起核抢占看门狗
 // ---------- 虚拟核（S2A_CORES=1，修干净清单 #1；帧率能耗线 10-20，底本旧库 sw/host/hle_thread.c:148）----------
 // Horizon 上同一个核同一时刻只跑一条线程，换人只在阻塞 / 让出 / 被高优先级抢占时发生；任天堂系引擎依赖它（同核线程轮流用不带锁的数据）。
@@ -965,8 +1363,17 @@ static thr_t *g_cown[NCORE]; static uint64_t g_cown_t[NCORE]; enum { CW_MAX = 10
 //   按需 0 崩（并发 0）——按维护者口径「全关 0 崩、计数无害即全关」。S2A_CORES=1 全部参与（10-20 起的完整虚拟核），可选「按需」（S2A_CORES=ondemand）——调过 GetCurrentProcessorNumber（0x10）或掩码只含一个核的线程参与核互斥：
 //   Horizon 同核同优先级不互相抢占，游戏据此写「读核号 → 改本核无锁数据」；没读过核号的线程写不出按核数据，自由跑（省掉全员等核 / 交核，直连同包 −1 W 量级）。
 //   按需曾在 Mac 怪猎 3 局都在每帧 700+ 渲染遍后 Metal 驱动中止，渲染器命令缓冲上限（fix/cb-pass-cap）修好后同场景 0 崩
-static int cores_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("S2A_CORES"); v = e && !strcmp(e, "1") ? 2 : e && !strcmp(e, "ondemand") ? 1 : 0;
-    LOG("虚拟核：%s", v == 2 ? "全部游戏线程参与（S2A_CORES=1）" : v == 1 ? "按需（S2A_CORES=ondemand：读过核号 0x10 或钉单核的线程同核互斥）" : "关（缺省；S2A_CORES=1 全部参与、=ondemand 按需）");
+// 11-19 维护者定：苹果平台缺省改「按需」。Switch 上同一核同一时刻只跑一条线程，游戏据此「读核号 → 改本核数据」不加锁；缺省关时这个前提每局都被打破
+//   （王国之泪 Mac 两局「读过核号的两线程同核同跑」129 / 161 次，按需档 0 次、帧数持平；8 GB Mac 上沿 +0x18 父指针读到正被改写的节点而崩，#9113f9）。
+//   显式设的照旧优先：S2A_CORES=0 关、=1 全部参与、=ondemand 按需。安卓侧缺省不变（另行评估）
+// 11-21 维护者定：苹果平台缺省回到关（同 0.5.8 调度），各平台一致。按需档缺省开后：
+//   一款 Switch 2 平台游戏（040074A01BF12000）Mac 缺省档第 1253 帧必崩、S2A_CORES=0 两局 180 秒不崩（普遍阻断，3 台设备）；
+//   iPhone 同包每千帧 CPU 按需 49.3 s 对关 39.5 s；当初要防的王国之泪崩溃开关各 30 局均 0 崩，没证明按需有效（真因另追，原生调度下根修）
+enum { CORES_DEFAULT = 0 };
+static int cores_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("S2A_CORES");
+    v = !e || !*e ? CORES_DEFAULT : !strcmp(e, "1") ? 2 : !strcmp(e, "ondemand") ? 1 : 0;
+    LOG("虚拟核：%s%s", v == 2 ? "全部游戏线程参与（S2A_CORES=1）" : v == 1 ? "按需（读过核号 0x10 或钉单核的线程同核互斥）" : "关（游戏线程即宿主线程、不限同核并发）",
+        !e || !*e ? "——缺省；S2A_CORES=0 关、=1 全部参与、=ondemand 按需" : "——S2A_CORES 显式设");
     if (v) preempt_init(); } return v; }
 static int cores_on(void) { return cores_mode() != 0; }
 // 按需参与者：读过核号（0x10），或掩码只含一个核——钉在单核上的线程不用问也知道自己在哪个核，同样能写按核数据
@@ -995,6 +1402,15 @@ static int core_pick(thr_t *t) {   // 持 g_cmu；返回可取的核或 -1（可
         int c = k < 0 ? ideal : k; if (!(m >> c & 1) || g_cown[c]) continue;
         if (!core_claimed(c, t)) return c;
     }
+    // 宿主侧可借的核（s2a_core_leave 没人等时只置可借、不放）：持核者此刻在宿主代码里、不跑客体，CAS 1 → 2 抢到就当空核用；
+    //   持核者回客体时 CAS 1 → 0 失败，走下面的取核慢路（同原先「进宿主就放核」的结果）。两边只有一方 CAS 得手：同核客体代码仍只有一条在跑
+    for (int k = -1; k < NCORE; k++) {
+        int c = k < 0 ? ideal : k; thr_t *o = g_cown[c]; int sv = 1;
+        if (!(m >> c & 1) || !o || o == t || core_claimed(c, t)) continue;
+        if (!atomic_compare_exchange_strong(&o->csoft, &sv, 2)) continue;
+        g_cown[c] = NULL; o->held_core = 0; atomic_fetch_add_explicit(&g_soft_steals, 1, memory_order_relaxed);
+        return c;
+    }
     // 空闲核迁移：Horizon 不迁优先级数值 < 2 的线程（HighestCoreMigrationAllowedPriority）
     for (int k = -1; k < NCORE; k++) {
         int c = k < 0 ? ideal : k; thr_t *o = g_cown[c];
@@ -1013,6 +1429,7 @@ static int core_pick(thr_t *t) {   // 持 g_cmu；返回可取的核或 -1（可
     return -1;
 }
 static void core_release_locked(thr_t *t) {   // 持 g_cmu：清持有登记并叫醒等核者
+    { int sv = 1; atomic_compare_exchange_strong(&t->csoft, &sv, 2); }   // 可借着就记「已取走」：持核者回客体时 CAS 1 → 0 必失败、走取核慢路
     int h = t->held_core; if (h) { g_cown[h - 1] = NULL; t->held_core = 0; pthread_cond_broadcast(&g_ccv); }
 }
 static void core_release(thr_t *t) {
@@ -1032,20 +1449,31 @@ static int core_release_try(thr_t *t) {
     pthread_mutex_unlock(&g_cmu);
     return 1;
 }
+// 不进锁、不碰共享计数就能确定「已持核且掩码容得下」→ 1（宿主侧可借着就 CAS 1 → 0 拿回；被取走 / 不持 / 掩码变了 → 0，走 core_acquire 的锁路）
+static int core_fast(thr_t *t) {
+    int sv = atomic_load(&t->csoft);
+    if (sv == 2 || (sv == 1 && !atomic_compare_exchange_strong(&t->csoft, &sv, 0))) return 0;
+    int h = atomic_load(&t->held_core);
+    if (!h || !(core_mask(t) >> (h - 1) & 1)) return 0;
+    if (sv == 1) atomic_store_explicit(&t->soft_keeps, atomic_load_explicit(&t->soft_keeps, memory_order_relaxed) + 1, memory_order_relaxed);   // 只本线程写：读改写不必是原子 RMW（不争缓存行）
+    return 1;
+}
 static void core_acquire(thr_t *t) {   // 不持 G 调：持 G 等核会和持核线程进系统调用互相等死
 #if !defined(__APPLE__)
     android_vm_barrier(t);
 #endif
     if (!core_part(t)) return;
+    if (core_fast(t)) return;
+    if (atomic_load(&t->csoft) == 2) { pthread_mutex_lock(&g_cmu); atomic_store(&t->csoft, 0); pthread_mutex_unlock(&g_cmu); }   // 被取走：等取走方在 g_cmu 下改完持核登记再往下（held_core 已是 0）
     int h = t->held_core; if (h && (core_mask(t) >> (h - 1) & 1)) return;
     core_release(t);   // 换了掩码（SetThreadCoreMask）：先放旧核
     pthread_mutex_lock(&g_cmu);
-    if (g_ncw < CW_MAX) g_cw[g_ncw++] = t;
+    if (g_ncw < CW_MAX) { g_cw[g_ncw] = t; __atomic_store_n(&g_ncw, g_ncw + 1, __ATOMIC_SEQ_CST); }   // 先登记再挑核（core_pick 读可借位），与 s2a_core_leave「先置可借再读 g_ncw」成对
     if (g_ncw == 1) pthread_cond_signal(&g_wd_cv);   // 第一个等核者：叫醒空闲的抢占看门狗
     int c; atomic_store(&t->wcore, 1);
     while ((c = core_pick(t)) < 0 && !atomic_load(&g_session_stop)) pthread_cond_wait(&g_ccv, &g_cmu);
     atomic_store(&t->wcore, 0);
-    for (int i = 0; i < g_ncw; i++) if (g_cw[i] == t) { g_cw[i] = g_cw[--g_ncw]; break; }
+    for (int i = 0; i < g_ncw; i++) if (g_cw[i] == t) { g_cw[i] = g_cw[g_ncw - 1]; __atomic_store_n(&g_ncw, g_ncw - 1, __ATOMIC_SEQ_CST); break; }   // g_ncw 有锁外读者（s2a_core_leave）：改一律原子
     if (c >= 0) { g_cown[c] = t; g_cown_t[c] = now_ns(); t->held_core = c + 1; t->yielded = 0; }
     // 还有别的线程在等：让它们按新局面重挑（本线程可能拿了别人在等的核以外的核，空核 / 可迁移的持有者跟着变了）
     if (g_ncw) pthread_cond_broadcast(&g_ccv);
@@ -1130,10 +1558,10 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
     if (module_of((void *)pc)) {                       // 客体区：改 PC 到 tramp（信号返回后让核）
         me->porig = *uc->uc_mcontext; me->pmask = uc->uc_sigmask;   // 被抢前的掩码（二次信号返回时写回）
         uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)preempt_tramp;
-        // tramp 是 C 代码、跑在被抢线程的游戏栈上：sp 先往下让出 256 字节再进。改写器补丁区的桩把临时寄存器存在 sp 下方不挪 sp
-        //   （stp x0, x2, [sp, #-0x10] … ldp x0, x2, [sp, #-0x10]，红区用法），tramp 的栈帧若压在原 sp 上会盖掉它们（10-23 虚拟核缺省开后 Mac 塞尔达
-        //   两局 SIGBUS：x2 被读成 lr、拿去当偏移）。原 sp 随 porig 由二次信号恢复
-        uc->uc_mcontext->__ss.__sp = (uc->uc_mcontext->__ss.__sp - 256) & ~(uint64_t)15;
+        // tramp 跑在本线程的专用栈上（preempt_stack_init），不碰游戏栈：游戏栈 sp 以下可能有活数据——改写器补丁区桩的 16 字节暂存（10-23 Mac 塞尔达 SIGBUS），
+        //   也可能是游戏自己收回 sp 后还在用的变长数组（#515，大小不定，原先让 256 字节盖不住）。原 sp 随 porig 由二次信号恢复
+        uc->uc_mcontext->__ss.__sp = me->pstk ? ((uint64_t)(uintptr_t)me->pstk + PSTK_SIZE) & ~(uint64_t)15
+                                              : (uc->uc_mcontext->__ss.__sp - 256) & ~(uint64_t)15;   // 没分到专用栈的线程（不该有）：退回旧做法
     } else {                                           // 宿主区（svc 处理中 / 宿主代码里）
         // 置标志（svc_exit 是它的主场消费点），并当场 trylock 放核——只在正处系统调用处理中（in_svc）时放：
         //   卡在 svc 里回不到 svc_exit 就是这个缺口的现场（preempt_req 没人消费 = 抢占 100% 无效）。
@@ -1166,6 +1594,16 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
     thr_t *me = thread_current_or_null(); if (!me) return;
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext.pc;
+    atomic_store_explicit(&me->sig_pc, pc, memory_order_relaxed); atomic_store_explicit(&me->sig_lr, uc->uc_mcontext.regs[30], memory_order_relaxed);
+    {
+        const uint64_t sp0 = uc->uc_mcontext.sp; uint64_t fp = uc->uc_mcontext.regs[29];
+        for (int k = 0; k < 4; ++k) {
+            uint64_t ra = 0;
+            if (fp >= sp0 && fp < sp0 + (1u << 20) && !(fp & 7)) { ra = ((const uint64_t *)(uintptr_t)fp)[1]; fp = ((const uint64_t *)(uintptr_t)fp)[0]; }
+            else fp = 0;
+            atomic_store_explicit(&me->sig_bt[k], ra, memory_order_relaxed);
+        }
+    }
     int guest = module_of((void *)(uintptr_t)pc) != NULL;
     if (atomic_load_explicit(&g_wd_enabled, memory_order_relaxed)) {
         atomic_fetch_add_explicit(&me->pause_sig_seen, 1, memory_order_relaxed);
@@ -1206,11 +1644,12 @@ enum { HC_KEY_MAX = 16 };
 static struct { int svc; uint64_t ret; uint32_t segs; uint64_t hits, max_us; } g_hc_key[HC_KEY_MAX];
 static int g_hc_nkey;
 static uint64_t g_hc_segs, g_hc_hits, g_hc_short, g_hc_pcskip, g_hc_over, g_hc_max_us, g_hc_last_us, g_hc_b[4];   // 全部在 G 内读写
+static int sched_diag(void);   // 调度诊断开关（定义在调度计数那段）
 static int hostcore_ms(void) {
     if (!cores_on()) return 0;   // 虚拟核没开就没有「等核」这回事：正式包热路径与日志与改前逐字节相同
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("S2A_HOSTCORE_MS"); v = e ? atoi(e) : 1; if (v < 0) v = 0;
+        const char *e = getenv("S2A_HOSTCORE_MS"); v = e ? atoi(e) : sched_diag() ? 1 : 0; if (v < 0) v = 0;   // 不设跟调度诊断（缺省关；持锁等核计时分桶同用这个阈值）
         if (v) LOG("宿主侧持核长跑：开（阈值 %d ms；调度计数 2 ms 采一次，故连续持核 ≥2 ms 才判长跑；S2A_HOSTCORE_MS 可调，0 关）", v);
     }
     return v;
@@ -1297,7 +1736,24 @@ static void hostcore_corewait(void *ra, uint64_t ticks) {
 // 在跑客体 = 已启动未退出、不在系统调用里、没被暂停、没在等核、没放核去宿主侧干活。持核的按持有核记，不持核却在跑的按理想核记（这就是违规）。
 // 线程对象会被释放，遍历要持 G：trylock 抢不到就跳过这次并计数，不拖慢系统调用。收局打进 host.log（s2a_sched_stat_log）
 static _Atomic uint64_t g_ss_n, g_ss_skip, g_ss_multi, g_ss_nocore, g_ss_sameprio_core, g_ss_sameprio_any; static _Atomic int g_ss_peak;
+// 调度诊断（调度计数采样 + 宿主侧持核长跑探测）开不开（纯函数，t_thread ㉜ 测）：S2A_SCHED_DIAG 显式（0 / 1）> 开发设施（os.c s2a_dev_on）> 缺省关。
+//   11-21 #1842：两者原本随虚拟核开就跑（代码自 v0.1.0 就有，0.5.8 虚拟核关所以没跑）——0.6.0 虚拟核缺省按需后进了玩家局：
+//   看门狗每 2 ms 持全局 G + g_cmu 遍历全部线程，对连续持核 ≥ 2 ms 的游戏线程持着这两把锁 Mach 挂起取 PC
+//   （一款开放世界游戏 iPhone 一局 15 分钟：采样 22.9 万次、抢不到锁跳过 5.2 万次，挂起 39,324 段、约每秒 43 次）。属开发设施（持全局锁、挂起线程），不是只进日志的诊断读数
+int s2a_sched_diag_decide(const char *env, int dev) { return env && *env ? *env != '0' : dev != 0; }
+int g_sched_diag = -1;   // -1 未读、0 关、1 开；非 static：单测同一进程里 A/B
+static int sched_diag(void) {
+    int v = g_sched_diag;
+    if (v < 0) {
+        int (*dev)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "s2a_dev_on");   // os.c；按名字取：只链 thread.c 的单测没有它 = 开发设施关
+        const char *e = getenv("S2A_SCHED_DIAG");
+        v = s2a_sched_diag_decide(e, dev ? dev() : 0); g_sched_diag = v;
+        if (cores_on()) LOG("调度诊断（调度计数采样 / 宿主侧持核长跑探测）：%s（%s；S2A_SCHED_DIAG=1 开）", v ? "开" : "关", e && *e ? "显式设定" : "跟开发设施");
+    }
+    return v;
+}
 static void sched_sample(void) {
+    if (!sched_diag()) return;
     if (pthread_mutex_trylock(&G)) { atomic_fetch_add(&g_ss_skip, 1); return; }
     // 核状态（held_core / g_cown）在 g_cmu 下改（取核 / 放核 / 空闲核迁移）：采样也持 g_cmu，读到的是一致快照。
     //   只持 G 时，迁移中途会读到被迁线程的旧核号与抢核线程的新核号同核，误报「同核 ≥2」（10-23 Mac 缺省开核对）
@@ -1428,6 +1884,8 @@ static void sched_hostcore_top(void) {   // 收局：宿主侧持核长跑（持
         }
     }
     sched_corewait_top(thr);
+    { uint64_t k = atomic_load(&g_soft_keeps); for (thr_t *t = g_all; t; t = t->all) k += t->soft_keeps;
+      LOG("虚拟核宿主侧可借（收局）：回客体时原核还在、免锁 %llu 次，被等核者取走 %llu 次", (unsigned long long)k, (unsigned long long)atomic_load(&g_soft_steals)); }
     pthread_mutex_unlock(&G);
 }
 static void sched_corewait_top(int thr) {   // 持 G（桶本身是原子写，这里只读）
@@ -1495,6 +1953,8 @@ static void *preempt_watchdog(void *a) {
     // （gate-host 高负载下 t_thread ⑫ 偶发红就是这个）。设成与游戏主线程同档的最高用户 QoS，保证不被挪能效核。
 #if defined(__APPLE__)
     s2a_qos_set_self(S2A_QOS_PREEMPT_WATCHDOG);
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
     long per_ns = 500000;              // 周期缺省 0.5 ms；量抢占延迟分布 / 调优时可用 S2A_PREEMPT_PERIOD_US 配（微秒）
     const char *pv = getenv("S2A_PREEMPT_PERIOD_US");
@@ -1504,6 +1964,7 @@ static void *preempt_watchdog(void *a) {
         // 没人等核时抢占 / 时间片轮转都无事可做（两者都要有等核者）：睡在 g_wd_cv 上，有线程开始等核即醒；空闲期调度计数降到每 20 ms 一次。
         //   原先不管有没有等核者都 0.5 ms 轮询：每秒 2000 次唤醒、常驻性能核，10-24 测试设备2 动森直连同包虚拟核开 3.754 W / 关 2.597 W（唤醒 2380 / 630 次每秒）
         pthread_mutex_lock(&g_cmu);
+        while (!g_ncw && !sched_diag()) pthread_cond_wait(&g_wd_cv, &g_cmu);   // 调度诊断关：空闲期没事可做，等第一个等核者叫醒（不再每 20 ms 醒一次采样）
         while (!g_ncw) {
             struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 20000000; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
             if (pthread_cond_timedwait(&g_wd_cv, &g_cmu, &dl) == ETIMEDOUT && !g_ncw) { pthread_mutex_unlock(&g_cmu); sched_sample(); pthread_mutex_lock(&g_cmu); }
@@ -1561,7 +2022,24 @@ static void preempt_init(void) {                       // cores_on 首次开时�
     pthread_detach(t);
 }
 // gate.c：走 C# 的 IPC 前后（阻塞在服务线程上）
-void s2a_core_leave(void) { thr_t *t = thread_current_or_null(); if (t) { atomic_store(&t->off_guest, 1); core_release(t); } }
+// 宿主侧可借（11-21 #1842）：按需档缺省开后，每次直连调用进宿主（DM_BLOCK_BEGIN）放核、回客体取核，两头都拿全局 g_cmu、放核还广播叫醒等核者——
+//   一款开放世界游戏 iPhone 一局 15 分钟取核 4.8 亿次（约 53 万次 / 秒），CPU 95% → 231%（虚拟核关的 0.5.8 对 0.6.1，同机同款，D-5H47）。
+//   没人等核时不放：只置「可借」，回客体时一次 CAS 拿回；有人等（g_ncw > 0，或之后来的等核者在 core_pick 里看见可借）才走原先的放核。S2A_VCORE_SOFT=0 关（原行为）
+int g_vcore_soft = -1;   // -1 未读、0 关、1 开（缺省）；非 static：单测 t_thread ㉛ 同一进程里 A/B
+static int vcore_soft(void) {
+    int v = g_vcore_soft;
+    if (v < 0) { const char *e = getenv("S2A_VCORE_SOFT"); v = !(e && *e == '0'); g_vcore_soft = v; if (cores_on()) LOG("虚拟核：宿主侧可借 %s（S2A_VCORE_SOFT）", v ? "开" : "关"); }
+    return v;
+}
+void s2a_core_leave(void) {
+    thr_t *t = thread_current_or_null(); if (!t) return;
+    atomic_store(&t->off_guest, 1);
+    if (t->held_core && vcore_soft()) {
+        atomic_store(&t->csoft, 1);                                   // 先置可借（顺序一致）…
+        if (!__atomic_load_n(&g_ncw, __ATOMIC_SEQ_CST)) return;      // …再读等核数：两边至少一方看得见另一方（等核者先登记再在 core_pick 里读可借位）
+    }
+    core_release(t);
+}
 void s2a_core_enter(void) { thr_t *t = thread_current_or_null(); if (t) { core_acquire(t); atomic_store(&t->off_guest, 0); } }
 // 直连图形层里游戏线程要阻塞等 GPU / 上屏 / 管线时放核、等完取核（同 IPC 的 svc 门）：那些等待不经 svc，持核睡会让同核游戏线程全等核
 // （10-24 测试设备2 动森直连：虚拟核开着 152 秒才到 MARK、3.5 W，关掉 49 秒）。可嵌套，只有最外层放 / 取；非游戏线程空操作
@@ -1571,16 +2049,23 @@ void s2a_core_enter(void) { thr_t *t = thread_current_or_null(); if (t) { core_a
 //   S2A_LAZY_CORE=1 开、未设 / 0 = 旧行为（同一二进制运行期 A/B）。
 // entry.S 用 adrp/add 直接寻址它：ELF（Android 共享库）里这个对象不能被预占，否则 ld.lld 报
 //   relocation R_AARCH64_ADR_PREL_PG_HI21 cannot be used against symbol 'g_lazy_core'（同 xstack.c 的 g_xs_fn / g_xs_off）。
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 #define S2A_ASM_INTERNAL __attribute__((visibility("hidden")))
 #else
 #define S2A_ASM_INTERNAL
+#endif
+// 11-19 苹果平台缺省开：虚拟核缺省改按需（cores_mode）后，block_end 当场取核的旧行为在按需档复现了同一类锁环（一款赛车游戏 Mac 6 局 1 局：
+//   nx-82 持 g_rmu 在 up_wait_zero 的 DM_BLOCK_END 里等核 1、nx-86 持核 1 在 nvn_be_reg_tex 里等 g_rmu）。惰性取核是这类环的结构性解，随按需一起成缺省
+#if defined(__APPLE__)
+enum { LAZY_DEFAULT = 1 };
+#else
+enum { LAZY_DEFAULT = 0 };
 #endif
 S2A_ASM_INTERNAL int g_lazy_core = -1;   // -1 未读、0 关（缺省旧行为）、1 开。非 static：entry.S 的钩子先读它，读到 0 就一条 cbz 走开
 static int lazy_core(void) {
     int v = g_lazy_core;
     if (v < 0) { const char *e = getenv("S2A_LAZY_CORE");
-                 v = (e && *e && strcmp(e, "0")) ? 1 : 0;
+                 v = e && *e ? strcmp(e, "0") != 0 : LAZY_DEFAULT;   // 不设取缺省（苹果开，见 LAZY_DEFAULT）
                  g_lazy_core = v; LOG("虚拟核：惰性取核 %s（S2A_LAZY_CORE）", v ? "开" : "关"); }
     return v;
 }
@@ -1596,7 +2081,11 @@ static void wt_blk_add(uint64_t ra, uint64_t tid, uint64_t ns) {
         if (atomic_load(&g_wt_blk[i].key) == k || atomic_compare_exchange_strong(&g_wt_blk[i].key, &e, k) || e == k) {
             atomic_fetch_add(&g_wt_blk[i].ns, ns); atomic_fetch_add(&g_wt_blk[i].n, 1); return; } }
 }
-__attribute__((noinline)) void s2a_core_block_begin(void) { if (!t_blk++) { if (wt_on()) { t_wt_blk_t0 = thread_clock(); t_wt_blk_ra = (uint64_t)__builtin_return_address(0); } s2a_core_leave(); } }
+__attribute__((noinline)) void s2a_core_block_begin(void) { if (!t_blk++) {
+#if !defined(__APPLE__)
+    { thr_t *bt = thread_current_or_null(); if (bt) atomic_store_explicit(&bt->blk_ra, (uint64_t)__builtin_return_address(0), memory_order_relaxed); }
+#endif
+    if (wt_on()) { t_wt_blk_t0 = thread_clock(); t_wt_blk_ra = (uint64_t)__builtin_return_address(0); } s2a_core_leave(); } }
 // noinline：__builtin_return_address(0) 要拿到「DM_BLOCK_END 所在函数的返回点」，被内联进来就变成上一层调用点
 __attribute__((noinline)) void s2a_core_block_end(void) {
     if (!(t_blk > 0 && !--t_blk)) return;
@@ -1633,7 +2122,7 @@ static void svc_leave_check(thr_t *t) {
     while (!atomic_load(&g_session_stop) && (atomic_load(&t->pause) || atomic_load(&g_frz))) {
         int had = t->held_core != 0;   // 只本线程从 0 改成非 0：出口持着核的停完重取，收局停住（park_forever 已放核）的不取
         atomic_store(&t->in_svc, 1);
-        pause_park(t);
+        t->park_at = 2; pause_park(t);
         if (had) core_acquire(t);
         atomic_store(&t->in_svc, 0);
     }
@@ -1645,15 +2134,32 @@ static _Atomic int g_unpaired_n;   // 回客体时发现 DM_BLOCK 未配对的�
 //   重新制造环路（外层宿主函数还持着锁时取核），比原本的 bug 更隐蔽。
 //   纯宿主线程（无槽）走尾跳、根本不进这里；下面的 thread_current_or_null 是双保险。
 //   先 park 再取核，同 svc_exit：park 内先 core_release 再等恢复，反了就是暂停期间白占一个核。
+// 门里的暂停停靠点（gate.c：读计数器门、自旋闸返回前调；#2253 D-J8E3 PICO PARK 2）：按计数器忙等的游戏线程几乎全部时间在门块 / 宿主
+//   （s2a_tick_wait 满 2 ms 后睡）里，暂停方 Mach 挂起只收停在模块原代码上的现场（门块借着 x29 / x30），2 秒内撞不上就判死——
+//   0.7.1 iPad 上 SuspendThread 重试 74035 次，最后一次挂在门块返回点（pc = lr，补丁区）。这里认 SetThreadActivity 暂停（与生命周期冻结，
+//   同 s2a_guest_return），自己停进 pause_park；上下文取门帧（thr_context3 的门帧分支：pmach 在恢复时已清），pc = 原指令 + 4 =
+//   门返回后接着执行的位置，计数器值已写进目标寄存器（调用方在算完之后调）。停完恢复原来的门帧记录（这条线程不在系统调用里，svc_regs
+//   之前那份照旧给下一次系统调用前的读者）。即时存档冻结不在这里停（park_at 1 / 2 是系统调用入口 / 出口语义），同 s2a_guest_return
+void s2a_gate_stop(uint64_t *regs, uint64_t orig) {
+    thr_t *t = thread_current_or_null(); if (!t) return;
+    if (!atomic_load(&t->pause) && !(atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) return;
+    uint64_t *sr = t->svc_regs, sp = t->svc_pc; int had = t->held_core != 0;
+    t->svc_regs = regs; t->svc_pc = orig; t->park_at = 0;
+    pause_park(t);
+    t->svc_regs = sr; t->svc_pc = sp;
+    if (had) core_acquire(t);
+}
 void s2a_guest_return(void) {
     if (!lazy_core()) return;
     thr_t *t = thread_current_or_null(); if (!t) return;
-    if (atomic_load(&t->pause) || atomic_load(&g_frz)) pause_park(t);
+    // 即时存档冻结时不在这里停：这里是宿主函数回客体的半路，现场不在门帧里，存不下；放它跑到下一次系统调用入口再停
+    if (atomic_load(&t->pause) || (atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) { t->park_at = 3; pause_park(t); }
     if (t_blk > 0) {   // 有 DM_BLOCK 没配对：不取核（惰性化后不再崩，而是让这条线程饿死自己），打红早报
         if (atomic_fetch_add(&g_unpaired_n, 1) < 8) LOG("【红】回客体时 DM_BLOCK 未配对（t_blk=%d），不取核", t_blk);
         return; }
     // 惰性取核的等待也进「持锁等核分桶」：这里 ra 恒为 entry.S 那条 bl 的下一条，分不出调用点，
     //   所以用一个不会是真实返回地址的 sentinel（0x1）单独占一个桶，读数里一眼认出是「惰性取核」那一类。
+    if (!core_part(t) || core_fast(t)) { atomic_store(&t->off_guest, 0); return; }   // 不参与虚拟核（按需档里没读过核号的线程）/ 原核还在：不计时、不进「持锁等核分桶」——那里只记真等过核的   // 原核还在（宿主侧可借没被取走 / 一直硬持）：不计时、不进「持锁等核分桶」——那里只记真等过核的
     int on = hostcore_ms(), wt = wt_on();
     uint64_t t0 = 0;
     if (on || wt) t0 = thread_clock();
@@ -1668,6 +2174,11 @@ static void sleep_wait_boundary(thr_t *t) {
     if (!atomic_load(&t->paused_ack) && (atomic_load(&t->pause) || atomic_load(&g_frz))) pause_park(t);
 }
 #endif
+// 同步类系统调用操作的游戏地址（地址就是宿主地址）：ArbitrateLock 在 x1，ArbitrateUnlock / WaitProcessWideKeyAtomic / WaitForAddress / SignalToAddress 在 x0
+static uint32_t *sync_svc_addr(int num, const uint64_t *regs) {
+    uint64_t a = num == 0x1A ? regs[1] : (num == 0x1B || num == 0x1C || num == 0x34 || num == 0x35) ? regs[0] : 0;
+    return a && !(a & 3) ? (uint32_t *)(uintptr_t)a : NULL;
+}
 static void svc_enter(thr_t *t, uint64_t *regs, int num) {
     s2a_thread_stop_point();
     if (wt_on() && t->tr_ret_t) {   // 用户态段：上次回游戏 → 这次进系统调用
@@ -1681,14 +2192,14 @@ static void svc_enter(thr_t *t, uint64_t *regs, int num) {
                 (unsigned long long)t->id, gap / 1e6, cpu / 1e6, blk / 1e6, cw / 1e6, kn[k], t->tr_ret_svc, num, (unsigned long long)regs[30]); }
     }
     t->svc_regs = regs; t->last_svc = num; t->last_lr = regs[30]; t->last_fp = regs[29]; t->nsvc++;
-    atomic_store(&t->in_svc, 1); if (atomic_load(&t->pause) || atomic_load(&g_frz)) pause_park(t);
+    atomic_store(&t->in_svc, 1); if (atomic_load(&t->pause) || atomic_load(&g_frz)) { t->park_at = 1; pause_park(t); }
 }
 // 时钟抢占：宿主区被请求让核时（on_preempt 宿主分支置 preempt_req），这里是它的主场消费点。
 //   atomic_exchange 取走请求再显式放核：core_acquire 只看「已持有核且掩码含它」就直接返回、不会重新排队，
 //   所以必须先放，这一次 acquire 才会按优先级重新竞争——更高优先级的等核者在这之间上核（thread.c 116 行注释描述的就是这里）。
 static void svc_exit(thr_t *t) {
     s2a_thread_stop_point();
-    if (atomic_load(&t->pause) || atomic_load(&g_frz)) pause_park(t);
+    if (atomic_load(&t->pause) || atomic_load(&g_frz)) { t->park_at = 2; pause_park(t); }
     if (atomic_load(&g_t_preempt_consume) && atomic_exchange(&t->preempt_req, 0)) core_release(t);
     core_acquire(t);
     s2a_thread_stop_point();
@@ -1704,7 +2215,7 @@ static void svc_exit(thr_t *t) {
         if (t->tr_lastwake_t) { wt_bucket(1, thread_clock_ns(n - t->tr_lastwake_t)); t->tr_lastwake_t = 0; }   // 唤醒方：唤醒别人 → 自己回到游戏
         t->tr_ret_t = n; t->tr_ret_svc = t->last_svc; t->tr_cpu_ns = wt_cpu_ns(); t_wt_blk_snap = t_wt_blk_ns; t_wt_core_snap = t_wt_core_ns; }
 }
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 // gate只为实际native-memory处理者配对；未处理号恢复原状态，不重复thread/C#的计数。
 static _Thread_local struct { int in_svc, last_svc; uint64_t *regs, last_lr; } android_memory_previous;
 void s2a_android_memory_svc_enter(int num, uint64_t *regs) {
@@ -1742,14 +2253,15 @@ void s2a_android_memory_svc_finish(void) {
 }
 #endif
 int s2a_guest_frozen(void) { return atomic_load(&g_frz); }   // ap_host.c 出图停住看门：iOS 进后台冻结期间不算停住
-void s2a_guest_freeze(int on) { glock(); atomic_store(&g_frz, on ? 1 : 0); if (!on) pthread_cond_broadcast(&g_pause_cv); pthread_mutex_unlock(&G); }
+void s2a_guest_freeze(int on) { glock(); atomic_store(&g_life_frz, on ? 1 : 0); frz_recalc_locked(); pthread_mutex_unlock(&G); }
 
 // ---------- 同步对象 ----------
 static int sig_obj(uint32_t h, int *bad) {   // 1 = 已触发（持 G）
-    if (h == S2A_H_CUR_THREAD) return 0;
+    if (h == S2A_H_CUR_THREAD || h == S2A_H_CUR_PROCESS) return 0;
     int i = h_idx(h); if (!i) { *bad = 1; return 0; }
     switch (g_h[i].kind) {
     case S2A_OBJ_THREAD: return ((thr_t *)g_h[i].obj)->exited;
+    case S2A_OBJ_PROCESS: return 0;   // 当前客体退出时不再有可唤醒的客体线程
     case S2A_OBJ_EVENT_R: { event_t *e = g_h[i].obj;
 #ifndef S2A_UNIT_TEST
         if (!e->did && s2a_det_in_turn()) ev_expose(e);   // 确定性档：游戏第一次等它 = 第一次对游戏可见（异步建、建时就把句柄给了游戏的事件）
@@ -1989,10 +2501,16 @@ static int pc_in_guest_text(uint64_t pc) {
 // 停稳条件同安卓（审计 P1-49）：只有 paused_ack 置上才算停住、才回 0——目标自己进 pause_park；在系统调用里（出口必再认暂停，svc_leave_check）；
 //   在游戏代码里被 Mach 挂住（平台挂起原语，安卓是 SIGURG 让目标自己停）。后两种由暂停方持 G 代发（pwait），恢复方收回。
 //   原先在系统调用里 / 已退出 / Mach 挂起失败都直接回 0（暂停标志已是 1），Mach 挂住后的 pmach 在 G 外发布、恢复方或停全部线程可能看不到而不放开
+// 目标在切过栈的宿主调用里（xstack.c；只链本文件的单测没有切栈，取弱缺省：键 0 = 不知道，照旧判）
+uint64_t sw_xstack_pause_key(void); int sw_xstack_slot_in_call(uint64_t slotp);
+__attribute__((weak)) uint64_t sw_xstack_pause_key(void) { return 0; }
+__attribute__((weak)) int sw_xstack_slot_in_call(uint64_t slotp) { (void)slotp; return 0; }
+static uint64_t tsd_slot(thr_t *t, pthread_key_t k);
+static int thr_in_host_call(thr_t *t) { uint64_t k = sw_xstack_pause_key(); return k && sw_xstack_slot_in_call(tsd_slot(t, (pthread_key_t)k)); }
 static uint32_t thr_pause(thr_t *t) {
     glock(); int already = atomic_load(&t->pause); if (!already) atomic_store(&t->pause, 1); pthread_mutex_unlock(&G);
     if (already) return R_BAD_STATE;
-    uint64_t t0 = now_ns();
+    uint64_t t0 = now_ns(), said = 0; int in_host = 0;
     for (int k = 0;; k++) {
         glock();
         if (t->exited || !atomic_load(&t->pause)) {   // 已退出（清掉自己置的暂停）/ 暂停已被恢复或停全部线程收走：不算停住
@@ -2012,6 +2530,8 @@ static uint32_t thr_pause(thr_t *t) {
         arm_thread_state64_t st; arm_neon_state64_t ns; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
         int guest = !atomic_load(&t->in_svc) && thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS && pc_in_guest_text(__darwin_arm_thread_state64_get_pc(st));
         if (guest) { mach_msg_type_number_t nn = ARM_NEON_STATE64_COUNT; thread_get_state(t->mport, ARM_NEON_STATE64, (thread_state_t)&ns, &nn); }
+        else if (thr_in_host_call(t)) in_host = 1;   // 挂住时读目标的切栈槽：在切过栈的宿主调用里 = 回客体前必经钩子。
+        //   见到一次就一直算：它出宿主调用到进钩子（s2a_guest_return → pause_park）之间槽已清、还没停住，这段路上某一轮读到「不在」不改结论
         pthread_mutex_unlock(&g_susp_mu);   // 先放 g_susp_mu 再拿 G（thr_pc_lr 是持 G 再拿 g_susp_mu）
         if (guest) {
 #ifdef S2A_UNIT_TEST
@@ -2030,7 +2550,30 @@ static uint32_t thr_pause(thr_t *t) {
             return R_BAD_STATE;
         }
         pthread_mutex_lock(&g_susp_mu); thread_resume(t->mport); pthread_mutex_unlock(&g_susp_mu);
-        if (now_ns() - t0 > 2000000000ull) die("【红】SetThreadActivity：线程 %#x 2 秒内没停到游戏代码或系统调用里（重试 %d 次）", t->handle, k);
+        if (now_ns() - t0 > 2000000000ull && in_host && lazy_core()) {
+            // 目标在切过栈的宿主调用里（#2253 D-2Y9H PICO PARK 2：游戏线程睡在宿主 nanosleep 里 2 秒以上）：它回游戏代码前必经 entry.S 钩子
+            //   s2a_guest_return，那里认暂停、自己停进 pause_park（paused_ack），不必也不该在这里判死；接着等它回来，放宽轮询间隔。
+            //   惰性取核关着时钩子不跑（return 在 lazy_core() 之前），照旧判死
+            uint64_t w = (now_ns() - t0) / 10000000000ull;
+            if (!said || w > said) { said = w + 1; LOG("SetThreadActivity：线程 %#x 在宿主函数里 %llu 秒没回游戏代码，等它回来时停（不判死）", t->handle, (unsigned long long)((now_ns() - t0) / 1000000000ull)); }
+            usleep(1000); continue;
+        }
+        if (now_ns() - t0 > 2000000000ull) {
+            // 判死前在 G 下重查一次：循环开头查过停住 / 系统调用之后、本轮挂起之前，目标可能刚停进 pause_park（置了 paused_ack、睡在条件等待里）
+            //   或刚进系统调用——本轮读到的现场「不在游戏代码、不在系统调用」已过时。回到开头按正常路径收（12-10 / 12-11 Mac 实机单测偶发判死：
+            //   最后一次挂住时 pc 落在 __psynch_cvwait、lr _pthread_cond_wait，正是 pause_park 的等待）
+            glock();
+            const int settled = t->exited || !atomic_load(&t->pause) || atomic_load_explicit(&t->paused_ack, memory_order_acquire) || atomic_load(&t->in_svc);
+            pthread_mutex_unlock(&G);
+            if (settled) continue;
+            // 取证（D-QJTH）：目标这 2 秒一直在宿主代码里（不在游戏代码、不在系统调用）——记下最后一次挂住时的 pc / lr 落在哪个宿主函数，
+            //   定它是在哪种宿主调用里长时间不回（图形 API 等 GPU？），再判该等它回游戏代码还是直接致命
+            uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st); Dl_info di = {0}, dl = {0};
+            int okp = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)pc, &di), okl = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)lr, &dl);
+            die("【红】SetThreadActivity：线程 %#x 2 秒内没停到游戏代码或系统调用里（重试 %d 次）；最后一次挂住时 pc %#llx（%s+%#llx）lr %#llx（%s+%#llx）", t->handle, k,
+                (unsigned long long)pc, okp && di.dli_sname ? di.dli_sname : "?", (unsigned long long)(okp && di.dli_saddr ? pc - (uint64_t)di.dli_saddr : 0),
+                (unsigned long long)lr, okl && dl.dli_sname ? dl.dli_sname : "?", (unsigned long long)(okl && dl.dli_saddr ? lr - (uint64_t)dl.dli_saddr : 0));
+        }
         usleep(20);
     }
 }
@@ -2043,6 +2586,580 @@ int s2a_guest_pause_all(void) {
     for (int i = 0; i < n; i++) { if (thr_pause(v[i]) == 0) ok++; thr_unpin(v[i]); }
     return ok;
 }
+// 即时存档可行性：冻结不退出探针（快照开时才开：苹果端缺省开、S2A_SNAP_MODE=0 关，或恢复局 S2A_SNAP_RESTORE）。置全局冻结，轮询直到每条游戏线程都到安全点：
+//   ① 自己停进 pause_park（系统调用出入口 / 回客体）；② 阻塞在内核等待里（in_svc 且 wkind≠0、未被唤醒）；③ 在游戏代码里被 Mach 挂住。
+//   在系统调用里正在处理（in_svc、无等待）或在宿主函数里的算「未到」，继续等；超时不致命，记下未到的线程。返回到齐用时（微秒，-1 = 超时）
+// ---------- 即时存档：冻结到「门里」安全点并抓线程现场 / 句柄表 ----------
+// 安全点只认门里的四种：入口停（park_at 1，门帧是入参）、出口停（2，门帧是返回值）、内核等待中（未被唤醒）、SleepThread 睡着。
+//   不 Mach 挂起游戏代码里的线程（现场不在门帧里），冻结期间它们跑到下一次系统调用入口自己停；宿主函数回客体处不停（s2a_guest_return 看 g_snap_frz）。
+// 成功回 0 并保持冻结（g_frz、g_snap_frz 不清；调用方存完就退出进程）；超时回 -1 并放开
+static uint64_t tsd_slot(thr_t *t, pthread_key_t k);
+enum { SNAP_T_ENTRY = 1, SNAP_T_EXIT = 2, SNAP_T_WAIT = 3, SNAP_T_SLEEP = 4, SNAP_T_DEAD = 5, SNAP_T_UNSTARTED = 6, SNAP_T_RUN = 7 };   // RUN：停在游戏原代码里、Mach 挂住
+static int snap_state_raw(thr_t *t);
+// 门帧没有切栈槽 = 在宿主栈上进的门（如 NVN 命令内存回调里调游戏函数、游戏函数再进门）：帧下面是宿主返回地址，快照存不下，不算安全点，等它出来再冻
+static int snap_state(thr_t *t) {   // 持 G
+    int st = snap_state_raw(t);
+    if (st >= SNAP_T_ENTRY && st <= SNAP_T_SLEEP && t->svc_regs && !((const uint64_t *)t->svc_regs)[816 / 8]) return 0;
+    return st;
+}
+// 同步 IPC（0x21 走 TLS 消息）在 C# 服务里已阻塞 0.3 秒以上：回复还没写，门帧与 TLS 里的请求原样——当入口安全点（恢复后重发这次请求）。
+//   短请求不算（照旧等它回门停在出口），免得判齐后它恰好完成、这次存档作废
+static int snap_cs_blocked(thr_t *t) { return atomic_load(&t->in_svc) && t->cs_svc == 0x21 && t->tlr && t->svc_regs && now_ns() - t->cs_t0 > 300000000ull; }
+static int snap_state_raw(thr_t *t) {   // 持 G
+    if (t->exited) return SNAP_T_DEAD;
+    if (!t->started && !t->is_main) return SNAP_T_UNSTARTED;
+#if defined(__APPLE__)
+    if (t->snap_run) return SNAP_T_RUN;
+#endif
+    if (atomic_load(&t->paused_ack) && (t->park_at == 1 || t->park_at == 2)) return t->park_at == 1 ? SNAP_T_ENTRY : SNAP_T_EXIT;
+    int ins = atomic_load(&t->in_svc);
+    if (ins && t->wkind && !t->woke) return SNAP_T_WAIT;
+    if (ins && t->last_svc == 0x0B && !atomic_load(&t->paused_ack)) return SNAP_T_SLEEP;
+    if (snap_cs_blocked(t)) return SNAP_T_ENTRY;
+    return 0;
+}
+#if defined(__APPLE__)
+// 放开冻结 / 恢复时 Mach 挂住的线程：虚拟核开着且它此刻不持核（冻结方代放过、或恢复局新建的）→ 先挂抢占信号，放开后执行任何游戏指令前进 tramp 取核
+static void snap_run_resume(thr_t *t) {
+    if (core_part(t) && !t->held_core && t->pt) { atomic_store(&t->preempting, 1); pthread_kill(t->pt, S2A_SIG_PREEMPT); }
+    thread_resume(t->mport);
+}
+#endif
+// 解冻（存档进程）：Mach 挂住的线程放开（停在原指令上，接着跑）；门里停着的线程放开冻结标志后各自继续。冻结放弃、存完接着玩都走这里
+void s2a_snap_thaw(void) {
+#if defined(__APPLE__)
+    // 冻结时代放过核的（off_guest 标着）：放开前先挂抢占信号，回游戏代码执行任何指令前先进 tramp 按优先级取核（同 thr_unpause）
+    glock(); for (thr_t *t = g_all; t; t = t->all) if (t->snap_run) { t->snap_run = 0; snap_run_resume(t); } pthread_mutex_unlock(&G);
+#endif
+    glock(); atomic_store(&g_snap_frz, 0); frz_recalc_locked(); pthread_mutex_unlock(&G);
+}
+#if !defined(S2A_UNIT_TEST)
+void s2a_where(uint64_t a, char *b, size_t n); int s2a_frames_of(uint64_t fp, uint64_t *lr, int max);   // crash.c
+#endif
+int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
+    glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
+    uint64_t t0 = now_ns(), dl = t0 + (uint64_t)timeout_ms * 1000000;
+    for (;;) {
+        int n = 0, left = 0; memset(nst, 0, sizeof(int) * 8);
+        glock();
+        for (thr_t *t = g_all; t; t = t->all) { n++; int st = snap_state(t); nst[st]++; if (!st) left++; }
+        if (!left) {   // 判齐：C# 里阻塞的那些，此刻另存门帧与请求消息（之后它若完成、C# 会改写这两处）
+            for (thr_t *t = g_all; t; t = t->all) { t->snap_cs = 0; if (atomic_load(&t->paused_ack) || t->wkind || !snap_cs_blocked(t)) continue;
+                t->snap_cs_ret = atomic_load(&t->cs_ret); memcpy(t->snap_cs_frame, t->svc_regs, sizeof t->snap_cs_frame); memcpy(t->snap_cs_msg, t->tlr, sizeof t->snap_cs_msg);
+                if (atomic_load(&t->cs_ret) == t->snap_cs_ret && snap_cs_blocked(t)) { t->snap_cs = 1; t->snap_cs_seq = t->cs_seq; LOG("即时存档：线程 id %llu 在服务请求里阻塞（会话 %#x），按入口记、恢复后重发", (unsigned long long)t->id, t->cs_h); } }
+            *nthr = n; pthread_mutex_unlock(&G); return (int)((now_ns() - t0) / 1000); }   // 持 G 判定全员到齐；之后调用方再持 G 抓现场
+#if defined(__APPLE__)
+        // 0.5 秒还没到门的：不在系统调用里、停在游戏原代码上（忙等等着别的已冻线程）——Mach 挂住、取完整现场，当作安全点；停在宿主代码 / 补丁岛的放开再等
+        thr_t *rel[64]; int nrel = 0;   // 本轮挂住、持着虚拟核的：解 G 后代放核（持 G 取 g_cmu 与「持 g_cmu 等 G」互等）
+        if (now_ns() - t0 > 500000000ull) for (thr_t *t = g_all; t; t = t->all) {
+            if (snap_state(t) || t->snap_run || !t->mport || atomic_load(&t->in_svc)) continue;
+            if (thread_suspend(t->mport) != KERN_SUCCESS) continue;
+            arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT; arm_neon_state64_t ns; mach_msg_type_number_t nc = ARM_NEON_STATE64_COUNT;
+            if (!atomic_load(&t->in_svc) && thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS && pc_in_guest_text(__darwin_arm_thread_state64_get_pc(st))
+                && thread_get_state(t->mport, ARM_NEON_STATE64, (thread_state_t)&ns, &nc) == KERN_SUCCESS) {
+                if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) { thread_resume(t->mport); continue; }
+                struct snap_mach_ctx *mc = t->snap_mc;
+                for (int r = 0; r < 29; r++) mc->regs[r] = st.__x[r];
+                mc->regs[29] = __darwin_arm_thread_state64_get_fp(st); mc->regs[30] = __darwin_arm_thread_state64_get_lr(st);
+                mc->regs[31] = __darwin_arm_thread_state64_get_sp(st); mc->regs[32] = __darwin_arm_thread_state64_get_pc(st); mc->regs[33] = st.__cpsr;
+                memcpy(mc->neon, &ns.__v, sizeof mc->neon); mc->fpsr = ns.__fpsr; mc->fpcr = ns.__fpcr; t->snap_run = 1;
+                if (t->held_core && nrel < 64) { atomic_store(&t->off_guest, 1); rel[nrel++] = t; }
+                LOG("即时存档：线程 id %llu 停在游戏代码 %#llx（忙等不进门），Mach 挂住取现场", (unsigned long long)t->id, (unsigned long long)mc->regs[32]);
+            } else thread_resume(t->mport);
+        }
+        pthread_mutex_unlock(&G);
+        // 虚拟核开着（S2A_CORES=1 / 按需）：挂住的忙等线程手里的核由冻结方代放（同游戏 svc 暂停停在游戏代码里的线程，thr_pause）。
+        //   不放的话同核另一条线程若正卡在出口取核（in_svc 还是 1、不算安全点）永远等不到，冻结到超时、这次存档失败
+        for (int i = 0; i < nrel; i++) core_release(rel[i]);
+        glock();
+#endif
+        pthread_mutex_unlock(&G);
+        if (now_ns() > dl) {   // 没到齐：逐条说清哪条线程、停在哪、为什么不算安全点（定因用）
+            glock(); int k = 0;
+            for (thr_t *t = g_all; t; t = t->all) { if (snap_state(t)) continue; int raw = snap_state_raw(t);
+                if (k++ < 8) LOG("即时存档诊断：线程 id %llu 没到安全点（原始停法 %d、在系统调用 %d、最近 svc %#x、等待种类 %d、门帧%s切栈槽）", (unsigned long long)t->id, raw, atomic_load(&t->in_svc), t->last_svc, t->wkind,
+                                 t->svc_regs ? (((const uint64_t *)t->svc_regs)[816 / 8] ? "有" : "没有") : "（无）");
+#if defined(__APPLE__) && !defined(S2A_UNIT_TEST)   // 单测单独链本文件、不链 crash.c
+                // 停在宿主函数里的（门里调宿主、宿主那边等着）：挂一下只取 pc 与帧链（只读内存、不取锁），放开后再符号化打日志——
+                //   挂着时打日志会和被挂线程手里的锁（malloc / dyld）互等。定因用：说清卡在哪个宿主函数
+                if (k <= 8 && t->mport && thread_suspend(t->mport) == KERN_SUCCESS) {
+                    arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT; uint64_t pc = 0, lr[12]; int nf = 0;
+                    if (thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+                        pc = (uint64_t)__darwin_arm_thread_state64_get_pc(st); nf = s2a_frames_of((uint64_t)__darwin_arm_thread_state64_get_fp(st), lr, 12); }
+                    thread_resume(t->mport);
+                    if (pc) { char w[160]; s2a_where(pc, w, sizeof w); LOG("即时存档诊断：线程 id %llu 现在 pc %s", (unsigned long long)t->id, w);
+                        for (int f = 0; f < nf; f++) { s2a_where(lr[f], w, sizeof w); LOG("即时存档诊断：  #%d %s", f, w); } } }
+#endif
+            }
+            pthread_mutex_unlock(&G);
+            *nthr = n; s2a_snap_thaw(); return -1; }
+        usleep(100);
+    }
+}
+// 存档写完前核对：判齐时按入口记下的「C# 里阻塞」线程，期间有没有哪条的请求完成了（完成 = 回复已写进游戏内存 / 请求日志，快照前后不一致）。回完成了的条数
+// 按入口记的阻塞请求在存档途中完成了：只有进了服务请求日志的才作数（它完成时可能建句柄、改内核账，而内核账正在写）。
+//   它完成后才追加进请求日志（SnapLog.cs 按完成先后记），可能已写进刚存的日志之外，恢复时照常从入口重发；不进日志的（套接字等待 / 读取）完成了也不改服务状态，回复写进的 TLS 恢复时按判齐那一刻的请求消息写回、重发，输出缓冲在回复前对游戏无意义——照存
+int s2a_snap_cs_moved(void) {
+    int n = 0, quiet = 0; glock();
+    for (thr_t *t = g_all; t; t = t->all) if (t->snap_cs && atomic_load(&t->cs_ret) != t->snap_cs_ret) { if (t->snap_cs_seq >= 0) n++; else quiet++; }
+    pthread_mutex_unlock(&G);
+    if (quiet) LOG("即时存档：%d 条不进请求日志的阻塞请求在存档途中等到了回复（不影响这份快照，恢复后照常重发）", quiet);
+    return n;
+}
+static int sw(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n ? 0 : -1; }
+// 线程记录（版本 1）。门帧 832 字节原样存：[0,800) 寄存器 / 状态、[800] 客体 sp（含借的 32 字节）；客体栈上借存的 x16/x17 随游戏内存走
+typedef struct {
+    uint32_t handle, state, last_svc, prio, base_prio, core, started, exited, closed, cancel, is_main, pinned, pin_core, wkind, wtype, wtag, yielded, _p;
+    uint64_t id, entry, arg, stack_top, mask, pin_mask, waddr, wkey, wtmo_left, wseq, tlr, k18, ktls, ktlr, own_tls, own_obj;
+    int32_t wval, _q;
+    uint8_t frame[832];
+    uint64_t rregs[34]; uint8_t rneon[32 * 16]; uint32_t rfpsr, rfpcr;   // RUN：Mach 现场（x0–x28、fp、lr、sp、pc、cpsr；向量寄存器；浮点状态）
+    uint8_t csmsg[256]; uint32_t has_csmsg;   // 入口停在 C# 阻塞的 IPC 里：判齐那一刻的 TLS 请求消息（恢复时写回再重发）
+} snap_thr_rec;
+#include "snapfmt.h"
+void s2a_snap_mark_old(void);   // snapshot.c：记「旧版快照接不上」（给玩家的提示分类）
+// 线程记录的字段号（带版本格式，snapfmt.h）：标量各一号；门帧按语义存（通用寄存器 / 向量寄存器 / 标志 / 浮点状态 / 客体 sp / 有没有切栈槽），
+//   恢复时由本版按自己的门帧格局（entry.S）摆回——门帧格局变了也接得上。版本 1
+#define SNAP_THR_FIELDS(X) \
+    X(1, handle) X(2, state) X(3, last_svc) X(4, prio) X(5, base_prio) X(6, core) X(7, started) X(8, exited) X(9, closed) X(10, cancel) X(11, is_main) \
+    X(12, pinned) X(13, pin_core) X(14, wkind) X(15, wtype) X(16, wtag) X(17, yielded) X(20, id) X(21, entry) X(22, arg) X(23, stack_top) X(24, mask) \
+    X(25, pin_mask) X(26, waddr) X(27, wkey) X(28, wtmo_left) X(29, wseq) X(30, tlr) X(31, k18) X(32, ktls) X(33, ktlr) X(34, own_tls) X(35, own_obj) X(36, wval)
+enum { THR_F_XREGS = 50, THR_F_VREGS = 51, THR_F_NZCV = 52, THR_F_FPSR = 53, THR_F_FPCR = 54, THR_F_GSP = 55, THR_F_SWSLOT = 56, THR_F_GATE_ORIG = 57, THR_F_GATE_KIND = 58,
+       THR_F_RUN_REGS = 60, THR_F_RUN_NEON = 61, THR_F_RUN_FPSR = 62, THR_F_RUN_FPCR = 63, THR_F_CS_MSG = 64 };
+int s2a_gate_identity(uint64_t ret, uint64_t *orig, int *kind); uint64_t s2a_gate_by_identity(uint64_t orig, int kind);   // gate.c
+// 单独链本文件的线程单测没有门表：弱缺省 = 门身份查不到；宿主 / iOS 壳链进 gate.c 的真定义
+__attribute__((weak)) int s2a_gate_identity(uint64_t ret, uint64_t *orig, int *kind) { (void)ret; (void)orig; (void)kind; return -1; }
+__attribute__((weak)) uint64_t s2a_gate_by_identity(uint64_t orig, int kind) { (void)orig; (void)kind; return 0; }
+static int g_snap_gate_miss;   // 恢复：门身份在本版门表里找不到的线程数（> 0 = 改写器约定变了，C 档拒绝）
+// 本版门帧格局（entry.S sw_gate）：x0–x30 在 0、q0–q31 在 256、nzcv 768、fpsr 776、fpcr 784、客体 sp 800、切栈槽 816
+enum { GF_X = 0, GF_Q = 256, GF_NZCV = 768, GF_FPSR = 776, GF_FPCR = 784, GF_GSP = 800, GF_SWSLOT = 816 };
+static void snap_thr_write(sfw *w, const snap_thr_rec *r) {
+    sfw_rec(w);
+#define WF(id, f) sfw_u64(w, id, (uint64_t)r->f);
+    SNAP_THR_FIELDS(WF)
+#undef WF
+    const uint8_t *F = r->frame;
+    sfw_blob(w, THR_F_XREGS, F + GF_X, 31 * 8); sfw_blob(w, THR_F_VREGS, F + GF_Q, 32 * 16);
+    uint64_t v; memcpy(&v, F + GF_NZCV, 8); sfw_u64(w, THR_F_NZCV, v); memcpy(&v, F + GF_FPSR, 8); sfw_u64(w, THR_F_FPSR, v); memcpy(&v, F + GF_FPCR, 8); sfw_u64(w, THR_F_FPCR, v);
+    memcpy(&v, F + GF_GSP, 8); sfw_u64(w, THR_F_GSP, v); memcpy(&v, F + GF_SWSLOT, 8); sfw_u64(w, THR_F_SWSLOT, v != 0);
+    if (r->has_csmsg) sfw_blob(w, THR_F_CS_MSG, r->csmsg, sizeof r->csmsg);
+    if (r->state == SNAP_T_RUN) { sfw_blob(w, THR_F_RUN_REGS, r->rregs, sizeof r->rregs); sfw_blob(w, THR_F_RUN_NEON, r->rneon, sizeof r->rneon); sfw_u64(w, THR_F_RUN_FPSR, r->rfpsr); sfw_u64(w, THR_F_RUN_FPCR, r->rfpcr); }
+    if (r->state >= SNAP_T_ENTRY && r->state <= SNAP_T_SLEEP) {   // 门帧的返回点（x30）在补丁岛里：另记门身份，跨版本按身份换回新返回点
+        uint64_t ret; memcpy(&ret, F + GF_X + 30 * 8, 8); uint64_t orig; int kind;
+        if (!s2a_gate_identity(ret, &orig, &kind)) { sfw_u64(w, THR_F_GATE_ORIG, orig); sfw_u64(w, THR_F_GATE_KIND, (uint64_t)kind); } }
+    sfw_end_rec(w);
+}
+static void snap_thr_read(const sfr *rd, snap_thr_rec *r) {
+    memset(r, 0, sizeof *r);
+#define RF(id, f) r->f = (typeof(r->f))sfr_u64(rd, id, 0);
+    SNAP_THR_FIELDS(RF)
+#undef RF
+    uint8_t *F = r->frame;
+    sfr_into(rd, THR_F_XREGS, F + GF_X, 31 * 8); sfr_into(rd, THR_F_VREGS, F + GF_Q, 32 * 16);
+    uint64_t v = sfr_u64(rd, THR_F_NZCV, 0); memcpy(F + GF_NZCV, &v, 8); v = sfr_u64(rd, THR_F_FPSR, 0); memcpy(F + GF_FPSR, &v, 8); v = sfr_u64(rd, THR_F_FPCR, 0); memcpy(F + GF_FPCR, &v, 8);
+    v = sfr_u64(rd, THR_F_GSP, 0); memcpy(F + GF_GSP, &v, 8); v = sfr_u64(rd, THR_F_SWSLOT, 0); memcpy(F + GF_SWSLOT, &v, 8);   // 非 0 = 有切栈槽，续跑时改成本进程的槽
+    sfr_into(rd, THR_F_RUN_REGS, r->rregs, sizeof r->rregs); sfr_into(rd, THR_F_RUN_NEON, r->rneon, sizeof r->rneon);
+    r->rfpsr = (uint32_t)sfr_u64(rd, THR_F_RUN_FPSR, 0); r->rfpcr = (uint32_t)sfr_u64(rd, THR_F_RUN_FPCR, 0);
+    if (sfr_get(rd, THR_F_CS_MSG, NULL)) { sfr_into(rd, THR_F_CS_MSG, r->csmsg, sizeof r->csmsg); r->has_csmsg = 1; }
+    if (sfr_get(rd, THR_F_GATE_ORIG, NULL)) {   // 门帧：按门身份在本版门表里取返回点（同一份镜像时与原值相同）
+        uint64_t orig = sfr_u64(rd, THR_F_GATE_ORIG, 0); int kind = (int)sfr_u64(rd, THR_F_GATE_KIND, 0); uint64_t nr = s2a_gate_by_identity(orig, kind);
+        if (!nr) { g_snap_gate_miss++; if (g_snap_gate_miss <= 4) LOG("【红】即时存档恢复：线程 id %llu 停在原地址 %#llx 的门（类型 %d），本版门表里没有这道门", (unsigned long long)r->id, (unsigned long long)orig, kind); }
+        else memcpy(F + GF_X + 30 * 8, &nr, 8);
+    }
+}
+int s2a_snap_kernel_save(FILE *f) {
+    int e = 0; uint32_t mg = 0x324E524Bu;   // "KRN2"：段式带版本字段格式（snapfmt.h）
+    glock();
+    // 冻结判齐（s2a_snap_freeze）到这里取锁之间放过锁：宿主服务线程不冻，会给游戏事件发信号，把等待中的游戏线程唤醒——它此刻在走向出口、不在安全点
+    //   （一款大游戏：等 svc 0x18 的线程在这段空窗被唤醒，记录写成停法 0、门帧全空，恢复时跳到地址 0 崩）。持锁重判，有没到的放锁等它停到出口再判；
+    //   之后全程持锁写，唤醒（wake 持 G）进不来
+    { uint64_t dl = now_ns() + 2000000000ull; int k = 0;
+      for (;;) { int left = 0; for (thr_t *t = g_all; t; t = t->all) if (!snap_state(t)) left++;
+        if (!left) break;
+        if (now_ns() > dl) { pthread_mutex_unlock(&G); LOG("【红】即时存档：判齐后有 %d 条线程离开安全点、2 秒没回来，这次不存", left); return -1; }
+        if (!k++) LOG("即时存档：判齐后有 %d 条线程被唤醒离开安全点（宿主服务发的信号），等它们停到出口", left);
+        pthread_mutex_unlock(&G); usleep(100); glock(); } }
+    e |= sw(f, &mg, 4);
+    { sfw hw; sfw_sec(&hw, f, "kernel", 1); sfw_rec(&hw); sfw_u64(&hw, 1, g_gen); sfw_u64(&hw, 2, g_gen_async); sfw_u64(&hw, 3, g_next_id); sfw_u64(&hw, 4, g_wseq); sfw_end_rec(&hw); e |= sfw_end(&hw); }
+    // 句柄表：非空格一条记录。obj（A 里的对象地址）只当身份用：同一事件被读写两端句柄共用时按它配对
+    uint32_t nh = 0; for (int i = 1; i < MAX_H; i++) nh += g_h[i].kind != 0;
+    { sfw hw; sfw_sec(&hw, f, "handles", 1);
+      for (uint32_t i = 1; i < MAX_H; i++) if (g_h[i].kind) {
+        sfw_rec(&hw); sfw_u64(&hw, 1, i); sfw_u64(&hw, 2, g_h[i].kind); sfw_u64(&hw, 3, g_h[i].gen); sfw_u64(&hw, 4, (uint64_t)(uintptr_t)g_h[i].obj); sfw_u64(&hw, 5, g_h[i].cookie);
+        uint32_t k = g_h[i].kind & 15;
+        if (k == S2A_OBJ_EVENT_R || k == S2A_OBJ_EVENT_W) { event_t *ev = g_h[i].obj; sfw_u64(&hw, 10, (uint64_t)ev->signaled); sfw_u64(&hw, 11, (uint64_t)ev->refs); sfw_u64(&hw, 12, ev->did); }
+        else if (k == S2A_OBJ_TMEM) { tmem_t *tm = g_h[i].obj; sfw_u64(&hw, 20, tm->addr); sfw_u64(&hw, 21, tm->size); sfw_u64(&hw, 22, tm->perm); }
+        else if (k == S2A_OBJ_SHMEM) { shmem_t *sm = g_h[i].obj; sfw_u64(&hw, 30, sm->size); sfw_u64(&hw, 31, (uint64_t)sm->refs); sfw_u64(&hw, 32, (uint64_t)sm->owned);
+            if (sm->owned) sfw_blob(&hw, 33, sm->buf, (uint32_t)sm->size); }   // 游戏自建的共享内存：内容随快照；服务层建的（owned 0）内容由服务重生
+        sfw_end_rec(&hw); }
+      e |= sfw_end(&hw); }
+    // 线程
+    uint32_t nt = 0; for (thr_t *t = g_all; t; t = t->all) nt++;
+    e |= sw(f, &nt, 4);
+    sfw tw; sfw_sec(&tw, f, "threads", 1);
+    int nslot0 = 0;
+    uint64_t now = now_ns();
+    int bad = 0;
+    for (thr_t *t = g_all; t; t = t->all) {
+        snap_thr_rec r; memset(&r, 0, sizeof r);
+        r.handle = t->handle; r.state = (uint32_t)snap_state(t); r.last_svc = (uint32_t)t->last_svc; r.prio = (uint32_t)t->prio; r.base_prio = (uint32_t)t->base_prio;
+        r.core = (uint32_t)t->core; r.started = (uint32_t)t->started; r.exited = (uint32_t)t->exited; r.closed = (uint32_t)t->closed; r.cancel = (uint32_t)t->cancel; r.is_main = (uint32_t)t->is_main;
+        r.pinned = (uint32_t)t->pinned; r.pin_core = (uint32_t)t->pin_core; r.wkind = (uint32_t)t->wkind; r.wtype = (uint32_t)t->wtype; r.wtag = t->wtag; r.yielded = (uint32_t)t->yielded;
+        r.id = t->id; r.entry = t->entry; r.arg = t->arg; r.stack_top = t->stack_top; r.mask = t->mask; r.pin_mask = t->pin_mask; r.waddr = t->waddr; r.wkey = t->wkey;
+        r.wtmo_left = t->wtmo > 0 && t->wait_t0 ? (uint64_t)t->wtmo : (uint64_t)t->wtmo;   // 剩余超时：首版按原超时（恢复后多等一点不改语义）
+        r.wseq = t->wseq; r.tlr = (uint64_t)(uintptr_t)t->tlr; r.wval = t->wval;
+        if (t->tsd && !t->exited && r.state != SNAP_T_DEAD && r.state != SNAP_T_UNSTARTED) { /* 已退出的线程宿主栈已还，TSD 基址失效 */ r.k18 = tsd_slot(t, g_key18); r.ktls = tsd_slot(t, g_keytls); r.ktlr = tsd_slot(t, g_keytlr); uint64_t own = tsd_slot(t, g_own_key);
+            if (own) { r.own_tls = ((uint64_t *)(uintptr_t)own)[0]; r.own_obj = ((uint64_t *)(uintptr_t)own)[1]; } }
+        if (t->snap_cs && r.state == SNAP_T_ENTRY && atomic_load(&t->cs_ret) == t->snap_cs_ret) { memcpy(r.frame, t->snap_cs_frame, sizeof r.frame); memcpy(r.csmsg, t->snap_cs_msg, sizeof r.csmsg); r.has_csmsg = 1; }
+        else if ((r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) && t->svc_regs) memcpy(r.frame, t->svc_regs, sizeof r.frame);
+        else if (r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) bad++;
+        if (!r.state) bad++;   // 不在安全点的线程绝不写成空现场（上面已判齐，这里只是兜住）
+#if defined(__APPLE__)
+        if (r.state == SNAP_T_RUN) { if (t->snap_mc) { memcpy(r.rregs, t->snap_mc->regs, sizeof r.rregs); memcpy(r.rneon, t->snap_mc->neon, sizeof r.rneon); r.rfpsr = t->snap_mc->fpsr; r.rfpcr = t->snap_mc->fpcr; } else bad++; }
+#endif
+        if (r.last_svc == 0x18 && r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) { uint64_t *fr = (uint64_t *)r.frame;   // 诊断：0x18 的入参
+            LOG("即时存档诊断：线程 id %llu 停法 %u svc 0x18 x0 %#llx x1 %#llx x2 %llu 首句柄 %#x", (unsigned long long)r.id, r.state, (unsigned long long)fr[0], (unsigned long long)fr[1], (unsigned long long)fr[2], fr[1] ? *(uint32_t *)(uintptr_t)fr[1] : 0); }
+        if (r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) { uint64_t sl; memcpy(&sl, r.frame + 816, 8); if (!sl) { nslot0++;
+            if (nslot0 <= 6) LOG("即时存档诊断：线程 id %llu 停法 %u 门帧没有切栈槽（宿主栈上进门 / 本线程没槽），帧 %p、svc %#x", (unsigned long long)r.id, r.state, (void *)t->svc_regs, r.last_svc); } }
+        snap_thr_write(&tw, &r);
+    }
+    if (nslot0) LOG("即时存档诊断：门里的线程有 %d 条门帧没有切栈槽", nslot0);
+    e |= sfw_end(&tw);
+    (void)now;
+    pthread_mutex_unlock(&G);
+    if (bad) LOG("【红】即时存档：%d 条线程在门里却没有门帧指针", bad);
+    LOG("即时存档：内核账 句柄 %u 个、线程 %u 条、g_gen %u、g_next_id %llu", nh, nt, g_gen, (unsigned long long)g_next_id);
+    return e || bad ? -1 : 0;
+}
+// ---------- 即时存档恢复（阶段 2）：句柄表 / 事件 / 传输内存 / 游戏自建共享内存 / 线程 ----------
+static int sr(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n ? 0 : -1; }
+static int snap_last_create_cs(uint32_t h);
+static struct { uint32_t idx, kind; uint16_t gen; int signaled; uint64_t aobj, cookie; } *g_skip;
+static struct { uint32_t idx, kind; uint16_t gen; void *obj; uint64_t cookie; int placed; } *g_defer; static int g_ndefer, g_capdefer;
+static void snap_closes_upto(int hi);   // 执行到第 hi 条之后的句柄关闭（下面重放一节）
+static uint32_t g_temp[64]; static int g_ntemp;   // 重放临时造的游戏句柄（请求后摘掉）
+static int defer_place(int j) {   // 持 G
+    if (g_defer[j].placed) return 0;
+    uint32_t idx = g_defer[j].idx;
+    if (g_h[idx].kind) { LOG("【红】即时存档恢复：游戏句柄格 %u 要放时已被占（种类 %u 代 %u）", idx, g_h[idx].kind, g_h[idx].gen); return -1; }
+    g_h[idx].kind = g_defer[j].kind; g_h[idx].gen = g_defer[j].gen; g_h[idx].obj = g_defer[j].obj; g_h[idx].cookie = g_defer[j].cookie; g_defer[j].placed = 1; return 0;
+}
+// 重放某条请求前：它要拷贝 / 移交的游戏句柄若还没放，先放
+int s2a_snap_need_handle(uint32_t h) {
+    glock(); int r = 1, i = h_idx(h);
+    if (!i) { r = -1; for (int j = 0; j < g_ndefer; j++) if (((uint32_t)g_defer[j].gen << 15 | g_defer[j].idx) == h) { r = defer_place(j); break; } }
+    pthread_mutex_unlock(&G);
+    if (r < 0) {   // A 里后来关了：按日志里最后一次「建」临时造一个同号对象，这条请求之后摘掉
+        snap_hlog_t *c = NULL; for (int i = g_nrhlog - 1; i >= 0 && !c; i--) if (!g_rhlog[i].op && g_rhlog[i].h == h) c = &g_rhlog[i];
+        if (c && (c->kind & 15) == S2A_OBJ_TMEM) {
+            tmem_t *tm = malloc(sizeof *tm); tm->addr = c->a; tm->size = c->b; tm->perm = c->c;
+            glock(); uint32_t idx = h & 0x7fff; if (!g_h[idx].kind) { g_h[idx].kind = c->kind; g_h[idx].gen = (uint16_t)(h >> 15); g_h[idx].obj = tm; g_h[idx].cookie = 0; r = 0; if (g_ntemp < 64) g_temp[g_ntemp++] = h; } pthread_mutex_unlock(&G);
+            LOG("%s即时存档恢复：重放要用的传输内存句柄 %#x（A 里后来关了）临时按日志建（%#llx +%#llx）", r ? "【红】" : "", h, (unsigned long long)tm->addr, (unsigned long long)tm->size);
+        } else LOG("【红】即时存档恢复：重放要用的游戏句柄 %#x 不在快照最终表里、日志里也造不出（种类 %u）", h, c ? c->kind : 0);
+    }
+    return r;
+}
+// 重放结束后：放剩下的游戏句柄
+int s2a_snap_defer_finish(void) { snap_closes_upto(INT_MAX); int bad = 0, n = 0; glock(); for (int j = 0; j < g_ndefer; j++) if (!g_defer[j].placed) { bad += defer_place(j) != 0; n++; } pthread_mutex_unlock(&G);
+    LOG("%s即时存档恢复：游戏句柄放回 %d 个，失败 %d", bad ? "【红】" : "", n, bad); return bad ? -1 : 0; } static int g_nskip, g_capskip;   // 交给服务重放的句柄（重放后核对、补事件状态）
+// 服务层在请求外建的会话（#2476：摄像头会话由 nvn2.c CreateCameraContext 直接向服务层要，不经请求，重放里不会再建）：
+//   C# 按原 cookie 把会话补回会话表后调这里（SnapLog.Replay → Dispatcher.SnapAdoptCamera），把 A 里同 cookie 的会话句柄按原格原代放回。
+//   回 0 放好（或已是同一个）；-1 快照里没有这个 cookie 的会话句柄；-2 那一格被别的占了（不挤，留给重放后核对报红）
+int s2a_snap_adopt_session_handle(uint64_t cookie) {
+    int r = -1; uint32_t idx = 0; glock();
+    for (int i = 0; i < g_nskip; i++) if ((g_skip[i].kind & 15) == S2A_OBJ_SESSION && g_skip[i].cookie == cookie) {
+        idx = g_skip[i].idx;
+        if (!g_h[idx].kind) { g_h[idx].kind = g_skip[i].kind; g_h[idx].gen = g_skip[i].gen; g_h[idx].obj = NULL; g_h[idx].cookie = cookie; r = 0; }
+        else r = g_h[idx].kind == g_skip[i].kind && g_h[idx].gen == g_skip[i].gen && g_h[idx].cookie == cookie ? 0 : -2;
+        break;
+    }
+    pthread_mutex_unlock(&G);
+    LOG("%s即时存档恢复：请求外建的会话 cookie %#llx 的句柄%s", r ? "【红】" : "", (unsigned long long)cookie,
+        r == 0 ? "按原格原代放回" : r == -1 ? "快照里没有" : "要放的那一格已被别的占了");
+    (void)idx; return r;
+}
+// 重放之后：服务层重建的句柄必须与 A 同格同代同种；事件按 A 的已触发位补上
+int s2a_snap_kernel_post(void) {
+    int bad = 0, ev = 0; glock();
+    for (int i = 0; i < g_nskip; i++) {
+        uint32_t idx = g_skip[i].idx;
+        uint32_t k0 = g_skip[i].kind & 15;
+        if (!g_h[idx].kind && (k0 == S2A_OBJ_EVENT_R || k0 == S2A_OBJ_EVENT_W)) {   // 服务层在请求外建的事件句柄（B 里没建）：找 A 里同一事件的别的句柄在 B 的对象，复制一个同号句柄
+            event_t *ev = NULL;
+            for (int j = 0; j < g_nskip && !ev; j++) if (j != i && g_skip[j].aobj == g_skip[i].aobj) { uint32_t jx = g_skip[j].idx; if (g_h[jx].kind && g_h[jx].gen == g_skip[j].gen) ev = g_h[jx].obj; }
+            int fresh = !ev; if (fresh) { ev = calloc(1, sizeof *ev); ev->signaled = g_skip[i].signaled; }
+            ev->refs++; g_h[idx].kind = g_skip[i].kind; g_h[idx].gen = g_skip[i].gen; g_h[idx].obj = ev; g_h[idx].cookie = 0;
+            LOG("【黄】即时存档恢复：服务层请求外建的事件句柄格 %u %s", idx, fresh ? "在 B 里找不到同一事件，新建一个（服务不会触发它）" : "按同一事件的别的句柄补上");
+        }
+        if (g_h[idx].kind != g_skip[i].kind || g_h[idx].gen != g_skip[i].gen) {
+            if (bad++ < 20) LOG("【红】即时存档恢复：重放后句柄格 %u 不对（应为 种类 %u 代 %u，实为 种类 %u 代 %u）", idx, g_skip[i].kind, g_skip[i].gen, g_h[idx].kind, g_h[idx].gen);
+            continue;
+        }
+        uint32_t k = g_skip[i].kind & 15;
+        if ((k == S2A_OBJ_EVENT_R || k == S2A_OBJ_EVENT_W) && g_h[idx].obj) { ((event_t *)g_h[idx].obj)->signaled = g_skip[i].signaled; ev++; }
+    }
+    // B 里多出来的句柄（A 最终表里没有）：A 的服务层在请求外建过、或关闭没对上
+    int extra = 0;
+    for (int i = 1; i < MAX_H; i++) if (g_h[i].kind) {
+        int found = 0; for (int j = 0; j < g_nskip && !found; j++) found = g_skip[j].idx == (uint32_t)i;
+        if (!found && snap_last_create_cs(((uint32_t)g_h[i].gen << 15) | (uint32_t)i) == 1) extra++;
+    }
+    g_h_used = 0; memset(g_kcnt, 0, sizeof g_kcnt); for (int i = 1; i < MAX_H; i++) if (g_h[i].kind) { g_h_used++; g_kcnt[g_h[i].kind & 15]++; }
+    pthread_mutex_unlock(&G);
+    LOG("%s即时存档恢复：服务层句柄核对 %d 个，不对 %d、事件状态补 %d、B 里多出 %d", bad ? "【红】" : "", g_nskip, bad, ev, extra);
+    return bad ? -1 : 0;
+}
+static snap_thr_rec *g_snap_thr; static uint32_t g_snap_nthr;
+static thr_t **g_snap_t;   // 与 g_snap_thr 一一对应的新对象
+// skip(h, kind)：这个句柄由服务层在重放时按原值重建（返回 1 则跳过）；NULL = 全部按快照建
+int s2a_snap_kernel_load(FILE *f, int (*skip)(uint32_t h, uint32_t kind)) {
+    uint32_t mg = 0, nh = 0, nt = 0; uint16_t gen, gena; uint64_t nid, wseq;
+    if (sr(f, &mg, 4) || mg != 0x324E524Bu) { LOG("【红】即时存档恢复：内核账文件头不对（%s）", mg == 0x314E524Bu ? "旧的整块格式，本版不读" : "不认识"); return -1; }
+    { sfr hr; int rc = sfr_sec(&hr, f, "kernel", 1);
+      if (rc || sfr_rec(&hr) != 1) { LOG("【红】即时存档恢复：内核账头段读不了%s", rc == -2 ? "（格式比本版新）" : ""); sfr_done(&hr); return -1; }
+      gen = (uint16_t)sfr_u64(&hr, 1, 0); gena = (uint16_t)sfr_u64(&hr, 2, 0); nid = sfr_u64(&hr, 3, 0); wseq = sfr_u64(&hr, 4, 0);
+      int t = sfr_rec(&hr); sfr_done(&hr); if (t != 0) { LOG("【红】即时存档恢复：内核账头段尾不对"); return -1; } }
+    sfr hr; { int rc = sfr_sec(&hr, f, "handles", 1); if (rc) { LOG("【红】即时存档恢复：句柄表段读不了%s", rc == -2 ? "（格式比本版新）" : ""); return -1; } }
+    nh = MAX_H;   // 逐条读到段尾为止（下面的循环在段尾退出）
+    struct { uint64_t old; void *nw; } *evm = calloc(nh + 1, sizeof *evm); int nev = 0, e = 0, kept = 0, made = 0, skipped = 0, conflict = 0;
+    struct { uint32_t idx; uint64_t old; } *thm = calloc(nh + 1, sizeof *thm); int nthm = 0;
+    glock();
+    uint32_t nread = 0;
+    for (;;) {
+        int rc = sfr_rec(&hr); if (rc == 0) break; if (rc < 0) { e = -1; break; }
+        nread++;
+        uint32_t idx = (uint32_t)sfr_u64(&hr, 1, 0), kind = (uint32_t)sfr_u64(&hr, 2, 0); uint16_t g = (uint16_t)sfr_u64(&hr, 3, 0); uint64_t obj = sfr_u64(&hr, 4, 0), cookie = sfr_u64(&hr, 5, 0);
+        if (!idx || idx >= MAX_H) { e = -1; break; }
+        uint32_t kk = kind & 15, h = ((uint32_t)g << 15) | idx;
+        event_t evr = {0}; tmem_t tmr = {0}; uint64_t ssize = 0; int srefs = 0, sown = 0; uint8_t *scont = NULL;
+        if (kk == S2A_OBJ_EVENT_R || kk == S2A_OBJ_EVENT_W) { evr.signaled = (int)sfr_u64(&hr, 10, 0); evr.refs = (int)sfr_u64(&hr, 11, 0); evr.did = (uint32_t)sfr_u64(&hr, 12, 0); }
+        else if (kk == S2A_OBJ_TMEM) { tmr.addr = sfr_u64(&hr, 20, 0); tmr.size = sfr_u64(&hr, 21, 0); tmr.perm = (uint32_t)sfr_u64(&hr, 22, 0); }
+        else if (kk == S2A_OBJ_SHMEM) { ssize = sfr_u64(&hr, 30, 0); srefs = (int)sfr_u64(&hr, 31, 0); sown = (int)sfr_u64(&hr, 32, 0);
+            if (sown) { uint32_t cn = 0; const void *cp = sfr_get(&hr, 33, &cn); if (!cp || cn != ssize) { e = -1; break; }
+                scont = mmap(NULL, (size_t)((ssize + 0x3fff) & ~0x3fffull), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (scont == MAP_FAILED) { e = -1; break; } memcpy(scont, cp, cn); } }
+        if (skip && skip(h, kind)) { skipped++; if (scont) munmap(scont, (size_t)((ssize + 0x3fff) & ~0x3fffull));
+            if (g_nskip == g_capskip) { g_capskip = g_capskip ? g_capskip * 2 : 256; g_skip = realloc(g_skip, sizeof *g_skip * (size_t)g_capskip); }
+            g_skip[g_nskip++] = (typeof(*g_skip)){idx, kind, g, evr.signaled, obj, cookie}; continue; }
+        if (g_h[idx].kind && !(snap_last_create_cs(h) == 0)) {   // B 起局时已占：同种同代 = 同一个（服务层初始化建的），留 B 的
+            if (g_h[idx].kind == kind && g_h[idx].gen == g) { kept++; continue; }
+            LOG("【红】即时存档恢复：句柄格 %u 冲突（快照 种类 %u 代 %u，当前 种类 %u 代 %u）", idx, kind, g, g_h[idx].kind, g_h[idx].gen); conflict++; continue;
+        }
+        void *nobj = NULL;
+        if (kk == S2A_OBJ_EVENT_R || kk == S2A_OBJ_EVENT_W) {
+            for (int i = 0; i < nev; i++) if (evm[i].old == obj) { nobj = evm[i].nw; break; }
+            if (!nobj) { event_t *ev = calloc(1, sizeof *ev); *ev = evr; ev->trace_id = 0; nobj = ev; evm[nev].old = obj; evm[nev++].nw = ev; }
+        } else if (kk == S2A_OBJ_TMEM) { tmem_t *tm = malloc(sizeof *tm); *tm = tmr; nobj = tm; }
+        else if (kk == S2A_OBJ_SHMEM) {
+            if (!sown) { LOG("【红】即时存档恢复：服务层的共享内存句柄 %#x 没被重放接管", h); conflict++; continue; }
+            shmem_t *sm = calloc(1, sizeof *sm); sm->buf = scont; sm->size = ssize; sm->refs = srefs; sm->owned = 1; sm->next = g_shmem; g_shmem = sm; nobj = sm;
+        } else if (kk == S2A_OBJ_THREAD) { thm[nthm].idx = idx; thm[nthm++].old = obj; nobj = NULL; }
+        else if (kk != S2A_OBJ_PROCESS || obj || cookie != s2a_process_id()) { LOG("【红】即时存档恢复：句柄 %#x 种类 %u 没被重放接管、首版不会建", h, kind); conflict++; continue; }
+        if (g_ndefer == g_capdefer) { g_capdefer = g_capdefer ? g_capdefer * 2 : 256; g_defer = realloc(g_defer, sizeof *g_defer * (size_t)g_capdefer); }
+        g_defer[g_ndefer++] = (typeof(*g_defer)){idx, kind, g, nobj, cookie, 0}; made++;   // 先不放进表：服务重放期间 A 的同号格可能还被服务层的句柄占着
+    }
+    sfr_done(&hr); nh = nread;
+    // 线程记录
+    if (!e && sr(f, &nt, 4)) e = -1;
+    if (!e) { g_snap_thr = calloc(nt ? nt : 1, sizeof *g_snap_thr); g_snap_t = calloc(nt ? nt : 1, sizeof *g_snap_t); g_snap_nthr = nt;
+              sfr tr; int rc = sfr_sec(&tr, f, "threads", 1);
+              if (rc == -2) { LOG("【红】即时存档恢复：线程记录格式版本 %u 比本版新（旧版不读新快照）", tr.ver); e = -1; }
+              else if (rc) { LOG("【红】即时存档恢复：线程记录段读不了"); e = -1; }
+              for (uint32_t i = 0; i < nt && !e; i++) { if (sfr_rec(&tr) != 1) { e = -1; break; } snap_thr_read(&tr, &g_snap_thr[i]); }
+              if (!e && sfr_rec(&tr) != 0) e = -1;   // 段尾
+              if (!e && g_snap_gate_miss) { LOG("【红】即时存档恢复：%d 条线程停的门在本版改写产物里找不到（改写器约定变了），这个快照是旧版存的，接不上，拒绝恢复；游戏自己的存档不受影响", g_snap_gate_miss); s2a_snap_mark_old(); e = -1; }
+              sfr_done(&tr); }
+    for (uint32_t i = 0; i < nt && !e; i++) {
+        snap_thr_rec *r = &g_snap_thr[i]; thr_t *t = calloc(1, sizeof *t); pthread_cond_init(&t->cv, NULL);
+        t->handle = r->handle; t->id = r->id; t->entry = r->entry; t->arg = r->arg; t->stack_top = r->stack_top; t->prio = (int)r->prio; t->base_prio = (int)r->base_prio;
+        t->core = (int)r->core; t->mask = r->mask; t->started = (int)r->started; t->exited = (int)r->exited; t->closed = (int)r->closed; t->cancel = (int)r->cancel; t->is_main = (int)r->is_main;
+        t->pinned = (int)r->pinned; t->pin_core = (int)r->pin_core; t->pin_mask = r->pin_mask; t->tlr = (void *)(uintptr_t)r->tlr;
+        atomic_store(&t->in_svc, 1);
+        g_snap_t[i] = t;
+        // 句柄表里指向它的格（A 里的 thr_t 指针按句柄对上）
+        uint32_t idx = r->handle & 0x7fff;
+        for (int j = 0; j < g_ndefer; j++) if (g_defer[j].idx == idx && (g_defer[j].kind & 15) == S2A_OBJ_THREAD && !r->closed) g_defer[j].obj = t;
+    }
+    // g_all 按快照顺序（快照里是表头在前）
+    for (int i = (int)nt - 1; i >= 0 && !e; i--) { g_snap_t[i]->all = g_all; g_all = g_snap_t[i]; }
+    for (int j = 0; j < g_ndefer; j++) if ((g_defer[j].kind & 15) == S2A_OBJ_THREAD && !g_defer[j].obj) { LOG("【红】即时存档恢复：线程句柄格 %u 没对上线程记录", g_defer[j].idx); conflict++; }
+    g_gen = gen; g_gen_async = gena; g_next_id = nid; g_wseq = wseq;
+    g_h_used = 0; memset(g_kcnt, 0, sizeof g_kcnt); for (int i = 1; i < MAX_H; i++) if (g_h[i].kind) { g_h_used++; g_kcnt[g_h[i].kind & 15]++; }
+    pthread_mutex_unlock(&G);
+    free(evm); free(thm);
+    LOG("%s即时存档恢复：内核账 句柄 %u 个（新建 %d、留 B 的 %d、交给服务重放 %d、冲突 %d）、事件对象 %d、线程 %u 条", e || conflict ? "【红】" : "", nh, made, kept, skipped, conflict, nev, nt);
+    return e || conflict ? -1 : 0;
+}
+// ---------- 即时存档恢复（阶段 3 配合）：句柄日志驱动的重放 ----------
+static uint32_t close_handle(uint32_t h);
+static uint32_t *g_rforce; static int g_nrforce;
+// 「最终仍活着的句柄」是不是服务层建的：按值找它最后一次「建」的那条日志
+static int snap_last_create_cs(uint32_t h) { for (int i = g_nrhlog - 1; i >= 0; i--) if (g_rhlog[i].op == 0 && g_rhlog[i].h == h) return g_rhlog[i].cs; return -1; }
+// 即时存档：进程内重建开新一局时（开着快照才调），句柄代数与句柄日志归全新进程的初值——新一局的日志从开局记起、重放出的句柄值与冷启动相同
+//   （进程内「回到快照」：上一局用到第 300 代，重放建的句柄成了第 301 代起，与快照里的第 2 代起对不上 → 恢复失败）
+void s2a_snap_kernel_fresh(void) { glock(); g_gen = 0; g_gen_async = 0; g_nhlog = 0; hseq_clear(); atomic_store(&g_snap_lastseq, -1); pthread_mutex_unlock(&G); }
+void s2a_snap_hlog_continue(void) { glock(); hlog_take_restored(); pthread_mutex_unlock(&G); }
+int s2a_snap_hlog_load(FILE *f) {
+    if (fread(&g_nrhlog, sizeof g_nrhlog, 1, f) != 1 || g_nrhlog < 0) return -1;
+    g_rhlog = malloc(sizeof *g_rhlog * (size_t)(g_nrhlog ? g_nrhlog : 1));
+    if (g_nrhlog && fread(g_rhlog, sizeof *g_rhlog, (size_t)g_nrhlog, f) != (size_t)g_nrhlog) return -1;
+    glock(); g_hlog_taken = 0; pthread_mutex_unlock(&G);
+    g_rforce = malloc(sizeof *g_rforce * (size_t)(g_nrhlog ? g_nrhlog : 1));
+    int ncs_req = 0, ncs_out = 0, nguest = 0, ncl = 0;
+    for (int i = 0; i < g_nrhlog; i++) { snap_hlog_t *x = &g_rhlog[i]; if (x->op) ncl++; else if (!x->cs) nguest++; else if (x->ctx >= 0) ncs_req++; else ncs_out++; }
+    LOG("即时存档恢复：句柄日志 %d 项（服务请求里建 %d、服务层请求外建 %d、游戏系统调用建 %d、关 %d）", g_nrhlog, ncs_req, ncs_out, nguest, ncl);
+    return 0;
+}
+int s2a_snap_skip_cs(uint32_t h, uint32_t kind) { (void)kind; return snap_last_create_cs(h) == 1; }
+// 重放第 seq 条之前：把 A 里这条请求建的句柄按顺序装成本线程的强制分配串
+int s2a_snap_replay_begin(int seq) {
+    snap_closes_upto(seq - 1);   // 上一条重放到这条之间、记在已收掉的请求之后的关闭（见 snap_apply_closes）
+    g_nrforce = 0;
+    for (int i = 0; i < g_nrhlog; i++) if (g_rhlog[i].op == 0 && g_rhlog[i].cs && g_rhlog[i].ctx == seq) g_rforce[g_nrforce++] = g_rhlog[i].h;
+    s2a_snap_force(g_rforce, g_nrforce); return g_nrforce;
+}
+// 按日志执行记在 (lo, hi] 之间各条之后的关闭（首条之前 lo = INT_MIN、hi = -1）——只关服务层建的、在 B 里此刻还在的句柄。
+//   按区间而不是「等于这条」：关闭记在哪条之后，那条可能已不在请求日志里（随它的对象关闭从日志收掉了、不重放）。原先只在重放到「等于」的那条时关，
+//   这些关闭永远不执行：A 里同格复用的下一个句柄按原号强制分配时格还被旧句柄占着，改按常规分配抢走游戏句柄的格，恢复失败重开局
+//   （真机快照（程序号 0400486024DEC000）：第 340 条建的一对事件服务在第 343 条里关掉，343 已收掉；第 344 条在同两格建新的一对 → 撞格。玩家诊断 0.6.0–0.6.10 两款六份）
+static int g_close_upto = INT_MIN;   // 已执行到哪条之后的关闭
+static int snap_apply_closes(int lo, int hi) {
+    int n = 0;
+    for (int i = 0; i < g_nrhlog; i++) {
+        snap_hlog_t *x = &g_rhlog[i]; if (!x->op || x->after <= lo || x->after > hi) continue;
+        // 这条关闭之前、同值最后一次建是不是服务层建的
+        int cs = -1; for (int j = i - 1; j >= 0; j--) if (g_rhlog[j].op == 0 && g_rhlog[j].h == x->h) { cs = g_rhlog[j].cs; break; }
+        if (cs != 1) continue;
+        // 服务自己关的（x->cs：Dispose / 关会话时级联释放的对象）：重放引发它的那件事（请求、或游戏关会话）时服务已再关过一次的，此刻不在了、跳过
+        //   （一款大游戏：先按日志关掉 AudioDevice 的事件句柄，再关它的会话时 Dispose 又关一遍 → InvalidHandle）。此刻还在 = 引发它的那条没重放（已收掉）
+        //   或服务的收尾还没到：替它关、记下，服务之后再关同一个值时当已关
+        glock(); int alive = h_idx(x->h) != 0; pthread_mutex_unlock(&G);
+        if (!alive) continue;
+        close_handle(x->h); n++;
+        if (x->cs) { glock(); if (g_nproxy < (int)(sizeof g_proxy_closed / sizeof *g_proxy_closed)) g_proxy_closed[g_nproxy++] = x->h; pthread_mutex_unlock(&G); }
+    }
+    if (hi > g_close_upto) g_close_upto = hi;
+    return n;
+}
+static void snap_closes_upto(int hi) { if (hi > g_close_upto) snap_apply_closes(g_close_upto, hi); }
+int s2a_snap_replay_end(int seq) {
+    if (g_ntemp) { glock(); for (int i = 0; i < g_ntemp; i++) { int ix = h_idx(g_temp[i]); if (ix) { free(g_h[ix].obj); memset(&g_h[ix], 0, sizeof g_h[ix]); } } g_ntemp = 0; pthread_mutex_unlock(&G); }
+    int left = s2a_snap_force_left(); s2a_snap_force(NULL, 0);
+    if (left) LOG("【红】即时存档恢复：重放第 %d 条后还有 %d 个句柄没按 A 的值建出来（这条请求在 B 里少建了句柄）", seq, left);
+    snap_closes_upto(seq);
+    return left ? -1 : 0;
+}
+int s2a_snap_replay_prelude(void) { g_close_upto = INT_MIN; g_nproxy = 0; return snap_apply_closes(INT_MIN, -1); }
+uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs);
+void sw_xstack_snap_enter(uint64_t *F);
+void sw_snap_resume(void *frame) __attribute__((noreturn));
+// 线程单测不链 gate.c / entry.S：快照恢复线程在单测里永远不起（快照关），弱缺省只为链得上
+__attribute__((weak)) uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) { (void)ret_addr; (void)regs; return 0; }
+__attribute__((weak)) void sw_xstack_snap_enter(uint64_t *F) { (void)F; }
+__attribute__((weak, noreturn)) void sw_snap_resume(void *frame) { (void)frame; abort(); }
+static _Atomic int g_snap_settled;
+// 恢复的游戏线程：绑宿主、按快照装 TSD / TLR，宿主栈上做一个门帧，按停法续跑。全程 g_frz 开着：续跑出来的线程都停回门里，等全体就位后统一放开
+#if defined(__APPLE__)
+// 弱缺省定义：真定义在 GL 出图层 graphics/nvn/gfx/gl/egl.m（线程本地的当前上下文按快照接回，同一个程序里强定义盖过它）；不链图形库的宿主构建与只链 thread.c 的单测用这份空实现
+__attribute__((weak)) void gl_snap_thread_bind(uint64_t tid) { (void)tid; }
+#endif
+// 当前线程的客体线程号（不是游戏线程回 0）：GL 出图层按它记各线程的当前上下文（即时存档）
+uint64_t s2a_snap_thread_self(void) { thr_t *t = thread_current_or_null(); return t ? t->id : 0; }
+static void *snap_thread_main(void *arg) {
+    snap_thr_rec *r = &g_snap_thr[(uintptr_t)arg]; thr_t *t = g_snap_t[(uintptr_t)arg];
+#if defined(__APPLE__)
+    set_qos(guest_qos(t->is_main, t->mask));
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->is_main ? 0 : (t->mask == (1ull << 3) ? 4 : 2));
+#endif
+    if (pthread_setspecific(g_keythr, t)) die("恢复线程 TSD 失败");
+    { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id); pthread_setname_np(nm); }
+    t->mport = pthread_mach_thread_np(pthread_self()); t->tsd = plat_tsd_base(); t->pt = pthread_self();
+    s2a_crash_thread_init();
+    preempt_stack_init(t);
+#if defined(__APPLE__)
+    gl_snap_thread_bind(t->id);
+#endif
+    pthread_setspecific(g_keygate, (void *)sw_gate);
+    pthread_setspecific(g_key18, (void *)(uintptr_t)r->k18);
+    pthread_setspecific(g_keytls, (void *)(uintptr_t)r->ktls);
+    pthread_setspecific(g_keytlr, (void *)(uintptr_t)r->ktlr);
+    { void **blk = calloc(3, sizeof *blk); blk[0] = (void *)(uintptr_t)r->own_tls; blk[1] = (void *)(uintptr_t)r->own_obj; blk[2] = (void *)1; pthread_setspecific(g_own_key, blk); }
+    uint64_t F[832 / 8] __attribute__((aligned(16)));
+    uint64_t here = ((uint64_t)__builtin_frame_address(0) - 0x400) & ~0xfull;   // 门帧 F 在本帧里、比 here 高；切栈游标从 here 往下用
+    // 旧快照里主线程栈顶是 0（见 s2a_thread_main_stack）：主线程一定在客体栈上跑，按「有客体栈、栈顶不限」登记（拷栈参数不封顶，同 0），会话停止才能在门上停住它
+    sw_xstack_thread_init(here, t->stack_top ? t->stack_top : t->is_main ? UINT64_MAX : 0);
+    memcpy(F, r->frame, sizeof F);
+    sw_xstack_snap_enter(F);
+    t->svc_regs = F; t->last_svc = (int)r->last_svc;
+    int reblock = r->state == SNAP_T_WAIT && (r->last_svc == 0x1C || (r->last_svc == 0x34 && r->wtype == 1));
+    atomic_fetch_add(&g_snap_settled, 1);   // 已就位（下面的动作都会停回门里 / 挂进等待）
+#if defined(__APPLE__)
+    if (r->state == SNAP_T_RUN) {   // 停在游戏代码里的：TSD / 切栈槽已按本进程设好；在内核里等着，放开冻结时由 s2a_snap_unfreeze 写入快照现场、从原指令接着跑
+        atomic_store(&t->in_svc, 0); t->snap_run = 1;
+        for (;;) pause();
+    }
+#endif
+    if (r->state == SNAP_T_EXIT) {
+        svc_exit(t);                                  // 冻结中：先停在出口，放开后取核、清 in_svc
+    } else if (reblock) {
+        glock(); t->wkey = r->wkey; t->waddr = r->waddr; t->wtag = r->wtag; t->wtype = (int)r->wtype; t->wval = r->wval;
+        int64_t res = block(t, (int)r->wkind, (int64_t)F[3]); pthread_mutex_unlock(&G);   // 0x1C / 0x34 的超时参数都在 x3（-1 = 无限等）；首版按原超时重新计时
+        F[0] = (uint64_t)res; svc_exit(t);
+    } else {
+        // 入口停 / 睡眠 / 可重发的等待：门帧是入参，重新分派一次（冻结中会停在入口，放开后照常执行）
+        if (r->last_svc == 0x18) LOG("即时存档恢复诊断：线程 id %llu 停法 %u 重发 svc 0x18 x0 %#llx x1 %#llx x2 %llu 首句柄 %#x", (unsigned long long)t->id, r->state, (unsigned long long)F[0], (unsigned long long)F[1], (unsigned long long)F[2], F[1] ? *(uint32_t *)(uintptr_t)F[1] : 0);
+        if (r->has_csmsg && r->tlr) memcpy((void *)(uintptr_t)r->tlr, r->csmsg, sizeof r->csmsg);   // C# 里阻塞的 IPC：判齐那一刻的请求消息写回 TLS，再重发
+        gate_dispatch(F[30], F);
+    }
+    sw_snap_resume(F);
+}
+// 起全部恢复的线程（冻结开着）；回 0 = 全部就位
+int s2a_snap_threads_start(void) {
+    glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
+    // 等待中的按原等待先后起（同优先级先到先醒的次序靠它），其余在后
+    uint32_t n = g_snap_nthr, *ord = calloc(n ? n : 1, sizeof *ord), k = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < n; i++) { int w = g_snap_thr[i].state == SNAP_T_WAIT; if ((pass == 0) == w) ord[k++] = i; }
+        if (pass == 0) for (uint32_t a = 0; a + 1 < k; a++) for (uint32_t b = a + 1; b < k; b++) if (g_snap_thr[ord[b]].wseq < g_snap_thr[ord[a]].wseq) { uint32_t x = ord[a]; ord[a] = ord[b]; ord[b] = x; }
+    }
+    int started = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        uint32_t i = ord[j]; snap_thr_rec *r = &g_snap_thr[i]; thr_t *t = g_snap_t[i];
+        if (r->state == SNAP_T_DEAD) continue;
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8u << 20);
+        atomic_fetch_add(&g_live_threads, 1);
+        int rc = r->state == SNAP_T_UNSTARTED ? pthread_create(&t->pt, &a, thread_main, t) : pthread_create(&t->pt, &a, snap_thread_main, (void *)(uintptr_t)i);
+        pthread_attr_destroy(&a);
+        if (rc) { LOG("【红】即时存档恢复：起线程 id %llu 失败 rc=%d", (unsigned long long)t->id, rc); free(ord); return -1; }
+        if (r->state != SNAP_T_UNSTARTED) started++;
+        // 等它就位再起下一条（等待先后不乱）
+        uint64_t dl = now_ns() + 2000000000ull;
+        while (atomic_load(&g_snap_settled) < started && now_ns() < dl) usleep(50);
+        if (r->state == SNAP_T_WAIT) { dl = now_ns() + 200000000ull; while (now_ns() < dl) { glock(); int in = t->wkind != 0 || atomic_load(&t->paused_ack); pthread_mutex_unlock(&G); if (in) break; usleep(50); } }
+    }
+    free(ord);
+    LOG("即时存档恢复：起了 %d 条线程（另有已退出 / 未启动的按快照留着）", started);
+    return 0;
+}
+void s2a_snap_unfreeze(void) {
+#if defined(__APPLE__)
+    // 停在游戏代码里的线程：挂住 → 中止它在内核里的等待 → 写入快照里的寄存器现场（PC 是游戏原代码地址，跨版本不变）→ 放行
+    int nrun = 0, nbad = 0;
+    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; thr_t *t = g_snap_t[i]; if (r->state != SNAP_T_RUN || !t || !t->mport) continue;
+        if (!pc_in_guest_text(r->rregs[32])) { LOG("【红】即时存档恢复：线程 id %llu 的现场 PC %#llx 不在本局游戏代码里", (unsigned long long)t->id, (unsigned long long)r->rregs[32]); nbad++; continue; }
+        if (thread_suspend(t->mport) != KERN_SUCCESS) { nbad++; continue; }
+        thread_abort(t->mport);
+        arm_thread_state64_t st; memset(&st, 0, sizeof st); for (int k = 0; k < 29; k++) st.__x[k] = r->rregs[k];
+        __darwin_arm_thread_state64_set_fp(st, r->rregs[29]); __darwin_arm_thread_state64_set_lr_fptr(st, (void *)(uintptr_t)r->rregs[30]);
+        __darwin_arm_thread_state64_set_sp(st, r->rregs[31]); __darwin_arm_thread_state64_set_pc_fptr(st, (void *)(uintptr_t)r->rregs[32]); st.__cpsr = (uint32_t)r->rregs[33];
+        arm_neon_state64_t ns; memset(&ns, 0, sizeof ns); memcpy(&ns.__v, r->rneon, sizeof ns.__v); ns.__fpsr = r->rfpsr; ns.__fpcr = r->rfpcr;
+        if (thread_set_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS
+            || thread_set_state(t->mport, ARM_NEON_STATE64, (thread_state_t)&ns, ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) { LOG("【红】即时存档恢复：线程 id %llu 写不进寄存器现场", (unsigned long long)t->id); nbad++; }
+        if (core_part(t)) atomic_store(&t->off_guest, 1);   // 新进程里它还没持核：同解冻，先挂抢占信号再放开
+        t->snap_run = 0; snap_run_resume(t); nrun++; }
+    if (nrun || nbad) LOG("%s即时存档恢复：停在游戏代码里的线程 %d 条按快照现场接着跑（失败 %d）", nbad ? "【红】" : "", nrun, nbad);
+#endif
+    glock(); atomic_store(&g_snap_frz, 0); frz_recalc_locked(); pthread_mutex_unlock(&G); LOG("即时存档恢复：放开冻结%s", atomic_load(&g_frz) ? "（生命周期冻结还在：等回前台再跑）" : "，游戏接着跑"); }
 static uint32_t thr_unpause(thr_t *t) {
     glock();
     if (!atomic_load(&t->pause)) { pthread_mutex_unlock(&G); return R_BAD_STATE; }
@@ -2101,6 +3218,7 @@ static uint32_t thr_pause(thr_t *t) {
         // svc_exit parks it if it wakes while still paused.
         if (!exited && atomic_load(&t->in_svc) && t->vm_wait_safe && t->svc_regs) {
             t->pmach = 0; t->pwait = 1; atomic_store_explicit(&t->paused_ack, 1, memory_order_release);
+            if (wait_diag_on()) pause_diag_locked(t, 12, 1, 0, deadline, sends, send_error);   // 当场停住也记暂停结果（诊断事件 12），同其它出口
             pthread_mutex_unlock(&G); return 0;
         }
         pthread_mutex_unlock(&G);
@@ -2190,7 +3308,7 @@ static uint32_t close_handle(uint32_t h) {   // 不持 G 进来
     glock();
     int i = h_idx(h); uint32_t kind = i ? g_h[i].kind : 0; uint64_t cookie = i ? g_h[i].cookie : 0;
     if (!i) { pthread_mutex_unlock(&G); return R_BAD_HANDLE; }
-    void *o = g_h[i].obj, *cm = NULL; h_free(i);
+    void *o = g_h[i].obj, *cm = NULL; hlog_add(1, h, kind, t_close_cs, NULL); h_free(i);
     switch (kind) {
     case S2A_OBJ_EVENT_R: case S2A_OBJ_EVENT_W: if (--((event_t *)o)->refs == 0) { if (((event_t *)o)->did) evmap_del(o); free(o); } break;
     case S2A_OBJ_TMEM: break;   // 放锁后还回源再释放：还回取 svc_mem 的锁，那边持锁时会来取 G（s2a_tmem_get）
@@ -2298,7 +3416,14 @@ int svc_thread(int num, uint64_t *regs) {
         wait_diag_flush(1);
     }
     if (diag) { source_svc = g_wd_source_svc; g_wd_source_svc = num; }
+    uint32_t *sv_addr = sync_svc_addr(num, regs), sv_k = me->sv_n % 8;
+    if (sv_addr || num == 0x1D || num == 0x17) {   // 0x17 ResetSignal：空转线程反复清一个事件时，现场要看是哪个句柄（D-PZJQ）
+        me->sv_ring[sv_k].num = (uint32_t)num; me->sv_ring[sv_k].lr = regs[30];
+        for (int i = 0; i < 4; i++) me->sv_ring[sv_k].a[i] = regs[i];
+        me->sv_ring[sv_k].pre = sv_addr ? __atomic_load_n(sv_addr, __ATOMIC_RELAXED) : 0;
+    }
     int r = svc_thread_impl(me, num, regs);
+    if (sv_addr || num == 0x1D || num == 0x17) { me->sv_ring[sv_k].ret = (uint32_t)regs[0]; me->sv_ring[sv_k].post = sv_addr ? __atomic_load_n(sv_addr, __ATOMIC_RELAXED) : 0; me->sv_n++; }
     if (diag) g_wd_source_svc = source_svc;
     if (wait_trace) {
         glock(); wait_diag_end_locked(me, regs); pthread_mutex_unlock(&G);
@@ -2325,8 +3450,10 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         // 还没进游戏代码：算在系统调用里（调度计数不把「已启动、未到 thread_main 取核」的空窗记成不持核在跑），游戏入口线程进门 svc_exit 取核时清
         atomic_store(&t->in_svc, 1);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
-        t->prio = (int)regs[4]; t->core = (int)regs[5]; t->mask = t->core >= 0 ? 1ull << t->core : 7;
-        if (hz_core() && t->core == -2) { t->core = g_def_core; t->mask = 1ull << g_def_core; }
+        // 理想核 -2 = 进程缺省核：照 Ryujinx Syscall.CreateThread / Horizon 建线程时就换成 NPDM 缺省核，不存 -2（D-X7FR：原先只在 S2A_HZ_CORE 下换，平时存 -2，
+        //   游戏随后 SetThreadCoreMask(-3 不改理想核, 0x7) 拿 -2 查掩码 → InvalidCombination 0xE801、起局即 Break）。掩码在没开 S2A_HZ_CORE 时仍放宽到全部核（调度不模拟）
+        t->prio = (int)regs[4]; t->core = (int)regs[5] == -2 ? g_def_core : (int)regs[5]; t->mask = (int)regs[5] >= 0 ? 1ull << t->core : 7;
+        if (hz_core() && (int)regs[5] == -2) t->mask = 1ull << g_def_core;
         t->base_prio = t->prio;
         glock(); t->handle = h_new(S2A_OBJ_THREAD, t, 0); if (t->handle) { t->id = g_next_id++; t->all = g_all; g_all = t; } pthread_mutex_unlock(&G);
         if (!t->handle) { pthread_cond_destroy(&t->cv); free(t); regs[0] = R_OUT_OF_RES; return 1; }
@@ -2389,15 +3516,19 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         regs[0] = t ? 0 : R_BAD_HANDLE; pthread_mutex_unlock(&G); return 1; }
     case 0x0E: { glock(); thr_t *t = h_obj((uint32_t)regs[2], S2A_OBJ_THREAD);
                  regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)(uint32_t)t->core : 0; regs[2] = t ? t->mask : 0; pthread_mutex_unlock(&G); return 1; }
-    case 0x0F: {  // SetThreadCoreMask(w0, w1 理想核, x2 掩码)：-1 = 用进程缺省、-2/-3 = 不改理想核；宿主只记账
+    case 0x0F: {  // SetThreadCoreMask(w0, w1 理想核, x2 掩码)：-1 = 不指定、-2 = 进程缺省核、-3 = 不改理想核；宿主只记账
         // 校验照 Ryujinx Syscall.SetThreadCoreMask（-2 的「改成进程缺省核 + 只许该核」语义属调度，留在批 D）：
         //   掩码超出 NPDM 允许核 → InvalidCpuCore；掩码 0 → InvalidCombination；理想核 ≥ 核数时只许 -1 / -3，否则 InvalidCpuCore；理想核不在掩码里 → InvalidCombination
+        // 回错时记一行（D-577X / D-NMED：起局即以 0xE801 中止，日志里没有参数，分不出是哪条校验）：参数、NPDM 允许核 / 缺省核、核数；-3 那条另带线程原理想核
+#define CM_REJECT(code, why, old_core) do { static _Atomic int n_; if (atomic_fetch_add(&n_, 1) < 4) \
+            LOG("【红】SetThreadCoreMask 回 %#x（%s）：句柄 %#x 理想核 %d 掩码 %#llx；NPDM 允许核 %#llx、缺省核 %d、核数 %d；线程原理想核 %d（-99 = 没查）", (code), (why), \
+                (uint32_t)regs[0], (int)regs[1], (unsigned long long)regs[2], (unsigned long long)g_cap_core, g_def_core, g_hw_cores, (old_core)); regs[0] = (code); } while (0)
         { int c = (int)regs[1]; uint64_t m = regs[2];
           if (c != -2) {
-              if (g_cap_core && (g_cap_core | m) != g_cap_core) { regs[0] = 0xE201; return 1; }
-              if (!m) { regs[0] = 0xE801; return 1; }
-              if ((unsigned)c >= (unsigned)g_hw_cores) { if ((c | 2) != -1) { regs[0] = 0xE201; return 1; } }
-              else if (!(m >> c & 1)) { regs[0] = 0xE801; return 1; }
+              if (g_cap_core && (g_cap_core | m) != g_cap_core) { CM_REJECT(0xE201, "掩码超出 NPDM 允许核", -99); return 1; }
+              if (!m) { CM_REJECT(0xE801, "掩码为 0", -99); return 1; }
+              if ((unsigned)c >= (unsigned)g_hw_cores) { if ((c | 2) != -1) { CM_REJECT(0xE201, "理想核超出核数", -99); return 1; } }
+              else if (!(m >> c & 1)) { CM_REJECT(0xE801, "理想核不在掩码里", -99); return 1; }
           } }
         glock(); thr_t *t = h_obj((uint32_t)regs[0], S2A_OBJ_THREAD);
         if (t) { int c = (int)regs[1]; uint64_t m = regs[2];
@@ -2406,7 +3537,8 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
             //   原先 -1 记成 0：Blade II 先设（-1, 0x2），再把读回的（0, 0x2）原样设给新线程 → InvalidCombination、游戏起局即 Break
             int *pc = t->pinned ? &t->pin_core : &t->core;   // 钉核期间只改钉前存的那份，解钉时生效（Ryujinx 同）
             //   原理想核是 -1 时，Ryujinx 的 1UL << -1 与 Horizon（arm64 移位按 64 取模）都查第 63 位 → 实际总是 InvalidCombination，照抄
-            if (c == -3 && !(m >> (*pc & 63) & 1)) { pthread_mutex_unlock(&G); regs[0] = 0xE801; return 1; }
+            if (c == -3 && !(m >> (*pc & 63) & 1)) { int oc = *pc; pthread_mutex_unlock(&G); CM_REJECT(0xE801, "不改理想核（-3），原理想核不在新掩码里", oc); return 1; }
+            if (c == -2) c = g_def_core;   // -2 同建线程：换成进程缺省核（Ryujinx Syscall.SetThreadCoreMask）；掩码在没开 S2A_HZ_CORE 时照游戏给的记
             if (c >= 0 || c == -1) *pc = c;
             if (m) { if (t->pinned) t->pin_mask = m; else t->mask = m; } }
         pthread_mutex_unlock(&G);
@@ -2425,6 +3557,10 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         uint64_t addr = regs[1]; int64_t r = 0;
         if (addr & 3) { regs[0] = 0xCC01; return 1; }   // InvalidAddress：锁字要 4 字节对齐（Ryujinx IsAddressNotWordAligned）
         tag_check(me, (uint32_t)regs[2], "ArbitrateLock", addr);
+        // 快路径（11-16 能耗线，借同赛道 MIT 移植的做法）：锁字已不是「持有者 | 等待位」就直接回 0、不拿全局锁 G——同 Horizon，游戏回用户态重抢。
+        //   不拿锁读到旧值只等于一次本来就会发生的竞争（游戏照样重试）；宿主改锁字的 lock_handoff 都在 G 里，对得上时下面持 G 再核一遍。
+        //   G 每秒上万次加锁、5.5% 要等（大金刚 Mac 局 S2A_DIAG_STAMP 读数）
+        if (ld32(addr) != ((uint32_t)regs[0] | WAITERS_BIT)) { regs[0] = 0; return 1; }
         glock();
         if (ld32(addr) == ((uint32_t)regs[0] | WAITERS_BIT)) {
             if (!h_obj((uint32_t)regs[0], S2A_OBJ_THREAD)) r = R_BAD_HANDLE;   // 持有者句柄无效：照 Ryujinx ArbitrateLock 回 InvalidHandle（原先挂上去永远等不到交锁）
@@ -2596,11 +3732,24 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         int64_t deadline = ns > 0 ? now_mono_ns() + ns : 0, r; int idx = -1;
         if (n < 0 || n > 64) { regs[0] = 0xEE01; return 1; }   // OutOfRange（Horizon 上限 64）
         glock(); me->wh = hs; me->wn = n;
-        for (;;) {
+        // 句柄只在进入时校验并换成对象（同 Horizon / Ryujinx：等的是对象，不是句柄）：事件多持一份引用，等待中途游戏关掉句柄（#1520 D-BJZ6：视频解码线程收尾时
+        //   关了被等的事件句柄），对象照样活着、别处触发照样唤醒；原先每次醒来按句柄重查，查不到就回句柄无效（2001-0114），游戏随即中止。线程照旧按句柄查，
+        //   中途关掉的当作不会再触发
+        event_t *pin[64] = {0}; int bad = 0;
+        for (int i = 0; i < n && !bad; i++) { if (hs[i] == S2A_H_CUR_THREAD || hs[i] == S2A_H_CUR_PROCESS) continue; int ix = h_idx(hs[i]); uint32_t k = ix ? g_h[ix].kind : 0;
+            if (k == S2A_OBJ_EVENT_R) { pin[i] = g_h[ix].obj; pin[i]->refs++; } else if (k != S2A_OBJ_THREAD && k != S2A_OBJ_PROCESS) bad = 1; }
+        if (bad) { r = R_BAD_HANDLE;
+            if (s2a_snap_restoring()) for (int i = 0; i < n; i++) { int b2 = 0; sig_obj(hs[i], &b2);   // 即时存档恢复局：说清是哪个句柄
+                if (b2) LOG("【红】即时存档恢复局：WaitSynchronization 第 %d 个句柄 %#x 无效（格 %u：种类 %u 代 %u）", i, hs[i], hs[i] & 0x7fff, g_h[hs[i] & 0x7fff].kind, g_h[hs[i] & 0x7fff].gen); } }
+        for (; !bad;) {
             if (me->cancel) { me->cancel = 0; r = R_CANCELLED; break; }
-            int bad = 0;
-            for (int i = 0; i < n && idx < 0; i++) if (sig_obj(hs[i], &bad)) idx = i;
-            if (bad) { r = R_BAD_HANDLE; break; }
+            for (int i = 0; i < n && idx < 0; i++) {
+                if (pin[i]) {
+#ifndef S2A_UNIT_TEST
+                    if (!pin[i]->did && s2a_det_in_turn()) ev_expose(pin[i]);   // 确定性档：同 sig_obj
+#endif
+                    if (pin[i]->signaled) idx = i; }
+                else { int gone = 0; if (sig_obj(hs[i], &gone)) idx = i; } }   // 线程（或当前线程伪句柄）；中途关掉的 gone，不当无效
             if (idx >= 0) { r = 0; break; }
             int64_t left = ns < 0 ? -1 : ns == 0 ? 0 : deadline - now_mono_ns();
             if (ns > 0 && left <= 0) { r = R_TIMEOUT; break; }
@@ -2610,6 +3759,7 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
             // re-enqueueing it would keep this thread alive indefinitely.
             if (r == R_TIMEOUT || r == R_CANCELLED) break;
         }
+        for (int i = 0; i < n; i++) if (pin[i] && --pin[i]->refs == 0) { if (pin[i]->did) evmap_del(pin[i]); free(pin[i]); }   // 还回进入时多持的那份（同 close_handle）
         me->wn = 0; pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; regs[1] = idx >= 0 ? (uint64_t)idx : 0; return 1;
     }
@@ -2654,8 +3804,11 @@ void s2a_svc_ctx_fill(s2a_svc_ctx *c, int num, uint64_t *regs) {
         uint32_t h = (uint32_t)(num == 0x21 ? regs[0] : regs[2]);
         glock(); int i = h_idx(h); if (i) { c->obj_kind = g_h[i].kind; c->obj = g_h[i].cookie; } pthread_mutex_unlock(&G);
     }
+    if (t) { t->cs_svc = num; t->cs_h = (uint32_t)(num == 0x21 ? regs[0] : regs[2]); t->cs_t0 = now_ns(); t->cs_seq = -1; }   // 序号由 C# 请求开始时设（s2a_snap_hctx）
     if (t) { t->svc_regs = regs; atomic_store(&t->in_svc, 1); }   // C# 里可能阻塞：算在系统调用里（暂停取门帧）
 }
+// C# 处理完一次系统调用、回到原生层的第一时间（gate.c，取核之前）：回复已写进游戏的消息区 / 寄存器帧。即时存档据此判断「判齐后这次请求有没有完成」
+void s2a_svc_cs_returned(void) { thr_t *t = thread_current_or_null(); if (t) { t->cs_svc = 0; atomic_fetch_add(&t->cs_ret, 1); } }
 void s2a_svc_ctx_done(void) { thr_t *t = thread_current_or_null(); if (t) {
 #if !defined(__APPLE__)
     svc_exit(t);
@@ -2668,13 +3821,22 @@ void s2a_svc_ctx_done(void) { thr_t *t = thread_current_or_null(); if (t) {
 
 // ---------- §4 C# 用的 C 接口 ----------
 uint64_t s2a_process_id(void) { return 0x51; }   // 应用进程号（Ryujinx 首个应用进程同取 0x51 起；GetProcessId 与 C# 两边同值）
+uint32_t s2a_process_handle_new(void) {
+    glock(); uint32_t h = h_new(S2A_OBJ_PROCESS, NULL, s2a_process_id()); pthread_mutex_unlock(&G);
+    return h;
+}
+int s2a_process_handle_is(uint32_t h) {
+    if (h == S2A_H_CUR_PROCESS) return 1;
+    uint32_t kind; uint64_t cookie;
+    return s2a_handle_get(h, &kind, &cookie) && kind == S2A_OBJ_PROCESS;
+}
 // 原生层内部对象的句柄（svc_mem.c 的资源上限 / 代码内存）：种类号不进 s2a_native.h，C# 不发不认。obj 首字段是 int 引用计数，发句柄加一、关句柄减一，到 0 释放
 uint32_t s2a_native_handle_new(uint32_t sub, void *obj) { glock(); ++*(int *)obj; uint32_t h = h_new(S2A_OBJ_NATIVE_REF, obj, sub); if (!h) --*(int *)obj; pthread_mutex_unlock(&G); return h; }
 void *s2a_native_handle_obj(uint32_t h, uint32_t sub) { glock(); int i = h_idx(h); void *o = i && g_h[i].kind == S2A_OBJ_NATIVE_REF && g_h[i].cookie == sub ? g_h[i].obj : NULL; pthread_mutex_unlock(&G); return o; }
 void s2a_handle_kind_count(uint32_t kind, int *cur, int *peak) { glock(); *cur = g_kcnt[kind & 15]; *peak = g_kpeak[kind & 15]; pthread_mutex_unlock(&G); }
 uint32_t s2a_handle_new(uint32_t kind, uint64_t cookie) {
     if (kind != S2A_OBJ_SESSION && kind != S2A_OBJ_PORT && kind != S2A_OBJ_CS_OTHER) { LOG("【红】s2a_handle_new：种类 %u 不归 C# 发", kind); return 0; }
-    glock(); uint32_t h = h_new(kind, NULL, cookie); pthread_mutex_unlock(&G); return h;
+    glock(); uint32_t h = h_new_cs(kind, NULL, cookie); pthread_mutex_unlock(&G); return h;
 }
 int s2a_handle_get(uint32_t h, uint32_t *kind, uint64_t *cookie) {
     if (h == S2A_H_CUR_PROCESS) { *kind = S2A_OBJ_PROCESS; *cookie = s2a_process_id(); return 1; }   // 进程伪句柄：cookie = 进程号
@@ -2695,8 +3857,10 @@ int s2a_handle_get(uint32_t h, uint32_t *kind, uint64_t *cookie) {
 // 1 = 关掉了，0 = 无此句柄（与 s2a_handle_get 同口径）。C# 关不存在的句柄多半是两边对句柄归属的理解不一致（已转给游戏 / 已被游戏关掉 / 从没建过），打一行红区分
 int s2a_handle_close(uint32_t h) {
     if (trace_on()) LOG("[句柄] C# 关 %#x", h);
-    if (close_handle(h) == 0) return 1;
-    glock(); unsigned i = h & 0x7fff, gen = h >> 15; int used = i && i < MAX_H, live = used && g_h[i].kind; unsigned cur = used ? g_h[i].gen : 0; pthread_mutex_unlock(&G);
+    int was = t_close_cs; t_close_cs = 1; uint32_t r = close_handle(h); t_close_cs = was;
+    if (r == 0) return 1;
+    glock(); for (int k = 0; k < g_nproxy; k++) if (g_proxy_closed[k] == h) { g_proxy_closed[k] = g_proxy_closed[--g_nproxy]; pthread_mutex_unlock(&G); return 1; }   // 恢复已替服务关掉的（snap_apply_closes）
+    unsigned i = h & 0x7fff, gen = h >> 15; int used = i && i < MAX_H, live = used && g_h[i].kind; unsigned cur = used ? g_h[i].gen : 0; pthread_mutex_unlock(&G);
     LOG("【红】s2a_handle_close：C# 关不存在的句柄 %#x（%s）", h, !h ? "句柄 0：从没建过" : !used ? "格子越界：不是原生句柄" : live ? "格子已被别的对象复用（这个句柄早已被关）" : cur == gen ? "已被关掉（游戏或服务先关了）" : "已被关掉、格子空着");
     return 0;
 }
@@ -2706,8 +3870,8 @@ uint64_t s2a_event_create(uint32_t *h_read, uint32_t *h_write) {
 #ifndef S2A_UNIT_TEST
     if (s2a_det_in_turn()) ev_expose(e);   // 确定性档：游戏线程持锁时建的当场编号；异步建的等第一次对游戏可见再编
 #endif
-    uint32_t hr = h_new(S2A_OBJ_EVENT_R, e, 0); if (hr) e->refs++;
-    uint32_t hw = h_write && hr ? h_new(S2A_OBJ_EVENT_W, e, 0) : 0; if (hw) e->refs++;
+    uint32_t hr = h_new_cs(S2A_OBJ_EVENT_R, e, 0); if (hr) e->refs++;
+    uint32_t hw = h_write && hr ? h_new_cs(S2A_OBJ_EVENT_W, e, 0) : 0; if (hw) e->refs++;
     pthread_mutex_unlock(&G);
     if (!hr || (h_write && !hw)) { LOG("【红】s2a_event_create：句柄表满"); if (hr) close_handle(hr); if (hw) close_handle(hw); free(e); return 0; }
     *h_read = hr; if (h_write) *h_write = hw;
@@ -2737,7 +3901,7 @@ void s2a_event_release(uint64_t ev) { if (!ev) return; glock(); event_t *e = (ev
 // 给读端再发一个句柄（复制句柄语义：服务每次应答都应给新句柄，游戏关掉它不影响服务手里的事件）
 uint32_t s2a_event_dup_read(uint64_t ev) {
     if (!ev) return 0;
-    glock(); event_t *e = (event_t *)(uintptr_t)ev; uint32_t h = h_new(S2A_OBJ_EVENT_R, e, 0); if (h) e->refs++;
+    glock(); event_t *e = (event_t *)(uintptr_t)ev; uint32_t h = h_new_cs(S2A_OBJ_EVENT_R, e, 0); if (h) e->refs++;
 #ifndef S2A_UNIT_TEST
     if (h && !e->did && s2a_det_in_turn()) ev_expose(e);
 #endif
@@ -2749,16 +3913,16 @@ uint32_t s2a_event_dup_read(uint64_t ev) {
 uint32_t s2a_shmem_create(uint64_t size, void **host) {
     if (!size) return 0;
     shmem_t *sm = calloc(1, sizeof *sm); sm->size = size; sm->refs = 1; sm->owned = 1;
-    sm->buf = mmap(NULL, (size + 0x3FFF) & ~0x3FFFull, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);   // MAP_SHARED：vm_remap 别名到游戏地址后同一批物理页
+    sm->buf = mmap(NULL, (size + 0x3FFF) & ~0x3FFFull, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, S2A_VMTAG_FD(S2A_VMTAG_SHMEM), 0);   // MAP_SHARED：vm_remap 别名到游戏地址后同一批物理页
     if (sm->buf == MAP_FAILED) die("共享内存后备 mmap %#llx", (unsigned long long)size);
-    glock(); uint32_t h = h_new(S2A_OBJ_SHMEM, sm, 0);
+    glock(); uint32_t h = h_new_cs(S2A_OBJ_SHMEM, sm, 0);
     if (h) { sm->next = g_shmem; g_shmem = sm; } pthread_mutex_unlock(&G);
     if (!h) { munmap(sm->buf, (size + 0x3FFF) & ~0x3FFFull); free(sm); return 0; }
     *host = sm->buf; return h;
 }
 // 后备由 C# 持有（如 Ryujinx KSharedMemory 的页）：原生层只发句柄，映射时别名过去；源地址按平台实际宿主页对齐。
 uint32_t s2a_shmem_wrap(void *host, uint64_t size) {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
     // 与 plat_vm_alias 共用页大小；4 KB 设备上的合法源不必额外满足 Apple 的 16 KB 对齐。
     size_t page = plat_page_size();
     if (!page || !host || !size || (uintptr_t)host % page) { LOG("【红】s2a_shmem_wrap：后备 %p +%#llx 无效或未按宿主页 %#zx 对齐", host, (unsigned long long)size, page); return 0; }
@@ -2768,7 +3932,7 @@ uint32_t s2a_shmem_wrap(void *host, uint64_t size) {
     if (size & 0x3FFF) LOG("s2a_shmem_wrap：大小 %#llx 不是 16 KB 整数倍，映射给游戏时末页多出的 %#llx 字节也会别名过去", (unsigned long long)size, (unsigned long long)(0x4000 - (size & 0x3FFF)));
 #endif
     shmem_t *sm = calloc(1, sizeof *sm); sm->size = size; sm->refs = 1; sm->buf = host;
-    glock(); uint32_t h = h_new(S2A_OBJ_SHMEM, sm, 0);
+    glock(); uint32_t h = h_new_cs(S2A_OBJ_SHMEM, sm, 0);
     if (h) { sm->next = g_shmem; g_shmem = sm; } pthread_mutex_unlock(&G);
     if (!h) free(sm);
     return h;
@@ -2895,6 +4059,9 @@ int s2a_thread_session_reset(void) {
 // Android does not maintain the live/reap proof needed for in-process rebuild.
 // Callers first check s2a_session_rebuild_supported; never certify a join here.
 int s2a_thread_session_joined(void) { return 0; }
+// No stop/parking boundary off Apple: session.c calls this unconditionally from s2a_host_restart(),
+// so game mode needs the symbol to link. 0 = the in-process restart request fails closed (PR #15).
+int s2a_thread_restart_supported(void) { return 0; }
 #endif
 uint64_t s2a_thread_id(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); uint64_t id = t ? t->id : 0; pthread_mutex_unlock(&G); return id; }
 
@@ -2929,6 +4096,8 @@ int s2a_test_parked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); 
 // t_thread ㉗：把本线程置成「正在系统调用里」并取核 —— 模拟 svc 处理中卡住、回不到 svc_exit 的现场（宿主区合法持核形态之一）
 void s2a_test_host_hold_svc(void) { thr_t *t = thread_current_or_null(); if (!t) return; atomic_store(&t->in_svc, 1); core_acquire(t); }
 int s2a_test_unpaired(void) { return atomic_load(&g_unpaired_n); }   // 惰性取核：钩子里「DM_BLOCK 未配对」早报的次数
+int s2a_test_core_lendable(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int v = t ? (!t->held_core || atomic_load(&t->csoft) == 1) : -1; pthread_mutex_unlock(&G); return v; }   // 单测：不持核，或持着但宿主侧可借（等核者能直接取走）
+void s2a_test_soft_counts(uint64_t *keeps, uint64_t *steals) { glock(); uint64_t k = atomic_load(&g_soft_keeps); for (thr_t *t = g_all; t; t = t->all) if (!t->exited) k += t->soft_keeps; pthread_mutex_unlock(&G); *keeps = k; *steals = atomic_load(&g_soft_steals); }   // 单测：宿主侧可借计数
 int s2a_test_off_guest(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int v = t ? atomic_load(&t->off_guest) : -1; pthread_mutex_unlock(&G); return v; }   // 惰性取核：block_end 之后应停在 1（回客体代码前不持核）
 int s2a_test_waiters(int kind, uint64_t a) { int n = 0; glock(); for (thr_t *t = g_wait; t; t = t->next) if (t->wkind == kind && (kind == 2 ? t->wkey : t->waddr) == a) n++; pthread_mutex_unlock(&G); return n; }
 // 第一个匹配的等待者句柄（0 = 没有）：单测按句柄查 0x34 的条件留档与逐线程被发信号次数
@@ -2979,35 +4148,67 @@ void s2a_thread_dump(void) {
             (unsigned long long)t->mask, t->held_core - 1,
             t->exited ? "已退出" : !t->started ? "未启动" : wk[(t->wkind < 0 || t->wkind > 4) ? 0 : t->wkind], atomic_load(&t->wcore) ? "（等核）" : "", atomic_load(&t->pause) ? "（暂停）" : "",
             t->last_svc, m ? m->name : "?", (unsigned long long)(m ? t->last_lr - (uint64_t)m->base : t->last_lr), (unsigned long long)t->nsvc, (unsigned long long)t->waddr);
+        if (!t->exited && t->started && t->wkind == 0 && t->sv_n) {   // 在跑：最近的同步类系统调用（旧 → 新），看空转时游戏给了什么、我们回了什么
+            uint32_t n = t->sv_n < 8 ? t->sv_n : 8;
+            for (uint32_t i = 0; i < n; i++) {
+                const typeof(t->sv_ring[0]) *e = &t->sv_ring[(t->sv_n - n + i) % 8]; module_t *em = module_of((void *)e->lr);
+                char og[96] = ""; if (e->num == 0x17) horig_desc((uint32_t)e->a[0], og, sizeof og);
+                LOG("    同步调用 %u/%u：svc %#x 参数 %#llx %#llx %#llx %#llx，地址处值 调前 %#x 调后 %#x，返回 %#x，lr %s+%#llx%s", i + 1, n, e->num,
+                    (unsigned long long)e->a[0], (unsigned long long)e->a[1], (unsigned long long)e->a[2], (unsigned long long)e->a[3], e->pre, e->post, e->ret,
+                    em ? em->name : "?", (unsigned long long)(em ? e->lr - (uint64_t)em->base : e->lr), og);
+            }
+        }
 #if defined(__APPLE__)
         // 客体回溯（10-25 哈迪斯卡面板：只有 svc 包装函数的 lr 看不出是谁在轮询）：沿 x29 帧链走 ≤ 8 层，打每层返回地址的模块 + 偏移。
         //   在系统调用里的线程：用进门时存的 x29（栈此刻不动）。在跑（游戏代码里、不在系统调用）的线程：短暂停住它的宿主线程读 pc / lr / fp 再放开
         //   （卡住时主线程多半在跑：看不到它在哪个循环里就定不了卡点）。帧读取一律经 vm_read_overwrite，读不到即停，不会因坏帧指针崩
         if (!t->exited && t->started && t->pt && !pthread_equal(t->pt, pthread_self())) {
-            uint64_t pc = 0, lr = 0, fp = 0; int run = !atomic_load(&t->in_svc);
+            uint64_t pc = 0, lr = 0, fp = 0, xr[29]; int run = !atomic_load(&t->in_svc), got_x = 0;
             if (!run) fp = t->last_fp;
             else if (t->mport && thread_suspend(t->mport) == KERN_SUCCESS) {
+                // 停住后先看宿主线程的运行状态：在内核里不可中断等待（缺页读写文件、驱动调用之类）时 thread_get_state 要等它走到可停的点，
+                //   一直出不来就把看门线程也卡死（11-14 一台测试设备卡在第 17515 帧：线程表打到第 4 条就断，宿主栈和后两次现场都没出）。这种线程不取寄存器、标出来——
+                //   「客体代码里却卡在内核」正是要找的卡点
+                thread_basic_info_data_t bi; mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+                int unint = thread_info(t->mport, THREAD_BASIC_INFO, (thread_info_t)&bi, &bc) == KERN_SUCCESS && bi.run_state == TH_STATE_UNINTERRUPTIBLE;
                 arm_thread_state64_t st; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
-                if (thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
-                    pc = arm_thread_state64_get_pc(st); lr = arm_thread_state64_get_lr(st); fp = arm_thread_state64_get_fp(st); }
+                if (unint) LOG("    【红】这条线程不在系统调用里，宿主线程却在内核里不可中断等待（缺页读写文件 / 驱动调用之类），不取寄存器（取了会把看门线程一起卡住）");
+                else if (thread_get_state(t->mport, ARM_THREAD_STATE64, (thread_state_t)&st, &n) == KERN_SUCCESS) {
+                    pc = arm_thread_state64_get_pc(st); lr = arm_thread_state64_get_lr(st); fp = arm_thread_state64_get_fp(st);
+                    for (int i = 0; i < 29; i++) xr[i] = st.__x[i];
+                    got_x = 1; }
                 thread_resume(t->mport);
             }
-            char bt[720]; int bn = 0;
+            // 在跑线程的通用寄存器（恢复它之后再打，停着时不碰日志锁）：游戏在空转循环里的计数、下标、数据指针都在这里
+            //   （11-14 停帧：166 号在解析 BYML，循环次数来自数据里的节点头，要看计数 / 下标 / 指针才判得了数据是不是坏的）
+            if (got_x) for (int i = 0; i < 29; i += 4)
+                LOG("    寄存器 x%-2d %016llx %016llx %016llx %016llx", i, (unsigned long long)xr[i], (unsigned long long)(i + 1 < 29 ? xr[i + 1] : 0),
+                    (unsigned long long)(i + 2 < 29 ? xr[i + 2] : 0), (unsigned long long)(i + 3 < 29 ? xr[i + 3] : 0));
+            char bt[2048], w[256]; int bn = 0;   // 每帧带导出名（s2a_guest_where，#806）：一帧至多约 200 字节
             uint64_t at[2] = {pc, lr};
             for (int k = 0; k < 2; k++) { module_t *rm = at[k] ? module_of((void *)at[k]) : NULL;   // 宿主代码里（门、桩）的 pc / lr 不在游戏模块内，略过
-                if (rm) bn += snprintf(bt + bn, sizeof bt - bn, " %s%s+%#llx", k ? "lr " : "pc ", rm->name, (unsigned long long)(at[k] - (uint64_t)rm->base)); }
-            for (int d = 0; d < 8 && fp && !(fp & 0xF); d++) {
+                if (rm && s2a_guest_where(at[k], w, sizeof w)) bn += snprintf(bt + bn, sizeof bt - bn, " %s%s", k ? "lr " : "pc ", w); }
+            // 宿主帧也往上走（诊断#085d7e：游戏线程停在宿主条件变量上，原先碰到第一个宿主帧就停，只剩 pc / lr 两个系统库地址，
+            //   定不了是 S2Arm 哪个函数在等）：游戏帧打导出名，宿主帧按 dladdr 打「库:符号+偏移」。这时目标已恢复（上面 thread_resume），dladdr 拿 dyld 锁无妨
+            char hb[1536]; int hn = 0; uint64_t fp0 = fp; int hosted = 0;
+            if (run && (pc || lr)) for (int k = 0; k < 2; k++) { if (!at[k] || module_of((void *)at[k])) continue;
+                Dl_info di = {0}; if (dladdr((void *)at[k], &di) && hn < (int)sizeof hb - 160) { const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
+                    hn += snprintf(hb + hn, sizeof hb - hn, " %s%s:%s+%#llx", k ? "lr " : "pc ", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(at[k] - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); } }
+            for (int d = 0; d < 16 && fp && !(fp & 0xF); d++) {
                 uint64_t fr[2]; vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof fr, (vm_address_t)fr, &got) != KERN_SUCCESS || got != sizeof fr) break;
-                module_t *rm = module_of((void *)fr[1]); if (!rm) break;
-                bn += snprintf(bt + bn, sizeof bt - bn, " ← %s+%#llx", rm->name, (unsigned long long)(fr[1] - (uint64_t)rm->base));
-                if (fr[0] <= fp || bn >= (int)sizeof bt - 48) break;
+                uint64_t ra = fr[1] & 0x0000007fffffffffull;   // 去掉指针认证位
+                if (s2a_guest_where(ra, w, sizeof w)) bn += snprintf(bt + bn, sizeof bt - bn, " ← %s", w);
+                else if (run) { Dl_info di = {0}; if (!dladdr((void *)ra, &di)) break; const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL; hosted = 1;
+                    bn += snprintf(bt + bn, sizeof bt - bn, " ← 宿主 %s:%s+%#llx", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(ra - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); }
+                else break;
+                if (fr[0] <= fp || bn >= (int)sizeof bt - 256) break;
                 fp = fr[0];
             }
-            if (bn) LOG("    客体回溯%s%s", run ? "（在跑，采样）" : "", bt);
+            if (bn) LOG("    客体回溯%s%s%s", run ? "（在跑，采样）" : "", hosted ? hb : "", bt);
             // 采样到的 pc / lr 落在宿主代码（core_acquire 里等核、宿主层阻塞）时上面一行打不出任何帧——
             //   而「持核者在哪」正是判「等核是不是被持核者卡住」的唯一线索，所以原样把地址打出来
-            else if (run && (pc || lr)) LOG("    客体回溯（在跑，采样）：pc %#llx lr %#llx 不在游戏模块内（宿主代码），fp %#llx", (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)fp);
+            else if (run && (pc || lr)) LOG("    客体回溯（在跑，采样）：pc %#llx lr %#llx 不在游戏模块内（宿主代码），fp %#llx%s", (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)fp0, hn ? hb : "");
         }
 #endif
         if (t->tlr && !t->exited) { uint64_t tt = *(uint64_t *)((uint8_t *)t->tlr + 0x1f8);   // SDK 线程对象里的句柄字段（锁标签来源）与线程句柄不一致时打出
@@ -3049,13 +4250,24 @@ void s2a_thread_dump(void) {
                     mach_ms(now - g_cvl[i].t), g_cvl[i].woken, g_cvl[i].left, mine);
             else LOG("    条件键 %#llx 当前值 %#x，已等 %.0f ms；此键从没被发过信号（或记录被别的键覆盖）%s",
                      (unsigned long long)t->wkey, ld32(t->wkey), mach_ms(now - t->wait_t0), mine);
+            // 锁 / 键周围的原样内存（#19361b：上古卷轴加载线程在 WaitLightEvent 里等，键「从没被发过信号」、锁字 0——
+            //   判不了是「事件已置位、唤醒丢了」还是「根本没人置位」：两者只差键后面那几个字节里的「已置位」标志）。
+            //   从锁地址按 16 对齐往前 16 字节起打 48 字节，盖住游戏自己包在外面的锁字与 SDK 事件的锁 / 键 / 已置位
+#if defined(__APPLE__)   // 安全读靠 Mach vm_read_overwrite（同上面抽样回溯）；安卓不打
+            { uint64_t a0 = (t->waddr < t->wkey ? t->waddr : t->wkey) & ~0xFull; a0 -= 0x10; uint32_t m[12]; vm_size_t got = 0;
+              if (vm_read_overwrite(mach_task_self(), (vm_address_t)a0, sizeof m, (vm_address_t)m, &got) == KERN_SUCCESS && got == sizeof m)
+                  LOG("    键周围内存 %#llx：%08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", (unsigned long long)a0,
+                      m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+              else LOG("    键周围内存 %#llx：读不了", (unsigned long long)a0); }
+#endif
         }
         if (t->wkind && t->wkind != 2 && !t->exited) LOG("    已等 %.0f ms", mach_ms(thread_clock() - t->wait_t0));
         if (t->wkind == 4 && t->wn > 0) {   // 在等哪些句柄：种类 + cookie（C# 对象 / 事件号）——事件一直不来时据此找是哪个服务的
             static const char *const kn[] = {"无", "线程", "事件读", "事件写", "会话", "共享内存", "传输内存", "端口", "C#", "进程"};
             char b[512]; size_t k = 0;
             for (int j = 0; j < t->wn && j < 16 && k < sizeof b - 64; j++) { int i = h_idx(t->wh[j]); unsigned kd = i ? g_h[i].kind : 0;
-                k += (size_t)snprintf(b + k, sizeof b - k, " %#x=%s%s", t->wh[j], kd < 10 ? kn[kd] : "?", i && kd == S2A_OBJ_EVENT_R && ((event_t *)g_h[i].obj)->signaled ? "(已触发)" : ""); }
+                char og[96] = ""; horig_desc(t->wh[j], og, sizeof og);
+                k += (size_t)snprintf(b + k, sizeof b - k, " %#x=%s%s%s", t->wh[j], kd < 10 ? kn[kd] : "?", i && kd == S2A_OBJ_EVENT_R && ((event_t *)g_h[i].obj)->signaled ? "(已触发)" : "", og); }
             LOG("    等同步句柄 %d 个：%s", t->wn, b);
         }
     }
@@ -3077,3 +4289,13 @@ int s2a_test_wait_enabled(void) { return wait_diag_on(); }
 int s2a_test_wait_source_svc(void) { return g_wd_test_source_svc; }
 void s2a_wait_diag_report(void) { wait_diag_flush(2); }
 #endif
+// 即时存档：宿主子系统里存的「事件对象」与游戏句柄互查（存时把宿主事件指针换成句柄号，恢复后按句柄号取回本进程的事件对象并加一份引用）
+uint32_t s2a_snap_event_handle_of(uint64_t ev) {
+    glock(); uint32_t h = 0;
+    for (int i = 1; i < MAX_H && !h; i++) if ((g_h[i].kind & 15) == S2A_OBJ_EVENT_R && g_h[i].obj == (void *)(uintptr_t)ev) h = ((uint32_t)g_h[i].gen << 15) | (uint32_t)i;
+    pthread_mutex_unlock(&G); return h;
+}
+uint64_t s2a_snap_event_of_handle(uint32_t h) {
+    glock(); int i = h_idx(h); event_t *e = i && ((g_h[i].kind & 15) == S2A_OBJ_EVENT_R || (g_h[i].kind & 15) == S2A_OBJ_EVENT_W) ? g_h[i].obj : NULL; if (e) e->refs++;
+    pthread_mutex_unlock(&G); return (uint64_t)(uintptr_t)e;
+}

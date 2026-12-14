@@ -170,6 +170,61 @@ namespace Ryujinx.HLE.HOS.Services.Sdb.Pl
             return ResultCode.Success;
         }
 
+        // S2Arm：2020（nn::pl::GetBuiltInFontDataSet，Switch 2；D-8MBV 04004D300C5AE001 起局取内置字体调它，原先未实现 → 游戏 AbortImpl）。
+        //   线上格式（一手）：时之笛（0400486024DEC000）sdk 里 pl:u 2020 与 IFontService 1 共用发送助手 0x5a5070——
+        //   (u64 语言码, b8 选项, 缓冲 5 = u8 类型数组, 缓冲 6 = 描述数组) -> (b8 有无, s32 条数)，描述与 2010 同一结构 {u8 类型, u8 标志 0, u16 0, u32 偏移, u32 长度}；
+        //   Switch 2 版客户端把条数截到 6。
+        //   挑选 / 排序（未经一手核实，取社区实现 duckbuds 0b2fdac 的做法）：不按语言挑，按请求的类型顺序逐个回；类型越界或长度 0 的跳过，
+        //   输出缓冲放不下就截断，绝不写出缓冲；命令本身总是成功。偏移 / 长度与 2010 同口径（字体共享内存里）
+        [CommandCmif(2020)] // Switch 2
+        // GetBuiltInFontDataSet(u64 language_code, b8 option, buffer<u8, 5> types, buffer<descriptor, 6> out) -> (b8 available, s32 count)
+        public ResultCode GetBuiltInFontDataSet(ServiceCtx context)
+        {
+            context.Device.System.SharedFontManager.EnsureInitialized(context.Device.System.ContentManager);
+
+            ulong typesPosition = context.Request.SendBuff.Count > 0 ? context.Request.SendBuff[0].Position : 0;
+            ulong typesSize = context.Request.SendBuff.Count > 0 ? context.Request.SendBuff[0].Size : 0;
+            ulong outPosition = context.Request.ReceiveBuff.Count > 0 ? context.Request.ReceiveBuff[0].Position : 0;
+            ulong outSize = context.Request.ReceiveBuff.Count > 0 ? context.Request.ReceiveBuff[0].Size : 0;
+
+            const ulong DescriptorSize = 12;
+            ulong capacity = outSize / DescriptorSize;
+            int count = 0;
+
+            for (ulong i = 0; i < typesSize && (ulong)count < capacity; i++)
+            {
+                byte type = context.Memory.Read<byte>(typesPosition + i);
+
+                if (type >= (byte)SharedFontType.Count)
+                {
+                    continue;
+                }
+
+                uint offset = (uint)context.Device.System.SharedFontManager.GetSharedMemoryAddressOffset((SharedFontType)type);
+                uint size = (uint)context.Device.System.SharedFontManager.GetFontSize((SharedFontType)type);
+
+                if (size == 0 || offset > (uint)Horizon.FontSize || size > (uint)Horizon.FontSize - offset)
+                {
+                    continue;
+                }
+
+                ulong at = outPosition + (ulong)count * DescriptorSize;
+                context.Memory.Write(at, type);
+                context.Memory.Write(at + 1, (byte)0);
+                context.Memory.Write(at + 2, (ushort)0);
+                context.Memory.Write(at + 4, offset);
+                context.Memory.Write(at + 8, size);
+                count++;
+            }
+
+            context.ResponseData.Write(count != 0);
+            context.ResponseData.Write((byte)0);
+            context.ResponseData.Write((ushort)0);
+            context.ResponseData.Write(count);
+
+            return ResultCode.Success;
+        }
+
         // S2Arm：2100（switchbrew 名 OpenFont）。游戏把自己分配的缓冲建成传输内存递来（时之笛 main 0x3782c20：0x1300000 字节、0x1000 对齐；
         //   sdk nn::pl::RequestLoadNxFont 0x5a3ab0 建传输内存时自己只留读权限），服务把 Nx（Switch 1）共享字体写进去，回 IFontService 按类型取偏移 / 长度。
         //   线上格式（sdk 发送助手 0x5a5220）：非域、复制句柄 1 个、数据 u8 @0（时之笛恒 0，含义不知道）、u32 长度 @4（sdk 恒传 0x1300000）；回出对象。sdk 失败即 AbortImpl。

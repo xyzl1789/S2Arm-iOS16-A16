@@ -1,0 +1,15 @@
+# 0100ACD0163D0000（一款 Unreal Engine 3 动作冒险）1.0.5（v327680）main feae83dc9e9fb34c77d0a62f1fa9ae9f
+# 社区实测，我方未验：改字取自 nxnative（seedds/nxnative，MIT）dm/games/0100ACD0163D0000/patches.py CUTS，那边记为其 PR #340 的发现、已对这一构建号反汇编核过；
+#   我方没有这一版原件，没在本构建号上反汇编复核、没实跑。原字不符（不是这一版）时改写器记缺口、不改。
+# 游戏自己的任务环（入队 main+0xc5adbc、出队 main+0xc5ab30；条目在 [q]，队尾 +0x18、队首 +0x1c，16 位下标）发布时不带屏障：入队先存条目再存新队尾，
+#   +0x10 置位时不加锁；出队（持队列互斥锁）先读队尾再读条目，中间没有屏障。苹果核心上存储可见与读取完成的次序会乱，Switch 的 Cortex-A57 上基本不会：
+#   工作线程看到新队尾、却读到这一格的旧空值，丢掉这个任务，等它的线程永远等下去（那边报的现象：菜单、开场、餐馆处卡死，3 局 2 局）。
+#   修法：入队两次存储之间加 dmb ishst、出队两次读取之间加 dmb ishld，占掉原来重读队尾 / 队首的那两条（值改从寄存器取）。
+# 同组还有一条改分配器构造（预留 1 GB + 37 GB 地址空间）的，不收：绕的是平台单块预留上限，归通用层。
+c	main	c5ae24	word	92403d4a	92403d4b	# 入队：and x10, x10, #0xffff → and x11, x10, #0xffff（w10 留着队尾）
+c	main	c5ae28	word	f82a7928	f82b7928	# 入队：str x8, [x9, x10, lsl #3] → str x8, [x9, x11, lsl #3]（写条目）
+c	main	c5ae2c	word	b9401a68	d5033abf	# 入队：ldr w8, [x19, #0x18]（重读队尾）→ dmb ishst（条目先于新队尾可见）
+c	main	c5ae30	word	11000508	11000548	# 入队：add w8, w8, #1 → add w8, w10, #1（随后 str w8, [x19, #0x18] 写新队尾）
+c	main	c5ab8c	word	f9400268	d50339bf	# 出队：ldr x8, [x19] → dmb ishld（读队尾之后；w8 = 队首）
+c	main	c5ab94	word	b9401e69	92403d09	# 出队：ldr w9, [x19, #0x1c]（重读队首）→ and x9, x8, #0xffff
+c	main	c5ab98	word	92403d29	f9400268	# 出队：and x9, x9, #0xffff → ldr x8, [x19]（环；随后 ldr x8, [x8, x9, lsl #3] 取条目）

@@ -7,6 +7,7 @@ namespace S2A.Aot
     static unsafe class Compose
     {
         [DllImport("s2a_native")] private static extern S2A.Services.LanDiscoveryV1* s2a_ldn_lan_provider();
+        [DllImport("s2a_native")] private static extern nint s2a_pad_motion_burst_provider();   // 补满采样（#2146）：没有批量体感源的宿主回 0
 
         private static S2Arm.Gfx.Widen.Gal.WidenRenderer s_widen;
         private static RyuJudge.GalRec.GalRecorder s_rec;
@@ -88,6 +89,8 @@ namespace S2A.Aot
             S2A.Apple.Capture.AppleScreenshotEncoder.Register();
             var lan = s2a_ldn_lan_provider();
             if (lan != null) S2A.Services.Native.RegisterLanDiscovery(lan);
+            var burst = s2a_pad_motion_burst_provider();
+            if (burst != 0) S2A.Services.Native.RegisterMotionBurst(burst);
             // 存档原子提交的宿主目录原语（平台 adapter P6，#1072）：苹果实现在 platform/apple/cs/savecommit
             Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = new S2A.Apple.SaveCommit.AppleHostDirectoryTransaction();
             // 视频按片源帧率出图：Ryujinx Nvdec 每解一帧报给直连出图节拍（通用模式不读，记下无副作用）
@@ -155,6 +158,10 @@ namespace S2A.Aot
                     if (error != 0) throw new System.InvalidOperationException($"native 图形会话不可启动 ({error})");
                 }
                 if (S2A.Services.Native.GfxMode != null && S2A.Services.Native.GfxMode() == 1) { System.Console.Error.WriteLine("[gal] 直连模式：通用渲染循环不起（出图层归直连图形层 graphics/nvn）"); NxGal.NxFrames.StartDirect(); return; }
+                // 起局判定成「不能直连」（设备既无 Metal 4 也无 Metal 3 路径，runtime/src/gfxmode.c）：宿主随后停在初启失败页（host_main.c direct_lib_missing）。
+                //   通用渲染循环在这里起的话，它在自己线程上建 Metal 4 队列失败、抛未处理异常，把已经显示提示页的进程整个带崩
+                //   （#620 / 诊断 #3e75dc：A12X iPad 上提示页出来后 nxgal 初始化失败 → FailFast）。只有直连一种模式，不能直连就不起通用循环
+                if (S2A.Services.Native.GfxMode != null) { System.Console.Error.WriteLine("[gal] 不能直连：通用渲染循环不起（宿主停在初启失败页）"); return; }
                 S2A.Gfx.RenderLoop.Start(device, tracking);
             };
             S2A.Services.Exports.BeforeShutdown = static () =>

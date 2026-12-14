@@ -58,6 +58,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private readonly Dictionary<AstOperand, Instruction> _locals = new();
         private readonly Dictionary<int, Instruction> _funcArgs = new();
         private readonly Dictionary<int, (StructuredFunction, Instruction)> _functions = new();
+        private Instruction _storageWindowMask;
+        private Instruction _s2aLayerSel;
 
         private class BlockState
         {
@@ -227,6 +229,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 {
                     IrOperandType.Argument => GetArgument(type, operand),
                     IrOperandType.Constant => GetConstant(type, operand),
+                    IrOperandType.StorageWindowMask => GetStorageWindowMask(type),
                     IrOperandType.LocalVariable => GetLocal(type, operand),
                     IrOperandType.Undefined => GetUndefined(type),
                     _ => throw new ArgumentException($"Invalid operand type \"{operand.Type}\"."),
@@ -281,6 +284,29 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 AggregateType.U32 => Constant(TypeU32(), (uint)operand.Value),
                 _ => throw new ArgumentException($"Invalid type \"{type}\"."),
             };
+        }
+
+        private Instruction GetStorageWindowMask(AggregateType type)
+        {
+            if (_storageWindowMask == null)
+            {
+                _storageWindowMask = SpecConstant(TypeU32(), uint.MaxValue);
+                Name(_storageWindowMask, "s2a_storage_window_mask");
+            }
+            return BitcastIfNeeded(type, AggregateType.U32, _storageWindowMask);
+        }
+
+        // S2A：折掉选层几何后的「当前层」特化常量（IoVariable.S2ALayerSel）
+        public Instruction S2ALayerSel()
+        {
+            if (_s2aLayerSel == null)
+            {
+                _s2aLayerSel = SpecConstant(TypeU32(), 0u);
+                Decorate(_s2aLayerSel, Spv.Specification.Decoration.SpecId, (LiteralInteger)1026);
+                Name(_s2aLayerSel, "s2a_layer_sel");
+            }
+
+            return _s2aLayerSel;
         }
 
         public Instruction GetLocalPointer(AstOperand local)
@@ -387,8 +413,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return TypeFloat(32);
         }
 
+        private bool _s2aFloat64Declared;
+
         public Instruction TypeFP64()
         {
+            // S2Arm（#1774）：用到 64 位浮点类型才声明 Float64（模块在 Generate 时才拼装，这里补声明不晚）
+            if (!_s2aFloat64Declared)
+            {
+                _s2aFloat64Declared = true;
+                AddCapability(Spv.Specification.Capability.Float64);
+            }
+
             return TypeFloat(64);
         }
     }

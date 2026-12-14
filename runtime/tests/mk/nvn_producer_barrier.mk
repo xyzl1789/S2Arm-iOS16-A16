@@ -1,5 +1,5 @@
 NATIVE_TEST_OWN += nvn_producer_barrier
-ifeq ($(shell uname -s),Darwin)
+ifeq ($(S2A_UNAME),Darwin)
 NVN_PRODUCER_SOURCE ?= graphics/nvn/gfx/nvn/nvn_mtl.m
 NVN_PRODUCER_BINARY ?= $(BUILD)/tests/t_nvn_producer_barrier
 $(NVN_PRODUCER_BINARY): graphics/nvn/tests/t_nvn_producer_barrier.m $(NVN_PRODUCER_SOURCE) $(NVN_MTL_DEPS) $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN)
@@ -8,15 +8,20 @@ $(NVN_PRODUCER_BINARY): graphics/nvn/tests/t_nvn_producer_barrier.m $(NVN_PRODUC
 	  $(NATIVE_INC) -Igraphics/nvn/host -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/third_party/vulkan-headers/include \
 	  -DNVN_PRODUCER_SOURCE='"$(abspath $(NVN_PRODUCER_SOURCE))"' \
 	  -o $@ graphics/nvn/tests/t_nvn_producer_barrier.m $(NVN_TEST_HOST_OBJS) $(NVN_TEST_LIB) $(NVN_TEST_WIDEN) \
-	  -Wl,-rpath,@executable_path/nvn/widen $(NVN_TEST_WEAK) \
+	  -Wl,-rpath,@executable_path/nvn/widen -Wl,-export_dynamic $(NVN_TEST_WEAK) \
 	  -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics \
-	  -framework ImageIO -framework UniformTypeIdentifiers -lc++
+	  -framework ImageIO -framework UniformTypeIdentifiers -framework Security -lc++
 .PHONY: native-test-nvn_producer_barrier
 native-test-nvn_producer_barrier: $(NVN_PRODUCER_BINARY)
 	DM_NVN_PRODUCER_COVER=0 $(NVN_PRODUCER_BINARY)
 	DM_NVN_PRODUCER_COVER=1 $(NVN_PRODUCER_BINARY)
 	DM_NVN_ENC_THREAD=1 DM_NVN_PRODUCER_COVER=1 $(NVN_PRODUCER_BINARY)
-	DM_NVN_ENC_THREAD=1 DM_NVN_PRODUCER_COVER=1 DM_NVN_BARRIER=game $(NVN_PRODUCER_BINARY)
 	NXGAL_BE=mtl3 DM_NVN_PRODUCER_COVER=1 $(NVN_PRODUCER_BINARY)
+	@# 负对照：绘制遍收尾改回全屏障（12-03 之前的缺省 full），这份测试必须红
+	@mkdir -p $(BUILD)/tests/mut_fullbar
+	@python3 graphics/nvn/tests/mut_fullbar.py graphics/nvn/gfx/nvn/nvn_mtl.m $(BUILD)/tests/mut_fullbar/nvn_mtl.m
+	$(MAKE) --no-print-directory NVN_PRODUCER_SOURCE=$(BUILD)/tests/mut_fullbar/nvn_mtl.m NVN_PRODUCER_BINARY=$(BUILD)/tests/t_nvn_producer_barrier_mutfull $(BUILD)/tests/t_nvn_producer_barrier_mutfull
+	@printf '【负对照开始】\n'; if DM_NVN_PRODUCER_COVER=1 $(BUILD)/tests/t_nvn_producer_barrier_mutfull > $(BUILD)/tests/mut_fullbar/run.log 2>&1; then printf '【负对照结束】\n'; echo "【红】负对照（绘制遍收尾恢复全屏障）没红：单测没盯住「缺省按游戏屏障排序」"; exit 1; fi; \
+	  echo "负对照（绘制遍收尾恢复全屏障）：红 $$(/usr/bin/grep -c '^FAIL' $(BUILD)/tests/mut_fullbar/run.log) 处（应红）"; printf '【负对照结束】\n'
 TEST_TARGETS += native-test-nvn_producer_barrier
 endif

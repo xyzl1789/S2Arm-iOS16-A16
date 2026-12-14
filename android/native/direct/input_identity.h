@@ -10,21 +10,29 @@
 #include <stdint.h>
 
 #include "compile_request.h"
+#include "texture_facts.h"   // 解码存储要按纹理事实的名字上限开定长数组（S2A_TEX_*_MAX）
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 容量按“最大内容”定，不是按常见内容定：64 条纹理事实 × 17 字节定长
-// + 32 条 attributeTypes / 8 条 fragmentOutputTypes 的最长名字 + 固定段 ≈ 2.3 KB。
-// 4096 留了余量；仍然溢出就是调用方给了超规格输入，编码返回 -1 由调用方明确失败。
-#define S2A_INPUT_IDENTITY_MAX 4096
+// 480 个纹理事实 × 17 字节，再加源、图形状态和字符串；实际溢出仍明确失败。
+#define S2A_INPUT_IDENTITY_MAX 16384
+// 解码存储上限（见 struct s2a_input_identity_decoded）：编码端只会产生这几类短名。
+//   · 名字类（topology / attributeTypes / fragmentOutputTypes / alphaTestCompare / 纹理 stage 与
+//     sampler / format 名）：表内最长 "TrianglesAdjacency" / "R16G16B16A16Unorm" = 18 字节；
+//   · translator closure：provider 的 closure 字段是 char[128]（android/native/direct/graphics.h），
+//     所以 blob 里最多 127 字节 + NUL。
+// 超过上限的字符串一律解码失败（返回 -1），绝不截断成“看起来相同”的输入。
+#define S2A_INPUT_IDENTITY_NAME_MAX 48
+#define S2A_INPUT_IDENTITY_CLOSURE_MAX 128
 
 struct s2a_input_identity {
     int direct_abi;
     const char *translator_closure;
     uint8_t profile_sha[32];
     uint32_t stage_mask;
+    int requires_linked_varying_interface; // explicit request policy; zero preserves legacy identity
     uint8_t keys[6][8];
     // 完整源身份（与 keys 同序：第 i 项对应第 i 个置位的 NVN 阶段）。
     // source_present 必须恰好覆盖 stage_mask 的全部阶段，缺一个就是“缺完整源证明”——编码失败，
@@ -44,8 +52,36 @@ struct s2a_input_identity {
     int texture_count;
 };
 
+// 解码的存储区：字符串与 textures[] 都内嵌在这里，id/gfx 的指针指向本结构内部，
+// 生命周期随调用方给的这块结构（≈ 66 KB，别放栈上：用静态量或堆）。
+// gfx/textures 的字符串域一律指到下面的定长存储，不需要调用方再补。
+struct s2a_input_identity_decoded {
+    struct s2a_input_identity id;
+    struct s2a_compile_graphics_src gfx;
+    struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
+    char closure[S2A_INPUT_IDENTITY_CLOSURE_MAX];
+    char topology[S2A_INPUT_IDENTITY_NAME_MAX];
+    char fragment_output_types[8][S2A_INPUT_IDENTITY_NAME_MAX];
+    char attribute_types[32][S2A_INPUT_IDENTITY_NAME_MAX];
+    char alpha_test_compare[S2A_INPUT_IDENTITY_NAME_MAX];
+    char tex_stage[S2A_COMPILE_TEXTURE_MAX][4];                       // NVN 阶段名，含 tcs/tes
+    char tex_sampler_type[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
+    char tex_format[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX];
+};
+
 // 编码到 buf（容量 cap）。返回 0 成功并写 *len；-1 = 容量不够/参数缺失（调用方准确失败，不截断）。
 int s2a_input_identity_encode(const struct s2a_input_identity *in, uint8_t *buf, size_t cap, size_t *len);
+
+// 解码一版规范输入（诊断、清单随记、宿主回归用）。语义：**只接受能原样重编码的 blob**——
+// 解析完成后按同一编码器重新编码并与输入逐字节比较，不同就返回 -1。因此
+//   s2a_input_identity_decode(blob) 成功  ⇔  s2a_input_identity_encode(decoded) 逐字节等于 blob。
+// 明确失败（返回 -1 并写 why，why 可为 NULL）的情形：参数错 / 超长（> S2A_INPUT_IDENTITY_MAX）/
+// 截断 / magic 不符 / 未知版本 / 版本与内容不一致（v3 内容却标 v4 或反之）/ 阶段掩码非法 /
+// source_present 与阶段数不符 / 真实源长度为 0 / 纹理数量超限 / 纹理 stage·target·format 索引非法或
+// 非规范（同一名字有多个索引时只接受编码器会产出的那个）/ 未知标志位（非 0/1）/ cbufSlot < -1 /
+// 字符串超存储上限 / 末尾多余字节 / 重编码不一致。线程：[任意]（无全局状态）。
+int s2a_input_identity_decode(const uint8_t *buf, size_t len, struct s2a_input_identity_decoded *out,
+                              char *why, size_t why_size);
 
 #ifdef __cplusplus
 }

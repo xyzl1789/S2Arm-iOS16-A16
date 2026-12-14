@@ -35,6 +35,8 @@ int s2a_android_vm_writer_held(void) { return writer_active; }
 int s2a_thread_hw_cores(void) { return 4; }
 uint64_t s2a_ns_to_tick(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * 19200000u / 1000000000u); }
 int s2a_android_guest_writers_begin(void) { assert(!writer_active); writer_active = 1; return 0; }
+void s2a_android_guest_host_wait_begin(void) {}   // svc_mem 协调到期重试间隙用；本替身的 begin 不到期，不会走到
+void s2a_android_guest_host_wait_end(void) {}
 int s2a_android_guest_writers_begin_serial(void) { return s2a_android_guest_writers_begin(); }
 int s2a_android_guest_writers_quiesce(void) { assert(writer_active); return 0; }
 void s2a_android_guest_writers_end(void) { assert(writer_active); writer_active = 0; }
@@ -135,7 +137,8 @@ int main(void) {
     } while (!atomic_load(&mapping_done) || writes < 10000);
     assert(pthread_join(mapper, NULL) == 0);
     assert(s2a_mem_write32_checked((uintptr_t)race_page, 99) == -EFAULT);
-    assert(s2a_track_platform_protection((uintptr_t)race_page) == PROT_NONE);
+    // 12-06 起解除的页没被别名引用时保持读写、打洞清零（svc_mem.c unmap_pages_locked），不再改成不可访问
+    assert(s2a_track_platform_protection((uintptr_t)race_page) == (PROT_READ | PROT_WRITE) && *(volatile uint32_t *)race_page == 0);
     pthread_t drainer;
     assert(pthread_create(&drainer, NULL, cycle_drain, NULL) == 0);
     unsigned completed = 0, drain_eagain = 0;

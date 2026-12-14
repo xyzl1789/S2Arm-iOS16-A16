@@ -1,0 +1,22 @@
+<!-- 拉取式顶点输入变体 <键>_bp 的生成（DshPull，Pull.cs）：独立程序集，引用主翻译器 S2A.Dsh（用它的 Py 工具），主翻译器反过来引用不了它（循环引用编译器拒）。
+     边界由编译保证：主翻译器的源码清单（S2A.Dsh.csproj @(Compile) → 翻译器指纹 Xfp、翻译缓存键、设备现编复用判据）里没有它，改它不让任何着色器重译；
+     出库层（batch/dsh_batch.csproj，Build.cs PullBuild）每次从翻译产物 _b.metal 现生成 _bp，所以 _bp 的身份 = 本程序集源码 + _b.metal（_b.metal 已随 Xfp 变），
+     Metal 库按 MSL 内容寻址。设备现编不出 _bp（S2A.Dsh DshCApi.cs 文件头），设备库不带本程序集 -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>S2A.Dsh.Pull</AssemblyName>
+    <RootNamespace>S2A.Dsh</RootNamespace>
+    <LangVersion>preview</LangVersion>
+    <Nullable>disable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../S2A.Dsh.csproj" />
+  </ItemGroup>
+</Project>

@@ -21,30 +21,52 @@ sys.path.insert(0, str(JOBS))
 import core
 
 
-def private_fixture(path, everyone=False):
-    """Set the DACL of this test-created leaf only; never alter its parent."""
-    import winproc as w
-    sid = w._current_sid()
-    string = C.c_void_p()
-    w._checked(w._api('advapi32', 'ConvertSidToStringSidW', W.BOOL, C.c_void_p, C.c_void_p)(sid, C.byref(string)))
-    try:
-        user = C.wstring_at(string)
-    finally:
-        w._api('kernel32', 'LocalFree', C.c_void_p, C.c_void_p)(string)
-    sddl = 'D:P(A;;FA;;;' + user + ')(A;;FA;;;SY)(A;;FA;;;BA)' + ('(A;;FR;;;WD)' if everyone else '')
-    descriptor, size = C.c_void_p(), W.DWORD()
-    w._checked(w._api('advapi32', 'ConvertStringSecurityDescriptorToSecurityDescriptorW', W.BOOL,
-                     W.LPCWSTR, W.DWORD, C.c_void_p, C.c_void_p)(sddl, 1, C.byref(descriptor), C.byref(size)))
-    try:
-        present, defaulted, dacl = W.BOOL(), W.BOOL(), C.c_void_p()
-        w._checked(w._api('advapi32', 'GetSecurityDescriptorDacl', W.BOOL, C.c_void_p, C.c_void_p,
-                         C.c_void_p, C.c_void_p)(descriptor, C.byref(present), C.byref(dacl), C.byref(defaulted)))
-        result = w._api('advapi32', 'SetNamedSecurityInfoW', W.DWORD, W.LPWSTR, C.c_int, W.DWORD,
-                        C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p)(str(path), 1, 0x80000004, None, None, dacl, None)
-        if result:
-            raise C.WinError(result)
-    finally:
-        w._api('kernel32', 'LocalFree', C.c_void_p, C.c_void_p)(descriptor)
+class PinnablePath(unittest.TestCase):
+    """逐级钉句柄打开的起点（纯字符串判断，各平台都跑）：盘符根、网络共享根放行（#427 游戏库在 SMB 共享盘上），设备路径和相对路径拒绝。期望手写"""
+    def test_drive_and_share_roots(self):
+        import winproc as w
+        a = w.pinnable_path(r'D:\Games\S2Arm\logs')
+        self.assertEqual((a.anchor, a.parts[1:]), ('D:\\', ('Games', 'S2Arm', 'logs')))
+        b = w.pinnable_path(r'\\nas\share\S2Arm\logs')
+        self.assertEqual((b.anchor, b.parts[1:]), ('\\\\nas\\share\\', ('S2Arm', 'logs')))
+
+    def test_device_and_relative_paths_are_refused(self):
+        import winproc as w
+        for text in (r'\\?\C:\x', r'\\.\pipe\x', 'logs', r'S2Arm\logs'):
+            with self.subTest(text=text), self.assertRaises(OSError):
+                w.pinnable_path(text)
+
+
+class FileTimes(unittest.TestCase):
+    """#854：Windows 句柄取的文件信息要带 st_mtime（诊断包按任务记录改动时间挑最近 50 个）。纯换算，各平台都跑。
+    期望按定义手写：FILETIME 是 1601-01-01 起的 100 纳秒数，Unix 零点 = 116444736000000000；
+    Unix 10 亿秒（2001-09-09 01:46:40 UTC）= 116444736000000000 + 10^9 × 10^7 = 126444736000000000；半秒 = 再加 5000000"""
+    def test_filetime_to_unix(self):
+        import winproc as w
+        def ft(n):
+            return W.FILETIME(n & 0xFFFFFFFF, n >> 32)
+        self.assertEqual(w._unix_time(ft(116444736000000000)), 0.0)
+        self.assertEqual(w._unix_time(ft(126444736000000000)), 1_000_000_000.0)
+        self.assertEqual(w._unix_time(ft(126444736005000000)), 1_000_000_000.5)
+
+
+class ReferencedNamesExist(unittest.TestCase):
+    """全仓（pack/ tools/）代码里引用的 winproc.<名字> 都得在 winproc 里有，各平台都跑。
+    11-11 删请求文件 ACL 复核时把 _current_sid 一起删了，pack/orch/roots.py _win_acl 还在调，Windows 播种 / 删目录全部 AttributeError，
+    而 Windows 专属用例只在真 Windows 上跑、门禁没拦住（#669 复现时发现）"""
+    def test_every_reference_resolves(self):
+        import ast
+        import winproc as w
+        repo = JOBS.parents[1]
+        missing = []
+        for path in [*repo.joinpath('pack').rglob('*.py'), *repo.joinpath('tools').rglob('*.py')]:
+            if path.name == 'winproc.py' or 'tests' in path.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding='utf-8'), str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'winproc' and not hasattr(w, node.attr):
+                    missing.append(f'{path.relative_to(repo)}:{node.lineno} winproc.{node.attr}')
+        self.assertEqual(missing, [])
 
 
 class OriginalContracts(unittest.TestCase):
@@ -113,6 +135,63 @@ class WindowsBoundaries(OriginalContracts):
         import winproc
         self.w = winproc
 
+    def test_read_shared_reads_whole_file_across_chunks(self):
+        # 直接 ReadFile 按 1 MiB 一块读（D-2QSE / D-EX8J）：3 MiB + 7 字节、空文件都整份读回，逐字节同写入
+        d = Path(tempfile.mkdtemp())
+        data = bytes(range(256)) * (3 * 4096) + b"tail\x00\x01\x02"
+        (d / "big.bin").write_bytes(data); (d / "empty.bin").write_bytes(b"")
+        self.assertEqual(self.w.read_shared(d / "big.bin"), data)
+        self.assertEqual(self.w.read_shared(d / "empty.bin"), b"")
+
+    def test_read_shared_reports_real_windows_error(self):
+        # ReadFile 失败时报 GetLastError 原码（不再被 CRT 换成 errno 22）：替身 ReadFile 置 1117（ERROR_IO_DEVICE）后返回失败
+        import ctypes
+        f = Path(tempfile.mkdtemp()) / "catalog.json"; f.write_text("{}")
+        real = self.w._api
+        def fake(dll, name, *sig):
+            if name != "ReadFile":
+                return real(dll, name, *sig)
+            def read(*a):
+                ctypes.set_last_error(1117)
+                return 0
+            return read
+        self.w._api = fake
+        try:
+            with self.assertRaises(OSError) as got:
+                self.w.read_shared(f)
+        finally:
+            self.w._api = real
+        self.assertEqual((got.exception.winerror, got.exception.filename), (1117, str(f)))
+        os.remove(f)   # 句柄已关：文件删得掉（读失败也不漏句柄）
+
+    def test_access_denied_carries_file_facts(self):
+        # #3c209a：拒绝访问时报错带上这份文件的属性与 SDDL（诊断里才定得了因）。造法：给文件加一条拒绝本人读的规则
+        import getpass
+        f = Path(tempfile.mkdtemp()) / "state.json"; f.write_text("{}")
+        user = getpass.getuser()
+        subprocess.run(["icacls", str(f), "/deny", f"{user}:(RD)"], check=True, capture_output=True)
+        try:
+            with self.assertRaises(PermissionError) as got:
+                self.w.read_shared(f)
+            self.assertEqual(got.exception.filename, str(f))
+            self.assertIn("属性 0x", got.exception.strerror)
+            self.assertIn("权限 O:", got.exception.strerror)   # SDDL 以属主 O: 开头
+        finally:
+            subprocess.run(["icacls", str(f), "/remove:d", user], capture_output=True)
+
+    def test_app_control_block_names_the_tool(self):
+        # #0745b9：CreateProcess 被应用控制拦下（WinError 4551）不带文件名 → popen 补上要起的程序，errors.explain 点名；私有作业对象照样关掉
+        def blocked(*a, **k):
+            e = OSError(13, "应用程序控制策略已阻止此文件。"); e.winerror = 4551
+            raise e
+        exe = str(Path(sys.executable))
+        with patch.object(subprocess, "Popen", blocked):
+            with self.assertRaises(OSError) as got:
+                self.w.popen([exe, "-c", "pass"])
+        self.assertEqual((got.exception.winerror, got.exception.filename), (4551, exe))
+        import errors
+        self.assertEqual(errors.explain(got.exception).code, "app_control_blocked")
+
     def child(self, *args, managed=True):
         spawn = self.w.popen if managed else subprocess.Popen
         p = spawn([sys.executable,'-u','-c',*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -127,21 +206,6 @@ class WindowsBoundaries(OriginalContracts):
         self.addCleanup(cleanup)
         return p
 
-    def test_private_acl_and_everyone_read(self):
-        from jobcase import _windows_private_request
-        p = self.root/'request';_windows_private_request(p,{})
-        self.assertTrue(self.w.request_is_private(p))
-        private_fixture(p,everyone=True)
-        self.assertFalse(self.w.request_is_private(p))
-
-    def test_owner_mismatch_and_query_failure_are_not_private(self):
-        from jobcase import _windows_private_request
-        p = self.root/'request';_windows_private_request(p,{})
-        with patch.object(self.w,'_current_sid',return_value=self.w._well_known_sid(1)):
-            self.assertFalse(self.w.request_is_private(p))
-        with patch.object(self.w,'_private_security',side_effect=PermissionError()):
-            self.assertFalse(self.w.request_is_private(p))
-
     def junction(self, target, link):
         import _winapi
         _winapi.CreateJunction(str(target),str(link))
@@ -151,7 +215,6 @@ class WindowsBoundaries(OriginalContracts):
         link=self.root/'link';self.junction(target,link)
         self.addCleanup(lambda: os.rmdir(link))
         with self.assertRaises(OSError): self.w.open_dir_nofollow(link)
-        self.assertFalse(self.w.request_is_private(link/'private'))
 
     def test_process_runs_only_after_job_assignment(self):
         mark=self.root/'ran'
@@ -209,15 +272,17 @@ class WindowsBoundaries(OriginalContracts):
                 p.kill()
 
     def test_nostall_waits_for_busy_child_and_stops_idle_one(self):
-        # 11-05 Trine 5: a working tool must outlive the limit; an idle one must not.
-        busy = self.child('import time\nt = time.time()\nwhile time.time() - t < 4: pass\nprint("done")')
-        out, _ = self.w.communicate_nostall(busy, 1.5, poll=0.3)
+        # 11-05: a working tool must outlive the limit; an idle one must not.
+        # 12-07: the busy case uses a 7 s no-progress limit (was 1.5 s) so a host stall of up to 5 s cannot read as
+        #   "no progress"; the child stays busy for 10 s, longer than the limit. The idle case is judged by order,
+        #   not by seconds (was < 6 s): the stall is reported while the idle child is still asleep.
+        busy = self.child('import time\nt = time.time()\nwhile time.time() - t < 10: pass\nprint("done")')
+        out, _ = self.w.communicate_nostall(busy, 7, poll=0.3)
         self.assertEqual((busy.returncode, out.strip()), (0, b'done'))
-        idle = self.child('import time; time.sleep(30)')
-        t = time.monotonic()
+        idle = self.child('import time; time.sleep(60)')
         with self.assertRaises(subprocess.TimeoutExpired):
             self.w.communicate_nostall(idle, 1.5, poll=0.3)
-        self.assertLess(time.monotonic() - t, 6)
+        self.assertIsNone(idle.poll(), 'stall reported only after the idle child exited on its own')
 
     def test_alive_running_exited_and_missing(self):
         # 期望手写：本进程 → 活；跑完已退出但我们还拿着句柄的子进程 → 死（不能只看 OpenProcess 成功）；不存在的进程号 → 死

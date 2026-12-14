@@ -1,6 +1,6 @@
 // 真实公开 NVN API 录制，同生产 draw_idx_rec / bind_vbuf_rec / bind_program_rec 解码；不提交 GPU 绘制。
 // 记录在录制自己的宿主块里（句柄 = 第一条记录），游戏给的命令内存逐字节不动；GetCommandMemoryUsed / Free 按设备字节（hle_nvn.c dev_bytes：
-// 绘制 32、带索引绘制 48、渲染目标 96、绑程序 64、END 8，其余按记录大小）。混合格式交错检查字段与下一条记录边界；72B 命令内存验证设备口径正好用满不回调。
+// 绘制 32（DrawMeshTasks 取驱动真值 12）、带索引绘制按入口取驱动真值 DrawElements 24 / BaseVertex 48、72 / Instanced 44、48（间接仍 48）、渲染目标 96、绑程序 64、END 0，其余按记录大小）。混合格式交错检查字段与下一条记录边界；72B 命令内存验证设备口径正好用满不回调。
 #include "nvn_protos.h"
 #include "nvn_obj.h"
 #include "nvn2_cmd.h"   // OP_MULTI_DRAW / p_multi_draw（large_mdi）
@@ -79,15 +79,17 @@ static void mixed(void) {
     }
     op_hdr end; memcpy(&end, rec + offset, sizeof end);
     CHECK(end.op == OP_END); CHECK(end.size == 8); CHECK(offset + 8 == 376);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 8 * 48 + 8);   // 8 条带索引绘制 + END
-    CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 512 - (8 * 48 + 8));
+    // 设备字节（驱动真值，#1904 旷野之息 NVN1 驱动实测与 NVN2 反汇编一致）：DrawElements 24、BaseVertex(-7) 72、Instanced(11, 4) 48、Instanced(-2, 8) 48、
+    //   间接 48、多绘两条各 48（间接不在入口表，仍按估算）、DrawElements 24、END 0
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 24 + 72 + 48 + 48 + 48 + 2 * 48 + 24);
+    CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 512 - (24 + 72 + 48 + 48 + 48 + 2 * 48 + 24));
     untouched(0, 65536);
     API(nvnCommandBufferFinalize)(&cmd);
 }
 
 static void tight(void) {
-    NVNcommandBuffer cmd; start(&cmd, 72);
-    // 设备字节：深度范围 16（记录大小）+ 带索引绘制 48 + END 8 = 72，正好用满；没设回调也不借窗口（借了 Used 不会正好是 72、Free 不会是 0）
+    NVNcommandBuffer cmd; start(&cmd, 88);
+    // 设备字节：深度范围 16（记录大小）+ BaseVertex(-13) 72 + END 0 = 88，正好用满；没设回调也不借窗口（借了 Used 不会正好是 88、Free 不会是 0）
     API(nvnCommandBufferSetDepthRange)(&cmd, 0.25f, 0.75f);
     API(nvnCommandBufferDrawElementsBaseVertex)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, 31, 0x123450000ull, -13);
     uint8_t *rec = records(API(nvnCommandBufferEndRecording)(&cmd));
@@ -101,7 +103,7 @@ static void tight(void) {
         .count=31, .base_vertex=-13, .instances=1, .ibuf=0x123450000ull});
     const op_hdr *end = (const op_hdr *)(rec + 48);
     CHECK(end->op == OP_END); CHECK(end->size == 8);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 72);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 88);
     CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 0);
     untouched(0, 65536);
     API(nvnCommandBufferFinalize)(&cmd);
@@ -151,13 +153,13 @@ static void vertex_buffers(void) {
     }
     op_hdr end; memcpy(&end, rec + offset, sizeof end);
     CHECK(end.op == OP_END); CHECK(end.size == 8); CHECK(offset + 8 == 320);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 24 + 24 + 24 + 32 + 48 + 5 * 48 + 8);   // 绑顶点缓冲按记录大小、带索引绘制 48、END 8
-    CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 512 - (152 + 240 + 8));
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 24 + 24 + 24 + 32 + 48 + 48 + 4 * 72);   // 绑顶点缓冲按记录大小；BaseVertex 基顶点 0 是 48、-1..-4 各 72；END 0
+    CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 512 - (152 + 48 + 288));
     untouched(0, 65536);
     API(nvnCommandBufferFinalize)(&cmd);
 }
 // 游戏的内存回调按「至少 N 字节」正好补 N（无主之地3 虚幻 4：每次 40 字节、真池真偏移）：宿主照用，不借窗口（11-01 前不足 64 字节当没给、改借，借的段永不回收）。
-// N 是设备字节：每条带索引绘制 48、END 8；每次正好补一条，20 条绘制 + END 共 21 次回调、用掉 20 × 48 + 8 字节
+// N 是设备字节：每条 DrawElements 24、END 0；每次正好补一条，20 条绘制共 20 次回调、用掉 20 × 24 字节（END 不占字节、不回调）
 static size_t g_ring = 0x8000; static unsigned g_cbs; static size_t g_need[32];
 static void exact_cb(NVNcommandBuffer *c, NVNcommandBufferMemoryEvent e, size_t min, void *d) {
     (void)d; CHECK(e == NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY); CHECK(g_ring + min <= 65536); CHECK(g_cbs < 32);
@@ -170,17 +172,16 @@ static void exact_grant(void) {
     API(nvnCommandBufferBeginRecording)(&cmd);
     for (int i = 0; i < 20; i++) API(nvnCommandBufferDrawElements)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3 + i, 0x100000000ull + 64 * (uint64_t)i);
     CHECK(API(nvnCommandBufferEndRecording)(&cmd) != 0);
-    CHECK(g_cbs == 21);
-    for (unsigned i = 0; i < 20; i++) CHECK(g_need[i] == 48);
-    CHECK(g_need[20] == 8);
-    CHECK(g_ring == 0x8000 + 20 * 48 + 8);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 8);    // 从最后一次补的内存算起：只有 END（借窗口不清零已用，借过就不会是 8）
+    CHECK(g_cbs == 20);
+    for (unsigned i = 0; i < 20; i++) CHECK(g_need[i] == 24);
+    CHECK(g_ring == 0x8000 + 20 * 24);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 24);   // 从最后一次补的内存算起：最后一条绘制（借窗口不清零已用，借过就不会是 24）
     CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 0);
     API(nvnCommandBufferFinalize)(&cmd);
 }
 // GetCommandMemorySize = 游戏最近一次 AddCommandMemory 给的段长，录制中不变（大乱斗 01006A800016E000 按它给命令缓冲排序，main+0x3850850 introsort；
 //   旧实现 Used + Free 现算，溢出到宿主段 / 换段中间态 / 并发读时变，比较不稳定，扫描越过数组头读 0x50）。期望按设备字节手算（hle_nvn.c g_dev_bytes）：
-//   DrawElements 是带索引绘制 48B、END 8B；设备游标不写跳转（跳转只在宿主块里）
+//   DrawElements 24B（驱动真值）、END 0B；设备游标不写跳转（跳转只在宿主块里）
 static void memory_size(void) {
     PFNNVNCOMMANDBUFFERGETCOMMANDMEMORYSIZEPROC size_of = API(nvnCommandBufferGetCommandMemorySize);
     PFNNVNCOMMANDBUFFERGETCOMMANDMEMORYUSEDPROC used_of = API(nvnCommandBufferGetCommandMemoryUsed);
@@ -190,21 +191,21 @@ static void memory_size(void) {
     API(nvnCommandBufferAddCommandMemory)(&cmd, &pool, 0x2000, 256);
     CHECK(size_of(&cmd) == 256); CHECK(free_of(&cmd) == 256);
     API(nvnCommandBufferBeginRecording)(&cmd);
-    // 256B 段：每条 48 设备字节，前 5 条（240B）在段内，第 6 条（288B）装不下；无回调 → 借宿主窗口
-    for (int i = 1; i <= 6; i++) {
+    // 256B 段：每条 24 设备字节，前 10 条（240B）在段内，第 11 条（264B）装不下；无回调 → 借宿主窗口
+    for (int i = 1; i <= 11; i++) {
         API(nvnCommandBufferDrawElements)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, 0x100000000ull);
         CHECK(size_of(&cmd) == 256);
-        if (i <= 5) { CHECK(used_of(&cmd) == 48u * (unsigned)i); CHECK(free_of(&cmd) == 256 - 48u * (unsigned)i); }
+        if (i <= 10) { CHECK(used_of(&cmd) == 24u * (unsigned)i); CHECK(free_of(&cmd) == 256 - 24u * (unsigned)i); }
     }
-    CHECK(used_of(&cmd) == 256);                                             // 借窗口：游戏给的段算用尽，已用 = 大小、不超过大小（审计 #1534 P1-99；旧实现 6 × 48 = 288 > 256）
+    CHECK(used_of(&cmd) == 256);                                             // 借窗口：游戏给的段算用尽，已用 = 大小、不超过大小（审计 #1534 P1-99；旧实现会报 11 × 24 = 264 > 256）
     CHECK(free_of(&cmd) == 0);                                               // 已超出游戏给的段：Free = 大小 − 已用 = 0，不报宿主窗口剩余
     // 录制中游戏再给 128B：Size 换成 128，Used 从新段起算
     API(nvnCommandBufferAddCommandMemory)(&cmd, &pool, 0x3000, 128);
     CHECK(size_of(&cmd) == 128); CHECK(used_of(&cmd) == 0); CHECK(free_of(&cmd) == 128);
     API(nvnCommandBufferDrawElements)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, 0x100000000ull);
-    CHECK(size_of(&cmd) == 128); CHECK(used_of(&cmd) == 48); CHECK(free_of(&cmd) == 80);
+    CHECK(size_of(&cmd) == 128); CHECK(used_of(&cmd) == 24); CHECK(free_of(&cmd) == 104);
     CHECK(API(nvnCommandBufferEndRecording)(&cmd) != 0);
-    CHECK(size_of(&cmd) == 128); CHECK(used_of(&cmd) == 56); CHECK(free_of(&cmd) == 72);
+    CHECK(size_of(&cmd) == 128); CHECK(used_of(&cmd) == 24); CHECK(free_of(&cmd) == 104);   // END 不占字节
     // 游戏回调拿不出内存、给空池（宿主借窗口续录）：Size 是游戏给的 0，不是宿主窗口长
     API(nvnCommandBufferAddCommandMemory)(&cmd, NULL, 0, 0);
     CHECK(size_of(&cmd) == 0); CHECK(free_of(&cmd) == 0);
@@ -258,7 +259,7 @@ static void viewports(void) {
     const p_viewports *b = (const p_viewports *)(rec + 48);
     CHECK(b->first == 2); CHECK(b->n == 2); CHECK(b->v[0][0] == 1.f); CHECK(b->v[1][0] == 5.f); CHECK(b->v[1][3] == 8.f);
     memcpy(&h, rec + 104, sizeof h); CHECK(h.op == OP_END); CHECK(h.size == 8);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 112);   // 视口按记录大小：40 + 64 + END 8
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 104);   // 视口按记录大小：40 + 64 + END 0
     API(nvnCommandBufferFinalize)(&cmd);
 }
 
@@ -297,7 +298,7 @@ static void render_targets(void) {
     CHECK(t[2].has_cview[1] && t[2].cview[1].base_level == 3 && t[2].cview[1].min_layer == 4);
     CHECK(t[2].has_dview && t[2].dview.base_level == 5 && t[2].dview.min_layer == 6);
     op_hdr end; memcpy(&end, rec + off, sizeof end); CHECK(end.op == OP_END); CHECK(end.size == 8);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 3 * 96 + 8);   // 渲染目标的快照只在宿主记录里：设备按 96 计
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 3 * 96);   // 渲染目标的快照只在宿主记录里：设备按 96 计
     untouched(0, 65536);
     API(nvnCommandBufferFinalize)(&cmd);
 }
@@ -347,7 +348,7 @@ static void program_bind(void) {
     op_hdr h; memcpy(&h, rec, sizeof h);
     CHECK(h.op == OP_BIND_PROGRAM); CHECK(h.size == want_size);
     op_hdr end; memcpy(&end, rec + h.size, sizeof end); CHECK(end.op == OP_END);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 64 + 8);   // 绑程序设备按 64 计
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 64);   // 绑程序设备按 64 计、END 0
     // 解码与直接查表一致，且与独立期望一致
     uint8_t tk[6][8], tok = 0xee, tst[6];
     const prog_t *snap = nvn_prog_snap_get(serial, tk, &tok, tst); CHECK(snap);
@@ -375,7 +376,7 @@ static void program_bind(void) {
         API(nvnCommandBufferBindProgram)(&many, &others[i], NVN_SHADER_STAGE_VERTEX_BIT);
     }
     CHECK(API(nvnCommandBufferEndRecording)(&many) != 0);
-    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&many) == MANY * 64 + 8);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&many) == MANY * 64);
     API(nvnProgramFinalize)(&prog);
     for (int i = 0; i < MANY; i++) API(nvnProgramFinalize)(&others[i]);
     memset(&t, 0xcc, sizeof t);
@@ -417,6 +418,87 @@ static void large_mdi(void) {
     p_draw dt; const p_draw *dp = draw_rec(rec + 8, h.size, &dt); p_draw d = *dp; CHECK(d.ind == 0x123456780ull); CHECK(d.mdi_cnt == 0x234567890ull); CHECK(d.mdi_i == 0);
     API(nvnCommandBufferFinalize)(&cmd);
 }
+// DrawMeshTasks 的设备字节按驱动真值 12（NVN2 驱动只写一条方法头加 2 个数据字），不按表里 OP_DRAW 的 32；覆盖只在这一条，之后的 DrawArrays 仍查表 32
+static void mesh_tasks(void) {
+    void (*mesh)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))load("nvnCommandBufferDrawMeshTasks");
+    NVNcommandBuffer cmd; start(&cmd, 512);
+    mesh(&cmd, 3, 7);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 12);
+    API(nvnCommandBufferDrawArrays)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 12 + 32);
+    mesh(&cmd, 0, 1);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 12 + 32 + 12);
+    CHECK(API(nvnCommandBufferGetCommandMemoryFree)(&cmd) == 512 - (12 + 32 + 12));
+    uint8_t *rec = records(API(nvnCommandBufferEndRecording)(&cmd));
+    op_hdr h; memcpy(&h, rec, sizeof h); CHECK(h.op == OP_DRAW);
+    p_draw dt; const p_draw *d = draw_rec(rec + 8, h.size, &dt);
+    CHECK(d->prim == DM_PRIM_MESH_TASKS); CHECK(d->first == 3); CHECK(d->count == 7); CHECK(d->instances == 1);
+    CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == 12 + 32 + 12);   // END 0
+    untouched(0, 512);
+    API(nvnCommandBufferFinalize)(&cmd);
+}
+// 顶点属性 / 顶点流状态的设备字节：NVN2 按驱动真值（属性 8 + 4 × n，流 16 + 4 × n + 4 × m，n / m 各补成偶数，m = 最后一个除数非 0 的流号 + 1）；
+//   NVN1 也按驱动真值（12-04 #1904：属性一律 68、流 64 + 4 × n、单个常量缓冲 20；期望取自玩家用游戏自带 NVN1 SDK 对同一批调用的逐笔复算）。平台标志由原生层读 NPDM 设（svc_mem.c s2a_npdm_ounce）：合成 NPDM 只填 META、
+//   ACID 偏移（+0x78）与 ACID 魔数（新一代平台在 ACID + 0x300，上一代在 + 0x200），同 vm_test.c case_npdm_ounce
+int s2a_npdm_ounce(const char *npdm);
+int s2a_platform_ounce(void);
+static void set_ounce(int on) {
+    char path[1024]; const char *td = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/t_nvn_draw_record_npdm_XXXXXX", td && *td ? td : "/tmp");
+    int fd = mkstemp(path); CHECK(fd >= 0);
+    uint8_t buf[0x500] = {0}; uint32_t acid = 0x100; memcpy(buf, "META", 4); memcpy(buf + 0x78, &acid, 4); memcpy(buf + acid + (on ? 0x300 : 0x200), "ACID", 4);
+    CHECK(write(fd, buf, sizeof buf) == (ssize_t)sizeof buf); close(fd);
+    CHECK(s2a_npdm_ounce(path) == on); CHECK(s2a_platform_ounce() == on); unlink(path);
+}
+static void vertex_state(void) {
+    NVNvertexAttribState a[5]; NVNvertexStreamState s[3];
+    for (int i = 0; i < 5; i++) API(nvnVertexAttribStateSetDefaults)(&a[i]);
+    const struct { int ounce, na, ns, div_at; size_t attr, stream; } cases[] = {
+        {1, 4, 2, -1, 24, 24},   // 四个属性 8 + 16；两个流 16 + 8，除数全 0
+        {1, 5, 3, -1, 32, 32},   // 五个属性补成六个；三个流补成四个
+        {1, 4, 3, 1, 24, 40},    // 流 1 有除数：m = 2
+        {1, 4, 3, 2, 24, 48},    // 流 2 有除数：m = 3，补成 4
+        {0, 4, 2, -1, 68, 72},   // NVN1：属性 68（与个数无关）、两个流 64 + 8
+        {0, 5, 3, 2, 68, 76},    // NVN1：三个流 64 + 12，除数不影响
+    };
+    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        set_ounce(cases[k].ounce);
+        for (int i = 0; i < 3; i++) {
+            API(nvnVertexStreamStateSetDefaults)(&s[i]); API(nvnVertexStreamStateSetStride)(&s[i], 16 + 4 * i);
+            API(nvnVertexStreamStateSetDivisor)(&s[i], i == cases[k].div_at ? 2 : 0);
+        }
+        NVNcommandBuffer cmd; start(&cmd, 512);
+        API(nvnCommandBufferBindVertexAttribState)(&cmd, cases[k].na, a);
+        CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == cases[k].attr);
+        API(nvnCommandBufferBindVertexStreamState)(&cmd, cases[k].ns, s);
+        CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == cases[k].attr + cases[k].stream);
+        API(nvnCommandBufferBindVertexBuffer)(&cmd, 0, 0x123456780ull, 0x100);   // 单个顶点缓冲 24，与驱动相同，两种平台都不变
+        CHECK(API(nvnCommandBufferGetCommandMemoryUsed)(&cmd) == cases[k].attr + cases[k].stream + 24);
+        records(API(nvnCommandBufferEndRecording)(&cmd));
+        untouched(0, 512);
+        API(nvnCommandBufferFinalize)(&cmd);
+    }
+    set_ounce(0);
+}
+// #1904 旷野之息石像的 81 份状态列表：四种组合（属性槽数 / 流数 / 绑顶点缓冲数 / 常量缓冲数）的命令字节，期望 = 玩家用游戏 1.9.0 自带 NVN1 SDK 逐笔复算的值
+//   （改前 S2Arm 报 72 / 152 / 184 / 136，合计少报 4308 B，游戏多建命令池管理表、挤掉纹理登记那一页）
+static void nvn1_sdk_totals(void) {
+    NVNvertexAttribState a[16]; NVNvertexStreamState s[2];
+    for (int i = 0; i < 16; i++) API(nvnVertexAttribStateSetDefaults)(&a[i]);
+    for (int i = 0; i < 2; i++) { API(nvnVertexStreamStateSetDefaults)(&s[i]); API(nvnVertexStreamStateSetStride)(&s[i], 12 + 8 * i); }
+    const struct { int na, ns, nvb, nubo; size_t sdk; } combos[] = {{1, 1, 1, 0, 160}, {13, 2, 2, 0, 188}, {13, 2, 2, 1, 208}, {9, 2, 2, 0, 188}};
+    set_ounce(0);
+    for (size_t k = 0; k < sizeof combos / sizeof *combos; k++) {
+        NVNcommandBuffer cmd; start(&cmd, 512);
+        API(nvnCommandBufferBindVertexAttribState)(&cmd, combos[k].na, a);
+        API(nvnCommandBufferBindVertexStreamState)(&cmd, combos[k].ns, s);
+        for (int v = 0; v < combos[k].nvb; v++) API(nvnCommandBufferBindVertexBuffer)(&cmd, v, 0x123456780ull + 0x1000 * (uint64_t)v, 0x100);
+        for (int u = 0; u < combos[k].nubo; u++) API(nvnCommandBufferBindUniformBuffer)(&cmd, NVN_SHADER_STAGE_VERTEX, u, 0x223456780ull, 0x100);
+        size_t used = API(nvnCommandBufferGetCommandMemoryUsed)(&cmd);
+        if (used != combos[k].sdk) printf("✗ #1904 组合 %d/%d/%d/%d：已用 %zu，原版 SDK %zu\n", combos[k].na, combos[k].ns, combos[k].nvb, combos[k].nubo, used, combos[k].sdk);
+        CHECK(used == combos[k].sdk);
+        records(API(nvnCommandBufferEndRecording)(&cmd)); untouched(0, 512); API(nvnCommandBufferFinalize)(&cmd);
+    }
+}
 int main(void) {
     // 空着色器映射表：SetShaders 算出的键都查不到、不现译（本测只核记录与快照表，不建管线）
     char map[1024]; const char *td = getenv("TMPDIR"); snprintf(map, sizeof map, "%s/t_nvn_draw_record_XXXXXX", td && *td ? td : "/tmp");
@@ -429,7 +511,7 @@ int main(void) {
     API(nvnMemoryPoolBuilderSetFlags)(&pb, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
     API(nvnMemoryPoolBuilderSetStorage)(&pb, memory, 65536);
     CHECK(API(nvnMemoryPoolInitialize)(&pool, &pb));
-    mixed(); large_mdi(); tight(); vertex_buffers(); viewports(); render_targets(); exact_grant(); program_bind(); program_builder(); memory_size(); memory_size_concurrent();
+    mixed(); large_mdi(); tight(); vertex_buffers(); viewports(); render_targets(); exact_grant(); program_bind(); program_builder(); memory_size(); memory_size_concurrent(); mesh_tasks(); vertex_state(); nvn1_sdk_totals();
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory); unlink(map);
     printf("✓ t_nvn_draw_record：%u 条断言，记录在宿主块、游戏命令内存不动、已用按设备字节，混合draw/VB解码与72B正好用满、视口与渲染目标按实际内容录；回调按设备字节正好补所需不借窗口；BindProgram 32B 身份记录按序号还原、重设 / 终结 / 300 个新序号后仍取绑定当时快照；命令内存 Size 录制 / 换段 / 借窗口 / 并发读中恒为最近一次 AddCommandMemory 的段长\n", checks);
     return 0;

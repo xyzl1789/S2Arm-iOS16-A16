@@ -30,6 +30,8 @@ namespace S2A.Audio.AAudio
         [DllImport(Lib)] public static extern uint s2a_aaudio_space(nint sink);
         [DllImport(Lib)] public static extern uint s2a_aaudio_write(nint sink, byte* pcm, uint bytes);
         [DllImport(Lib)] public static extern void s2a_aaudio_set_volume(nint sink, float volume);
+        // runtime/src/game_volume.c (linked into the single library): game volume 0-100, 100 = unchanged.
+        [DllImport(Lib)] public static extern int s2a_audio_volume();
         [DllImport(Lib)] public static extern void s2a_aaudio_stats(nint sink, Stats* stats);
         [DllImport(Lib)] public static extern void s2a_aaudio_close(nint sink);
     }

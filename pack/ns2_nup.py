@@ -10,10 +10,12 @@ NUP 是公开的打包格式（https://github.com/a55uka/nup ，SPEC.md v1）：
     <输出>/updates/<版本号>/exefs|romfs/...         只写最新那一版更新（ns2_dump 只用最新更新 + 本体判全量 / 差量）
     <输出>/updates/<版本号>/control.nacp、icon_AmericanEnglish.dat   该包带了控制分区才写（ns2_dump 认作原件；没带就由它按目录名合成）
     <输出>/dlc/<DLC 标题号>/0/romfs/...             每个 DLC
+镜像形态（缺省，S2A_ROMFS_IMAGE=0 回散文件）：本体 / 更新的 romfs 不展开成散文件，改写一份清单 <版本目录>/romfs.nupmap（每个文件在容器里的位置、编码、SHA-256，
+格式即 nx_unpack --romfs-image 的清单），由 ns2_dump 选好全量 / 差量后交 nx_unpack 直接从容器建 romfs.std；DLC 照旧展开。
 后面的程序号判定、全量 / 差量、控制分区、unpack.tsv 都由 ns2_dump 照原样做，这里不重复。
 没有本体的容器（SPEC §3.1.2 的 standalone_update，或本体记录没有文件）：把最新更新同时写成 base/，即把更新当整款
 （容器里证明不了更新是全量，所以打黄字说明，同 the reference port）。
-每个文件读出时核大小与 SHA-256，对不上报红。<输出>/.ns2_nup_key = 目录表 SHA-256 + 本脚本内容的哈希，相同就复用不重做；
+每个文件读出时核大小与 SHA-256：大小不对报红，只是 SHA-256 不对打黄照常写出（维护者 11-17）。<输出>/.ns2_nup_key = 目录表 SHA-256 + 本脚本内容的哈希，相同就复用不重做；
 先写 <输出>.tmp，成功才改名。
 
 容器读取（超级块 / 目录表 / 包记录 / 文件记录的布局与校验、scan 的检查）借自 the reference port scripts/pack_nup.py
@@ -70,12 +72,26 @@ ARTIFACTS = {b'.listing'}   # 导出工具留下的文件（SPEC §6.3），不�
 NO_BASE = '容器里没有本体：最新更新当整款写成 base/（容器证明不了更新是全量；游戏若缺文件停住，说明更新只含改动，要连本体一起打包）'
 
 
+def _zstd_lib():
+    """仓库唯一的 zstd 解压入口 graphics/tools/shbake/zstd_lib.py（ctypes 调 libzstd，S2A_ZSTD_LIB 或 zstd 命令旁边）：
+    Python 3.12 的出包机（鸿蒙 App 内、Windows 启动器）没有上面三样 zstd 模块时用它"""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'graphics', 'tools', 'shbake')
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import zstd_lib
+    return zstd_lib
+
+
 def _decompressor():
     if _zstd is not None:
         return _zstd.ZstdDecompressor(), _zstd.ZstdError
     if _zstandard is not None:
         return _zstandard.ZstdDecompressor().decompressobj(), _zstandard.ZstdError
-    raise Error('读 NUP 要 zstd 模块：compression.zstd（Python 3.14+）、pip install backports.zstd 或 zstandard')
+    try:
+        lib = _zstd_lib()
+        return lib.Decompressor(), lib.ZstdError
+    except (ImportError, ValueError) as e:   # 没有 zstd_lib 或 libzstd 加载不了（ZstdError 是 ValueError）
+        raise Error(f'读 NUP 要 zstd：compression.zstd（Python 3.14+）、pip install backports.zstd / zstandard，或 libzstd（S2A_ZSTD_LIB）（{e}）') from e
 
 
 class Package:
@@ -134,8 +150,9 @@ class Nup:
             raise Error(f'{self.path}：目录表与数据区重叠')
         toc = self.mm[toc_off:toc_off + toc_size]
         self.toc_sha = toc_sha
-        if hashlib.sha256(toc).digest() != toc_sha:
-            raise Error(f'{self.path}：目录表与它的 SHA-256 对不上（文件损坏）')
+        if hashlib.sha256(toc).digest() != toc_sha:   # 维护者 11-17：只打黄照常读；目录表真坏时下面的逐条边界检查会按原因报
+            print(f'🟡 {os.path.basename(self.path)}：目录表和它的 SHA-256 对不上（疑改版 / 整合版或损坏），照常读', flush=True)
+            print('【校验跳过】NUP 目录表\t\t', flush=True)  # 非玩家句
         tmagic, tpkg, self.ndirs, nfiles, pool_off, pool_size, _ = TOC.unpack_from(toc)
         need = TOC.size + tpkg * PKG.size + self.ndirs * DIR.size + nfiles * FILE.size
         if (tmagic != b'TOC\x01' or tpkg != npkg or not npkg or len(toc) < need or pool_off < need
@@ -185,7 +202,7 @@ class Nup:
         return self
 
     def __exit__(self, et, ev, tb):
-        # with 块里已经出错时，关映射失败不能盖掉原异常（11-06 Windows 出包机时之笛：并发出包把 T 盘写满，原样文件写到一半抛 OSError 28，
+        # with 块里已经出错时，关映射失败不能盖掉原异常（11-06 Windows 出包机0400486024DEC000：并发出包把 T 盘写满，原样文件写到一半抛 OSError 28，
         #   退出时 mm.close() 因还有导出的视图抛 BufferError，日志只剩 BufferError）：原异常照抛，附一句关映射失败的说明
         try:
             self.close()
@@ -241,8 +258,11 @@ class Nup:
                     n = -1
         finally:
             view.release()
-        if n != size or h.digest() != sha:
-            raise Error(f'{self.path}：{name.decode(errors="replace")} 大小或 SHA-256 对不上（文件损坏）')
+        if n != size:   # 大小不对：读出的东西放不进清单给的位置，物理上用不了，照旧报红
+            raise Error(f'{self.path}：{name.decode(errors="replace")} 大小对不上（文件损坏）')
+        if h.digest() != sha:   # 只是哈希不对（维护者 11-17：「校验不过就整个拒绝」一律撤掉）：打黄 + 【校验跳过】机读行，照常写出
+            print(f'🟡 {os.path.basename(self.path)}：{name.decode(errors="replace")} 的 SHA-256 和目录表对不上（疑改版 / 整合版或损坏），照常写出', flush=True)
+            print(f'【校验跳过】NUP 容器\t\t文件 {name.decode(errors="replace")}', flush=True)  # 非玩家句
         return n
 
     def read(self, i):
@@ -251,6 +271,15 @@ class Nup:
         b = Buf()
         self.copy(i, b)
         return bytes(b)
+
+
+def aoc_base(nacp, app):
+    """DLC 号段的基准号：控制分区（NACP，0x4000 字节）0x3070 的 AddOnContentBaseId，DLC 标题号 = 基准号 + 序号（1…2000）。
+    运行时同一个口径（Ryujinx IAddOnContentManager.GetAddOnContentBaseIdFromTitleId：读 NACP 的这个字段，为 0 才退回程序号 + 0x1000）。
+    D-533D（mac 0.6.8）：Switch 2 版程序 0400E95004038001 的 DLC 是 Switch 1 本体号段的 0100E95004039001——Switch 2 版和 Switch 1 本体共用一套 DLC，
+    NACP 里写的就是 Switch 1 的号段。没带控制分区或字段为 0：按应用号（程序号去掉末位，#1567）+ 0x1000"""
+    b = struct.unpack_from('<Q', nacp, 0x3070)[0] if nacp and len(nacp) >= 0x3078 else 0
+    return b or (app & ~0xF) + 0x1000
 
 
 def program_id(npdm, where):   # NPDM 的 ACI0 程序号
@@ -297,8 +326,12 @@ def scan(n):
     if len(ids) != 1:
         raise Error(f'{n.path}：本体与更新程序号不同：' + '、'.join(f'{x:016X}' for x in sorted(ids)))
     app = ids.pop()
-    if app & 0xFFF:
+    if app & 0xFF0:   # 末位是多程序应用里的程序序号：单独导出的程序 n（如 Switch 2 版程序 1，#1567）照收，DLC 按应用号（去掉末位）认
         raise Error(f'{n.path}：程序号 {app:016X} 不是本体标题号')
+    # DLC 归属按控制分区的 AddOnContentBaseId（aoc_base）：最新更新的控制分区优先（运行时用的就是它），没有再看本体
+    ctl = [k for k in sorted(n.packages, key=lambda k: (k.kind != UPDATE, -k.version)) if k.kind in (BASE, UPDATE)]
+    nacp = next((m for m in (k.meta().get(T_NACP) for k in ctl) if m and len(m) == 0x4000), None)
+    first = aoc_base(nacp, app)
     vers, dlc = {}, {}
     for k in n.packages:
         if k.kind == UPDATE:
@@ -308,8 +341,9 @@ def scan(n):
                 raise Error(f'{n.path}：版本 0 的更新')
             vers[k.version] = k
         elif k.kind == ADDON:
-            if not 0 < k.title_id - app - 0x1000 <= 2000:
-                raise Error(f'{n.path}：{k.title_id:016X} 不是 {app:016X} 的 DLC')
+            if not 0 < k.title_id - first <= 2000:   # 号段只是元数据提示（#2896：Switch 2 版 RDR 的 DLC 在 Switch 1 号段、容器没写明）：记一行照常展开，序号由 ns2_dump 按真控制分区再判
+                why = f'控制分区写的号段从 {first + 1:016X} 起' if nacp and struct.unpack_from('<Q', nacp, 0x3070)[0] else f'没读到控制分区的号段，按应用号推是从 {first + 1:016X} 起'
+                print(f'🟡 {os.path.basename(n.path)}：DLC {k.title_id:016X} 不在 {app:016X} 的 DLC 号段（{why}），照常展开', flush=True)
             if k.romfs == NO_DIR:
                 raise Error(f'{n.path}：DLC {k.title_id:016X} 没有 romfs/')
             if k.title_id in dlc:
@@ -325,17 +359,60 @@ def safe_name(n, raw):
     return name
 
 
-def write_tree(n, d, dst, stat):
-    """容器里的目录 d 整棵写到 dst（逐文件核 SHA-256）。"""
+def write_nupmap(n, d, dst, stat):
+    """镜像形态：容器里的 romfs 目录 d 不展开，写清单 dst（nx_unpack --romfs-image 格式：相对路径 字节数 容器 偏移 长度 编码 SHA-256）。
+    数据不在这里读，SHA-256 由 nx_unpack 写镜像时核。"""
+    rows = []
+
+    def walk(d, pre):
+        for raw, isdir, i in n.children(d):
+            rel = pre + safe_name(n, raw)
+            if isdir:
+                walk(i, rel + '/')
+                continue
+            _, size, sha, eoff, esz, codec = n.files[i]
+            if '\t' in rel or '\n' in rel or '\r' in rel:
+                raise Error(f'{n.path}：文件名带制表 / 换行，写不进清单：{rel!r}')
+            rows.append(f'{rel}\t{size}\t{os.path.abspath(n.path)}\t{eoff}\t{esz}\t{"zstd" if codec else "raw"}\t{sha.hex()}\n')
+            stat[0] += 1
+    walk(d, '')
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, 'w', encoding='utf-8', newline='\n') as f:
+        f.writelines(rows)
+
+
+def write_tree(n, d, dst, stat, written=None):
+    """容器里的目录 d 整棵写到 dst（逐文件核 SHA-256）。written（一次展开共用的 {(内容 SHA-256, 大小): 已写的路径}）：
+    内容相同的文件只真写一次，其余从已写的那份克隆（同卷 APFS 不占新空间）/ 硬链接——NUP 容器按块去重，本体与整份打过补丁的更新
+    大部分文件相同，原先各写一份，解包时盘上同时有近两份（26 GB 的款峰值到 50 GiB）"""
     os.makedirs(dst, exist_ok=True)
     for raw, isdir, i in n.children(d):
         p = os.path.join(dst, safe_name(n, raw))
         if isdir:
-            write_tree(n, i, p, stat)
+            write_tree(n, i, p, stat, written)
+            continue
+        _, size, sha, _, _, _ = n.files[i]
+        same = written.get((sha, size)) if written is not None else None
+        if same is not None:
+            _share(same, p)
+            stat[2] += size
         else:
             with open(p, 'wb') as f:
                 stat[1] += n.copy(i, f)
-            stat[0] += 1
+            if written is not None:
+                written[(sha, size)] = p
+        stat[0] += 1
+
+
+def _share(src, dst):
+    """同内容的第二份：macOS 同卷克隆（不占新空间）→ 硬链接（这棵中间目录只给 pack/ns2_dump.py 读出、随后整棵删，不会有人原地改）→ 真拷"""
+    if _clone_only(src, dst):
+        return
+    try:
+        os.link(src, dst)
+    except OSError as e:   # 不静默：整份多占一遍盘，点名哪份、为什么（失败不许悄悄退回整拷）
+        print(f'【黄】{os.path.basename(src)} 建不了硬链接（{e.strerror or e}），整份复制一份（{os.path.getsize(src) / 1e9:.2f} GB）', file=sys.stderr, flush=True)
+        shutil.copy2(src, dst)
 
 
 def localized_icon(payload):   # 本地化图标记录（TLV 0x000A）→ 英语图标，没有就第一个
@@ -373,9 +450,13 @@ def write_control(n, k, base, dst):
     return False
 
 
+def image_mode():   # 镜像形态开关（同 nx_unpack / ns2_dump）：缺省开，S2A_ROMFS_IMAGE=0 回旧路径（展开散文件）
+    return os.environ.get('S2A_ROMFS_IMAGE') != '0'
+
+
 def key_of(n):
     me = open(os.path.abspath(__file__), 'rb').read()
-    return hashlib.sha256(n.toc_sha + me).hexdigest()
+    return hashlib.sha256(n.toc_sha + me + (b'romfs-image' if image_mode() else b'')).hexdigest()   # 两种形态展开的东西不同，不能互相复用
 
 
 def convert(src, out, say=print):
@@ -387,19 +468,26 @@ def convert(src, out, say=print):
             say(f'🟢 NUP 没变（键 {key[:16]}），复用 {out}')
             return app
         ver = max(vers, default=0)
+        if base is not None and not vers and base.exefs != NO_DIR and (mi := n.child(base.exefs, b'main')) is not None:
+            from ns2_dump import update_missing   # 同目录；判据与散文件导出共用一份
+            miss = update_missing(app, n.read(mi)[0x40:0x50].hex(), base.version)
+            if miss:
+                raise Error(f'{os.path.basename(src)}：{miss}')
         say(f'NUP {os.path.basename(src)}：程序号 {app:016X}，本体 {"有" if base else "无"}，更新 {sorted(vers) or "无"}，DLC {len(dlc)} 个；展开本体'
             + (f' + 最新更新 v{ver}' if ver else '') + (f' + {len(dlc)} 个 DLC' if dlc else ''))
         if base is None:
             say(f'🟡 {NO_BASE}')
         tmp = out + '.tmp'
         shutil.rmtree(tmp, ignore_errors=True)
-        stat = [0, 0]
+        stat, written = [0, 0, 0], {}   # 文件数、真写字节、按内容共用省下的字节
         for k, rel in ([(base, 'base')] if base else []) + ([(vers[ver], os.path.join('updates', str(ver)))] if ver else []):
             if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None:
                 raise Error(f'{k.kind} v{k.version}：没有 exefs/main 与 exefs/main.npdm')
-            write_tree(n, k.exefs, os.path.join(tmp, rel, 'exefs'), stat)
-            if k.romfs != NO_DIR:
-                write_tree(n, k.romfs, os.path.join(tmp, rel, 'romfs'), stat)
+            write_tree(n, k.exefs, os.path.join(tmp, rel, 'exefs'), stat, written)
+            if k.romfs != NO_DIR and image_mode():
+                write_nupmap(n, k.romfs, os.path.join(tmp, rel, 'romfs.nupmap'), stat)
+            elif k.romfs != NO_DIR:
+                write_tree(n, k.romfs, os.path.join(tmp, rel, 'romfs'), stat, written)
             if write_control(n, k, base, os.path.join(tmp, rel)):
                 say(f'   {rel}：带控制分区（control.nacp + 图标），用原件')
         if base is None:   # 没有本体：最新更新当整款，同时写成 base/（ns2_dump 要 base/exefs/main.npdm 认目录）
@@ -407,33 +495,41 @@ def convert(src, out, say=print):
             for part in ('exefs', 'romfs'):
                 if os.path.isdir(os.path.join(u, part)):
                     shutil.copytree(os.path.join(u, part), os.path.join(tmp, 'base', part), copy_function=_clone)
+            if os.path.isfile(os.path.join(u, 'romfs.nupmap')):
+                shutil.copyfile(os.path.join(u, 'romfs.nupmap'), os.path.join(tmp, 'base', 'romfs.nupmap'))
         for tid, k in sorted(dlc.items()):
-            write_tree(n, k.romfs, os.path.join(tmp, 'dlc', f'{tid:016X}', '0', 'romfs'), stat)
+            write_tree(n, k.romfs, os.path.join(tmp, 'dlc', f'{tid:016X}', '0', 'romfs'), stat, written)
         with open(os.path.join(tmp, '.ns2_nup_key'), 'w', encoding='utf-8', newline='\n') as f:
             f.write(key + '\n')
         shutil.rmtree(out, ignore_errors=True)
-        os.rename(tmp, out)
-        say(f'🟢 展开完成：{stat[0]:,} 个文件，{stat[1] / 2**30:.2f} GB → {out}')
+        from orch.dirrename import rename_dir   # 刚写完十几万个文件，Windows 上杀软 / 索引扫描开着句柄时目录改名报 WinError 5：按 #361 同一套退避重试
+        rename_dir(tmp, out)                     #   （11-15 Windows 出 Switch 2 大款：展开 22 分钟后在这一步报拒绝访问、整单失败）
+        say(f'🟢 展开完成：{stat[0]:,} 个文件，真写 {stat[1] / 2**30:.2f} GB，同内容共用 {stat[2] / 2**30:.2f} GB（{stat[2]:,} 字节）→ {out}')
         return app
 
 
-def _clone(s, d):   # 同卷 APFS 克隆（不占新空间），不行就真拷
-    try:
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        if hasattr(libc, 'clonefile') and libc.clonefile(os.fsencode(s), os.fsencode(d), 0) == 0:
-            return d
-    except OSError:
-        pass
-    return shutil.copy2(s, d)
+def _clone_only(s, d):   # macOS 同卷 APFS 克隆（不占新空间）→ True；其余平台或克隆不成 → False（ctypes.CDLL(None) 在 Windows 上抛 TypeError，#128）
+    if sys.platform == 'darwin':
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            if hasattr(libc, 'clonefile') and libc.clonefile(os.fsencode(s), os.fsencode(d), 0) == 0:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _clone(s, d):   # 克隆不成就真拷
+    return d if _clone_only(s, d) else shutil.copy2(s, d)
 
 
 def inspect_row(src):
-    """认包行：路径 字节 修改时间（整数秒，同 pack/srcs.sh 的 stat %Y）程序号（大写 16 位）"""
+    """认包行：路径 字节 修改时间（纳秒精度，同 pack/srcs.sh 的 stat %.9Y）程序号（大写 16 位）"""
     with Nup(src) as n:
         app = scan(n)[0]
     st = os.stat(src)
-    return f'{src}\t{st.st_size}\t{int(st.st_mtime)}\t{app:016X}'
+    return f'{src}\t{st.st_size}\t{st.st_mtime_ns // 10**9}.{st.st_mtime_ns % 10**9:09d}\t{app:016X}'
 
 
 def default_name(src):   # 同 pack/oneclick/oneclick.sh / pack/orch/oneclick_win.py：文件名去掉「 [程序号][版本]」
@@ -449,9 +545,9 @@ def to_extract(src, out, name=None, say=print):
         convert(src, dump, say)
         sys.stdout.flush()   # 日志里展开的行在 ns2_dump 的行前面（管道下 stdout 是块缓冲）
         return subprocess.run([sys.executable, '-X', 'utf8', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ns2_dump.py'),
-                               dump, out, '--name', name or default_name(src)]).returncode
+                               dump, out, '--name', name or default_name(src), '--consume']).returncode
     finally:
-        shutil.rmtree(dump, ignore_errors=True)   # 解包目录是从它克隆的（跨卷 / Windows 是真拷），留着白占一份
+        shutil.rmtree(dump, ignore_errors=True)   # 中间目录：散文件 / DLC 已被 --consume 挪进解包目录，余下（exefs 等）是克隆来源，留着白占一份
         shutil.rmtree(dump + '.tmp', ignore_errors=True)
 
 

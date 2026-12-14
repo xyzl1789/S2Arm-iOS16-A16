@@ -37,9 +37,11 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nvn/nvn_vk_program_result.h"
+#include "tbuf_spirv_fixtures.h"
 
 // 最小合法 SPIR-V：5 个头部 word（magic=0x07230203、version 1.3、generator 0、bound 1、schema 0）。
 // 生产 compute 解析只要求 base64 解码后 >=20 字节、4 字节对齐、magic 正确。
@@ -303,6 +305,13 @@ static void case_reject_storage(void) {
     binding_json(b, sizeof b, 1, 0, "\"rw\":true,\"cbSlot\":3,\"cbOffset\":64,\"uboSlot\":0");
     reject_case("[B5] uboSlot 缺 uboOffset", b, "[]", "[]", keyword);
 
+    // 结果解析只认「非负 int」的绑定号；16 位上界在回放层建布局项前核（nvk_shader.c binding_number_over_16bit，graphics_image_layout_test 覆盖）
+    struct nvn_vk_compute_program ok16;
+    binding_json(b, sizeof b, 1, 65535, "\"rw\":true,\"cbSlot\":0,\"cbOffset\":784,\"nvnSlot\":0");
+    if (accept_case("[B6] 绑定号 65535 照收", b, "[]", "[]", &ok16) == 0) nvn_vk_program_free_compute(&ok16);
+    binding_json(b, sizeof b, 1, 4294967295u, "\"rw\":true,\"cbSlot\":0,\"cbOffset\":784,\"nvnSlot\":0");
+    reject_case("[B6] 绑定号 4294967295 不是非负 int", b, "[]", "[]", "binding number invalid");
+
     binding_json(b, sizeof b, 1, 0, "\"rw\":true,\"cbSlot\":3,\"cbOffset\":64,\"uboOffset\":64");
     reject_case("[B6] uboOffset 缺 uboSlot", b, "[]", "[]", keyword);
 
@@ -459,7 +468,176 @@ static void case_reads_reject_non_array(void) {
     }
 }
 
+// 共享内存溢出缓冲（kind = spill，编译器 DirectSharedSpill）：每线程组字节数进程序对象；没有客体槽；形状不对如实拒
+static void case_spill(void) {
+    group("[S] 共享内存溢出缓冲 spill 绑定");
+    struct nvn_vk_compute_program p;
+    if (accept_case("[S1] spill 40960 字节 / 组", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1,\"bytesPerGroup\":40960}", "[]", "[]", &p) == 0) {
+        ck_u32("[S1] spill_bytes", p.spill_bytes, 40960);
+        ck_u32("[S1] binding kind 4", (uint32_t)p.bindings[0].kind, 4);
+        nvn_vk_program_free_compute(&p);
+    }
+    if (accept_case("[S2] 没有 spill 绑定", "", "[]", "[]", &p) == 0) { ck_u32("[S2] spill_bytes 为 0", p.spill_bytes, 0); nvn_vk_program_free_compute(&p); }
+    reject_case("[S3] spill 缺 bytesPerGroup", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1}", "[]", "[]", "bytesPerGroup");
+    reject_case("[S4] spill bytesPerGroup 不是 4 的倍数", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1,\"bytesPerGroup\":40962}", "[]", "[]", "bytesPerGroup");
+    reject_case("[S5] spill 超过 48 KiB", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1,\"bytesPerGroup\":49156}", "[]", "[]", "bytesPerGroup");
+    reject_case("[S6] 两个 spill", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1,\"bytesPerGroup\":4},"
+                "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":1,\"count\":1,\"bytesPerGroup\":4}", "[]", "[]", "more than one spill");
+    reject_case("[S7] spill 带客体槽", "{\"stage\":\"cs\",\"kind\":\"spill\",\"set\":1,\"binding\":0,\"count\":1,\"slot\":0,\"bytesPerGroup\":4}", "[]", "[]", "guest slot");
+    reject_case("[S8] 非 spill 绑定带 bytesPerGroup", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":1,\"bytesPerGroup\":4}", "[]", "[]", "bytesPerGroup");
+}
+
+// 一份最小的 v<v> 计算结果，bindings 数组里放 binding 给出的若干条（逗号分隔的 JSON 对象）；返回解析 rc，p 由调用方 free
+static int parse_cs_one(int v, const char *binding, struct nvn_vk_compute_program *p, char *why, size_t why_size) {
+    char json[4096];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v%d\",\"content\":{"
+        "\"contract\":\"s2a-direct-program-content-v%d\",\"kind\":\"compute\","
+        "\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],"
+        "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],"
+        "\"bindings\":[%s],"
+        "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}", v, v, S2A_TEST_COMP_1, binding);
+    memset(p, 0, sizeof *p);
+    return nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, p, why, why_size);
+}
+
+// 存储图像是不是缓冲贴图（imageBuffer）：SPIR-V 证得出以它为准，证不出按编译器的 source（"buffer-image" / "image"）。
+//   手写 SPIR-V：set 3 / binding 0 的 UniformConstant 变量，类型 OpTypeImage(uint, Dim, Sampled=2, R32ui)。
+//   期望（按 SPIR-V 规范手算，不跑被测实现）：Dim=Buffer(5) → texel_buffer 1（描述符 STORAGE_TEXEL_BUFFER）；Dim=2D(1) → 0，
+//   即使 source 写 buffer-image 也是 0（SPIR-V 就是要绑的描述符）；SPIR-V 里没有这个绑定时 source=buffer-image → 1、image → 0、别的 source → 拒。
+static const char *const k_spirv_img_buffer = "AwIjBwAAAQAAAAAABQAAAAAAAABHAAQABAAAACIAAAADAAAARwAEAAQAAAAhAAAAAAAAABUABAABAAAAIAAAAAAAAAAZAAkAAgAAAAEAAAAFAAAAAAAAAAAAAAAAAAAAAgAAACEAAAAgAAQAAwAAAAAAAAACAAAAOwAEAAMAAAAEAAAAAAAAAA==";
+static const char *const k_spirv_img_2d = "AwIjBwAAAQAAAAAABQAAAAAAAABHAAQABAAAACIAAAADAAAARwAEAAQAAAAhAAAAAAAAABUABAABAAAAIAAAAAAAAAAZAAkAAgAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAgAAACEAAAAgAAQAAwAAAAAAAAACAAAAOwAEAAMAAAAEAAAAAAAAAA==";
+static void case_image_buffer(void) {
+    group("[IB] 计算存储图像：imageBuffer 分类");
+    static const struct { const char *spirv, *source; int ok, tb; const char *label; } c[] = {
+        {"AwIjBwABAwAAAAAAAQAAAAAAAAA=", "\"source\":\"buffer-image\",", 1, 1, "[IB1] 证不出 + source buffer-image → 缓冲"},
+        {"AwIjBwABAwAAAAAAAQAAAAAAAAA=", "\"source\":\"image\",", 1, 0, "[IB2] 证不出 + source image → 普通图像"},
+        {"AwIjBwABAwAAAAAAAQAAAAAAAAA=", "", 1, 0, "[IB3] 证不出、没有 source → 普通图像（老结果）"},
+        {"AwIjBwABAwAAAAAAAQAAAAAAAAA=", "\"source\":\"texture\",", 0, 0, "[IB4] 别的 source → 拒"},
+        {NULL, "\"source\":\"image\",", 1, 1, "[IB5] SPIR-V Dim=Buffer 证出缓冲（盖过 source image）"},
+        {NULL, "\"source\":\"buffer-image\",", 1, 0, "[IB6] SPIR-V Dim=2D 证出普通图像（盖过 source buffer-image）"},
+    };
+    for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+        const char *sp = c[k].spirv ? c[k].spirv : k == 4 ? k_spirv_img_buffer : k_spirv_img_2d;
+        char json[4096], why[192] = ""; struct nvn_vk_compute_program p; memset(&p, 0, sizeof p);
+        int n = snprintf(json, sizeof json,
+            "{\"schema\":\"s2a-direct-program-v1\",\"content\":{"
+            "\"contract\":\"s2a-direct-program-content-v1\",\"kind\":\"compute\","
+            "\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],"
+            "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],"
+            "\"bindings\":[{\"stage\":\"cs\",\"kind\":\"image\",%s\"set\":3,\"binding\":0,\"slot\":76,\"count\":1}],"
+            "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}", sp, c[k].source);
+        int rc = n > 0 && (size_t)n < sizeof json ? nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, &p, why, sizeof why) : -1;
+        if (c[k].ok) ck_true(c[k].label, rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 3 && p.bindings[0].tex_slot == 2 &&
+                             p.bindings[0].texel_buffer == c[k].tb, c[k].tb ? "接受、图像槽 2、texel_buffer 1" : "接受、图像槽 2、texel_buffer 0");
+        else ck_true(c[k].label, rc != 0 && strstr(why, "unknown image source"), "拒绝：unknown image source");
+        if (rc == 0) nvn_vk_program_free_compute(&p);
+    }
+}
+
+// v2 结果骨架（整池数组只在 v2 里出现）：bindings 由用例给原文
+static int parse_v2_case(const char *bindings, struct nvn_vk_compute_program *p, char *why, size_t why_size) {
+    char json[8192];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v2\",\"content\":{"
+        "\"contract\":\"s2a-direct-program-content-v2\",\"kind\":\"compute\","
+        "\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],"
+        "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],\"bindings\":[%s],"
+        "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}", k_spirv, bindings);
+    memset(p, 0, sizeof *p);
+    if (n <= 0 || (size_t)n >= sizeof json) { snprintf(why, why_size, "test fixture JSON does not fit"); return -1; }
+    return nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, p, why, why_size);
+}
+
+// 整池数组（#1594 片 8：编译器 ResolvePoolSlots 给 cs 的回退，pool:"texture" / "sampler"，count = 池长）：
+//   接受口径与图形阶段同一份合同（只认 v2 贴图绑定、count 2..65534、不带槽位来源），计算侧另要求 stage 是 cs、不带存储来源 / 每组字节数；
+//   不带 pool 的大数组仍按原样拒（count > 64 报 ARRAY_UNSUPPORTED 带 stage / 长度；2..64 报「arrays are unsupported」）
+static void case_pool(void) {
+    group("[P] 整池数组 pool 绑定（stage cs）");
+    static const char tex_pool[] = "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":8448,\"pool\":\"texture\"}";
+    static const char samp_pool[] = "{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":1,\"count\":1280,\"pool\":\"sampler\"}";
+    struct nvn_vk_compute_program p; char why[256] = "", b[1024];
+    // 真实形状：支持块 + 贴图池 + 采样器池 + 一条普通贴图 + 三维存储图像 + 存储缓冲（池绑定之后的绑定下标不能错位）
+    snprintf(b, sizeof b,
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},%s,%s,"
+        "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":2,\"slot\":8,\"count\":1},"
+        "{\"stage\":\"cs\",\"kind\":\"image\",\"set\":3,\"binding\":0,\"slot\":72,\"count\":1},"
+        "{\"stage\":\"cs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,\"rw\":false,\"cbSlot\":0,\"cbOffset\":832,\"nvnSlot\":3}",
+        tex_pool, samp_pool);
+    int rc = parse_v2_case(b, &p, why, sizeof why);
+    ck_true("[P1] 真实形状被接受", rc == 0 && p.binding_count == 6, why);
+    if (rc == 0) {
+        const struct fd_binding *t = &p.bindings[1], *s = &p.bindings[2];
+        ck_true("[P1] 贴图池：kind 2、pool 1、count 8448、set 2 / binding 0", t->kind == 2 && t->pool == 1 && t->count == 8448 && t->set == 2 && t->binding == 0, "字段");
+        ck_true("[P1] 贴图池：stage cs / 阶段号 5、没有任何槽位", !strcmp(t->stage, "cs") && t->stage_idx == 5 && t->slot == -1 && t->tex_slot == -1 && t->samp_slot == -1 && t->ubo_slot == -1, "字段");
+        ck_true("[P1] 采样器池：kind 2、pool 2、count 1280、set 2 / binding 1", s->kind == 2 && s->pool == 2 && s->count == 1280 && s->set == 2 && s->binding == 1, "字段");
+        ck_true("[P1] 采样器池：stage cs / 阶段号 5、没有任何槽位", !strcmp(s->stage, "cs") && s->stage_idx == 5 && s->slot == -1 && s->tex_slot == -1 && s->samp_slot == -1, "字段");
+        ck_true("[P1] 池后的普通贴图：不是池、count 1、贴图槽 0", p.bindings[3].pool == 0 && p.bindings[3].count == 1 && p.bindings[3].tex_slot == 0, "字段");
+        ck_true("[P1] 池后的存储图像：kind 3、图像槽 0", p.bindings[4].kind == 3 && p.bindings[4].tex_slot == 0, "字段");
+        ck_true("[P1] 池后的存储缓冲：映射仍是 NVN 槽 3（storage 数组下标与绑定下标同步）", p.bindings[5].kind == 1 && p.storage[5].mapping == NVK_STORAGE_NVN && p.storage[5].index == 3, "字段");
+        nvn_vk_program_free_compute(&p);
+    }
+    // 池长边界：2 与 65534 接受；1、65535、0 拒绝
+    static const struct { unsigned count; int ok; } edge[] = {{2, 1}, {65534, 1}, {1, 0}, {65535, 0}, {0, 0}};
+    for (unsigned k = 0; k < sizeof edge / sizeof edge[0]; k++) {
+        char lab[96];
+        snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":%u,\"pool\":\"texture\"}", edge[k].count);
+        why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
+        snprintf(lab, sizeof lab, "[P2] 池长 %u %s", edge[k].count, edge[k].ok ? "接受" : "拒绝");
+        ck_true(lab, edge[k].ok ? rc == 0 && p.bindings[0].count == edge[k].count : (rc != 0 && why[0] && (edge[k].count ? strstr(why, "pool array") != NULL : strstr(why, "count") != NULL)), why);
+        nvn_vk_program_free_compute(&p);
+    }
+    // 不带 pool 的数组：行为与以前一致（这条是「放开 pool 没连带放开普通大数组」的对照）
+    snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":65}");
+    why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
+    ck_true("[P3] 无 pool 的 65 项数组：ARRAY_UNSUPPORTED，原因带 stage 与长度", rc == NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "stage cs descriptor array length=65 exceeds 64"), why);
+    snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"count\":2}");
+    why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
+    ck_true("[P3] 无 pool 的 2 项数组：拒绝「arrays are unsupported」", rc != 0 && rc != NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "descriptor arrays are unsupported"), why);
+    // v1 结果带 pool：拒
+    snprintf(b, sizeof b, "%s", tex_pool);
+    why[0] = 0; rc = parse_case(b, "[]", "[]", &p, why, sizeof why);
+    ck_true("[P4] v1 结果带 pool 被拒、原因写 v2", rc != 0 && strstr(why, "v2"), why);
+    nvn_vk_program_free_compute(&p);
+    // 形状不对：整份拒，原因都带 "pool array"
+    static const struct { const char *label, *binding; } bad[] = {
+        {"[P5] pool 值既不是 texture 也不是 sampler", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"image\"}"},
+        {"[P5] pool 值不是字符串", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":7}"},
+        {"[P5] 池绑定是存储缓冲", "{\"stage\":\"cs\",\"kind\":\"storage\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定是统一缓冲", "{\"stage\":\"cs\",\"kind\":\"uniform\",\"set\":2,\"binding\":0,\"count\":8,\"slot\":3,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定是存储图像", "{\"stage\":\"cs\",\"kind\":\"image\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定是支持块", "{\"stage\":\"program\",\"kind\":\"support\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定的 stage 是 vs", "{\"stage\":\"vs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定缺 stage", "{\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 slot", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"slot\":8,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 samp_slot", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"samp_slot\":3,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 constSampler", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"constSampler\":263,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 uboSlot", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"uboSlot\":2,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 uboOffset", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"uboOffset\":160,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 uboHandle", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"uboHandle\":true,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 bytesPerGroup", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"bytesPerGroup\":4,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 rw", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"rw\":false,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 cbSlot", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"cbSlot\":0,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 cbOffset", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"cbOffset\":784,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 nvnSlot", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"nvnSlot\":0,\"pool\":\"texture\"}"},
+        {"[P5] 池绑定带 uboPtr", "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"count\":8,\"uboPtr\":true,\"pool\":\"texture\"}"},
+    };
+    for (unsigned k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        why[0] = 0; rc = parse_v2_case(bad[k].binding, &p, why, sizeof why);
+        ck_true(bad[k].label, rc != 0 && rc != NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "pool array"), why);
+        nvn_vk_program_free_compute(&p);
+    }
+    // 同一 set / binding 上的两条池绑定：重复，拒
+    snprintf(b, sizeof b, "%s,%s", tex_pool, tex_pool);
+    why[0] = 0; rc = parse_v2_case(b, &p, why, sizeof why);
+    ck_true("[P6] 同 set / binding 的两条池绑定被拒为重复", rc != 0 && strstr(why, "duplicate compute binding"), why);
+    nvn_vk_program_free_compute(&p);
+}
+
 int main(void) {
+    case_spill();
+    case_pool();
+    case_image_buffer();
     case_accept_nvn();
     case_accept_ubo_ptr();
     case_accept_ubo_address();
@@ -467,6 +645,231 @@ int main(void) {
     case_reject_storage();
     case_reads_null();
     case_reads_reject_non_array();
+    {
+        struct nvn_vk_compute_program p; char why[192] = "";
+        int rc = parse_case("{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":0,\"count\":524288}", "[]", "[]", &p, why, sizeof why);
+        ck_true("large compute array rejected with exact stage/count", rc == NVK_PROGRAM_ARRAY_UNSUPPORTED && strstr(why, "524288") && strstr(why, "cs"), why);
+        nvn_vk_program_free_compute(&p);
+    }
+
+    {
+        char json[4096], why[192] = ""; struct nvn_vk_compute_program p;
+        int n = snprintf(json, sizeof json,
+            "{\"schema\":\"s2a-direct-program-v2\",\"content\":{"
+            "\"contract\":\"s2a-direct-program-content-v2\",\"kind\":\"compute\","
+            "\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],"
+            "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],"
+            "\"bindings\":[{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":344,\"samp_slot\":127,\"count\":1}],"
+            "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}", S2A_TEST_COMP_1);
+        int rc = nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, &p, why, sizeof why);
+        ck_true("compute v2 separate maximum slots", rc == 0 && p.binding_count == 1 && p.bindings[0].tex_slot == 255 && p.bindings[0].samp_slot == 127, why);
+        nvn_vk_program_free_compute(&p);
+    }
+
+    // #1594 片 7：类型 3 句柄（常量采样器）的 c2 形态计算侧接了，合同同图形片 2：v2、单个贴图、slot = c2 分离贴图表的偶数字 90..344、
+    //   constSampler 0..4095，没有 samp_slot / uboSlot / uboOffset / uboHandle / sampler。映射：tex_slot = 128 + (slot − 90) / 2、
+    //   samp_src = FD_SAMP_ID、samp_val = 池下标、samp_pool = 1（回放要加池起点）、samp_slot = −1（不进 c2 采样器表）、tex_ubo = 0。
+    {
+        static const struct { int slot, sampler; } ok[] = { {90, 257}, {344, 0}, {90, 4095}, {128, 7} };
+        for (unsigned k = 0; k < sizeof ok / sizeof ok[0]; k++) {
+            char b[160], why[192] = "", what[96]; struct nvn_vk_compute_program p;
+            snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":%d,\"constSampler\":%d,\"count\":1}", ok[k].slot, ok[k].sampler);
+            int rc = parse_cs_one(2, b, &p, why, sizeof why);
+            snprintf(what, sizeof what, "compute v2 constant sampler slot %d / index %d is accepted and mapped", ok[k].slot, ok[k].sampler);
+            ck_true(what, rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 2 && p.bindings[0].tex_slot == 128 + (ok[k].slot - 90) / 2 &&
+                    p.bindings[0].samp_slot == -1 && p.bindings[0].samp_src == FD_SAMP_ID && p.bindings[0].samp_val == ok[k].sampler &&
+                    p.bindings[0].samp_pool == 1 && p.bindings[0].tex_ubo == 0 && p.bindings[0].count == 1, why);
+            nvn_vk_program_free_compute(&p);
+        }
+        // 同一个程序里：两个常量采样器各带各的、再加一个 c2 采样器槽的分离采样器与一个没有任何采样器字段的直读 c2 分离贴图项，互不串味
+        char why[192] = ""; struct nvn_vk_compute_program p;
+        int rc = parse_cs_one(2,
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":257,\"count\":1},"
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":1,\"slot\":100,\"constSampler\":259,\"count\":1},"
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":2,\"slot\":110,\"samp_slot\":5,\"count\":1},"
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":3,\"slot\":120,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v2 mixed constant / separate / plain c2 texture entries stay independent",
+                rc == 0 && p.binding_count == 4 &&
+                p.bindings[0].tex_slot == 128 && p.bindings[0].samp_src == FD_SAMP_ID && p.bindings[0].samp_val == 257 && p.bindings[0].samp_pool == 1 &&
+                p.bindings[1].tex_slot == 133 && p.bindings[1].samp_src == FD_SAMP_ID && p.bindings[1].samp_val == 259 && p.bindings[1].samp_pool == 1 &&
+                p.bindings[2].tex_slot == 138 && p.bindings[2].samp_slot == 5 && p.bindings[2].samp_src == FD_SAMP_NONE && p.bindings[2].samp_pool == 0 &&
+                p.bindings[3].tex_slot == 143 && p.bindings[3].samp_slot == -1 && p.bindings[3].samp_src == FD_SAMP_NONE && p.bindings[3].samp_pool == 0, why);
+        nvn_vk_program_free_compute(&p);
+    }
+    // #1594 片 10：类型 3 句柄的游戏 UBO 形态（贴图字在游戏常量缓冲里）计算侧也接了，合同同图形片 3：v2、单个贴图、平铺的 uboSlot（0..15 = cbuf − 3）/
+    //   uboOffset（0..65535、4 字节对齐）+ constSampler 0..4095，没有 slot / samp_slot / uboHandle / sampler。映射：tex_ubo = 1、tex_u = {uboSlot, uboOffset}、
+    //   tex_slot = −1、samp_src = FD_SAMP_ID、samp_val = 池下标、samp_pool = 1、samp_slot = −1。
+    {
+        static const struct { int ubo, off, sampler; } okq[] = { {2, 160, 260}, {0, 0, 0}, {15, 65532, 4095}, {3, 160, 262} };
+        for (unsigned k = 0; k < sizeof okq / sizeof okq[0]; k++) {
+            char b[192], why[192] = "", what[128]; struct nvn_vk_compute_program p;
+            snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":%d,\"uboOffset\":%d,\"constSampler\":%d,\"count\":1}", okq[k].ubo, okq[k].off, okq[k].sampler);
+            int rc = parse_cs_one(2, b, &p, why, sizeof why);
+            snprintf(what, sizeof what, "compute v2 UBO %d +%d with constant sampler %d is accepted and mapped", okq[k].ubo, okq[k].off, okq[k].sampler);
+            ck_true(what, rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 2 && p.bindings[0].tex_slot == -1 && p.bindings[0].slot == -1 &&
+                    p.bindings[0].tex_ubo == 1 && p.bindings[0].tex_u.slot == okq[k].ubo && p.bindings[0].tex_u.offset == okq[k].off &&
+                    p.bindings[0].samp_slot == -1 && p.bindings[0].samp_src == FD_SAMP_ID && p.bindings[0].samp_val == okq[k].sampler &&
+                    p.bindings[0].samp_pool == 1 && p.bindings[0].count == 1, why);
+            nvn_vk_program_free_compute(&p);
+        }
+        // 同一个程序里：UBO 形态、c2 常量采样器形态、c2 采样器槽形态各带各的，互不串味（tex_ubo 只在第一项）
+        char why[192] = ""; struct nvn_vk_compute_program p;
+        int rc = parse_cs_one(2,
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":260,\"count\":1},"
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":1,\"slot\":100,\"constSampler\":259,\"count\":1},"
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":2,\"slot\":110,\"samp_slot\":5,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v2 mixed UBO-word / c2 constant / separate texture entries stay independent",
+                rc == 0 && p.binding_count == 3 &&
+                p.bindings[0].tex_ubo == 1 && p.bindings[0].tex_slot == -1 && p.bindings[0].tex_u.slot == 2 && p.bindings[0].tex_u.offset == 160 && p.bindings[0].samp_val == 260 && p.bindings[0].samp_pool == 1 &&
+                p.bindings[1].tex_ubo == 0 && p.bindings[1].tex_slot == 133 && p.bindings[1].samp_val == 259 && p.bindings[1].samp_pool == 1 &&
+                p.bindings[2].tex_ubo == 0 && p.bindings[2].tex_slot == 138 && p.bindings[2].samp_slot == 5 && p.bindings[2].samp_src == FD_SAMP_NONE && p.bindings[2].samp_pool == 0, why);
+        nvn_vk_program_free_compute(&p);
+    }
+    // 别的形态必须具名拒绝（why 含 constant sampler）——不能被当成「没有 samp_slot = 采样器取同字高位」而绑成错的采样器：
+    //   池下标越界 / 负 / 非整数 / 非数字、缺 slot、奇字、表外（分离贴图表之前 / 之后）、与 samp_slot / UBO 来源 / uboHandle / sampler 对象并存、
+    //   不是贴图；游戏 UBO 形态（片 10 接了）的 uboSlot / uboOffset 越界 / 不对齐 / 缺一半、池下标越界、与别的来源并存。数组由「描述符数组」的老拒绝挡在前面。
+    {
+        static const char *const bad[] = {
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":4096,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":-1,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":1.5,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":\"7\",\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"constSampler\":3,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":91,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":88,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":346,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":8,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"samp_slot\":3,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"uboSlot\":1,\"uboOffset\":1024,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":16,\"uboOffset\":160,\"constSampler\":260,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":65536,\"constSampler\":260,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":162,\"constSampler\":260,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"constSampler\":260,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboOffset\":160,\"constSampler\":260,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":4096,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":-1,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":-4,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"samp_slot\":3,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":7,\"uboHandle\":{\"slot\":2,\"offset\":160},\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":7,\"sampler\":{\"source\":\"id\",\"id\":3},\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"image\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"uniform\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":7,\"uboHandle\":{\"slot\":2,\"offset\":160},\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":7,\"sampler\":{\"source\":\"id\",\"id\":3},\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"image\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":7,\"count\":1}",
+            "{\"stage\":\"cs\",\"kind\":\"uniform\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":7,\"count\":1}",
+        };
+        for (unsigned k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+            char why[192] = "", what[96]; struct nvn_vk_compute_program p;
+            int rc = parse_cs_one(2, bad[k], &p, why, sizeof why);
+            snprintf(what, sizeof what, "compute v2 constant sampler bad form %u is rejected by name", k);
+            ck_true(what, rc != 0 && strstr(why, "constant sampler"), why);
+            nvn_vk_program_free_compute(&p);
+        }
+        // v1 结果带 constSampler：形态再合法也拒（新字段按 v2 写，v1 宿主不认就整份拒）
+        char why[192] = ""; struct nvn_vk_compute_program p;
+        int rc = parse_cs_one(1, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":257,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v1 result with a constant sampler is rejected by name", rc != 0 && strstr(why, "constant sampler"), why);
+        nvn_vk_program_free_compute(&p);
+        rc = parse_cs_one(1, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":260,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v1 result with a UBO-word constant sampler is rejected by name", rc != 0 && strstr(why, "constant sampler"), why);
+        nvn_vk_program_free_compute(&p);
+        // 没有 constSampler 的 UBO 形态（组合句柄在游戏 UBO 里，采样器取同字高位）：计算侧仍不接（这一片只接常量采样器）
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v2 UBO-word texture without a constant sampler is still rejected", rc != 0, why);
+        nvn_vk_program_free_compute(&p);
+        // 数组：老的「描述符数组」拒绝在前面（本片不放开）
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":257,\"count\":2}", &p, why, sizeof why);
+        ck_true("compute v2 constant sampler array is still rejected", rc != 0 && strstr(why, "array"), why);
+        nvn_vk_program_free_compute(&p);
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"uboSlot\":2,\"uboOffset\":160,\"constSampler\":260,\"count\":2}", &p, why, sizeof why);
+        ck_true("compute v2 UBO-word constant sampler array is rejected", rc != 0 && strstr(why, "array"), why);
+        nvn_vk_program_free_compute(&p);
+        // 字段重复：唯一字段校验在前
+        rc = parse_cs_one(2, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":90,\"constSampler\":7,\"constSampler\":8,\"count\":1}", &p, why, sizeof why);
+        ck_true("compute v2 duplicated constSampler field is rejected", rc != 0, why);
+        nvn_vk_program_free_compute(&p);
+    }
+
+    // 计算结果是「程序」级文档：超过 1 MiB（描述文件上限）的合法结果要接；超过程序结果上限（64 MiB，同跨局缓存单条）的拒，原因带大小
+    {
+        static const uint8_t head[20] = {0x03, 0x02, 0x23, 0x07, 0x00, 0x01, 0x03, 0x00, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0};
+        const size_t spv_bytes = (size_t)3 << 19;   // 1.5 MiB 的 SPIR-V（头 + 0 字；解析器只核头与对齐）
+        uint8_t *spv = calloc(1, spv_bytes); memcpy(spv, head, sizeof head);
+        static const char t64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        size_t b64n = (spv_bytes + 2) / 3 * 4; char *b64 = malloc(b64n + 1), *q = b64;
+        for (size_t i = 0; i < spv_bytes; i += 3) {
+            uint32_t v = (uint32_t)spv[i] << 16 | (i + 1 < spv_bytes ? (uint32_t)spv[i + 1] << 8 : 0) | (i + 2 < spv_bytes ? spv[i + 2] : 0);
+            *q++ = t64[v >> 18 & 63]; *q++ = t64[v >> 12 & 63]; *q++ = i + 1 < spv_bytes ? t64[v >> 6 & 63] : '='; *q++ = i + 2 < spv_bytes ? t64[v & 63] : '=';
+        }
+        *q = 0;
+        size_t cap = b64n + 1024; char *json = malloc(cap), why[192] = ""; struct nvn_vk_compute_program p;
+        int n = snprintf(json, cap,
+            "{\"schema\":\"s2a-direct-program-v1\",\"content\":{"
+            "\"contract\":\"s2a-direct-program-content-v1\",\"kind\":\"compute\","
+            "\"hasUnalignedStorageBuffer\":false,\"c0Reads\":[],"
+            "\"stages\":[{\"stage\":\"cs\",\"spirv\":\"%s\"}],\"bindings\":[],"
+            "\"supportLayout\":{\"requiredSize\":2608},\"supportReads\":[]}}", b64);
+        int rc = nvn_vk_program_parse_compute((const uint8_t *)json, (size_t)n, &p, why, sizeof why);
+        ck_true("compute result larger than 1 MiB is accepted", n > (1 << 20) && rc == 0 && p.stage.spirv_bytes == spv_bytes, why);
+        if (rc == 0) nvn_vk_program_free_compute(&p);
+        free(json); free(b64); free(spv);
+        size_t over = (size_t)NVK_PROGRAM_RESULT_MAX_BYTES + 1;
+        char *big = malloc(over); memset(big, ' ', over); big[0] = '{'; big[over - 1] = '}';
+        why[0] = 0;
+        rc = nvn_vk_program_parse_compute((const uint8_t *)big, over, &p, why, sizeof why);
+        char want[64]; snprintf(want, sizeof want, "%zu bytes", over);
+        ck_true("compute result over the program limit is rejected with its size", rc != 0 && strstr(why, want) && strstr(why, "larger than"), why);
+        free(big);
+    }
+
+    // 立即句柄直接读 c2 分离贴图表的字（空轨 2nd 9000：cs 也有）：slot 90..344 偶、无 samp_slot → 分离贴图槽 128 + k；表外 / 奇字照旧拒
+    {
+        static const struct { int slot, ok, want; } sep[] = {{90, 1, 128}, {344, 1, 255}, {92, 1, 129}, {91, 0, 0}, {346, 0, 0}, {88, 0, 0}};
+        for (unsigned k = 0; k < sizeof sep / sizeof sep[0]; k++) {
+            char b[160], why[192] = ""; struct nvn_vk_compute_program p;
+            snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":%d,\"count\":1}", sep[k].slot);
+            int rc = parse_case(b, "[]", "[]", &p, why, sizeof why);
+            checks++;
+            if (sep[k].ok && !(rc == 0 && p.binding_count == 1 && p.bindings[0].tex_slot == sep[k].want && p.bindings[0].samp_slot == -1))
+                failf("compute direct separate texture", "slot %d 期望 接受、分离贴图槽 %d，真结果 rc=%d why=%s", sep[k].slot, sep[k].want, rc, why);
+            if (!sep[k].ok && !(rc != 0 && strstr(why, "compute texture slot outside recorded range")))
+                failf("compute direct separate texture", "slot %d 期望 拒绝，真结果 rc=%d why=%s", sep[k].slot, rc, why);
+            nvn_vk_program_free_compute(&p);
+        }
+    }
+
+    // 按贴图采样 c2 图像句柄表的字（空轨 2nd compute_atmosphere_scatter：slot 72）：72..86 偶、无 samp_slot → 贴图槽 32 + k（同 iOS tex_slot_h）；奇字、表外照旧拒
+    {
+        static const struct { int slot, ok, want; } it[] = {{72, 1, 32}, {74, 1, 33}, {86, 1, 39}, {73, 0, 0}, {88, 0, 0}};
+        for (unsigned k = 0; k < sizeof it / sizeof it[0]; k++) {
+            char b[160], why[192] = ""; struct nvn_vk_compute_program p;
+            snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":%d,\"count\":1}", it[k].slot);
+            int rc = parse_case(b, "[]", "[]", &p, why, sizeof why);
+            checks++;
+            if (it[k].ok && !(rc == 0 && p.binding_count == 1 && p.bindings[0].tex_slot == it[k].want && p.bindings[0].samp_slot == -1))
+                failf("compute texture from image table", "slot %d 期望 接受、贴图槽 %d，真结果 rc=%d why=%s tex_slot=%d", it[k].slot, it[k].want, rc, why, rc == 0 ? p.bindings[0].tex_slot : -99);
+            if (!it[k].ok && !(rc != 0 && strstr(why, "compute texture slot outside recorded range")))
+                failf("compute texture from image table", "slot %d 期望 拒绝，真结果 rc=%d why=%s", it[k].slot, rc, why);
+            nvn_vk_program_free_compute(&p);
+        }
+    }
+
+    // 计算阶段的图像：handleIndex 72..86 偶数 = 驱动 c2 图像句柄表第 0..7 槽（同 iOS C2_IMG），槽号 = (handleIndex−72)/2；表外拒绝并报 handleIndex
+    {
+        static const struct { int slot, ok, want; } img[] = {{72, 1, 0}, {86, 1, 7}, {71, 0, 0}, {88, 0, 0}, {74, 1, 1}};
+        for (unsigned k = 0; k < sizeof img / sizeof img[0]; k++) {
+            struct nvn_vk_compute_program p; char why[192] = "", b[160];
+            snprintf(b, sizeof b, "{\"stage\":\"cs\",\"kind\":\"image\",\"set\":3,\"binding\":0,\"slot\":%d,\"count\":1}", img[k].slot);
+            checks++;
+            int rc = parse_case(b, "[]", "[]", &p, why, sizeof why);
+            if (img[k].ok && !(rc == 0 && p.binding_count == 1 && p.bindings[0].kind == 3 && p.bindings[0].tex_slot == img[k].want))
+                failf("compute image slot", "handleIndex %d 期望 接受、图像槽 %d，真结果 rc=%d why=%s", img[k].slot, img[k].want, rc, why);
+            if (!img[k].ok && !(rc != 0 && strstr(why, "image handleIndex")))
+                failf("compute image slot", "handleIndex %d 期望 拒绝，真结果 rc=%d why=%s", img[k].slot, rc, why);
+            nvn_vk_program_free_compute(&p);
+        }
+    }
 
     if (fails) {
         printf("✗ direct_nvn_compute_storage: %d 处不符（共 %d 项检查）\n", fails, checks);

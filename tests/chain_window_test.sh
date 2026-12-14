@@ -8,7 +8,7 @@ git clone -q --shared "$R" "$T/r" && cd "$T/r" && git checkout -q "$(git -C "$R"
 cp "$R/translator/dmsh_chain_window.py" translator/   # 被测的是工作区这份
 W="python3 translator/dmsh_chain_window.py"; C="python3 translator/dmsh_chain.py"; H=graphics/nvn/gfx/nvn/dmsh_chain.h
 git add -A && git commit -qm base --allow-empty; base=$(git rev-parse HEAD); vbase=$($C)
-abi() { sed -i '' "s/^ABI = [0-9]*/ABI = $1/" translator/dmsh_chain.py; }
+abi() { sed -i.bak "s/^ABI = [0-9]*/ABI = $1/" translator/dmsh_chain.py && rm -f translator/dmsh_chain.py.bak; }   # -i.bak：GNU / BSD sed 都认（BSD 的 -i '' 在 GNU 下会把 '' 当脚本）
 # a：只改翻译器文件（不动 ABI）→ 不换链，--touches 照样列出改到的翻译文件
 git checkout -qb a && echo "// a" >> graphics/tools/direct/dsh/batch/BuildXlate.cs && $C --header > /dev/null && git commit -qam a   # 翻译器指纹输入（S2A.Dsh.csproj DshXfpInput）里的文件；Build.cs 是编排、不在
 out=$($W --touches "$base" a); rc=$?; ok 1 "$rc" "--touches 只改翻译器：退出码（不换链）"; ok "$vbase → $vbase" "$(echo "$out" | head -1)" "--touches 只改翻译器：前后链号不变"
@@ -26,7 +26,7 @@ ok "#define DMSH_CHAIN \"$vm\" #define DMSH_ABI 2" "$(grep '^#define' $H | tr '\
 git merge --abort 2>/dev/null; git reset -q --hard d
 # g：另一支把 ABI 改成 3 → dmsh_chain.py 也冲突 → --resolve 拒绝、头文件不动
 git checkout -q "$base" && git checkout -qb g && abi 3 && $C --header > /dev/null && git commit -qam g
-git checkout -q d && git merge -q g > /dev/null 2>&1; before=$(git show :3:$H 2>/dev/null | tail -1; cat $H | md5)
-$W --resolve > /dev/null; ok 1 $? "ABI 两边都改（链文件也冲突）：--resolve 拒绝"; ok "$before" "$(git show :3:$H 2>/dev/null | tail -1; cat $H | md5)" "拒绝时头文件不动"
+git checkout -q d && git merge -q g > /dev/null 2>&1; before=$(git show :3:$H 2>/dev/null | tail -1; git hash-object $H)
+$W --resolve > /dev/null; ok 1 $? "ABI 两边都改（链文件也冲突）：--resolve 拒绝"; ok "$before" "$(git show :3:$H 2>/dev/null | tail -1; git hash-object $H)" "拒绝时头文件不动"
 git merge --abort 2>/dev/null
 echo "换链窗口单测：${n} 项，失败 ${bad} 项"; [ $bad = 0 ]

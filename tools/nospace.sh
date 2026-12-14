@@ -13,3 +13,9 @@ s2a_nospace() {
   [ "$(readlink "$l" 2> /dev/null)" = "$p" ] || ln -sfn "$p" "$l" || return 1
   printf '%s\n' "$l"
 }
+# s2a_ascii_tmpdir：TMPDIR 含非 ASCII 字符就改用 /tmp（xcodebuild 在 TMPDIR 带中文时自己崩掉：Trace/BPT trap 5、没有一行 error，
+#   11-30 拆开试过：只换 TMPDIR 崩，-derivedDataPath 带中文不崩；玩家的 TMPDIR 是 /var/folders/…，只有把 TMPDIR 指到中文目录的人会碰上）。
+#   起 xcodebuild 的入口（pack/shell_build.sh、pack/ensure_profile.sh）开头调一次；TMPDIR 全是 ASCII 或没设时什么都不变
+s2a_ascii_tmpdir() {
+  case ${TMPDIR:-} in *[!\ -~]*) export TMPDIR=/tmp;; esac
+}

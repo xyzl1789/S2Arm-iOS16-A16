@@ -39,7 +39,9 @@ int32_t AAudioStream_getFramesPerBurst(AAudioStream *s) { (void)s;return 192; }
 int32_t AAudioStream_setBufferSizeInFrames(AAudioStream *s,int32_t n) { (void)s;return n; }
 int32_t AAudioStream_getXRunCount(AAudioStream *s) { (void)s;return 0; }
 int32_t AAudioStream_getBufferSizeInFrames(AAudioStream *s) { (void)s;return 384; }
+int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream *s) { (void)s;return 1920; }
 int32_t AAudioStream_getSharingMode(AAudioStream *s) { (void)s;return 1; }
+int32_t AAudioStream_getPerformanceMode(AAudioStream *s) { (void)s;return 1; }
 aaudio_result_t AAudioStream_requestStart(AAudioStream *s) { (void)s;return AAUDIO_OK; }
 aaudio_result_t AAudioStream_requestPause(AAudioStream *s) { (void)s;return AAUDIO_OK; }
 aaudio_result_t AAudioStream_requestStop(AAudioStream *s) { (void)s;return AAUDIO_OK; }

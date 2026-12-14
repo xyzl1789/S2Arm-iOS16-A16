@@ -39,7 +39,10 @@ static class Program
         reply = "{\"version\":1,\"type\":\"software-keyboard\",\"status\":\"unsupported\"}"; Reject(() => Show(out _));
         reply = "{}"; Reject(() => Show(out _));
         reply = "{\"version\":1,\"type\":\"software-keyboard\",\"status\":\"ok\",\"text\":\"\"}"; Reject(() => Show(out _));
-        Reject(() => Show(out _, 4)); Reject(() => Show(out _, 0, 13, 12)); Reject(() => Show(out _, 0, 1, 1025));
+        // 数字 / ASCII 之外的模式（Alphabet、各语言组、还没列出的）一律照常弹全键盘，不再失败关闭（#2584：命名页 mode 8 卡死）
+        reply = "{\"version\":1,\"type\":\"software-keyboard\",\"status\":\"ok\",\"text\":\"测试😀\"}";
+        foreach (uint m in new uint[] { 4, 6, 7, 8, 9, 10 }) Check(Show(out value, m) && value == "测试😀");
+        Reject(() => Show(out _, 0, 13, 12)); Reject(() => Show(out _, 0, 1, 1025));
         Check(AndroidKeyboard.Valid("中文😀", 1, 4, 0));
         Check(!AndroidKeyboard.Valid("中文😀", 1, 3, 0));
         Check(!AndroidKeyboard.Valid("x\0", 0, 8, 0));

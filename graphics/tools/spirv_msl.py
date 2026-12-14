@@ -45,6 +45,26 @@ def metal_cmd(sdk, tool, *args):
     return ['xcrun', '-sdk', sdk, tool, *[str(a) for a in args]]
 
 
+def metal_run(cmd, work, **kw):
+    """跑 metal_cmd 给的命令。Windows 版 metal.exe / metallib.exe 会把参数里的空格再拆开（#257），metallib.exe 还按 ANSI 代码页开文件、
+    路径里有非 ASCII 字符就「LLVM ERROR: Error opening」（11-09 外部报告：中文用户名，Windows 出包机实测中文绝对路径失败、工作目录 + 相对路径通过）。
+    所以 Windows 上工作目录设成 work（调用方的临时目录，输入 / 输出都放在它下面），work 下的绝对路径一律改成相对路径；改完仍含空格或非 ASCII 就报错，
+    不交给编译器（同 graphics/tools/direct/dsh/batch/Build.cs WinRelative）。Mac 原样跑"""
+    if os.name != 'nt':
+        return subprocess.run(cmd, **kw)
+    out = [cmd[0]]
+    for a in cmd[1:]:
+        a = str(a)
+        if os.path.isabs(a):
+            r = os.path.relpath(a, work)
+            if not r.startswith('..'):
+                a = r
+        if any(ch == ' ' or ord(ch) > 127 for ch in a):
+            raise ValueError(f'Metal 编译器（Windows 版）不认带空格或非 ASCII 字符的路径，而 {a} 不在工作目录 {work} 下，没法改成相对路径')
+        out.append(a)
+    return subprocess.run(out, cwd=work, **kw)
+
+
 def red(msg):
     sys.exit("[RED] " + msg)
 
@@ -167,14 +187,30 @@ def translate(
     varying_names=False,
     dual_source=True,
     texture_1d_as_2d=True,
+    ios16=False,
 ):
-    data = open(path, "rb").read()
+    # 按路径读经 romfs_list（spirv_files 给的 RomFS 路径：RomFS 不落散文件、只有镜像时从镜像读；采集目录等盘上文件同 open）
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "nvn", "tools"))
+    import romfs_list
+    data = romfs_list.read_file(path)
     if len(data) % 4:
         red(f"{path}: SPIR-V length {len(data)} is not a multiple of 4")
     key = key or hashlib.sha256(data).hexdigest()[:16]  # of the game's words, which the host hashes
     name = entry_name or f"vk_{key}"
     stem = entry_name or key
-    words = fix_bindings(fix_strides(list(struct.unpack(f"<{len(data) // 4}I", data))), path)
+    words = list(struct.unpack(f"<{len(data) // 4}I", data))
+    if ios16:
+        # 3.0 下 SPIRV-Cross 会额外声明宿主没有绑定的原子缓冲。只查指令头，跳过字面量。
+        i = 5
+        while i < len(words):
+            count = words[i] >> 16
+            if not count or count > len(words) - i:
+                red(f"{path}: SPIR-V 指令长度无效")
+            if words[i] & 0xffff == 60:
+                red(f"{path}: MSL 3.0 不支持原生图像原子操作（OpImageTexelPointer）")
+            i += count
+        stem += ".ios16"
+    words = fix_bindings(fix_strides(words), path)
     src_spv = os.path.join(tmp, stem + ".in.spv")
     open(src_spv, "wb").write(struct.pack(f"<{len(words)}I", *words))
     refl = json.loads(
@@ -244,7 +280,7 @@ def translate(
         spv,
         "--msl",
         "--msl-version",
-        "30100",  # MSL 3.1, same as the direct NVN chain and the generic renderer: image atomics are native (2.3 emulates them with an extra buffer the host never binds; audit #1534 P1-66)
+        "30000" if ios16 else "30100",
         "--msl-decoration-binding",
         *(["--msl-texture-1d-as-2d"] if texture_1d_as_2d else []),
         "--rename-entry-point",

@@ -2,7 +2,7 @@
 # 出包·共享·系统数据阶段（J07 #183）：pack/stages/sysdata.sh <款>
 # 对外入口只转发；阶段逻辑与 main 同步，只有 H 改为 pack/ 父目录。
 # 把服务层要的系统数据放进产物根 systemdata/（游戏数据目录的一部分，iOS 上随资源包走）：
-#   systemdata/fonts/   共享字体 .bfttf（文件名同 Ryujinx），缺省开源替代字体（来源规则见下面 open_fonts 处）；任天堂原版只在显式给 S2A_FONTS 时用，不进仓库、只进包
+#   systemdata/fonts/   共享字体 .bfttf（文件名同 Ryujinx），缺省开源替代字体（来源规则见下面 s2a_open_fonts 处）；任天堂原版只在显式给 S2A_FONTS 时用，不进仓库、只进包
 #   systemdata/010000000000080E/   时区数据：已有真系统数据就保留，否则从钉版 IANA 源码生成；来源变化时重新生成
 #   systemdata/<号>/   其它系统数据（Mii 资源 0802、屏蔽词 0823 等）：每款都提供，不按款判断（10-25 维护者：逐款需求表漏登 0823，数码宝贝港版起局 Break）。
 #                      pack/sysdata_need.py 逐号：产物根有真的就留；玩家系统数据目录 S2A_SYSDATA（一键出包 --sysdata）有就拷真的；都没有就由 pack/sysdata_synth.py
@@ -32,19 +32,10 @@ fi
 # 共享字体（维护者 10-30 拍板：缺省用开源替代字体，任天堂原版只在显式给 S2A_FONTS / 一键出包 --fonts 时用）：
 #   S2A_FONTS → 装着的 S2Arm.app 自带 Contents/Resources/Fonts（S2A_APP_FONTS_DIRS 可换，单测用）→ 开源字体产物目录 S2A_OPENFONTS_DIR（缺省 <运行根>/s2arm/openfonts，运行根 = S2A_RUN_ROOT，缺省 ~/.s2arm/run）；
 #   产物目录的生成器戳（.generator.sha256，同 launchers/macos/build_app.py）与 pack/fonts/make_open_fonts.py 不符或不满 7 个就现做：临时目录做完再换进位，并发出包不撞
-open_fonts() {
-  local d=${S2A_OPENFONTS_DIR:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/openfonts} gen=$R/pack/fonts/make_open_fonts.py h t
-  h=$(shasum -a 256 "$gen" | cut -d' ' -f1)
-  ok() { [ "$(cat "$d/.generator.sha256" 2> /dev/null)" = "$h" ] && [ "$(ls "$d"/*.bfttf 2> /dev/null | wc -l)" -eq 7 ]; }
-  ok && { echo "$d"; return 0; }
-  t=$d.tmp.$$; rm -rf "$t"; echo "  共享字体：现做开源替代字体（${d}，生成器 ${h:0:8}）" >&2
-  "${S2A_PYTHON:-python3}" "$gen" "$t" >&2 || { rm -rf "$t"; return 1; }
-  echo "$h" > "$t/.generator.sha256"
-  ok && { rm -rf "$t"; echo "$d"; return 0; }   # 并发的另一份出包先做好了
-  rm -rf "$d" && mv "$t" "$d" || { rm -rf "$t"; return 1; }; echo "$d"; }
+source "$H/fonts/open_fonts.sh"   # s2a_open_fonts：开源替代字体产物目录（与 pack/onphone/sysdata_template.sh 共用）
 if [ -n "${S2A_FONTS:-}" ]; then FS=$S2A_FONTS
 else FS=$(for f in ${S2A_APP_FONTS_DIRS:-/Applications/S2Arm.app/Contents/Resources/Fonts "$HOME/Applications/S2Arm.app/Contents/Resources/Fonts"}; do ls "$f"/*.bfttf > /dev/null 2>&1 && { echo "$f"; break; }; done)
-  [ -n "$FS" ] || FS=$(open_fonts) || { echo "【红】$G 开源替代字体做不出来：生成器依赖装好再出（${S2A_PYTHON:-python3} -m pip install -r pack/fonts/requirements.txt），或一键出包给 --fonts <目录>"; exit 1; }
+  [ -n "$FS" ] || FS=$(s2a_open_fonts "$R") || { echo "【红】$G 开源替代字体做不出来：生成器依赖装好再出（${S2A_PYTHON:-python3} -m pip install -r pack/fonts/requirements.txt），或一键出包给 --fonts <目录>"; exit 1; }
 fi
 F=$(cd "$FS" && pwd -P) || { echo "【红】没有共享字体目录（${FS}）"; exit 1; }
 ls "$F"/*.bfttf > /dev/null 2>&1 || { echo "【红】$F 里没有 .bfttf"; exit 1; }
@@ -61,10 +52,16 @@ fonts_ok "$CUR" && tz_up "$CUR" && [ "$tz_stale" = 0 ] && [ -z "$CP$SY" ] \
   && { echo "🟢 $G 系统数据已齐，跳过"; exit 0; }
 TAG=sys-$(cd "$F" && ls *.bfttf | xargs shasum -a 256 | shasum -a 256 | cut -c1-8)-tz${TZ_KEY}${CP:+-sd}${SY:+-syn}
 TAG=$(root_tag "$G" "$TAG"); W=$(root_begin "$G" "$TAG") || exit 1
-_root_rm "$W/systemdata/fonts"; mkdir -p "$W/systemdata/fonts" && _root_cp "$F"/*.bfttf "$W/systemdata/fonts/" || { root_abort "$G" "$TAG"; echo "【红】拷字体失败"; exit 1; }
+_root_rm "$W/systemdata/fonts"
+COPY_ERR=
+if ! mkdir -p "$W/systemdata/fonts" || ! root_copy 字体 "$F"/*.bfttf "$W/systemdata/fonts/"; then
+  root_abort "$G" "$TAG"
+  echo "【红】拷字体失败：$(printf '%s' "${COPY_ERR:-建字体目录失败}" | tr '\n' ' ')"
+  exit 1
+fi
 if [ "$tz_stale" = 1 ]; then _root_rm "$(tz "$W")"; fi
 if [ -z "$(tz "$W")" ]; then
-  bash "$R/services/systemdata/make_tzdata.sh" "$W/systemdata/010000000000080E" > "$W/tz.log" 2>&1 || { root_abort "$G" "$TAG"; echo "【红】生成时区数据失败（$(tail -1 "$W/tz.log")）"; exit 1; }
+  bash "$R/services/systemdata/make_tzdata.sh" "$W/systemdata/010000000000080E" > "$W/tz.log" 2>&1 || { e=$(grep -v '^[[:space:]]*$' "$W/tz.log" 2> /dev/null | tail -3 | tr '\n' ' '); root_abort "$G" "$TAG"; echo "【红】生成时区数据失败（${e:-tz.log 无输出}）"; exit 1; }   # 先取原因再撤根（#816：撤根删了 tz.log，原先括号里总是空的）
   printf 's2a-tzdata-source %s\n' "$TZ_ID" >> "$W/tz.log"
   how=生成
 else
@@ -73,7 +70,14 @@ else
 fi
 while IFS=$'\t' read -r id src; do
   [ -n "$id" ] || continue
-  _root_rm "$W/systemdata/$id"; rm -f "$W/systemdata/$id.synth"; _root_cp -R "$src" "$W/systemdata/$id" || { root_abort "$G" "$TAG"; echo "【红】拷系统数据 $id 失败（${src}）"; exit 1; }
+  dst=$W/systemdata/$id
+  _root_rm "$dst"
+  rm -f "$dst.synth"
+  if ! root_copy "系统数据 $id" -R "$src" "$dst"; then
+    root_abort "$G" "$TAG"
+    echo "【红】拷系统数据 $id 失败：$(printf '%s' "$COPY_ERR" | tr '\n' ' ')"
+    exit 1
+  fi
 done <<< "$CP"
 for id in $SY; do
   _root_rm "$W/systemdata/$id"; e=$(python3 "$H/sysdata_synth.py" "$id" "$W/systemdata/$id" 2>&1) && echo "合成：pack/sysdata_synth.py $id" > "$W/systemdata/$id.synth" \

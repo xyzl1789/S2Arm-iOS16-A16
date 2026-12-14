@@ -2,7 +2,7 @@
 """tools/addr_need.py on synthetic NSO / NPDM (no game data): static alias claim, heap = application pool, no runs or tables.
 
 Expected values are computed by hand: alias budget = claimed size + VammManager metadata (0x3FE00000, under 1 GiB)
-rounded up to GiB, at most 63; constants under 4 GiB are not a claim; 普通堆MB is always 3284 (the application pool).
+rounded up to GiB, at most 63; constants under 4 GiB are not a claim; 普通堆MB is the application pool: 3284, or 9216 for a Switch 2 NPDM (D-3XCK).
 """
 from pathlib import Path
 import struct
@@ -111,6 +111,13 @@ with tempfile.TemporaryDirectory(prefix="s2a-addr-static-") as d:
           (57, 57, 0), (addr_need.static_alias_gb(thunk_chain("sa-thunk", SA_INIT, GIB56)),
                         addr_need.static_alias_gb(thunk_chain("aar-thunk", b"_ZN2nn2os21AllocateAddressRegionEPmm", GIB56)),
                         addr_need.static_alias_gb(thunk_chain("sa-small", SA_INIT, GIB3))))
+    # 大区来源（11-20，宿主分配器初始化闸）：同一条链，导入是分配器初始化 → 来源记分配器；是 AllocateAddressRegion → 不记（闸门压不了）；
+    #   表里只有前者多一行「大区来源 分配器初始化」，后者与改前逐字节相同
+    sa, aar = thunk_chain("sa-src", SA_INIT, GIB56), thunk_chain("aar-src", b"_ZN2nn2os21AllocateAddressRegionEPmm", GIB56)
+    check("大区来源：分配器初始化链 (57, 是) / AllocateAddressRegion 链 (57, 否) / 链上只有 3GiB (0, 否)",
+          ((57, True), (57, False), (0, False)), (addr_need.static_claim(sa), addr_need.static_claim(aar), addr_need.static_claim(thunk_chain("sa-src-small", SA_INIT, GIB3))))
+    check("大区来源行：只在分配器初始化链的表里",
+          (True, False), tuple("大区来源\t分配器初始化\n" in addr_need.collect(PROGRAM, BUILD, main=m) for m in (sa, aar)))
     # 11-05 瓦力欧制造 舞动（WarioWare: Move It!）：StandardAllocator::Initialize(nullptr, 60 GiB, true)（SDK 里 CentralHeap::Init →
     #   nnmem_nlib_virtual_alloc → AllocateAddressRegion）。形状照原件：调用方 mov x1, #60GiB; bl 包装；包装 stp 序言、mov x1, xzr、
     #   bl 小跳板；跳板 mov w3, #1; b 桩。手算：60 GiB + 元数据（<1 GiB）向上取整 → 61。nnmem_nlib_virtual_alloc 直接 60 GiB → 61。
@@ -241,6 +248,19 @@ with tempfile.TemporaryDirectory(prefix="s2a-addr-vamm-") as d:
                            capture_output=True, text=True)
         return budget(r.stdout)[0] if r.returncode == 0 else ("rc", r.returncode)
     check("命令行 --npdm：SystemResourceSize 0（VAMM 关）别名 0 / 0x1000000 按静态认领 63", (0, 63), (run(0), run(0x1000000)))
+
+# D-3XCK：Switch 2（Ounce）NPDM 的普通堆写 Switch 2 的池 9216 MB（9 GiB，runtime/src/svc_mem.c s2a_ounce_pool），不是 Switch 1 的 3284
+#   判法同运行时 npdm_read：META +0x78 指的 ACID，魔数在 +0x300 是 Switch 2（RSA-3072 签名），在 +0x200 是 Switch 1。期望值手算：9 × 1024 = 9216
+with tempfile.TemporaryDirectory() as d:
+    def heap_of(acid_magic_at):
+        b = bytearray(npdm(0x0400C3F00006E000)) + bytearray(0x500)
+        b[0x78:0x7c] = (0x100).to_bytes(4, "little"); b[0x100 + acid_magic_at:0x100 + acid_magic_at + 4] = b"ACID"
+        n = Path(d) / f"npdm_ounce_{acid_magic_at:x}"; n.write_bytes(bytes(b))
+        r = subprocess.run([sys.executable, str(REPO / "tools/addr_need.py"), BUILD, str(Path(d) / "o.tsv"), "--npdm", str(n)],
+                           capture_output=True, text=True)
+        return budget(r.stdout)[1] if r.returncode == 0 else ("rc", r.returncode, r.stderr[-200:])
+    check("命令行 --npdm：Switch 2 NPDM（ACID 魔数在 +0x300）普通堆 9216 MB；魔数在 +0x200（Switch 1）仍 3284", (9216, 3284),
+          (heap_of(0x300), heap_of(0x200)))
 
 # ④ callers: no per-game table, no run logs, no previous table reach the collector
 stage = (REPO / "pack/stage_rewrite.sh").read_text(encoding="utf-8")

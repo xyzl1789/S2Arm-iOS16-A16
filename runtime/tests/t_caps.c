@@ -33,19 +33,17 @@ int main(void) {
     { pid_t p = fork(); if (p < 0) return 1;
       if (!p) { unsetenv("S2A_WIDEN_CAPS"); unsetenv("S2A_FPS60");
                 s2a_caps_apply(T);
-                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "1") &&
-                       getenv("S2A_FPS60") && !strcmp(getenv("S2A_FPS60"), "1")) ? 0 : 1); }
+                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "1") && !getenv("S2A_FPS60")) ? 0 : 1); }
       int ws = 0; waitpid(p, &ws, 0);
-      expect("② widen / fps60 都未设：清单都设 1", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
+      expect("② widen / fps60 都未设：清单设 widen 1；fps60 不替玩家设（11-11：60 帧玩家手动开）", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
 
     // ③ S2A_WIDEN_CAPS 已设 0（启动环境）：不覆盖
     { pid_t p = fork(); if (p < 0) return 1;
       if (!p) { setenv("S2A_WIDEN_CAPS", "0", 1); unsetenv("S2A_FPS60");
                 s2a_caps_apply(T);
-                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "0") &&
-                       getenv("S2A_FPS60") && !strcmp(getenv("S2A_FPS60"), "1")) ? 0 : 1); }
+                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "0") && !getenv("S2A_FPS60")) ? 0 : 1); }
       int ws = 0; waitpid(p, &ws, 0);
-      expect("③ S2A_WIDEN_CAPS=0（启动环境）：不覆盖，fps60 设 1", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
+      expect("③ S2A_WIDEN_CAPS=0（启动环境）：不覆盖，fps60 不替玩家设", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
 
     // ④ S2A_FPS60 已设 0（启动环境）：不覆盖
     { pid_t p = fork(); if (p < 0) return 1;
@@ -63,21 +61,63 @@ int main(void) {
     { pid_t p = fork(); if (p < 0) return 1;
       if (!p) { unsetenv("S2A_WIDEN_CAPS"); unsetenv("S2A_FPS60");
                 s2a_caps_apply(T);
-                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "0") &&
-                       getenv("S2A_FPS60") && !strcmp(getenv("S2A_FPS60"), "1")) ? 0 : 1); }
+                _exit((getenv("S2A_WIDEN_CAPS") && !strcmp(getenv("S2A_WIDEN_CAPS"), "0") && !getenv("S2A_FPS60")) ? 0 : 1); }
       int ws = 0; waitpid(p, &ws, 0);
-      expect("⑤ 清单 widen 0（发布包未验）：S2A_WIDEN_CAPS 设 0（显式关），fps60 设 1", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
+      expect("⑤ 清单 widen 0（发布包未验）：S2A_WIDEN_CAPS 设 0（显式关），fps60 不替玩家设", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
 
     // ⑥ 清单 fps60 0（发布包未验）：S2A_FPS60 设 0；已设 S2A_FPS60=1（启动环境）时不覆盖
     f = fopen(path, "w"); fprintf(f, "fps60\t0\t# 未验：无登记\n"); fclose(f);
     { pid_t p = fork(); if (p < 0) return 1;
-      if (!p) { unsetenv("S2A_FPS60"); s2a_caps_apply(T); _exit(getenv("S2A_FPS60") && !strcmp(getenv("S2A_FPS60"), "0") ? 0 : 1); }
+      if (!p) { unsetenv("S2A_FPS60"); s2a_caps_apply(T); _exit(!getenv("S2A_FPS60") ? 0 : 1); }
       int ws = 0; waitpid(p, &ws, 0);
-      expect("⑥ 清单 fps60 0：S2A_FPS60 设 0", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
+      expect("⑥ 清单 fps60 0：不写 S2A_FPS60（没设 = 原帧率）", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
     { pid_t p = fork(); if (p < 0) return 1;
       if (!p) { setenv("S2A_FPS60", "1", 1); s2a_caps_apply(T); _exit(!strcmp(getenv("S2A_FPS60"), "1") ? 0 : 1); }
       int ws = 0; waitpid(p, &ws, 0);
       expect("⑥ 启动环境 S2A_FPS60=1 时清单的 0 不覆盖", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); }
+    // ⑥b 11-11 速度已验证正确的款保留默认 60（清单原因认来源）：期望手算——fps.tsv / A/B 绿 / 原生 60 → 玩家没设时设 1；
+    //   全引擎档 / Unity·UE 推导 → 不设；玩家显式 0 → 照旧 0；社区帧率补丁要同时带「逻辑速度同局 A/B 绿」才设 1（11-23 #2120），只写补丁的不设
+    //   11-14 撤我方 60 帧：缺省（没设 S2A_CAPS_OWN）我方来源 fps.tsv / A/B 绿也不设（老包清单还写着这些原因）；原生 60 / 社区帧率补丁照旧设 1；S2A_CAPS_OWN=1 回旧口径
+    { static const struct { const char *why, *env, *want; int own; } vc[] = {
+          {"默认开：来源 fps.tsv", NULL, "1", 1},
+          {"默认开：来源 逻辑速度同局 A/B 绿（ρ 1.01、q 0.99，放开出图间隔）", NULL, "1", 1},
+          {"默认开：来源 游戏原生 60 帧", NULL, "1", 1},
+          {"默认开：来源 引擎通用：放开出图间隔（全引擎，同局 A/B 判红才关）", NULL, NULL, 1},
+          {"默认开：来源 引擎通用第一层（Unity / UE4 放开交换间隔）", NULL, NULL, 1},
+          {"默认开：来源 fps.tsv", "0", "0", 1},
+          {"默认开：来源 社区帧率补丁", NULL, NULL, 1},        // 11-23 #2120：只字节命中不算逻辑速度验过，不替玩家开（老包清单）
+          {"默认开：来源 社区帧率补丁，逻辑速度同局 A/B 绿（ρ 1.00、q 1.00，2026-11-20）", NULL, "1", 1},   // 补丁 + 同局 A/B 绿 → 开
+          {"默认开：来源 社区帧率补丁，逻辑速度同局 A/B 绿（ρ 1.00、q 1.00，2026-11-20）", "0", "0", 1},   // 玩家关了照旧关
+          {"默认开：来源 fps.tsv", NULL, NULL, 0},             // 缺省口径：我方帧率表不替玩家开
+          {"默认开：来源 逻辑速度同局 A/B 绿（ρ 1.01、q 0.99，放开出图间隔）", NULL, NULL, 0},
+          {"默认开：来源 游戏原生 60 帧", NULL, "1", 0},
+          {"默认开：来源 社区帧率补丁", NULL, NULL, 0},        // 缺省口径同样：只有补丁不替玩家开
+          {"默认开：来源 社区帧率补丁，逻辑速度同局 A/B 绿（ρ 1.00、q 1.00，2026-11-20）", NULL, "1", 0}};
+      for (int i = 0; i < (int)(sizeof vc / sizeof *vc); i++) {
+          f = fopen(path, "w"); fprintf(f, "fps60\t1\t# %s\n", vc[i].why); fclose(f);
+          fflush(stdout); pid_t p = fork(); if (p < 0) return 1;
+          if (!p) { if (vc[i].env) setenv("S2A_FPS60", vc[i].env, 1); else unsetenv("S2A_FPS60");
+                    if (vc[i].own) setenv("S2A_CAPS_OWN", "1", 1); else unsetenv("S2A_CAPS_OWN");
+                    s2a_caps_apply(T); const char *x = getenv("S2A_FPS60");
+                    _exit(vc[i].want ? (x && !strcmp(x, vc[i].want) ? 0 : 1) : (!x ? 0 : 1)); }
+          int ws = 0; waitpid(p, &ws, 0); char what[256];
+          snprintf(what, sizeof what, "⑥b%s 清单 fps60 1「%s」、玩家%s → S2A_FPS60 %s", vc[i].own ? "（旧口径）" : "（缺省）", vc[i].why, vc[i].env ? "设了 0" : "没设", vc[i].want ? vc[i].want : "不设");
+          expect(what, "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩"); } }
+    // ⑥c 11-24 #2201：清单 fps60 原因带「逻辑速度同局 A/B 红」（tools/caps_policy.py 判红那一档）→ s2a_caps_fps_fast 1（压回时不给「再试 60 帧」）；
+    //   绿 / 只写补丁 / 没读清单 → 0；s2a_caps_reset 清回 0。期望手算：只看原因里有没有「A/B 红」这几个字
+    { static const struct { const char *line; int want; } fc[] = {
+          {"fps60\t0\t# 原帧率：有社区帧率补丁、本构建号逻辑速度同局 A/B 红：开 60 帧游戏会加速（ρ 2.68、q 2.00，2026-11-24）\n", 1},
+          {"fps60\t1\t# 默认开：来源 社区帧率补丁，逻辑速度同局 A/B 绿（ρ 1.00、q 1.00，2026-11-20）\n", 0},
+          {"fps60\t0\t# 原帧率：有社区帧率补丁、本构建号没有逻辑速度同局 A/B 绿\n", 0}};
+      for (int i = 0; i < (int)(sizeof fc / sizeof *fc); i++) {
+          f = fopen(path, "w"); fputs(fc[i].line, f); fclose(f);
+          s2a_caps_reset(); unsetenv("S2A_FPS60"); s2a_caps_apply(T);
+          char want[4], got[4], what[300]; snprintf(want, sizeof want, "%d", fc[i].want); snprintf(got, sizeof got, "%d", s2a_caps_fps_fast());
+          snprintf(what, sizeof what, "⑥c 清单「%.*s」→ s2a_caps_fps_fast", (int)strcspn(fc[i].line + 10, "\n"), fc[i].line + 10);
+          expect(what, want, got); }
+      s2a_caps_reset(); char got[4]; snprintf(got, sizeof got, "%d", s2a_caps_fps_fast());
+      expect("⑥c s2a_caps_reset 后 s2a_caps_fps_fast 清回 0", "0", got); unsetenv("S2A_FPS60"); }
+    f = fopen(path, "w"); fprintf(f, "fps60\t0\t# 未验：无登记\n"); fclose(f);
     // ⑦ 普查同局 A/B 模式（S2A_FPS_AB=1）：清单 fps60 0 → 另设 DM_PRESENT_INTERVAL=display（平时由 fps.c 降档原因 3 退回原帧率）；没开 A/B 模式、或已显式给了间隔都不设
     { pid_t p = fork(); if (p < 0) return 1;
       if (!p) { unsetenv("S2A_FPS60"); unsetenv("DM_PRESENT_INTERVAL"); setenv("S2A_FPS_AB", "1", 1); s2a_caps_apply(T);
@@ -108,10 +148,10 @@ int main(void) {
         fflush(stdout); pid_t p = fork(); if (p < 0) return 1;
         if (!p) { unsetenv("S2A_WIDEN_CAPS"); if (k == 1) setenv("S2A_FPS60", "1", 1); else unsetenv("S2A_FPS60");
                   s2a_caps_apply(T); const char *w = getenv("S2A_WIDEN_CAPS"), *x = getenv("S2A_FPS60");
-                  const char *ww = k == 2 ? "0" : "1", *wx = k == 0 ? "0" : "1";
-                  _exit(w && x && !strcmp(w, ww) && !strcmp(x, wx) ? 0 : 1); }
+                  const char *ww = k == 2 ? "0" : "1";   // 60 帧：清单 / 补丁都不再写 S2A_FPS60（11-11），只有 ⑨ 启动环境给的 1 留着
+                  _exit(w && !strcmp(w, ww) && (k == 1 ? x && !strcmp(x, "1") : !x) ? 0 : 1); }
         int ws = 0; waitpid(p, &ws, 0);
-        expect(k == 0 ? "⑧ 补丁：满屏取补丁 1、60 帧取例外 0" : k == 1 ? "⑨ 启动环境 S2A_FPS60=1 压过补丁例外" : "⑩ 补丁程序号不对：整份不用、按包内清单",
+        expect(k == 0 ? "⑧ 补丁：满屏取补丁 1、60 帧不写环境（玩家手动开）" : k == 1 ? "⑨ 启动环境 S2A_FPS60=1 照旧" : "⑩ 补丁程序号不对：整份不用、按包内清单（60 帧不写环境）",
                "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩");
     }
     // ⑪ 补丁 [fps]：写成 <补丁目录>/.fps.tsv（首行 build = 补丁编写构建），S2A_FPS_TABLE 指过去；⑫ 启动环境已给 S2A_FPS_TABLE → 不覆盖
@@ -128,6 +168,33 @@ int main(void) {
         expect(k ? "⑫ 启动环境已给 S2A_FPS_TABLE：补丁 [fps] 不覆盖" : "⑪ 补丁 [fps]：写 .fps.tsv 并设 S2A_FPS_TABLE", "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩");
     }
     { char q[800]; snprintf(q, sizeof q, "rm -rf %s/patches %s/main.npdm", T, T); (void)!system(q); unsetenv("S2A_PATCH_DIR"); }
+
+    // ⑬ 放开出图间隔的来源（s2a_fps60_display_source）：期望手算——60 帧开着时，清单 fps60_display 1（全引擎档 / A/B 绿）放开；
+    //   已验证款 fps.tsv / 游戏原生 60 帧不由清单放开（帧率表自带 present display 行 / 跟随游戏间隔）；未验证款（全引擎档无标记行、强信号 0）玩家开了就放开；60 帧关一律不放开
+    //   11-14：这些都是我方放开来源，只在旧口径（S2A_CAPS_OWN=1）算；缺省口径一律不放开（末两行）
+    { static const struct { const char *name, *caps; const char *env; int want, own; } dc[] = {
+          {"fps.tsv", "fps60\t1\t# 默认开：来源 fps.tsv\n", NULL, 0, 1},
+          {"原生 60", "fps60\t1\t# 默认开：来源 游戏原生 60 帧\n", NULL, 0, 1},
+          {"原生 60", "fps60\t1\t# 默认开：来源 游戏原生 60 帧\n", "1", 0, 1},
+          {"A/B 绿 + 放开行", "fps60\t1\t# 默认开：来源 逻辑速度同局 A/B 绿（ρ 1.0）\nfps60_display\t1\t# A/B\n", NULL, 1, 1},
+          {"全引擎档 + 放开行", "fps60\t1\t# 默认开：来源 引擎通用：放开出图间隔\nfps60_display\t1\t# 全引擎\n", NULL, 0, 1},
+          {"全引擎档 + 放开行", "fps60\t1\t# 默认开：来源 引擎通用：放开出图间隔\nfps60_display\t1\t# 全引擎\n", "1", 1, 1},
+          {"Unity·UE 第一层", "fps60\t1\t# 默认开：来源 引擎通用第一层（Unity / UE4 放开交换间隔）\n", "1", 1, 1},
+          {"强信号 0", "fps60\t0\t# 强信号\n", "1", 1, 1},
+          {"强信号 0", "fps60\t0\t# 强信号\n", NULL, 0, 1},
+          {"A/B 绿 + 放开行", "fps60\t1\t# 默认开：来源 逻辑速度同局 A/B 绿（ρ 1.0）\nfps60_display\t1\t# A/B\n", "0", 0, 1},
+          {"全引擎档 + 放开行（缺省口径）", "fps60\t1\t# 默认开：来源 引擎通用：放开出图间隔\nfps60_display\t1\t# 全引擎\n", "1", 0, 0},
+          {"强信号 0（缺省口径）", "fps60\t0\t# 强信号\n", "1", 0, 0} };
+      for (unsigned i = 0; i < sizeof dc / sizeof *dc; i++) {
+          f = fopen(path, "w"); fputs(dc[i].caps, f); fclose(f);
+          pid_t p = fork(); if (p < 0) return 1;
+          if (!p) { unsetenv("S2A_FPS_AB"); unsetenv("DM_PRESENT_INTERVAL"); if (dc[i].env) setenv("S2A_FPS60", dc[i].env, 1); else unsetenv("S2A_FPS60");
+                    if (dc[i].own) setenv("S2A_CAPS_OWN", "1", 1); else unsetenv("S2A_CAPS_OWN");
+                    s2a_caps_apply(T); _exit(s2a_fps60_display_source() ? 1 : 0); }
+          int ws = 0; waitpid(p, &ws, 0); char what[400];
+          snprintf(what, sizeof what, "⑬ 放开来源：清单 %s、启动环境 S2A_FPS60=%s", dc[i].name, dc[i].env ? dc[i].env : "（没设）");
+          expect(what, dc[i].want ? "1" : "0", WIFEXITED(ws) ? (WEXITSTATUS(ws) ? "1" : "0") : "崩");
+      } }
 
     unlink(path);
     if (fails) { printf("✗ %d 项失败\n", fails); return 1; }

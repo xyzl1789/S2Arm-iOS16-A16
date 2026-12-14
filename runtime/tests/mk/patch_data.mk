@@ -3,6 +3,6 @@ NATIVE_TEST_OWN += patch_data
 .PHONY: native-test-patch_data
 native-test-patch_data:
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_patch_data runtime/tests/t_patch_data.c runtime/src/patch_data.c runtime/src/cpatch.c runtime/src/widen.c runtime/src/patch.c $(S2A_HOST_WEAK)
+	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_patch_data runtime/tests/t_patch_data.c runtime/src/patch_data.c runtime/src/cpatch.c platform/apple/plat_apple.c runtime/src/widen.c runtime/src/patch.c $(S2A_HOST_WEAK)
 	$(BUILD)/tests/t_patch_data
 TEST_TARGETS += native-test-patch_data

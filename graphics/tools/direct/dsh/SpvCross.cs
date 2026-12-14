@@ -9,6 +9,9 @@ using System.Text;
 
 namespace S2A.Dsh
 {
+    // 不依赖进程环境。同一套 libdsx 同时服务 Mac 和手机目标。
+    public interface IMsl30Target { bool UseMsl30 { get; } }
+
     public interface ISpvCross
     {
         /// <summary>spirv-cross --msl --msl-version 30100 --msl-argument-buffers --msl-texture-buffer-native --msl-pad-fragment-output &lt;spv&gt;；失败返回 null，err 带原因</summary>
@@ -53,6 +56,7 @@ namespace S2A.Dsh
         [DllImport("dsx")] static extern int nxgal_dmsh_color_round(byte* msl, byte* entry, out IntPtr text, byte* err, ulong errlen);
         [DllImport("dsx")] static extern void nxgal_dmsh_xc_free(IntPtr p);
         [DllImport("dsx")] static extern int nxgal_dmsh_xc_tess(byte* spv, ulong len, int vt, uint baseSlot, out IntPtr text, out uint flags, out uint ocp, byte* err, ulong errlen);
+        [DllImport("dsx")] static extern int nxgal_dmsh_xc_tess_msl30(byte* spv, ulong len, int vt, uint baseSlot, out IntPtr text, out uint flags, out uint ocp, byte* err, ulong errlen);
         [DllImport("dsx")] static extern int nxgal_dmsh_spill(byte* src, uint slot, out IntPtr text, out uint bytes, byte* err, ulong errlen);
         [DllImport("dsx")] static extern uint* nxgal_spv_harden(uint* spv, uint nw, out uint onw);
         [DllImport("dsx")] static extern void nxgal_spv_free(void* p);
@@ -82,10 +86,12 @@ namespace S2A.Dsh
         }
 
         // 曲面细分（同 dmsh_build.py tess_msl）：外壳 → 计算核、域 → 顶点函数，接口缓冲从 baseSlot 起；→ (MSL, 记录标志, 外壳输出控制点数)
-        internal static (string, uint, uint) TessMsl(byte[] spv, int vt, uint baseSlot)
+        internal static (string, uint, uint) TessMsl(byte[] spv, int vt, uint baseSlot, bool msl30 = false)
         {
             byte* e = stackalloc byte[512]; e[0] = 0; IntPtr t; uint fl, ocp; int rc;
-            fixed (byte* p = spv) rc = nxgal_dmsh_xc_tess(p, (ulong)spv.Length, vt, baseSlot, out t, out fl, out ocp, e, 512);
+            fixed (byte* p = spv) rc = msl30
+                ? nxgal_dmsh_xc_tess_msl30(p, (ulong)spv.Length, vt, baseSlot, out t, out fl, out ocp, e, 512)
+                : nxgal_dmsh_xc_tess(p, (ulong)spv.Length, vt, baseSlot, out t, out fl, out ocp, e, 512);
             if (rc != 0 || t == IntPtr.Zero) throw new DshError("MSL failed", Marshal.PtrToStringUTF8((IntPtr)e) ?? "nxgal_dmsh_xc_tess 失败");
             try { return (Marshal.PtrToStringUTF8(t), fl, ocp); }
             finally { nxgal_dmsh_xc_free(t); }

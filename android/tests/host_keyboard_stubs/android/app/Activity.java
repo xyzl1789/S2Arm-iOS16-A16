@@ -7,4 +7,5 @@ public class Activity {
     public void runOnUiThread(Runnable r) { if (queue) { queued=r; posted.countDown(); } else r.run(); }
     public boolean isFinishing() { return finishing; }
     public boolean isDestroyed() { return destroyed; }
+    public String getString(int id) { return "string#" + id; }   // 文案走资源（R.string.keyboard_*），替身只回资源号
 }

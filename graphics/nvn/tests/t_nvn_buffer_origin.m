@@ -1,6 +1,6 @@
 // #329 Metal 3 buffer-origin regression: production vconv_bind and tf_draw on a real GPU.
 // The test owns the MSL source, its B reflection, and the bytes/indices; no host stubs or mirrored implementation.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <sys/wait.h>
 
 enum { INPUT_N = 256, POOL_BYTES = 16384, TF_PREFIX = 64, TF_BYTES = 256, SECOND_PREFIX = 8192, SECOND_BYTES = 224,
@@ -85,8 +85,8 @@ static int child(int metal3) {
     MTL4RenderPassDescriptor *pass = pass_desc(); pass.renderTargetWidth = 1; pass.renderTargetHeight = 1; pass.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> encoder = enc_r_begin(pass);
     REQUIRE(encoder);
-    enc_r_pso(encoder, ps); bind_vbufs(encoder);
-    vconv_bind(encoder, vs, 0, &direct_vconv, NULL);
+    enc_r_pso(encoder, ps); vc_range vr = VC_RANGE_INIT; bind_vbufs(encoder, vs, &direct_vconv, NULL, &vr);
+    vconv_bind(encoder, vs, 0, &direct_vconv, NULL, &vr);
     uint64_t vconv_gpu = 0; void *vconv_buf = NULL; uint64_t vconv_off = 0;
     uint64_t vconv_target = (uint64_t)(uintptr_t)(output + VCONV_PREFIX / sizeof(uint32_t));
     REQUIRE(mtl_gpu_addr(vconv_target, VCONV_COUNT * REC_BYTES, &vconv_buf, &vconv_off, &vconv_gpu));

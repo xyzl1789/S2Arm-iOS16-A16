@@ -8,9 +8,18 @@
 # 覆盖检查：python3 tools/layer_map.py check（每个 git 跟踪文件都要匹配到一行；匹配不到任何文件的行也报红）
 runtime/src/	核心	原生	共用层
 runtime/src/host_main.c	平台壳	Mac开发宿主	终端壳
+runtime/src/snapshot.c	平台壳	即时快照（苹果：Mach 线程、系统压缩）	终端壳
+runtime/src/snapdel.c	平台壳	即时快照（苹果：删整份快照目录，随 snapshot.c；安卓没有快照）	终端壳
+runtime/src/snapalias.h	平台壳	即时快照（苹果：读游戏内存走 vm_remap 只读别名，随 snapshot.c；安卓没有快照）	终端壳
+runtime/src/snap_dw.h	平台壳	即时快照（苹果：写游戏内存文件直写（F_NOCACHE）、扫描前多核预读（vm_read_overwrite），随 snapshot.c；安卓没有快照）	终端壳
+runtime/src/snap_wq.h	平台壳	即时快照（苹果：写游戏内存文件的写盘队列，随 snapshot.c；安卓没有快照）	终端壳
+runtime/src/snaprelaunch.c	平台壳	即时快照（Mac：进程内接不上快照时原地重新执行自己、构造期按快照原址占窗口；其余平台空实现）	终端壳
+runtime/src/hostmem_apple.c	平台壳	宿主可用内存（苹果：iPhone 离上限余量 / Mac 可回收页；应用池扩池用，安卓在 svc_mem.c 读 sysconf）	终端壳
 runtime/include/	核心	原生头	共用层
+runtime/third_party/	核心	原生三方库	共用层
 runtime/rewriter/	核心	出包改写	共用层
 runtime/fps/	核心	帧率表	共用层
+runtime/fix/	核心	游戏缺陷修补表	共用层
 runtime/build.mk	工具与测试	原生构建	工具与文档
 runtime/gate.sh	工具与测试	原生门禁	工具与文档
 runtime/run_mac.sh	平台壳	Mac起局	终端壳
@@ -37,6 +46,7 @@ graphics/cpatch/	核心	补丁说明	共用层
 graphics/metal/	图形后端	Metal	Metal档
 graphics/nvn/	图形后端	直连前端	Metal档
 graphics/nvn/gfx/nvn/	图形后端	直连前端	共用层
+graphics/nvn/replay/	图形后端	直连回放核心	直连Vulkan
 graphics/nvn/gfx/gl/	图形后端	直连前端	共用层
 graphics/nvn/gfx/tex/	图形后端	直连前端	共用层
 translator/	图形后端	离线着色器	共用层
@@ -56,7 +66,12 @@ launchers/shared/	平台接口	体验规格	共用层
 android/	平台壳	安卓	安卓自己
 android/native/nvn/	图形后端	直连Vulkan(暂居)	直连Vulkan
 android/native/direct/	图形后端	直连Vulkan(暂居)	直连Vulkan
+android/native/gfx_plat/	图形后端	直连Vulkan安卓平台件	直连Vulkan
 android/native/plat_android.c	平台接口	Linux族(暂居)	直连Vulkan
+# android/codecs/s2a_avc.h：H.264 软解垫片的纯 C ABI 头（只依赖 stdint），图形视频解码 nvn2_codec.c 与安卓托管解码共用，苹果宿主单测也编，按契约登记
+android/codecs/s2a_avc.h	平台接口	契约	共用层
+ohos/	平台壳	鸿蒙	终端壳
+ohos/native/gfx_plat/	图形后端	直连Vulkan鸿蒙平台件	直连Vulkan
 macos/	平台壳	Mac原生	终端壳
 launchers/macos/	平台壳	Mac	终端壳
 launchers/linux/	平台壳	Linux启动器	终端壳
@@ -72,6 +87,7 @@ pack/app.entitlements	平台壳	iOS签名	终端壳
 tools/	工具与测试	工具	工具与文档
 tests/	工具与测试	单测	工具与文档
 docs/	文档与约定	文档	工具与文档
+notes/	文档与约定	发版说明	工具与文档
 skills/	文档与约定	代理手册	工具与文档
 .github/	文档与约定	模板	工具与文档
 Makefile	工具与测试	顶层构建	工具与文档
@@ -82,9 +98,15 @@ Makefile	工具与测试	顶层构建	工具与文档
 ruff.toml	工具与测试	格式	工具与文档
 nuget.config	工具与测试	格式	工具与文档
 Directory.Build.rsp	工具与测试	构建开关	工具与文档
+Directory.Build.props	工具与测试	构建开关（全仓 .NET 工程共用 MSBuild 属性）	工具与文档
 AGENTS.md	文档与约定	总说明	工具与文档
 README.md	文档与约定	总说明	工具与文档
 README.zh-CN.md	文档与约定	总说明	工具与文档
+README.zh-TW.md	文档与约定	总说明	工具与文档
+README.ja.md	文档与约定	总说明	工具与文档
+README.es.md	文档与约定	总说明	工具与文档
+README.fr.md	文档与约定	总说明	工具与文档
+README.tr.md	文档与约定	总说明	工具与文档
 CONTRIBUTING.md	文档与约定	总说明	工具与文档
 CODE_OF_CONDUCT.md	文档与约定	总说明	工具与文档
 SECURITY.md	文档与约定	总说明	工具与文档

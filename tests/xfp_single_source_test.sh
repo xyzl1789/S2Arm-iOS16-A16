@@ -36,4 +36,28 @@ for f in Build.cs LibPack.cs Unity.cs C1Cb.cs Program.cs; do ck "② 清单不�
 ck "② 清单不含 DshVk.cs" '[[ "$FL" != *DshVk.cs* ]]'
 while read -r _ tag rel ok; do ck "③ 改清单里的 ${tag}（${rel}）一个字节 → 指纹变" '[ "'"$ok"'" = 1 ]'; done < <(grep '^IN ' <<< "$R")
 while read -r _ rel ok; do ck "④ 改清单外的编排 ${rel} 一个字节 → 指纹不变" '[ "'"$ok"'" = 1 ]'; done < <(grep '^OUT ' <<< "$R")
+
+P=graphics/tools/direct/dsh/S2A.Dsh.csproj
+ln -s "$H" "$O/checkout" || exit 1
+chain() {
+  "$DN" msbuild "$1" -t:DshChainConst -nodeReuse:false "-p:IntermediateOutputPath=$O/chain/" -v:q
+}
+if chain "$O/checkout/$P" > "$O/link.log" 2>&1; then
+  ck "⑤ 符号链接路径生成相同的 DshChain.g.cs" 'cmp -s "$G" "$O/chain/DshChain.g.cs"'
+else
+  tail -4 "$O/link.log"
+  ck "⑤ 符号链接路径生成相同的 DshChain.g.cs" false
+fi
+
+T="$O/xfp.targets"
+printf '%s\n' '<Project><ItemGroup><DshXfpInput Include="$(XfpProbeInput)" /></ItemGroup></Project>' > "$T"
+with_input() {
+  local input=$1
+  shift
+  CustomAfterMicrosoftCommonTargets="$T" XfpProbeInput="$input" "$@"
+}
+LINK_PY=$(with_input "$O/checkout/graphics/tools/direct/dsh/Dsh.cs" python3 "$H/translator/dmsh_chain.py" --xfp)
+ck "⑤ Python 同一输入经符号链接加入不改指纹（${LINK_PY:-取不到}）" '[ -n "$PYF" ] && [ "$LINK_PY" = "$PYF" ]'
+ck "⑥ MSBuild 拒绝实际仓库外输入" '! with_input "$T" chain "$H/$P" > "$O/out-cs.log" 2>&1 && grep -Fq "翻译器指纹输入不在仓库里" "$O/out-cs.log"'
+ck "⑥ Python 拒绝实际仓库外输入" '! with_input "$T" python3 "$H/translator/dmsh_chain.py" --xfp > "$O/out-py.log" 2>&1 && grep -Fq "translation fingerprint inputs outside the repository" "$O/out-py.log"'
 [ $bad = 0 ] && echo "翻译器指纹单一来源：全过" || echo "翻译器指纹单一来源：有不通"; exit $bad

@@ -23,9 +23,8 @@ final class BootSpecSource {
         spec.sessionId = UUID.randomUUID().toString();
         spec.game = game;
         spec.gameRoot = new File(gamesDir, game.titleId).getAbsolutePath();
-        File user = new File(context.getFilesDir(), "user/0");
-        spec.userRoot = user.getAbsolutePath();
-        spec.saveRoot = new File(user, "saves/" + game.titleId).getAbsolutePath();
+        spec.userRoot = GameSession.userRoot(context.getFilesDir()).getAbsolutePath();
+        spec.saveRoot = GameSession.saveRoot(context.getFilesDir(), game.titleId).getAbsolutePath();
         spec.cacheRoot = context.getCacheDir().getAbsolutePath();
         spec.logDir = new File(context.getFilesDir(), "logs").getAbsolutePath();
         spec.runtimeLibrary = NativeBridge.loaded().json();
@@ -46,7 +45,8 @@ final class BootSpecSource {
     static void user(BootSpec spec) {
         Locale locale = LocaleList.getDefault().get(0);
         spec.user.language = spec.language(locale.toLanguageTag());
-        spec.user.region = BootSpec.region(locale.getCountry());
+        // Resources.getSystem(): the phone's own locale, not the interface language chosen in the app (UiLanguageSettings)
+        spec.user.region = BootSpec.region(UiLanguage.country(locale, android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0)));
         String zone = TimeZone.getDefault().getID();
         String canonical = android.icu.util.TimeZone.getCanonicalID(zone);
         spec.user.timezone = spec.timezone(canonical != null ? canonical : zone);

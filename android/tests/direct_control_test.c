@@ -48,6 +48,20 @@ int main(void) {
     CHECK(s2a_control_parse_cs(NULL, sizeof control, &facts) == S2A_CONTROL_ARGUMENT, "null control rejected");
     CHECK(s2a_control_parse_cs(control, sizeof control, NULL) == S2A_CONTROL_ARGUMENT, "null output rejected");
 
+    // Switch 2（NVN2）控制段：0xd8 字节、魔数 0x98761234 / 版本 0xc9，线程组 +0x58 / +0x5c / +0x60、共享 +0x64（translator/ns2_shaders.py compute_facts）
+    uint8_t v2[0xd8];
+    memset(v2, 0, sizeof v2);
+    put(v2, 0, 0x98761234u); put(v2, 4, 0xc9u); v2[0x56] = 5;
+    put(v2, 0x58, 8); put(v2, 0x5c, 4); put(v2, 0x60, 2); put(v2, 0x64, 17);
+    memset(&facts, 0, sizeof facts);
+    CHECK(s2a_control_parse_cs(v2, sizeof v2, &facts) == S2A_CONTROL_OK, "NVN2 0xd8-byte control accepted");
+    CHECK(facts.local[0] == 8 && facts.local[1] == 4 && facts.local[2] == 2 && facts.shared_bytes == 32,
+          "NVN2 local from +0x58 and aligned shared from +0x64");
+    put(v2, 0x5c, 0);
+    CHECK(s2a_control_parse_cs(v2, sizeof v2, &facts) == S2A_CONTROL_LOCAL_ZERO, "NVN2 y=0 rejected");
+    put(v2, 0x5c, 4); put(v2, 4, 1);   // 版本不是 0xc9 = 不是 NVN2：照 Switch 1 要 0x758 字节
+    CHECK(s2a_control_parse_cs(v2, sizeof v2, &facts) == S2A_CONTROL_SHORT, "non-NVN2 0xd8-byte control is short");
+
     if (failures) { printf("direct-control: %d FAILURES\n", failures); return 1; }
     printf("direct-control: ok\n");
     return 0;

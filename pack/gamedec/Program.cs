@@ -3,6 +3,7 @@
 //   解出的字节与 Mac 宿主一致（对照：tests/gamedec_test.sh 用 Mac 宿主解出的块逐字节比），Windows 出包机（x86-64）与 Mac 都能跑。
 // 用法（与 Mac 宿主工具模式同一协议，translator/uepak.py OodleHost 直接起它）：
 //   gamedec <产物根>                      DM_OODLE_SERVE=1：stdin 每请求 u64 压缩长 u64 原长 + 压缩字节 → stdout u64 解出长（0 = 失败）+ 字节；stdin 结束即退出（有失败退 1）
+//   gamedec <产物根>                      DM_GLSLC_JOB=<作业文件>：执行游戏自带的 glslcCompile 离线编着色器（Glslc.cs；协议同 runtime/src/glslc_tool.c，translator/glslc_offline.py 直接起它）
 //   gamedec --verify <产物根> <对照目录>   对照目录里 index.tsv（序号、压缩长、原长、来源）+ <序号>.c / .r：逐块解、逐字节比，打印通过 / 失败数与耗时
 // 产物根 = 标准布局（<根>/exefs/main 是游戏原样的 NSO）。解码器：main 导出 LZ5_decompress_safe 就用它；否则按 Mac 同一规则定位 Oodle（Locate.cs）。
 using System;
@@ -89,12 +90,15 @@ namespace S2Arm.GameDec
         {
             try
             {
+                if (a.Length == 1 && Environment.GetEnvironmentVariable("DM_GLSLC_JOB") is { Length: > 0 } job) return GlslcTool.Run(a[0], job);
                 if (a.Length == 3 && a[0] == "--verify") return Verify(a[1], a[2]);
                 if (a.Length == 1 && Environment.GetEnvironmentVariable("DM_OODLE_SERVE") is { Length: > 0 }) return Serve(a[0]);
-                Console.Error.WriteLine("用法：gamedec <产物根>（DM_OODLE_SERVE=1）| gamedec --verify <产物根> <对照目录>");
+                Console.Error.WriteLine("用法：gamedec <产物根>（DM_OODLE_SERVE=1 解码服务 | DM_GLSLC_JOB=<作业文件> 离线编 GLSLC）| gamedec --verify <产物根> <对照目录>");
                 return 2;
             }
-            catch (Exception e) { Console.Error.WriteLine("【红】gamedec：" + e.Message); return 1; }
+            // 出错立即结束进程（#854）：客体执行到未定义指令 / 断点后执行线程停住、翻译器收不掉，它的线程会把进程拖着不退——
+            //   调用方（translator/uepak.py OodleHost）一直等这个请求的回话，Windows 出包停在「抽取 0/4」三个多小时。退出后调用方读到文件尾即报错，带出这里的原因
+            catch (Exception e) { Console.Error.WriteLine("【红】gamedec：" + e.Message); Console.Error.Flush(); Environment.Exit(1); return 1; }
         }
 
         static bool ReadAll(Stream s, Span<byte> b) { while (b.Length > 0) { int k = s.Read(b); if (k <= 0) return false; b = b[k..]; } return true; }

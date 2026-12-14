@@ -1,4 +1,5 @@
 #!/bin/bash
+export S2A_CAPS_OWN=1   # 本测的是我方 60 帧 / 满屏旧口径（11-13 起发布缺省只用社区补丁，见 tests/caps_patch_only_test.py）
 # 包内能力清单生成单测（pack/gen_caps.sh → tools/caps_policy.py，临时产物根 + 合成登记表仓库，约 1 秒）：bash tests/gen_caps_test.sh
 #   全能力出包口径（维护者 10-29 07:0x「默认开、强信号才关」）：
 #   ① 发布：有宽屏表 + 帧率表、没有强信号 → fps60 1、原因「默认开：来源 …」；widen 0「发布缺省关」（维护者 11-02 19:0x：满屏默认关，真机验过 / 有补丁才开）；带 widen_verified.tsv → widen 1
@@ -73,7 +74,7 @@ ck "⑩ 哈希算进宿主实现：改 fps.c 只变 fps60、改直连出图层�
 SR=$H/pack/stage_caps.sh   # 10-29 出包线：清单从改写阶段拆成独立轻阶段（自己的键），改写阶段不再出
 ck "⑪ 产物根：能力清单阶段一次判定（--both）出发布口径 s2a_caps.tsv 与 --all-caps 的 s2a_caps.all.tsv，两份都进它的 ROOT_REPLAY；改写阶段不出；ipa.sh 只取用、不再调 gen_caps.sh；--all-caps 提交产物根前换回发布口径" \
   'grep -qF "gen_caps.sh\" \"\$G\" \"\$W\" \"\$W/s2a_caps.tsv\"" $SR && grep -qF "\"\$W/s2a_caps.tsv\" --both \"\$W/s2a_caps.all.tsv\"" $SR && grep "ROOT_REPLAY=" $SR | grep -qF "s2a_caps.tsv s2a_caps.all.tsv" \
-   && ! grep -qE "^[^#]*gen_caps\.sh" $H/pack/stage_rewrite.sh && grep -qE "^[^#]*stage_caps\.sh" $H/pack/refresh.sh \
+   && ! grep -qE "^[^#]*gen_caps\.sh" $H/pack/stage_rewrite.sh && PYTHONPATH=$H/tools python3 -c "import sys, shared_matrix as m; w = m.refresh_wiring(sys.argv[1]).get(\"caps\", {}); sys.exit(0 if \"apple\" in w and \"android\" in w else 1)" $H \
    && ! grep -qE "^[^#]*bash .*gen_caps\.sh" $H/pack/ipa.sh && grep -qF "cp \"\$W/s2a_caps.all.tsv\" \"\$W/s2a_caps.tsv\"" $H/pack/ipa.sh \
    && grep -qF "cp \"\$W/s2a_caps.tsv\" \"\$W/.s2a_caps.release.tsv\"" $H/pack/ipa.sh && grep -qF "mv -f \"\$W/.s2a_caps.release.tsv\" \"\$W/s2a_caps.tsv\"" $H/pack/ipa.sh'
 # ⑪b --native（11-02 维护者：原生档手测包）：取 ipa.sh 里那一行在夹具产物根上执行——手算期望：widen / fps60 变 0，direct / gyro 原样，发布口径留在 .s2a_caps.release.tsv

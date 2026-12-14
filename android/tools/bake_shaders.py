@@ -23,6 +23,7 @@ profile 只能来自真机导出（运行时在 S2A_SHADER_PROFILE_OUT 下写真
 graphics/vulkan/cache/README.md 与 android/docs/autonomous-game-run.md §4 P2）：
 host 不能猜设备能力，没有 profile 不出包，不伪造命中。
 """
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import argparse, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
@@ -30,6 +31,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 sys.path.insert(0, HERE)
 import direct_library   # noqa: E402  内容身份只有这一份实现（安装 revision 的 GameContentRoot 同值）
+sys.path.insert(0, os.path.join(REPO, 'graphics', 'nvn', 'tools'))
+import romfs_list   # noqa: E402  RomFS 两种形态（目录 / 镜像 romfs.std）的唯一读取入口
 
 INDEX = 'index.tsv'
 MANIFEST = 'manifest.json'
@@ -120,7 +123,8 @@ def extract_shaders(root, destination, env):
         copy_tree(staged, destination)
         return
     romfs, main = Path(root, 'romfs'), Path(root, 'exefs', 'main')
-    if not romfs.is_dir() or not main.is_file():
+    # romfs_list.is_dir：romfs/ 目录不在、只有镜像 romfs.std 也算（nxsh_extract 经 romfs_list 读两种形态）
+    if not romfs_list.is_dir(romfs) or not main.is_file():
         _red(f'产物根 {root} 没有 romfs/ 或 exefs/main')
     aoc_root = Path(root, 'aoc')
     aocs = sorted(str(p) for p in aoc_root.iterdir() if p.is_dir()) if aoc_root.is_dir() else []
@@ -234,7 +238,7 @@ def bake(package, root, profile, out, extract_dir=None, refs=(), jobs=None, dotn
             _red(f'--ref 不是目录：{ref}')
     content_root = package_content_root(package)
     title = package_title(package)
-    env = dict(os.environ, DOTNET_gcServer='1', DOTNET_GCHeapHardLimit='0x200000000')
+    env = dict(os.environ, DOTNET_gcServer='1')
     os.makedirs(out)
     if extract_dir is None:
         extract_dir = os.path.join(out, 'extract')
@@ -251,7 +255,7 @@ def bake(package, root, profile, out, extract_dir=None, refs=(), jobs=None, dotn
     pack_out = os.path.join(out, 'pack')
     command = [binary, 'bake', extract_dir, pack_out, '--title', title,
                '--vulkan-profile', os.path.abspath(profile), '--content-root', content_root,
-               '-j', str(jobs or os.cpu_count() or 1)]
+               '-j', str(jobs or cores())]
     for ref in refs:
         command += ['--ref', os.path.abspath(ref)]
     if spirv_val:

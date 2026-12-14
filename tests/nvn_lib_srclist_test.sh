@@ -10,13 +10,14 @@ set -u
 H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/nvn_srclist_XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if [ "$2" = "$3" ]; then echo "通 $1"; else echo "不通 $1：期望 $2 → 真结果 $3"; bad=1; fi; }
 O=$T/out
-printf 'print-srcs: ; @echo $(SRCS)\nprint-gen: ; @echo $(AA_MSLH) $(AA_LUTH) $(GENH)\n' > "$T/print.mk"
+printf 'print-srcs: ; @echo $(SRCS)\nprint-gen: ; @echo $(AA_MSLH) $(AA_LUTH) $(GENH) $(PGO_DEP)\n' > "$T/print.mk"
 SR=$(make -s -C "$H/graphics/nvn" -f Makefile -f "$T/print.mk" print-srcs OUT="$O")
 [ -n "$SR" ] || { echo "不通 取不到 SRCS"; exit 1; }
 LESS=$(tr ' ' '\n' <<< "$SR" | grep . | sed '$d' | tr '\n' ' ')
 q() { make -q -C "$H/graphics/nvn" "$O/mac/libnvn.a" OUT="$O" "$@" > /dev/null 2>&1; echo $?; }
 q > /dev/null   # 头一次解析写出清单戳
-for g in $(make -s -C "$H/graphics/nvn" -f Makefile -f "$T/print.mk" print-gen OUT="$O"); do mkdir -p "$(dirname "$g")"; : > "$g"; done   # 生成头（AA 着色器嵌入、曲面细分）也是库的依赖：先建好，只看源清单这一个变量
+for g in $(make -s -C "$H/graphics/nvn" -f Makefile -f "$T/print.mk" print-gen OUT="$O"); do mkdir -p "$(dirname "$g")"; [ -e "$g" ] || : > "$g"; done   # 生成头（AA 着色器嵌入、曲面细分）也是库的依赖：先建好，只看源清单这一个变量
+#   二进制剖析数据（PGO_DEP）同理：有 xcrun 的机器解析时已转好（已存在不动），没有 xcrun 的机器（Linux）解析时转不出，补一个空的占位，否则 ① ③ 恒判「依赖缺失要重建」
 mkdir -p "$O/mac"; sleep 1; touch "$O/mac/libnvn.a"
 ck "① 库比源 / 头 / 清单戳都新 → 不用重建" 0 "$(q)"
 sleep 1

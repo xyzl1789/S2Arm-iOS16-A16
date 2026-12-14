@@ -418,6 +418,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     if (ioVariable == IoVariable.UserDefined)
                     {
                         iq = context.Definitions.ImapTypes[ioDefinition.Location].GetFirstUsedType();
+                        // S2A：选层折叠读的层号（整数位放在浮点 varying 里）必须平插：插值会把小整数的位当非正规数冲掉或扰动
+                        if (ioDefinition.Location == context.Definitions.S2ALayerSelLocation && iq == PixelImap.Unused)
+                        {
+                            iq = PixelImap.Constant;
+                        }
                     }
                     else
                     {

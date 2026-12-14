@@ -4,7 +4,7 @@
 # 用法：python3 graphics/nvn/tests/t_gfx_api.py
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
-from gfx_api import classify, features, vk_lookup, gl_driver, nvn_module, gl_also, romfs_glsl, RO_LOOKUP
+from gfx_api import classify, features, vk_lookup, gl_driver, nvn_module, gl_also, vk_also, romfs_glsl, RO_LOOKUP
 import struct, tempfile
 
 def F(**k):
@@ -40,6 +40,22 @@ for name, f, want in CASES:
     got, why = classify(f)
     ok = got == want; fails += not ok
     print(f'  {"过" if ok else "败"} {name}：期望 {want}，判 {got}（{why}）')
+# 判不出时依据写进结果（D-Z6WZ 形态：main 不导入 nvnBootstrapLoader、导入按名查找、映像里有名字串、只有 main rtld sdk）：期望按字段手写
+got, why = classify(F(evidence=dict(imports=812, ro_lookup=True, nvn_name=True, nvn_like=['nvnPrivate0'], mods=['main', 'main.npdm', 'rtld', 'sdk'])))
+want_why = '没有 NVN / Vulkan / OpenGL 任一接口的证据；依据：main 导入 812 个、按名查找（nn::ro::LookupSymbol）有、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 nvnPrivate0、ExeFS 模块 main main.npdm rtld sdk'
+ok = (got, why) == ('unknown', want_why); fails += not ok; CASES.append(None)
+# D-TW4Z：判不出时再打 nn:: 命名空间个数与其余导入（期望手写）；旧依据（没有这两项）照上一条原样
+got2, why2 = classify(F(evidence=dict(imports=253, ro_lookup=False, nvn_name=False, nvn_like=[], mods=['main', 'main.npdm', 'rtld', 'sdk'],
+                                      ns=[('os', 40), ('vi', 3)], others=['vkFoo', 'glBar'])))
+want2 = '没有 NVN / Vulkan / OpenGL 任一接口的证据；依据：main 导入 253 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串无、带 nvn 的导入 无、ExeFS 模块 main main.npdm rtld sdk、nn 命名空间 os×40 vi×3、其余导入（前 30）vkFoo glBar'
+ok2 = (got2, why2) == ('unknown', want2); fails += not ok2; CASES.append(None)
+print(('  过 ' if ok2 else '  ✗ ') + '判不出时打 nn 命名空间与其余导入' + ('' if ok2 else f'：{why2!r}'))
+from gfx_api import nn_namespaces, other_imports
+ns = nn_namespaces({'_ZN2nn2os10SleepThreadE', '_ZN2nn2os9LockMutexE', '_ZN2nn2vi11OpenDisplayE', 'memcpy', '_ZNSt3__14coutE'})
+oi = other_imports({'_ZN2nn2os10SleepThreadE', 'memcpy', '_ZNSt3__14coutE', 'nvnFoo', 'vkCreateInstance'})
+ok3 = ns == [('os', 2), ('vi', 1)] and oi == ['nvnFoo', 'vkCreateInstance']; fails += not ok3; CASES.append(None)
+print(('  过 ' if ok3 else '  ✗ ') + f'命名空间计数 {ns}、其余导入 {oi}')
+print(f'  {"过" if ok else "败"} 判不出时依据写进结果：{why}')
 # features 读 main.npdm 判位宽（META 头 0xC 字节 bit0 = 64 位指令集）：flags 0 → 32 位，不碰 main；flags 1 → 照旧看 main（这里 main 不是 NSO → None）
 for flags, want in ((0x00, {'arm32': True}), (0x01, None), (0x3F, None)):
     with tempfile.TemporaryDirectory() as d:
@@ -117,6 +133,23 @@ GCASES = [
 for name, f, want in GCASES:
     got, why = gl_also(f); ok = got == want; fails += not ok; CASES.append(None)
     print(f'  {"过" if ok else "败"} gl_also {name}：期望 {want}，得 {got}（{why}）')
+# vk_also（NVN 款另带 Vulkan，直连出库再出一份 vk/ 着色器库）：12-10 D-EFMQ 一款 SDLGPU 引擎的游戏——main 导入 nvnBootstrapLoader，引擎实际走 Vulkan。
+#   期望按模块头三条（main 导入 vk* / 别的模块导入 vk* / main 按名取 vkGetInstanceProcAddr）任一条手写；其他模块只在前两条不中时才读
+vk_read = []
+def others(lst):
+    def g():
+        for m in lst: vk_read.append(m[0]); yield m
+    return g
+VCASES = [
+    ('main 另导入 vk*（SDLGPU 形态）', F(nvn=True, vk=40), others([]), 1, False),
+    ('main 按名取 vkGetInstanceProcAddr', F(nvn=True, vk_name=True), others([]), 1, False),
+    ('subsdk 导入 vk*', F(nvn=True), others([('subsdk0', set(), {'nvnBootstrapLoader'}), ('subsdk1', set(), {'vkCreateInstance', 'vkQueueSubmit'})]), 1, True),
+    ('纯 NVN 款：别的模块也只有 nvn', F(nvn=True), others([('subsdk0', set(), {'nvnBootstrapLoader', 'vkx_not_vulkan'})]), 0, True),
+    ('主类别是 vulkan：不另出，Vulkan 分支本来就出', F(vk=100), others([('subsdk0', set(), {'vkCreateInstance'})]), 0, False),
+]
+for name, f, oth, want, want_read in VCASES:
+    vk_read.clear(); got, why = vk_also(f, oth); read = bool(vk_read); ok = got == want and read == want_read; fails += not ok; CASES.append(None)
+    print(f'  {"过" if ok else "败"} vk_also {name}：期望 {want}（读其他模块 {want_read}），得 {got}（读 {read}；{why}）')
 # romfs_glsl（审计 #1534 P1-97）：romfs 明文里找 #version 不把整文件读进 Python 堆（原先 h.read()：几 GB 的资源文件抛 MemoryError、判法进程退出、刷新停在 direct）。
 #   造 64 MiB 的两个文件：一个全 0（没有 GLSL），一个只在最末尾写「#version 330」；期望：前者 0、后者 1，且两次扫描 Python 堆峰值都 < 8 MiB
 #   （整文件读至少 64 MiB；8 MiB 由文件大小定，不由实现推出）；另有空文件夹在里面，不抛错
@@ -131,5 +164,50 @@ with tempfile.TemporaryDirectory() as td:
         tracemalloc.start(); got = romfs_glsl(os.path.join(td, sub)); peak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
         ok = got == want and peak < (8 << 20); fails += not ok; CASES.append(None)
         print(f'  {"过" if ok else "败"} romfs_glsl {sub}：期望 {want}、Python 堆峰值 < 8 MiB，得 {got}、峰值 {peak >> 20} MiB')
+# 读不了的 RomFS 文件不静默跳过：romfs 里 a.bin（没有 GLSL）+ locked.bin、x.nro（读时抛 PermissionError，romfs_list 读法换成抛错的替身）。
+#   期望（手写）：romfs_glsl 得 0，标准错误恰一行「【红】判 GLSL：romfs 里 2 个文件读不了」且带 locked.bin 与 x.nro；romfs_nros 什么都不给，标准错误一行「【红】判 NVN 模块」带 x.nro
+import contextlib, io
+import romfs_list
+with tempfile.TemporaryDirectory() as td:
+    for n in ('a.bin', 'locked.bin', 'x.nro'): open(os.path.join(td, n), 'wb').write(b'no shader here')
+    def deny(real):
+        def f(p, *a, **k):
+            if os.path.basename(p) in ('locked.bin', 'x.nro'): raise PermissionError(13, 'Permission denied', p)
+            return real(p, *a, **k)
+        return f
+    keep = romfs_list.map_file, romfs_list.read_file
+    romfs_list.map_file, romfs_list.read_file = deny(keep[0]), deny(keep[1])
+    try:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): got = romfs_glsl(td)
+        red = [l for l in err.getvalue().splitlines() if l.startswith('【红】')]
+        ok = got == 0 and len(red) == 1 and red[0].startswith('【红】判 GLSL：romfs 里 2 个文件读不了') and 'locked.bin' in red[0] and 'x.nro' in red[0]; fails += not ok; CASES.append(None)
+        print(f'  {"过" if ok else "败"} romfs_glsl 读不了的文件计红：期望 0 + 一行红（2 个、带 locked.bin 与 x.nro），得 {got}、红行 {red}')
+        from gfx_api import romfs_nros
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): got = list(romfs_nros(td))
+        red = [l for l in err.getvalue().splitlines() if l.startswith('【红】')]
+        ok = got == [] and len(red) == 1 and red[0].startswith('【红】判 NVN 模块：romfs NRO 读不了：x.nro'); fails += not ok; CASES.append(None)
+        print(f'  {"过" if ok else "败"} romfs_nros 读不了的 NRO 计红：期望 [] + 一行红（x.nro），得 {got}、红行 {red}')
+    finally:
+        romfs_list.map_file, romfs_list.read_file = keep
+# #2877：本体只剩 main 外壳（main 一个导入都没有）→ 依据末尾记本体解出多大。桩：exefs 里 main 1 MB（NSO0 头）+ main.npdm（64 位），
+#   romfs 只有镜像 romfs.std 0.5 MB；nso_syms 换成假的（导入表空 / 导入 1 个）。期望手写：0 导入 → 依据带「本体解出共 1.50 MB」；有导入 → 不量、依据不带
+import types
+with tempfile.TemporaryDirectory() as d:
+    ex = os.path.join(d, 'exefs'); os.mkdir(ex)
+    open(os.path.join(ex, 'main.npdm'), 'wb').write(b'META' + bytes(8) + struct.pack('<I', 1) + bytes(0x70))
+    open(os.path.join(ex, 'main'), 'wb').write(b'NSO0' + bytes(1048576 - 4 - 0x80))
+    open(os.path.join(d, 'romfs.std'), 'wb').write(bytes(524288))
+    keep = sys.modules.get('nso_syms')
+    for syms, want_tail in (([], '、ExeFS 模块 main main.npdm、本体解出共 1.50 MB'), ([('_ZN2nn2os10SleepThreadE', 0, 0)], '、ExeFS 模块 main main.npdm、nn 命名空间 os×1、其余导入（前 30）无')):
+        sys.modules['nso_syms'] = types.SimpleNamespace(load=lambda p: b'', dynsyms=lambda img, s=syms: s)
+        try:
+            got_api, got_why = classify(features(ex, os.path.join(d, 'romfs')))
+        finally:
+            if keep is None: sys.modules.pop('nso_syms', None)
+            else: sys.modules['nso_syms'] = keep
+        ok = got_api == 'unknown' and got_why.endswith(want_tail); fails += not ok; CASES.append(None)
+        print(f'  {"过" if ok else "败"} main 导入 {len(syms)} 个：依据尾部期望 {want_tail!r}，得 {got_why[-80:]!r}')
 print(f'✓ t_gfx_api：{len(CASES)} 例全过' if not fails else f'✗ t_gfx_api：{fails} 例不符')
 sys.exit(1 if fails else 0)

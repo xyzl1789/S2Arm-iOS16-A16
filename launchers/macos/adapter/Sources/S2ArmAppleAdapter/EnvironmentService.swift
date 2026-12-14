@@ -2,7 +2,8 @@ import Foundation
 
 /// 环境检查的一项（preflight 作业 result.checks 的一项，同旧启动器 ToolCheck）。
 public struct ToolCheck: Identifiable, Equatable {
-    public var id: String { name }
+    /// 稳定的英文检查项 id（作业层 toolchain.preflight 给：xcode / metal / ios_platform / apple_team …）；界面按它认项，不按中文 name（剃刀 M11）
+    public let id: String
     public let name: String
     public let ok: Bool
     public let message: String
@@ -15,16 +16,16 @@ public struct ToolCheck: Identifiable, Equatable {
     /// 失败诊断的恢复码。
     public let code: String?
 
-    public init(name: String, ok: Bool, message: String = "", action: String? = nil, group: String = "system",
+    public init(id: String? = nil, name: String, ok: Bool, message: String = "", action: String? = nil, group: String = "system",
                 requiredFor: [String] = ["prepare"], code: String? = nil) {
-        self.name = name; self.ok = ok; self.message = message; self.action = action; self.group = group
+        self.id = id ?? name; self.name = name; self.ok = ok; self.message = message; self.action = action; self.group = group
         self.requiredFor = requiredFor; self.code = code
     }
 
     public init?(json c: [String: Any]) {
-        guard let name = c["name"] as? String, let ok = c["ok"] as? Bool else { return nil }
+        guard let id = c["id"] as? String, let name = c["name"] as? String, let ok = c["ok"] as? Bool else { return nil }
         let message = (c["help"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? c["message"] as? String ?? ""
-        self.init(name: name, ok: ok, message: message, action: (c["action"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+        self.init(id: id, name: name, ok: ok, message: message, action: (c["action"] as? String).flatMap { $0.isEmpty ? nil : $0 },
                   group: c["group"] as? String ?? "system", requiredFor: c["requiredFor"] as? [String] ?? ["prepare", "launch"],
                   code: (c["diagnostic"] as? [String: Any])?["code"] as? String)
     }
@@ -90,7 +91,7 @@ public final class EnvironmentService {
         case "recheck": return .recheck   // 运行时已下载未注册：别让人再下 8 GB
         case "systemUpdate": return .open(Self.softwareUpdate)
         case "reinstall": return .open(Self.releases)
-        case "library": return .chooseLibrary   // 游戏库在非 APFS 盘 / 云盘同步目录里：换游戏库
+        case "library": return .chooseLibrary   // 游戏库在不支持的盘格式 / 云盘同步目录里：换游戏库
         default: return .unavailable   // prepareEngine（开发模式）本前端没有入口
         }
     }
@@ -110,9 +111,23 @@ public final class EnvironmentService {
 }
 
 /// 找装着的 Xcode（旧启动器 Store.detectXcode 原样迁出）：xcode-select 指的那份与 /Applications、~/Applications 里的 Xcode*.app，取版本最高的完整一份。
-/// iPhone 包的着色器按目标设备系统大版本出，老 SDK 出不了新系统的，所以取最新。
+/// 不翻 /Volumes：列外接卷会弹系统隐私窗「想访问可移除卷上的文件」，接着外接盘的玩家一开启动器就弹；Xcode 装在外接盘上的，在设置页「选择 Xcode…」自己选。
+/// 目录与作业层 pack/jobs/toolchain.py default_app_dirs 同一组。iPhone 包的着色器按目标设备系统大版本出，老 SDK 出不了新系统的，所以取最新。
 public enum XcodeLocator {
-    public static func detect() -> String? {
+    /// 自动查找的目录：/Applications、~/Applications（不含外接卷）
+    static func searchDirs() -> [String] { ["/Applications", NSHomeDirectory() + "/Applications"] }
+
+    /// 玩家选的这一份是不是完整的 Xcode（com.apple.dt.Xcode 且有 Contents/Developer/usr/bin/xcodebuild）：是就回它的 Contents/Developer，否则 nil
+    public static func developerDir(app: String) -> String? {
+        let dev = app + "/Contents/Developer"
+        guard let info = NSDictionary(contentsOfFile: app + "/Contents/Info.plist"), info["CFBundleIdentifier"] as? String == "com.apple.dt.Xcode",
+              FileManager.default.isExecutableFile(atPath: dev + "/usr/bin/xcodebuild") else { return nil }
+        return dev
+    }
+
+    public static func detect() -> String? { detect(in: searchDirs()) }
+
+    static func detect(in dirs: [String]) -> String? {
         func full(_ dev: String) -> Bool { FileManager.default.isExecutableFile(atPath: dev + "/usr/bin/xcodebuild") && dev.hasSuffix(".app/Contents/Developer") }
         var apps: [String] = []
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select"); p.arguments = ["-p"]
@@ -123,7 +138,7 @@ public enum XcodeLocator {
             let sel = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if p.terminationStatus == 0, full(sel) { apps.append(String(sel.dropLast("/Contents/Developer".count))) }
         }
-        for dir in ["/Applications", NSHomeDirectory() + "/Applications"] {
+        for dir in dirs {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where name.hasPrefix("Xcode") && name.hasSuffix(".app") {
                 apps.append(dir + "/" + name)
             }

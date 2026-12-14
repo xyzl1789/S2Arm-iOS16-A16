@@ -94,6 +94,88 @@ namespace S2A.Services.Tests
                     "写文件没关 / NEW ‖ True / OLD / E0 / OLD / 报红 +1", $"{whileOpen} ‖ {after}");
             }
 
+            // 即时存档恢复：重放时开、恢复后游戏没用过的写模式文件 = 旧快照多带的打开，提交 / 回滚时不算开着；用过的、平时开的照旧拒绝；
+            //   认定多余后再用回错误；关掉它不多减一次计数（之后平时开一个，提交仍被拒）。改前：没用过的也拒 → 判红
+            {
+                Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = real;
+                string R(LibHac.Result r) => r.IsSuccess() ? "成功" : r == LibHac.Fs.ResultFs.WriteModeFileNotClosed.Value ? "写文件没关" : "别的失败";
+                var p0 = new LibHac.Fs.Path();
+                string d = NewSave("stale_commit");
+                var tx = OpenWith(d, new FakeSaveFs { File = () => new FakeFile() });
+                using LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> stale = new(), used = new(), live = new();
+                Ryujinx.HLE.S2AHooks.SnapReplaying = true;
+                tx.OpenFile(ref stale.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                tx.OpenFile(ref used.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                Ryujinx.HLE.S2AHooks.SnapReplaying = false;
+                used.Get.Flush();
+                string a1 = R(tx.Commit());      // used 用过：拒
+                used.Reset();
+                string a2 = R(tx.Commit());      // 只剩 stale（上一次检查已认定）：成功
+                string a3 = R(stale.Get.Flush()); // 认定多余后再用：错误
+                stale.Reset();
+                tx.OpenFile(ref live.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                string a4 = R(tx.Commit());      // 平时开的：拒（计数没被多减）
+                live.Reset();
+                string a5 = R(tx.Commit());
+                tx.Dispose();
+                string d2 = NewSave("stale_rollback");
+                var tx2 = OpenWith(d2, new FakeSaveFs { File = () => new FakeFile() });
+                using LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> stale2 = new();
+                Ryujinx.HLE.S2AHooks.SnapReplaying = true;
+                tx2.OpenFile(ref stale2.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                Ryujinx.HLE.S2AHooks.SnapReplaying = false;
+                string b1 = R(tx2.Rollback());
+                stale2.Reset();
+                tx2.Dispose();
+                // 认定多余后游戏再用：走生产的 fsp-srv 文件对象（HLE IFile → LibHac 适配层），每条请求都回同一个错误码、不抛异常，之后照样能提交
+                string d3 = NewSave("stale_ipc");
+                var tx3 = OpenWith(d3, new FakeSaveFs { File = () => new FakeFile() });
+                using LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> raw3 = new();
+                Ryujinx.HLE.S2AHooks.SnapReplaying = true;
+                tx3.OpenFile(ref raw3.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                Ryujinx.HLE.S2AHooks.SnapReplaying = false;
+                string c1 = R(tx3.Commit()), c2;
+                using (var parent3 = new LibHac.Common.SharedRef<LibHac.FsSrv.Impl.FileSystemInterfaceAdapter>())
+                {
+                    using var sf3 = new LibHac.Common.SharedRef<LibHac.FsSrv.Sf.IFile>(new LibHac.FsSrv.Impl.FileInterfaceAdapter(ref raw3.Ref, ref parent3.Ref, false));
+                    using var svc3 = new Ryujinx.HLE.HOS.Services.Fs.FileSystemProxy.IFile(ref sf3.Ref);
+                    uint Call(Func<Ryujinx.HLE.HOS.ServiceCtx, uint> f, params long[] args)
+                    {
+                        var req = new Ryujinx.HLE.HOS.Ipc.IpcMessage(); req.SendBuff.Add(new Ryujinx.HLE.HOS.Ipc.IpcBuffDesc(16, 0, 0));
+                        using var ms = new MemoryStream(); using var w = new BinaryWriter(ms); foreach (long v in args) w.Write(v); ms.Position = 0;
+                        using var rd = new BinaryReader(ms); using var rs = new MemoryStream(); using var rw = new BinaryWriter(rs);
+                        try { return f(new Ryujinx.HLE.HOS.ServiceCtx(null, null, new IFileLengthMemory(), null, req, new Ryujinx.HLE.HOS.Ipc.IpcMessage(), rd, rw)); }
+                        catch (Exception e) { Console.WriteLine(e.GetType().Name); return 0xDEAD; }
+                    }
+                    uint want = LibHac.Fs.ResultFs.UnsupportedOperation.Value.Value;
+                    string T(uint v) => v == want ? "错误码" : $"0x{v:X}";
+                    c2 = $"{T(Call(x => (uint)svc3.Write(x), 0, 0, 16))} / {T(Call(x => (uint)svc3.Flush(x)))} / {T(Call(x => (uint)svc3.SetSize(x), 8))} / {T(Call(x => (uint)svc3.GetSize(x)))}";
+                }
+                string c3 = R(tx3.Commit());
+                tx3.Dispose();
+                Row("认定多余后经 fsp-srv 再用：先提交 ‖ 写 / 刷 / 改长 / 取长 ‖ 关掉后再提交", "成功 ‖ 错误码 / 错误码 / 错误码 / 错误码 ‖ 成功", $"{c1} ‖ {c2} ‖ {c3}");
+
+                // 明知的代价：存档那刻游戏真开着（不是漏记）、恢复后一直没碰就来提交 —— 真机上会被拒，这里放过；每次留一行能数的黄（个数、快照是哪份、文件名）
+                string d4 = NewSave("stale_really_open");
+                var tx4 = OpenWith(d4, new FakeSaveFs { File = () => new FakeFile() });
+                using LibHac.Common.UniqueRef<LibHac.Fs.Fsa.IFile> open4 = new();
+                string from0 = Ryujinx.HLE.S2AHooks.SnapFrom; Ryujinx.HLE.S2AHooks.SnapFrom = "快照宿主 0123456789ab，不带克隆关系";
+                Ryujinx.HLE.S2AHooks.SnapReplaying = true;
+                tx4.OpenFile(ref open4.Ref, in p0, LibHac.Fs.OpenMode.ReadWrite);
+                Ryujinx.HLE.S2AHooks.SnapReplaying = false;
+                Ryujinx.HLE.FileSystem.S2ASaveTransaction.LastStaleLine = null;
+                string e1 = R(tx4.Commit()), line = Ryujinx.HLE.FileSystem.S2ASaveTransaction.LastStaleLine ?? "无";
+                Ryujinx.HLE.S2AHooks.SnapFrom = from0;
+                Ryujinx.HLE.FileSystem.S2ASaveTransaction.LastStaleLine = null;
+                string e2 = R(tx4.Commit()) + (Ryujinx.HLE.FileSystem.S2ASaveTransaction.LastStaleLine == null ? "、不再留" : "、又留一行");
+                open4.Reset(); tx4.Dispose();
+                Row("真开着、恢复后没碰就提交（明知放过）：结果 / 黄行有个数、快照、打开方式 ‖ 再提交一次",
+                    "成功 / True / True / True ‖ 成功、不再留", $"{e1} / {line.StartsWith("【黄】即时存档恢复：多余写文件 +1（")} / {line.Contains("｜快照宿主 0123456789ab，不带克隆关系｜")} / {line.Contains("｜重放时开：")} ‖ {e2}");
+
+                Row("恢复后没用过的重放打开：另有用过的时提交 / 只剩没用过的时提交 / 再用它 / 平时开一个时提交 / 关了再提交 ‖ 回滚",
+                    "写文件没关 / 成功 / 别的失败 / 写文件没关 / 成功 ‖ 成功", $"{a1} / {a2} / {a3} / {a4} / {a5} ‖ {b1}");
+            }
+
             // P2-29 读提交号失败：已提交 0/ 带提交号 T，待写附加数据 = T + 「E1new」。读提交号报 EIO 时挂载报原因（不静默成功）、待写文件留着、ExtraData0 仍 E0；
             //   读恢复后再挂载：成功、待写文件用掉、ExtraData0 = E1new。旧代码读失败当成没交换，挂载成功并删掉待写文件 → 判红
             {
@@ -345,6 +427,28 @@ namespace S2A.Services.Tests
                 }, user, "u", snap2);
                 Row("P2-22 没有已提交目录：返回 / dir 在 / dir.tmp 在 / 报红",
                     "0 / False / False / +1", $"{kinds2} / {Directory.Exists(snap2)} / {Directory.Exists(snap2 + ".tmp")} / +{reds - redsBefore}");
+
+                // P2-22 只缺一类（11-09 审计）：索引两条，device 有已提交目录、账号存档只有 1/ 没有 0/，dir 已有一份旧副本。
+                //   期望：返回 0、dir 与 dir.tmp 都不在（不换上只含 device 的副本）、报红 +1。旧代码：account continue 后照样换上 device-only 副本 → 返回 1、dir 在，判红
+                const ulong sid3 = 0xB23, sid4 = 0xB24;
+                string d3 = Path.Combine(saveRoot, sid3.ToString("x16"));
+                Directory.CreateDirectory(Path.Combine(d3, "0")); File.WriteAllText(Path.Combine(d3, "0", "dev.bin"), "DEV");
+                Directory.CreateDirectory(Path.Combine(saveRoot, sid4.ToString("x16"), "1"));
+                string snap3 = Path.Combine(root, "p2_22b.save1");
+                Directory.CreateDirectory(Path.Combine(snap3, "account")); File.WriteAllText(Path.Combine(snap3, "user"), "old");
+                int served3 = 0, redsBefore3 = reds;
+                int kinds3 = Saves.SnapshotFrom((out long n, Span<LibHac.Fs.SaveDataInfo> infos) =>
+                {
+                    n = served3++ == 0 ? 2 : 0;
+                    if (n == 2)
+                    {
+                        infos[0] = new LibHac.Fs.SaveDataInfo { SaveDataId = sid3, Type = LibHac.Fs.SaveDataType.Device };
+                        infos[1] = new LibHac.Fs.SaveDataInfo { SaveDataId = sid4, Type = LibHac.Fs.SaveDataType.Account, UserId = user };
+                    }
+                    return LibHac.Result.Success;
+                }, user, "u", snap3);
+                Row("P2-22 只缺一类已提交目录：返回 / dir 在 / dir.tmp 在 / 报红",
+                    "0 / False / False / +1", $"{kinds3} / {Directory.Exists(snap3)} / {Directory.Exists(snap3 + ".tmp")} / +{reds - redsBefore3}");
             }
 
             Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = null;

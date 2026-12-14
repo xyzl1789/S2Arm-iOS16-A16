@@ -19,13 +19,16 @@ import struct
 import unicodedata
 import uuid
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
-from core import Failure, atomic, contained
+from core import Failure, atomic, contained, resolve_path, make_dirs
 from library import input_identity, selected_packages
 import save_formats
+import layout
+import layout as _lay   # external_archive 里有同名局部变量 layout（存档结构），那里用这个别名
 
-OPERATIONS = {"saveStatus", "saveBackup", "saveInspect", "saveRestore"}
+OPERATIONS = {"saveStatus", "saveBackup", "saveInspect", "saveRestore", "savePrevious", "saveRestorePrevious", "saveDiscardSeed"}
 TREES = ("bis/user/save", "bis/system/save")
 PROFILE = "system/Profiles.json"
 SAVE_INDEX = "bis/system/save/8000000000000000/0/imkvdb.arc"
@@ -33,7 +36,7 @@ MAX_FILES = save_formats.MAX_FILES
 MAX_BYTES = save_formats.MAX_BYTES
 MAX_MANIFEST = 8 << 20
 CHUNK = 1 << 20
-# 社区存档转换后目录结构存疑时给玩家看的一句（10-27 塞尔达 0/…5/）：inspect 预览里显示，restore 不因此拒绝
+# 社区存档转换后目录结构存疑时给玩家看的一句（10-27 一款第一方动作冒险游戏 0/…5/）：inspect 预览里显示，restore 不因此拒绝
 STRUCTURE_NOTICE = "这份存档的目录结构不常见，导入时会按原样照搬。如果游戏读不到进度，请换一份存档。"
 
 
@@ -60,10 +63,14 @@ def fsync_dir(path):
 
 
 def sync_parents(path, root):
+    """从 path 逐级同步到 root（含两端）。root 必须是 path 自己或它的祖先：不是就报错，
+    不在文件系统根上一直同步下去（根的 parent 还是根；11-10 第二存放位置的款恢复存档不结束）"""
     while True:
         fsync_dir(path)
         if path == root:
             return
+        if path.parent == path:
+            raise ValueError("sync root is not an ancestor")
         path = path.parent
 
 
@@ -108,9 +115,9 @@ def locations(c, game):
     if not re.fullmatch(r"[0-9a-fA-F]{16}", gid):
         fail(c, "游戏标识无效，无法管理存档。", "game_id")
     try:
-        root = safe_path(c.library, c.library / "saves" / gid)
-        transactions = safe_path(c.library, c.library / "save-transactions")
-        backups = safe_path(c.library, c.library / "save-backups" / gid)
+        root = safe_path(layout.root_of(c, gid), layout.path(c, gid, "saves", create=False))
+        transactions = safe_path(layout.root_of(c, gid), layout.root_of(c, gid) / "save-transactions")   # 事务只涉及本位置的游戏（游戏库结构 v3）
+        backups = safe_path(layout.root_of(c, gid), layout.path(c, gid, "save-backups", create=False))
     except ValueError:
         fail(c, "存档目录包含链接，已停止操作。", "unsafe_path")
     return root, transactions, backups
@@ -126,6 +133,8 @@ def scan(c, root):
     for parent, children, leaves in os.walk(root, followlinks=False):
         for name in sorted(children + leaves):
             c.check()
+            if _lay.os_junk(name):   # 系统自动生成的附属文件（exFAT / FAT 上的 ._<名>、访达 .DS_Store 等）不是存档：不备份、不导入、不算「存档变了」
+                continue
             p = Path(parent) / name
             rel = p.relative_to(root).as_posix()
             path_name(rel)
@@ -304,7 +313,19 @@ def identity(game):
         name=game.get("name", ""),
         version=max(versions, default=0),
         contentIdentity=input_identity(game),
+        contents=sorted([p["titleId"].upper(), p["type"], p["version"]] for p in packages),
     )
+
+
+def same_contents(a, b):
+    """两份存档身份是不是同一套游戏内容（版本 + 更新 / DLC 组合；同 SaveTransferArchive.cs SameContents）。contentIdentity 由各包 sha256 算，
+    而同一份原件的 sha256 有两种算法（整份文件 / 库里的 content ID + 大小：手机出包、命令行、老记录与新记录不同），不等说明不了内容不同（#3126）；
+    两边都带 contents 就比它，有一边是没带的旧身份，只能比游戏版本"""
+    if a.get("version") != b.get("version"):
+        return False
+    if a.get("contentIdentity") == b.get("contentIdentity"):
+        return True
+    return a.get("contents") is None or b.get("contents") is None or a["contents"] == b["contents"]
 
 
 def save_manifest(c, game, root):
@@ -347,7 +368,6 @@ def write_archive(c, game, root, destination):
     done = 0
     try:
         with temporary.open("xb") as f:
-            os.chmod(temporary, 0o600)
             with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as z:
                 for name, info in selected.items():
                     h = hashlib.sha256()
@@ -368,7 +388,14 @@ def write_archive(c, game, root, destination):
             if checked != manifest:
                 raise ValueError("backup validation failed")
         c.check()
-        os.link(temporary, destination)
+        try:
+            os.link(temporary, destination)   # 不覆盖地放到位：目标已在就失败
+        except FileExistsError:
+            raise
+        except OSError:   # 盘上建不了硬链接（exFAT / FAT32，v0.3.1 玩家确认过照用）：先核没有同名，再改名放到位
+            if os.path.lexists(destination):
+                raise FileExistsError(destination)
+            os.replace(temporary, destination)
         fsync_dir(destination.parent)
     finally:
         temporary.unlink(missing_ok=True)
@@ -527,17 +554,29 @@ def validate_archive(c, z):
         or not any(n.startswith("bis/user/save/") for n in file_names)
     ):
         raise ValueError("unexpected or missing backup entries")
+    # 维护者 11-17：个别文件 CRC / SHA 对不上不再整份拒绝——记下这几个（damaged），恢复时不写它们、保留目标原来的那份，其余照常恢复。
+    #   账号索引与用户表坏了没法知道哪份存档归谁，照旧拒绝（恢复出来的存档会对不上账号）
+    damaged = []
     for item in files:
         h, count = hashlib.sha256(), 0
-        with z.open("payload/" + item["path"]) as stream:
-            while chunk := stream.read(CHUNK):
-                c.check()
-                count += len(chunk)
-                if count > item["size"]:
-                    raise ValueError("oversized backup entry")
-                h.update(chunk)
+        try:
+            with z.open("payload/" + item["path"]) as stream:
+                while chunk := stream.read(CHUNK):
+                    c.check()
+                    count += len(chunk)
+                    if count > item["size"]:
+                        break
+                    h.update(chunk)
+        except zipfile.BadZipFile as e:   # 只有这一份内容的 CRC 坏了才算坏文件；文件名与目录不一致等结构问题是安全检查，照旧整份拒绝
+            if not str(e).startswith("Bad CRC-32"):
+                raise ValueError("unsafe ZIP structure") from e
+            count = -1
+        except (zlib.error, EOFError):   # 这一份的压缩流坏了
+            count = -1
         if count != item["size"] or h.hexdigest() != item["sha256"]:
-            raise ValueError("backup checksum mismatch")
+            if item["path"] in (PROFILE, SAVE_INDEX):
+                raise ValueError("backup checksum mismatch in account metadata")
+            damaged.append(item["path"])
     if z.getinfo("payload/" + PROFILE).file_size > MAX_MANIFEST:
         raise ValueError("oversized user profile")
     profile_names(json_object(z.read("payload/" + PROFILE)))
@@ -565,6 +604,8 @@ def validate_archive(c, z):
     manifest = manifest | dict(
         saveEntries=indexed, users=save_users(indexed), deviceSettings=settings
     )
+    if damaged:
+        manifest["damaged"] = damaged
     yield manifest
 
 
@@ -579,9 +620,9 @@ def journal_paths(c, game, record):
         or record.get("phase") not in ("prepared", "committed")
     ):
         raise ValueError("invalid recovery record")
-    transaction = safe_path(c.library, transactions / token)
-    previous = safe_path(c.library, backups / token)
-    owner = safe_path(c.library, transaction / "owner.json")
+    transaction = safe_path(layout.root_of(c, game["id"]), transactions / token)
+    previous = safe_path(layout.root_of(c, game["id"]), backups / token)
+    owner = safe_path(layout.root_of(c, game["id"]), transaction / "owner.json")
     if json_object(owner.read_bytes()) != dict(schema=1, gameId=game["id"], transaction=token):
         raise ValueError("transaction owner mismatch")
     return root, transaction, previous
@@ -598,18 +639,18 @@ class RecoveryFailed(Exception):
 def recovery_message(error):
     # 与 iPhone 存档页同一口径：说清记录在哪、可以先备份、单独确认后仍可启动、记录不删（审计 18:00 P0-3）
     return (
-        f"存档恢复事务尚未完成，自动回退失败。事务记录在 {error.journal}"
-        + (f"，上次的数据副本在 {error.transaction}" if error.transaction else "")
-        + "。可以先「备份存档」把当前存档拷走；确认可能丢掉这次没做完的导入 / 恢复后，可选择「仍要启动」。"
+        f"存档恢复事务尚未完成，自动回退失败。事务记录在 {error.journal}"  # 非玩家句
+        + (f"，上次的数据副本在 {error.transaction}" if error.transaction else "")  # 非玩家句
+        + "。可以先「备份存档」把当前存档拷走；确认可能丢掉这次没做完的导入 / 恢复后，可选择「仍要启动」。"  # 非玩家句
         "记录不会删除，下次启动会再试恢复。"
     )
 
 
 def recover_once(c, game):
-    """Caller MUST hold the library execution lock, including build.launch.
+    """Caller MUST hold the library execution lock (exclusive), or, in build.launch, the shared execution lock plus this game's lock.
     返回 True = 回退了一次没做完的事务；False = 没有事务或已提交；失败抛 RecoveryFailed（不删记录）。"""
     root, transactions, _ = locations(c, game)
-    journal = safe_path(c.library, transactions / (game["id"] + ".json"))
+    journal = safe_path(layout.root_of(c, game["id"]), transactions / (game["id"] + ".json"))
     if not journal.exists():
         return False
     seen = ""   # 认出的事务目录（失败时写进说明）
@@ -620,8 +661,8 @@ def recover_once(c, game):
         root, transaction, previous = journal_paths(c, game, record)
         seen = str(transaction)
         old, new = previous / "data", transaction / "new"
-        safe_path(c.library, old)
-        safe_path(c.library, new)
+        safe_path(layout.root_of(c, game["id"]), old)
+        safe_path(layout.root_of(c, game["id"]), new)
         if old.exists() and not old.is_dir():
             raise ValueError("invalid original save copy")
         if record["phase"] == "committed":
@@ -632,7 +673,7 @@ def recover_once(c, game):
                 if new.exists():
                     raise ValueError("ambiguous recovery state")
                 os.rename(root, new)
-            root.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(root.parent)
             os.rename(old, root)
             fsync_dir(root.parent)
             fsync_dir(previous)
@@ -648,7 +689,7 @@ def recover_once(c, game):
         journal.unlink()
         fsync_dir(transactions)
         if transaction.exists():
-            shutil.rmtree(transaction)
+            layout.remove_tree(transaction)
         return record["phase"] != "committed"
     except (OSError, ValueError, KeyError, TypeError):
         raise RecoveryFailed(journal, seen) from None
@@ -661,7 +702,7 @@ def recover(c, game, override=False):
     except RecoveryFailed as error:
         if not override:
             fail(c, recovery_message(error), "recovery")
-        report(c, recovery_message(error) + "（玩家已确认仍要启动）", "recovery_overridden", "warning")
+        report(c, recovery_message(error) + "（玩家已确认仍要启动）", "recovery_overridden", "warning")  # 非玩家句
         return False
 
 
@@ -697,6 +738,7 @@ def status(c):
             )
         else:
             result = dict(hasSave=False, fileCount=0, totalBytes=0)
+        result |= pending_seed_info(c, game["id"])
         copies = (
             sorted(
                 backups.glob("*/before-restore.s2asave"),
@@ -714,11 +756,15 @@ def backup(c):
     with stopped(c, tolerate=True) as (game, _, _):
         root, _, _ = locations(c, game)
         destination = Path(c.r["path"]).expanduser()
-        destination = destination.parent.resolve() / destination.name
+        destination = resolve_path(destination.parent) / destination.name
+        home = resolve_path(layout.root_of(c, game["id"]))   # 这款所在存放位置（可以不是默认游戏库）也不许放
+        library = resolve_path(c.library)   # 玩家写的样子（映射盘保留盘符）→ 和解析过的 destination 同一写法再比
         if (
             not destination.parent.is_dir()
-            or destination == c.library
-            or c.library in destination.parents
+            or destination == library
+            or library in destination.parents
+            or destination == home
+            or home in destination.parents
             or destination == c.private
             or c.private in destination.parents
         ):
@@ -796,6 +842,81 @@ def save_top(read, files, dirs, game):
     }
 
 
+# 本地玩家（#623）：启动器顶栏选的玩家。起局（build.runtime_env）与导入社区存档都按它定用户号，规则同服务层
+#   services/S2A.Services/LocalPlayer.cs：其他玩家 = 请求里的用户号；第一个玩家 = 他的存档位置 SaveData 里记的用户号
+#   （SaveFolder.FolderUser：user 文件，否则 Ryujinx 导出的 ExtraData0），都没有 = Ryujinx 缺省用户
+FIRST_PLAYER = "first"
+DEFAULT_USER = "00000000000000010000000000000000"   # Ryujinx AccountManager.DefaultUserId
+
+
+def requested_player(r):
+    """请求里的 player {user: first | 32 位小写十六进制, name, folder: SaveData | SaveData-…}；没带 = None（没建过玩家，旧行为）"""
+    player = r.get("player")
+    if player is None:
+        return None
+    if not (
+        isinstance(player, dict)
+        and isinstance(player.get("name", ""), str)
+        and (player.get("user") == FIRST_PLAYER or re.fullmatch(r"(?!0{32})[0-9a-f]{32}", str(player.get("user", ""))))
+        and re.fullmatch(r"SaveData(-[^/\\:]{1,120})?", str(player.get("folder", "")))
+        and (player["user"] == FIRST_PLAYER) == (player["folder"] == "SaveData")
+    ):
+        raise Failure("玩家设置无效。")
+    return player
+
+
+def requested_local_players(r):
+    """请求里的 localPlayers 列表 [{user, name, folder}, …]；没带或格式不合规返回 None"""
+    raw = r.get("localPlayers")
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, list):
+        return None
+    result = []
+    for item in raw:
+        try:
+            player = requested_player({"player": item})
+        except Failure:
+            continue
+        if player:
+            result.append({"user": player["user"], "name": player.get("name", ""), "folder": player["folder"]})
+    return result or None
+
+
+def folder_user(folder, program):
+    """存档位置里记的用户号（同 services SaveFolder.FolderUser）；没有 = None"""
+    with contextlib.suppress(OSError):
+        hint = (folder / "user").read_text(encoding="utf-8").strip()
+        return hint.lower() if re.fullmatch(r"[0-9a-fA-F]{32}", hint) else None
+    if not folder.is_dir():
+        return None
+    for meta in sorted(folder.rglob("ExtraData0")):
+        with contextlib.suppress(OSError):
+            data = meta.read_bytes()[:0x40]
+            if len(data) < 0x40:
+                continue
+            owner, high, low, static = struct.unpack_from("<4Q", data)
+            if owner == program and data[0x20] == 1 and static == 0 and (high or low):
+                return f"{high:016x}{low:016x}"
+    return None
+
+
+def player_user(c, game, player):
+    """这个玩家起局时用的用户号"""
+    if player["user"] != FIRST_PLAYER:
+        return player["user"]
+    try:
+        folder = safe_path(_lay.root_of(c, game["id"]), _lay.path(c, game["id"], "SaveData", create=False))
+    except ValueError:
+        fail(c, "存档目录包含链接，已停止操作。", "unsafe_path")
+    return folder_user(folder, int(game["id"], 16)) or DEFAULT_USER
+
+
 def import_notice(c, game, root, source):
     """只跑识别、不写归档：取这个来源该不该提示「目录结构存疑」。早于提示小文件的缓存补算这一句用。
     补算失败只少一句提示，绝不挡导入。"""
@@ -822,8 +943,10 @@ def external_archive(c, game, root, source):
     与归档同时写进缓存旁的小文件，缓存命中时不必重跑识别也能取回。
     """
     try:
-        key = hashlib.sha256((source_digest(c, source) + fingerprint(c, root)).encode()).hexdigest()[:32]
-        cache = safe_path(c.library, c.library / "save-imports" / game["id"])
+        player = requested_player(c.r)
+        user = player_user(c, game, player) if player else ""   # 换个玩家导同一份来源 = 另一份转换结果
+        key = hashlib.sha256((source_digest(c, source) + fingerprint(c, root) + user).encode()).hexdigest()[:32]
+        cache = safe_path(_lay.root_of(c, game["id"]), _lay.root_of(c, game["id"]) / "save-imports" / game["id"])
     except ValueError:
         fail(c, "存档目录包含链接，已停止操作。", "unsafe_path")
     destination = cache / (key + ".s2asave")
@@ -843,7 +966,7 @@ def external_archive(c, game, root, source):
         def read(name):
             return (root / name).read_bytes()
 
-        # 这款游戏自己写出的存档顶层（槽 0）：社区存档唯一子目录「0」是提交目录还是游戏的槽位，靠它判（10-27 塞尔达 0/…5/）
+        # 这款游戏自己写出的存档顶层（槽 0）：社区存档唯一子目录「0」是提交目录还是游戏的槽位，靠它判（10-27 一款第一方动作冒险游戏 0/…5/）
         with save_formats.extracted(
             source, tid=game["id"], ref=save_top(read, files, dirs, game)
         ) as (layout, data, program, kind, why):
@@ -860,6 +983,13 @@ def external_archive(c, game, root, source):
                 for e in save_entries(read, files, dirs)
                 if e["programId"] == game["id"].lower() and (kind is None or e["type"] == kind)
             ]
+            if user:   # 本地玩家：账号存档只认这个玩家的；这款有别人的账号存档、没有他的 = 他还没玩过，不往别人或设备存档里放
+                others = [e for e in entries if e["type"] == "account" and e["userId"] != user]
+                entries = [e for e in entries if e not in others]
+                if others and kind != "device" and not any(e["type"] == "account" for e in entries):
+                    fail(c, "这位玩家还没有这款游戏的存档。请先选这位玩家运行一次游戏并存档，再导入。", "no_target")
+            if kind is None and len(entries) > 1:   # 同时有账户存档和设备存档的游戏：没说明类型的来源按账户存档
+                entries = [e for e in entries if e["type"] == "account"] or entries
             if len(entries) != 1:
                 fail(
                     c,
@@ -869,7 +999,7 @@ def external_archive(c, game, root, source):
                     "no_target",
                 )
             sid = entries[0]["saveId"]
-            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            make_dirs(cache)
             stage = Path(tempfile.mkdtemp(prefix=".import.", dir=cache))
             try:
                 tree = stage / "root"
@@ -880,10 +1010,10 @@ def external_archive(c, game, root, source):
                     if slot == "1" and not target.exists():
                         continue
                     shutil.rmtree(target, ignore_errors=True)
-                    target.mkdir(parents=True)
+                    make_dirs(target, exist_ok=False)
                     for f in incoming:
                         out = target / os.path.relpath(f, data)
-                        out.parent.mkdir(parents=True, exist_ok=True)
+                        make_dirs(out.parent)
                         shutil.copyfile(f, out)
                 write_archive(c, game, tree, destination)
             finally:
@@ -898,10 +1028,18 @@ def external_archive(c, game, root, source):
     return destination, notice
 
 
+VERSION_NOTICE = "备份与当前游戏版本或更新、DLC 组合不符，仍可恢复；游戏可能读不到这份进度，恢复前的存档会自动保留一份副本。"
+CHANGED_NOTICE = "确认之后当前存档又变了，已把当前进度另存一份恢复前副本，照常恢复。"
+USER_NOTICE = "备份用户与当前存档用户不符，仍可恢复；恢复后当前用户的进度会换成备份里的，恢复前的存档会自动保留一份副本。"
+
+
 def checked_archive(c, game, root):
-    """校验来源（我方备份或社区存档）→ (归档路径, 清单, 归档 sha, 提示)；提示只给界面显示，不参与任何判定。"""
+    """校验来源（我方备份或社区存档）→ (归档路径, 清单, 归档 sha, 提示)；提示只给界面显示，不参与任何判定。
+    维护者 11-17：版本 / DLC 组合、用户归属对不上不再拒绝恢复——玩家手动恢复时写进提示（确认前看得到）、发 warning 照常恢复，
+    恢复前副本照留。云存档自动同步（请求带 sync，没人看提示、也不经玩家确认）照旧拒绝，免得悄悄换掉进度"""
     source = Path(c.r["path"]).expanduser()
     notice = ""
+    mismatch = []
     try:
         external = (source.exists() or source.is_symlink()) and not own_backup(source)
     except (ValueError, OSError, zipfile.BadZipFile):
@@ -909,18 +1047,17 @@ def checked_archive(c, game, root):
     if external:
         source, notice = external_archive(c, game, root, source)
     try:
-        if source.stat().st_size > MAX_BYTES + (64 << 20) or root in source.resolve().parents:
+        if source.stat().st_size > MAX_BYTES + (64 << 20) or root in resolve_path(source).parents:
             raise ValueError("invalid backup location or size")
         before = hash_file(c, source)
         with open_archive(c, source) as (_, manifest):
             wanted = identity(game)
             if manifest["game"]["id"] != wanted["id"]:
                 fail(c, "备份属于另一款游戏，已拒绝恢复。", "wrong_game")
-            if (
-                manifest["game"].get("version") != wanted["version"]
-                or manifest["game"].get("contentIdentity") != wanted["contentIdentity"]
-            ):
-                fail(c, "备份与当前游戏版本或更新、DLC 组合不符，已拒绝恢复。", "version")
+            if not same_contents(manifest["game"], wanted):
+                if c.r.get("sync"):
+                    fail(c, "备份与当前游戏版本或更新、DLC 组合不符，已拒绝恢复。", "version")
+                mismatch.append((VERSION_NOTICE, "version"))
             if root.exists():
                 files, dirs = scan(c, root)
                 if any(n.startswith("bis/user/save/") for n in files):
@@ -930,19 +1067,161 @@ def checked_archive(c, game, root):
                         save_entries(lambda name: (root / name).read_bytes(), files, dirs)
                     )
                     incoming = ownership(manifest["saveEntries"])
-                    if any(target[key] != incoming[key] for key in target.keys() & incoming.keys()):
-                        fail(c, "备份用户与当前存档用户不符，已拒绝恢复。", "wrong_user")
+                    # 本地玩家（#623）：账号集合是包含关系（一边多了 / 少了玩家）照常恢复，各有对方没有的才拒绝（同 SaveTransferArchive.cs Identity）
+                    if any(not (target[key] <= incoming[key] or incoming[key] <= target[key])
+                           for key in target.keys() & incoming.keys()):
+                        if c.r.get("sync"):
+                            fail(c, "备份用户与当前存档用户不符，已拒绝恢复。", "wrong_user")
+                        mismatch.append((USER_NOTICE, "wrong_user"))
+        damaged = manifest.get("damaged") or []
+        if damaged:
+            if c.r.get("sync"):
+                fail(c, "备份文件 CRC 或 SHA-256 校验失败，已拒绝恢复。", "damaged")
+            names = "、".join(damaged[:5]) + (" 等" if len(damaged) > 5 else "")
+            mismatch.append((f"备份里有 {len(damaged)} 个文件校验对不上（{names}），这几个不恢复、保留当前存档里原来的，其余照常恢复。", "damaged"))
         if before != hash_file(c, source):
             fail(c, "备份已变化，请重新检查。", "changed")
-        return source, manifest, before, notice
+        for text, code in mismatch:
+            report(c, text, code, "warning")
+        return source, manifest, before, "\n".join([notice] * bool(notice) + [text for text, _ in mismatch])
     except (ValueError, OSError, zipfile.BadZipFile, KeyError, TypeError, RuntimeError):
         fail(c, "备份损坏、格式不支持或包含不安全路径，已拒绝恢复。", "invalid")
+
+
+# #2066：说清是「这台电脑」、什么时候生效，推到 iPhone / iPad 的不带它（玩家原先以为恢复到了 iPad 上）
+SEED_NOTICE = "这款游戏在这台电脑上还没玩过：存档会在下次在这台电脑上启动这款时放进去；推到 iPhone / iPad 的这款不带这份存档。"
+# 服务层 SeedFrom 每一类都灌入后才打这一句（services/S2A.Services/Saves.cs SeedAllDoneLine，两边一字不差；审计 P1-156：
+#   原先认「S2A 带存档起局：」，它在真正灌入前的「当前用户」行和每一类成功行都有，前一类成功、后一类失败也删了种子）
+SEED_DONE_LINE = "S2A 带存档起局完成："  # 非玩家句
+
+
+def pending_seed(c, gid):
+    """没玩过的游戏没有存档位置：社区存档先放这里，下次启动时由运行时建好存档再灌入（S2A_SAVE_DIR，同内部带存档起局）"""
+    return safe_path(c.library, c.library / "save-imports" / gid / "pending-seed")
+
+
+def pending_seed_info(c, gid):
+    """待放区里等着的存档（#2066：存档页「当前存档」写已放好几个文件、什么时候放进去，不再说「还没有存档」）：{pendingSeed: {fileCount, totalBytes}}；没有 → {}"""
+    pending = claim_seed(c, gid)
+    if pending is None:
+        return {}
+    try:
+        files, _ = scan(c, pending)
+    except ValueError:
+        return {}
+    return dict(pendingSeed=dict(fileCount=len(files), totalBytes=sum(v[2] for v in files.values())))
+
+
+def discard_seed(c):
+    """存档页「不要了」：删掉待放区里这款的存档（#2066）；没有也算成"""
+    c.begin("删掉待放入的存档")
+    with stopped(c, tolerate=True) as (game, _, _):
+        shutil.rmtree(pending_seed(c, game["id"]), ignore_errors=True)
+        return dict(discarded=True)
+
+
+def has_save_target(c, game, root):
+    if not root.exists():
+        return False
+    files, dirs = scan(c, root)
+    if SAVE_INDEX not in files:
+        return False
+    return any(e["programId"] == game["id"].lower() for e in save_entries(lambda name: (root / name).read_bytes(), files, dirs))
+
+
+def seed_source(c, game, root):
+    """这次该走「下次启动时放进去」的来源；不是（有存档位置，或来源是我方备份）返回 None"""
+    source = Path(c.r["path"]).expanduser()
+    try:
+        if not source.exists() or own_backup(source) or has_save_target(c, game, root):
+            return None
+    except (ValueError, OSError, zipfile.BadZipFile):
+        return None
+    return source
+
+
+def seed_kind(c, game, kind):
+    """来源说明了类型就用；否则看游戏的 control.nacp：只有设备存档的按设备，其余按账户"""
+    if kind:
+        return kind
+    nacp = next(_lay.image_mac(c, game["id"], create=False).rglob("control.nacp"), None)
+    with contextlib.suppress(OSError, struct.error, AttributeError):
+        data = nacp.read_bytes()[:0x30A0]
+        account, device = struct.unpack_from("<q", data, 0x3080)[0], struct.unpack_from("<q", data, 0x3090)[0]
+        if account <= 0 < device:
+            return "device"
+    return "account"
+
+
+def seed_target_mark(c, root):
+    return fingerprint(c, root) if root.exists() else "no-save-yet"
+
+
+@contextlib.contextmanager
+def opened_seed(c, game, source):
+    try:
+        with save_formats.extracted(source, tid=game["id"]) as (_, data, program, kind, why):
+            if program != game["id"].lower():
+                fail(c, "这份存档属于另一款游戏（程序号 %s），已拒绝导入。" % program, "wrong_game")
+            yield data, kind
+    except (ValueError, OSError, zipfile.BadZipFile):
+        fail(c, "备份损坏、格式不支持或包含不安全路径，已拒绝恢复。", "invalid")
+
+
+def seed_preview(c, game, root, source):
+    with opened_seed(c, game, source) as (data, _):
+        files = [os.path.join(data, f) for f in save_formats.files_under(data)]
+        total = sum(os.path.getsize(f) for f in files)
+    return dict(
+        manifest=dict(game=identity(game) | dict(name=game.get("name") or game["id"]), files=[]),
+        archiveSha256=source_digest(c, source),
+        targetFingerprint=seed_target_mark(c, root),
+        previewLibraryId=c.r["libraryId"],
+        fileCount=len(files),
+        totalBytes=total,
+        notice=SEED_NOTICE,
+    )
+
+
+def seed_restore(c, game, root, source):
+    if (
+        c.r.get("archiveSha256") != source_digest(c, source)
+        or c.r.get("targetFingerprint") != seed_target_mark(c, root)
+        or c.r.get("previewLibraryId") != c.r["libraryId"]
+    ):
+        fail(c, "备份或当前存档已变化，请重新检查备份后再确认恢复。", "changed")
+    pending = pending_seed(c, game["id"])
+    stage = pending.with_name(".pending-seed.new")
+    shutil.rmtree(stage, ignore_errors=True)
+    make_dirs(stage, exist_ok=False)
+    with opened_seed(c, game, source) as (data, kind):
+        copy_tree(c, Path(data), stage / seed_kind(c, game, kind))
+    shutil.rmtree(pending, ignore_errors=True)
+    os.replace(stage, pending)
+    return dict(committed=True, hadOriginal=False, pending=True, outputPath=str(pending), previousBackup="", cleanupWarning="")   # pending：放进了待放区，还没进存档（#2066）
+
+
+def claim_seed(c, gid):
+    """启动时调：有待放入的存档就返回目录，给 S2A_SAVE_DIR"""
+    pending = pending_seed(c, gid)
+    return pending if pending.is_dir() and any(pending.iterdir()) else None
+
+
+def finish_seed(c, gid, log):
+    """一局结束后：运行时报了每一类都灌入成功才删；没全成功留着，下次启动再放"""
+    pending = pending_seed(c, gid)
+    with contextlib.suppress(OSError):
+        if SEED_DONE_LINE in Path(log).read_text(encoding="utf-8", errors="replace"):
+            shutil.rmtree(pending, ignore_errors=True)
 
 
 def inspect(c):
     c.begin("校验存档备份")
     with stopped(c, tolerate=True) as (game, _, _):
         root, _, _ = locations(c, game)
+        seed = seed_source(c, game, root)
+        if seed is not None:
+            return seed_preview(c, game, root, seed)
         _, manifest, sha, notice = checked_archive(c, game, root)
         return dict(
             manifest=manifest,
@@ -958,14 +1237,13 @@ def inspect(c):
 
 def copy_tree(c, source, destination):
     files, dirs = scan(c, source)
-    destination.mkdir(parents=True, exist_ok=True)
+    make_dirs(destination)
     for name in dirs:
-        (destination / name).mkdir(parents=True, exist_ok=True)
+        make_dirs(destination / name)
     for name in files:
         target = destination / name
-        target.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(target.parent)
         with target.open("xb") as f:
-            os.chmod(target, 0o600)
             for chunk in file_chunks(c, source / name):
                 f.write(chunk)
             f.flush()
@@ -976,23 +1254,28 @@ def restore(c):
     c.begin("验证恢复条件", 1, 3)
     with stopped(c) as (game, _, _):
         root, transactions, backups = locations(c, game)
+        seed = seed_source(c, game, root)
+        if seed is not None:
+            return seed_restore(c, game, root, seed)
         source, manifest, sha, _ = checked_archive(c, game, root)
         target_hash = fingerprint(c, root)
-        if (
-            c.r.get("archiveSha256") != sha
-            or c.r.get("targetFingerprint") != target_hash
-            or c.r.get("previewLibraryId") != c.r["libraryId"]
-        ):
+        # 维护者 11-17：检查之后备份或当前存档又变了（玩家刚又存了一次）不再拒绝——上面刚按现在的内容重新校验过，恢复前副本也在下面这次执行时现拍，
+        #   刚存的进度就在副本里；提示一句照常恢复。换了游戏库照旧拒绝。云存档自动同步（sync）照旧拒绝
+        if c.r.get("previewLibraryId") != c.r["libraryId"]:
             fail(c, "备份或当前存档已变化，请重新检查备份后再确认恢复。", "changed")
+        if c.r.get("archiveSha256") != sha or c.r.get("targetFingerprint") != target_hash:
+            if c.r.get("sync"):
+                fail(c, "备份或当前存档已变化，请重新检查备份后再确认恢复。", "changed")
+            report(c, CHANGED_NOTICE, "changed", "warning")
         token = uuid.uuid4().hex
-        transactions.mkdir(parents=True, exist_ok=True, mode=0o700)
+        make_dirs(transactions)
         transaction = transactions / token
-        transaction.mkdir(mode=0o700)
+        transaction.mkdir()
         atomic(transaction / "owner.json", dict(schema=1, gameId=game["id"], transaction=token))
         previous = backups / token
-        previous.mkdir(parents=True, mode=0o700)
-        sync_parents(transaction, c.library)
-        sync_parents(previous, c.library)
+        make_dirs(previous, exist_ok=False)
+        sync_parents(transaction, layout.root_of(c, game["id"]))
+        sync_parents(previous, layout.root_of(c, game["id"]))   # 备份目录在这款所在的存放位置下，不一定在默认游戏库里
         new, old = transaction / "new", previous / "data"
         journal = transactions / (game["id"] + ".json")
         had_original = root.exists()
@@ -1001,7 +1284,7 @@ def restore(c):
             total = sum(info[2] for info in scan(c, root)[0].values()) + sum(
                 f["size"] for f in manifest["files"]
             )
-            if shutil.disk_usage(c.library).free < 2 * total + (64 << 20):
+            if shutil.disk_usage(layout.root_of(c, game["id"])).free < 2 * total + (64 << 20):   # 暂存与恢复前副本都在这款的存放位置上，查那块盘
                 fail(c, "游戏库磁盘空间不足，无法暂存并保留恢复前副本。", "space")
             if had_original and any(n.startswith("bis/user/save/") for n in scan(c, root)[0]):
                 c.begin("保留恢复前副本", 2, 3)
@@ -1012,21 +1295,27 @@ def restore(c):
             for name in (*TREES, PROFILE):
                 p = new / name
                 if p.is_dir():
-                    shutil.rmtree(p)
+                    layout.remove_tree(p)
                 else:
                     p.unlink(missing_ok=True)
             with open_archive(c, source) as (z, checked):
                 if checked != manifest or hash_file(c, source) != sha:
                     fail(c, "备份已变化，请重新检查。", "changed")
                 for name in manifest["directories"]:
-                    (new / name).mkdir(parents=True, exist_ok=True)
+                    make_dirs(new / name)
                 done, total = 0, sum(f["size"] for f in manifest["files"])
+                damaged = set(manifest.get("damaged") or ())
                 for item in manifest["files"]:
                     path = new / item["path"]
-                    path.parent.mkdir(parents=True, exist_ok=True)
+                    make_dirs(path.parent)
+                    if item["path"] in damaged:   # 校验对不上的：不写坏的，目标原来有就留原来的那份
+                        kept = root / item["path"]
+                        if kept.is_file() and not kept.is_symlink():
+                            shutil.copyfile(kept, path)
+                        done += item["size"]
+                        continue
                     h = hashlib.sha256()
                     with z.open("payload/" + item["path"]) as src, path.open("xb") as dst:
-                        os.chmod(path, 0o600)
                         while chunk := src.read(CHUNK):
                             c.check()
                             dst.write(chunk)
@@ -1038,7 +1327,12 @@ def restore(c):
                     if h.hexdigest() != item["sha256"]:
                         raise ValueError("backup changed while extracting")
             if fingerprint(c, root) != target_hash:
-                fail(c, "当前存档已变化，请停止游戏并重新检查备份。", "changed")
+                if c.r.get("sync"):
+                    fail(c, "当前存档已变化，请停止游戏并重新检查备份。", "changed")
+                # 恢复途中当前存档又被写了：再拍一份恢复前副本（刚写的进度在里面），照常恢复；原目录本来也整份留在恢复前副本旁边
+                if any(n.startswith("bis/user/save/") for n in scan(c, root)[0]):
+                    write_archive(c, game, root, previous / "before-restore-2.s2asave")
+                report(c, CHANGED_NOTICE, "changed", "warning")
             for parent, _dirs, _ in os.walk(new, topdown=False):
                 fsync_dir(parent)
             record = dict(
@@ -1050,8 +1344,8 @@ def restore(c):
             )
             atomic(journal, record)
             fsync_dir(transactions)
-            root.parent.mkdir(parents=True, exist_ok=True)
-            sync_parents(root.parent, c.library)
+            make_dirs(root.parent)
+            sync_parents(root.parent, layout.root_of(c, game["id"]))
             c.begin("提交存档恢复", 3, 3)
             if had_original:
                 os.rename(root, old)
@@ -1070,7 +1364,7 @@ def restore(c):
                 fsync_dir(transactions)
                 journal.unlink()
                 fsync_dir(transactions)
-                shutil.rmtree(transaction)
+                layout.remove_tree(transaction)
             except OSError:
                 cleanup_warning = "存档已恢复，事务清理尚未完成。原副本已保留，请重新检查。"
                 report(c, cleanup_warning, "cleanup", "warning")
@@ -1088,7 +1382,7 @@ def restore(c):
             raise
         finally:
             if not committed and transaction.exists() and not journal.exists():
-                shutil.rmtree(transaction)
+                layout.remove_tree(transaction)
             # The previous archive and original directory are intentionally kept.
             if not committed and not any(previous.iterdir()):
                 previous.rmdir()

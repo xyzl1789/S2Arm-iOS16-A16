@@ -5,11 +5,138 @@ using System.Text;
 using System.Text.Json.Nodes;
 using S2A.Services;
 
-Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = new S2A.Apple.SaveCommit.AppleHostDirectoryTransaction();
+// 宿主目录原语按本机系统登记产品实现：Linux 用安卓那份（原生层 android/native/s2a_savecommit.c，由调用的单测脚本现编成 libs2a_native.so 放在程序旁），
+//   别的系统照旧苹果那份（clonefile / renamex_np 只有 Darwin 有）
+Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = OperatingSystem.IsLinux()
+    ? new S2A.Android.SaveCommit.AndroidDirectoryTransaction()
+    : new S2A.Apple.SaveCommit.AppleHostDirectoryTransaction();
 
 if (args.Length == 2 && args[0] == "--request")
 {
     Console.WriteLine(SaveTransfer.Execute(File.ReadAllText(args[1])));
+    return;
+}
+if (args.Length == 1 && args[0] == "--linked-root")
+{
+    // 诊断 D-R52E：数据根所在路径上有链接（游戏库挪到外置盘再链回来、/tmp 系统链接）照常做；只拦解开后跑出存档目录的（事务目录下的备份目录链到外面）。期望手写
+    string tmp = Directory.CreateDirectory(Path.Combine("/private/tmp", "s2a-linked-root-" + Guid.NewGuid().ToString("N"))).FullName;
+    string real = Path.Combine(tmp, "外置盘", "游戏库"), linkParent = Path.Combine(tmp, "链回来");
+    Directory.CreateDirectory(Path.Combine(real, "data")); Directory.CreateDirectory(Path.Combine(tmp, "work"));
+    Directory.CreateSymbolicLink(linkParent, Path.Combine(tmp, "外置盘"));
+    string id = "0100000000010000";
+    JsonObject Req(string op, string root, string work) => new() { ["operation"] = op, ["dataRoot"] = root, ["workRoot"] = work, ["path"] = Path.Combine(tmp, "x.s2asave"),
+        ["game"] = new JsonObject { ["id"] = id, ["version"] = 0, ["contentIdentity"] = new string('a', 64), ["name"] = "t" } };
+    string Code(JsonObject r) { var n = JsonNode.Parse(SaveTransfer.Execute(r.ToJsonString())); return n["ok"].GetValue<bool>() ? "ok" : n["error"]["code"].GetValue<string>(); }
+    var fails = new List<string>();
+    void Expect(bool ok, string what) { Console.WriteLine((ok ? "PASS " : "FAIL ") + what); if (!ok) fails.Add(what); }
+    string viaLink = Path.Combine(linkParent, "游戏库", "data");
+    Expect(Code(Req("status", viaLink, Path.Combine(tmp, "work"))) == "ok", "data root reached through a linked parent folder: status ok");
+    string viaTmp = "/tmp" + Path.Combine(real, "data").Substring("/private/tmp".Length);
+    Expect(Code(Req("status", viaTmp, Path.Combine(tmp, "work"))) == "ok", "data root under the /tmp system link: status ok");
+    string outside = Directory.CreateDirectory(Path.Combine(tmp, "elsewhere")).FullName;
+    Directory.CreateDirectory(Path.Combine(tmp, "work", "save-backups"));
+    Directory.CreateSymbolicLink(Path.Combine(tmp, "work", "save-backups", id), outside);
+    Expect(Code(Req("status", viaLink, Path.Combine(tmp, "work"))) == "save_unsafe_path", "backup folder linked outside the save folders: still save_unsafe_path");
+    Directory.Delete(tmp, true);
+    if (fails.Count > 0) { Console.WriteLine($"✗ linked root: {fails.Count} failed"); Environment.Exit(1); }
+    Console.WriteLine("✓ linked root: 3 checks");
+    return;
+}
+if (args.Length == 1 && args[0] == "--running-gate")
+{
+    // 诊断#a87296：游戏在跑（hostRunning）时只放只读的 status / export / inspect；restore / recover、留着没收尾的事务一律 save_running；不需要私有存档
+    string tmp = Directory.CreateDirectory(Path.Combine(OperatingSystem.IsWindows() ? Path.GetTempPath() : "/private/tmp", "s2a-running-gate-" + Guid.NewGuid().ToString("N"))).FullName,   // 不走 /var/folders：/var 是软链，存档路径核对拒链接
+    root = Path.Combine(tmp, "data"), work = Path.Combine(tmp, "work");
+    Directory.CreateDirectory(root);
+    string id = "0100000000010000";
+    JsonObject Req(string op) => new() { ["operation"] = op, ["dataRoot"] = root, ["workRoot"] = work, ["path"] = Path.Combine(tmp, "x.s2asave"),
+        ["game"] = new JsonObject { ["id"] = id, ["version"] = 0, ["contentIdentity"] = new string('a', 64), ["name"] = "t" } };
+    string Code(JsonObject r, bool running) { var n = JsonNode.Parse(SaveTransfer.Execute(r.ToJsonString(), running)); return n["ok"].GetValue<bool>() ? "ok" : n["error"]["code"].GetValue<string>(); }
+    var fails = new List<string>();
+    void Expect(bool ok, string what) { Console.WriteLine((ok ? "PASS " : "FAIL ") + what); if (!ok) fails.Add(what); }
+    Expect(Code(Req("status"), false) == "ok", "not running: status ok (fixture is valid)");
+    Expect(Code(Req("status"), true) == "ok", "running: status allowed (empty save)");
+    Expect(Code(Req("restore"), true) == "save_running", "running: restore refused");
+    Expect(Code(Req("recover"), true) == "save_running", "running: recover refused");
+    Directory.CreateDirectory(Path.Combine(work, "save-transactions"));
+    File.WriteAllText(Path.Combine(work, "save-transactions", id + ".json"), "{}");
+    Expect(Code(Req("status"), true) == "save_running", "running: pending transaction journal refuses even status (no Recover while the game writes)");
+    Expect(Code(Req("status"), false) != "save_running", "not running: status goes through (Recover handles the journal)");
+    // #528 第 12 项：安卓游戏库在另一个进程，游戏在跑时由请求带 hostRunning=true；只能打开只读档、不能关
+    JsonObject Flag(JsonObject r, bool on) { r["hostRunning"] = on; return r; }
+    Expect(Code(Flag(Req("status"), true), false) == "save_running", "request hostRunning=true: pending journal refuses status like a running host (no Recover)");
+    Expect(Code(Flag(Req("status"), false), true) == "save_running", "request hostRunning=false cannot switch a running host off");
+    File.Delete(Path.Combine(work, "save-transactions", id + ".json"));
+    Expect(Code(Flag(Req("status"), true), false) == "ok", "request hostRunning=true: status allowed without a journal");
+    Expect(Code(Flag(Req("restore"), true), false) == "save_running", "request hostRunning=true: restore refused");
+    Expect(Code(Flag(Req("recover"), true), false) == "save_running", "request hostRunning=true: recover refused");
+    Expect(Code(Req("recover"), false) != "save_running", "no flag, not running: recover still allowed");
+    Directory.Delete(tmp, true);
+    if (fails.Count > 0) { Console.WriteLine($"✗ running gate: {fails.Count} failed"); Environment.Exit(1); }
+    Console.WriteLine("✓ running gate: 12 checks");
+    return;
+}
+if (args.Length == 1 && args[0] == "--export-unstarted")
+{
+    // 存档从电脑推进来、这款在这台设备上还没起过局：有 bis/user/save，没有用户档案与存档索引（第一次起局时模拟器才建）。
+    //   导出要报 save_user 并说清「先进一次游戏」，不再是读档案时找不到文件归成的笼统 save_invalid。期望手写
+    // 宿主目录原语：苹果实现按 Darwin 的 open 标志位与 stat 布局直调 libc，在 Linux 上读错 st_mode 偏移、普通文件也回 EINVAL（归成 save_invalid）；
+    //   Linux 换安卓那份（原生库由 save_export_unstarted_test.sh 从 android/native/s2a_savecommit.c 现编到程序旁），即安卓玩家走的同一条路
+    if (OperatingSystem.IsLinux()) Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = new S2A.Android.SaveCommit.AndroidDirectoryTransaction();
+    string tmp = Directory.CreateDirectory(Path.Combine(OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(), "s2a-export-unstarted-" + Guid.NewGuid().ToString("N"))).FullName,
+    root = Path.Combine(tmp, "data"), work = Path.Combine(tmp, "work");
+    string save = Path.Combine(root, "bis", "user", "save", "0000000000000001", "0");
+    Directory.CreateDirectory(save); File.WriteAllText(Path.Combine(save, "slot.bin"), "progress");
+    JsonObject Req(string op, string name) => new() { ["operation"] = op, ["dataRoot"] = root, ["workRoot"] = work, ["path"] = Path.Combine(tmp, name),
+        ["game"] = new JsonObject { ["id"] = "0100000000010000", ["version"] = 0, ["contentIdentity"] = new string('a', 64), ["name"] = "t" } };
+    var fails = new List<string>();
+    void Expect(bool ok, string what) { Console.WriteLine((ok ? "PASS " : "FAIL ") + what); if (!ok) fails.Add(what); }
+    var r = JsonNode.Parse(SaveTransfer.Execute(Req("export", "a.s2asave").ToJsonString()));
+    string code = r["ok"].GetValue<bool>() ? "ok" : r["error"]["code"].GetValue<string>();
+    string msg = r["ok"].GetValue<bool>() ? "" : r["error"]["message"].GetValue<string>();
+    Expect(code == "save_user", $"save files without profile / index: export refused as save_user (got {code})");
+    Expect(msg.Contains("还没进过游戏") || msg.Contains("hasn't been started"), "message says the game hasn't been started on this device");
+    Expect(!File.Exists(Path.Combine(tmp, "a.s2asave")), "no archive left behind");
+    Expect(File.ReadAllText(Path.Combine(save, "slot.bin")) == "progress", "save files untouched");
+    Directory.Delete(tmp, true);
+    if (fails.Count > 0) { Console.WriteLine($"✗ export unstarted: {fails.Count} failed"); Environment.Exit(1); }
+    Console.WriteLine("✓ export unstarted: 4 checks");
+    return;
+}
+if (args.Length == 1 && args[0] == "--previous")
+{
+    // 回到上一份存档：previous 只读、游戏在跑也给；restorePrevious 把已提交版本 0/ 与 .s2a_prev 原子交换，再调一次换回；在跑拒、没有上一份拒
+    //   临时根：macOS 用解开软链后的 /private/tmp（/tmp 是软链），别的系统用系统临时目录（Linux 没有 /private）
+    string tmp = Directory.CreateDirectory(Path.Combine(OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(), "s2a-previous-" + Guid.NewGuid().ToString("N"))).FullName,
+    root = Path.Combine(tmp, "data"), work = Path.Combine(tmp, "work");
+    string id = "0100000000010000", save = Path.Combine(root, "bis", "user", "save", "0000000000000001");
+    JsonObject Req(string op) => new() { ["operation"] = op, ["dataRoot"] = root, ["workRoot"] = work, ["path"] = Path.Combine(tmp, "x.s2asave"),
+        ["game"] = new JsonObject { ["id"] = id, ["version"] = 0, ["contentIdentity"] = new string('a', 64), ["name"] = "t" } };
+    JsonNode Call(JsonObject r, bool running = false) => JsonNode.Parse(SaveTransfer.Execute(r.ToJsonString(), running));
+    string Code(JsonNode n) => n["ok"].GetValue<bool>() ? "ok" : n["error"]["code"].GetValue<string>();
+    string Read(string sub) => File.ReadAllText(Path.Combine(save, sub, "slot.bin"));
+    var fails = new List<string>();
+    void Expect(bool ok, string what) { Console.WriteLine((ok ? "PASS " : "FAIL ") + what); if (!ok) fails.Add(what); }
+    Directory.CreateDirectory(root);
+    Expect(Code(Call(Req("previous"))) == "ok" && !Call(Req("previous"))["result"]["hasPrevious"].GetValue<bool>(), "no save: previous ok, hasPrevious false");
+    Expect(Code(Call(Req("restorePrevious"))) == "save_no_previous", "no previous: restorePrevious refused (save_no_previous)");
+    Directory.CreateDirectory(Path.Combine(save, "0")); File.WriteAllText(Path.Combine(save, "0", "slot.bin"), "newer");
+    Directory.CreateDirectory(Path.Combine(save, ".s2a_prev")); File.WriteAllText(Path.Combine(save, ".s2a_prev", "slot.bin"), "older");
+    var p = Call(Req("previous"));
+    Expect(Code(p) == "ok" && p["result"]["hasPrevious"].GetValue<bool>() && p["result"]["saveIds"][0].GetValue<string>() == "0000000000000001", "previous lists the save that has .s2a_prev");
+    Expect(Code(Call(Req("previous"), true)) == "ok", "running: previous allowed (read only)");
+    Expect(!p["result"]["guardRed"].GetValue<bool>(), "no guard mark: guardRed false");
+    File.WriteAllText(Path.Combine(save, ".s2a_guard"), "commit 3 refused");
+    Expect(Call(Req("previous"))["result"]["guardRed"].GetValue<bool>(), "guard mark next to the save: guardRed true");
+    Expect(Code(Call(Req("restorePrevious"), true)) == "save_running" && Read("0") == "newer", "running: restorePrevious refused, save untouched");
+    var r1 = Call(Req("restorePrevious"));
+    Expect(Code(r1) == "ok" && r1["result"]["restored"].GetValue<int>() == 1 && Read("0") == "older" && Read(".s2a_prev") == "newer", "restorePrevious: committed is now the previous version, the newer one kept as previous");
+    Expect(!File.Exists(Path.Combine(save, ".s2a_guard")), "restorePrevious clears the guard mark");
+    var r2 = Call(Req("restorePrevious"));
+    Expect(Code(r2) == "ok" && Read("0") == "newer" && Read(".s2a_prev") == "older", "restorePrevious again: switched back exactly");
+    Directory.Delete(tmp, true);
+    if (fails.Count > 0) { Console.WriteLine($"✗ previous: {fails.Count} failed"); Environment.Exit(1); }
+    Console.WriteLine("✓ previous: 10 checks");
     return;
 }
 if (args.Length == 4 && args[0] == "--crash-child")
@@ -111,7 +238,12 @@ internal static class RealTests
             Pass("export real private save copy and validate CRC/hash/index");
             Reject(Request(root, work, "export", archive), "save_exists"); Pass("exclusive export");
             var stale = Confirm(root, work, archive);
-            MutateProgress(root); Reject(stale, "save_changed"); Pass("changed target after preview");
+            // 维护者 11-17（按新规矩改：原先检查后目标又变就拒绝）：iCloud 自动同步（sync）照旧拒绝；手动恢复照常恢复，恢复前副本在执行时现拍
+            MutateProgress(root);
+            var staleSync = stale.DeepClone().AsObject(); staleSync["sync"] = true; Reject(staleSync, "save_changed");
+            var staleDone = Call(stale); Assert(staleDone["committed"].GetValue<bool>() && File.Exists(staleDone["previousBackup"].GetValue<string>()), "stale manual restore proceeds with a fresh previous backup");
+            Call(Request(root, work, "recover"));
+            Pass("changed target after preview: sync rejects, manual restore proceeds");
             var restored = Call(Confirm(root, work, archive));
             Assert(restored["committed"].GetValue<bool>() && Equal(original, Hashes(root)), "byte-for-byte restore including nonwhitelisted original data");
             Assert(File.Exists(restored["previousBackup"].GetValue<string>()), "Previous archive");
@@ -124,11 +256,26 @@ internal static class RealTests
                 Assert(Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(Path.Combine(emptyRoot, file["path"].GetValue<string>())))) == file["sha256"].GetValue<string>(), "G05 imported bytes");
             Pass("restore actual G05 archive into empty target");
             var wrong = Request(root, work, "inspect", archive); wrong["game"]["id"] = "0000000000000000"; Reject(wrong, "save_wrong_game");
-            wrong = Request(root, work, "inspect", archive); wrong["game"]["version"] = game["version"].GetValue<long>() + 1; Reject(wrong, "save_version");
-            wrong = Request(root, work, "inspect", archive); wrong["game"]["contentIdentity"] = new string('0', 64); Reject(wrong, "save_version");
-            Pass("reject game/version/contentIdentity mismatch");
+            // 版本 / DLC 组合、账号归属对不上：手动检查照常通过并带一句提示；sync（iCloud 自动同步）照旧拒绝
+            foreach (var change in new Action<JsonObject>[] { r => r["game"]["version"] = game["version"].GetValue<long>() + 1, r => { r["game"]["contentIdentity"] = new string('0', 64); r["game"]["contents"] = new JsonArray(new JsonArray("0000000000000000", "dlc", 0)); } })
+            {
+                wrong = Request(root, work, "inspect", archive); change(wrong);
+                var warned = Call(wrong); Assert(warned["warnings"].AsArray().Count == 1, "version mismatch warns once");
+                wrong = Request(root, work, "inspect", archive); change(wrong); wrong["sync"] = true; Reject(wrong, "save_version");
+            }
+            Assert(Call(Request(root, work, "inspect", archive))["warnings"].AsArray().Count == 0, "matching backup has no warnings");
+            // #3126：同一份原件的 contentIdentity 有两种算法。只有它不同（contents 相同，或本机身份是没带 contents 的旧包）→ sync 也认
+            foreach (bool legacy in new[] { false, true })
+            {
+                var same = Request(root, work, "inspect", archive); same["sync"] = true; same["game"]["contentIdentity"] = new string('0', 64);
+                if (legacy) same["game"].AsObject().Remove("contents");
+                Assert(Call(same)["warnings"].AsArray().Count == 0, "same contents, other hash kind");
+            }
+            Pass("reject other game; version/contentIdentity mismatch warns (sync still rejects)");
             string other = Path.Combine(scratch, "other-owner"); Copy(source, other); OwnershipVariant.Change(other);
-            Reject(Request(other, work + "-other", "inspect", archive), "save_wrong_user"); Pass("reject changed actual LibHac account owner");
+            Assert(Call(Request(other, work + "-other", "inspect", archive))["warnings"].AsArray().Count == 1, "owner mismatch warns once");
+            var syncOther = Request(other, work + "-other", "inspect", archive); syncOther["sync"] = true; Reject(syncOther, "save_wrong_user");
+            Pass("changed actual LibHac account owner warns (sync still rejects)");
             string duplicate = Path.Combine(scratch, "duplicate-index"); Copy(source, duplicate);
             string indexPath = Path.Combine(duplicate, "bis/system/save/8000000000000000/0/imkvdb.arc");
             byte[] indexBytes = File.ReadAllBytes(indexPath);

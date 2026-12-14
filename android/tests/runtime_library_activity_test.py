@@ -128,8 +128,7 @@ class ActivityRejection(unittest.TestCase):
             calls = re.findall(r"System\.load(?:Library)?\([^;]*\)", path.read_text(encoding="utf-8"))
             if calls:
                 loads[path.name] = calls
-        self.assertEqual(set(loads), {"NativeBridge.java", "NativeRewriter.java"})
-        self.assertEqual(loads["NativeRewriter.java"], ['System.loadLibrary("s2arm_rewriter")'])
+        self.assertEqual(set(loads), {"NativeBridge.java"})
         bridge = body((JAVA / "NativeBridge.java").read_text(encoding="utf-8"), "static synchronized void load(")
         self.assertEqual(len(re.findall(r"System\.load(Library)?\(", bridge)), 2)
         self.assertEqual(len(loads["NativeBridge.java"]), 2)

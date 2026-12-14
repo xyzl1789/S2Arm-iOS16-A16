@@ -193,6 +193,32 @@ public final class BootContractTest {
         check(game.contentRoot.startsWith("sha256-"), "content root");
         check(game.modules.size() == 1 && game.modules.get(0).name.equals("main"), "module list");
         check(game.rewriteAbi.equals(BootContract.REWRITE_ABI), "rewrite ABI");
+        {   // #2862：改写器每个兜底点 / 远跳各写一行 # TRAP / # FAR（键重复、多列），是表行不是表头，不能按重复声明拒；单值表头重复仍拒
+            String rows = "# TARGET\tandroid\n# REWRITE_ABI\t" + BootContract.REWRITE_ABI + "\n# TRAP_SITES\t2\n"
+                + "# TRAP\t0x100\tx18\t3\t0xd503201f\n# TRAP\t0x104\tx18\t4\t0xd503201f\n# FAR_JUMPS\t1\n# FAR\t0x200\t-0x20000\tE\n";
+            java.util.Map<String, String> h = BootContract.fixupHeaders(rows, "rows");
+            check("android".equals(h.get("TARGET")) && "2".equals(h.get("TRAP_SITES")) && !h.containsKey("TRAP") && !h.containsKey("FAR"),
+                  "repeated TRAP / FAR rows are skipped, single-value headers kept");
+            try {
+                BootContract.fixupHeaders(rows + "# TARGET\tandroid\n", "dup");
+                check(false, "duplicate single-value header still rejected");
+            } catch (BootContract.BadGame e) {
+                check(e.getMessage().contains("declares # TARGET twice"), "duplicate single-value header message: " + e.getMessage());
+            }
+        }
+        check(game.packedByVersion == null && game.packedByBuild == null, "artifact without packed_by_*: pack version not recorded");
+        {   // 出包版本（12-03）：artifact 记了就读出来；不参与校验，非字符串当没记
+            File packedRoot = valid();
+            String withPacked = artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
+                .replace("  \"romfs\": \"romfs\",\n", "  \"romfs\": \"romfs\",\n  \"packed_by_version\": \"v0.6.13-dev+5bcee33\",\n  \"packed_by_build\": \"5bcee33ab\",\n");
+            check(withPacked.contains("packed_by_build"), "test artifact carries packed_by_*");
+            replaceArtifact(packedRoot, withPacked);
+            BootContract.Game packed = BootContract.open(packedRoot);
+            check("v0.6.13-dev+5bcee33".equals(packed.packedByVersion) && "5bcee33ab".equals(packed.packedByBuild), "packed_by_* read from the artifact");
+            replaceArtifact(packedRoot, withPacked.replace("\"packed_by_build\": \"5bcee33ab\"", "\"packed_by_build\": 5"));
+            BootContract.Game odd = BootContract.open(packedRoot);
+            check("v0.6.13-dev+5bcee33".equals(odd.packedByVersion) && odd.packedByBuild == null, "non-string packed_by_build counts as not recorded, game still opens");
+        }
         check(game.summary().startsWith("Validated"), "validated summary");
         BootContract.Game mapped = BootContract.openAndMap(root, g -> "modules main map R|X (TARGET android, 4 KiB)");
         check(mapped.modulesDir.equals(game.modulesDir), "mapped module directory");
@@ -316,6 +342,19 @@ public final class BootContractTest {
             "modules/main.fixups.tsv", "modules/approved.gates.tsv"));
         expectBad(wrongGates, "gates differs from the image module name");
 
+        // RomFS 镜像形态（出包缺省）：artifact 写 romfs.std，游戏目录里是这一个文件、没有 romfs/
+        String revRel = "revisions/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/";
+        String imageArtifact = artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
+            .replace("\"romfs\": \"romfs\"", "\"romfs\": \"romfs.std\"");
+        File imageRoot = valid();
+        replaceArtifact(imageRoot, imageArtifact);
+        new File(imageRoot, revRel + "romfs/readme.txt").delete(); new File(imageRoot, revRel + "romfs").delete();
+        write(imageRoot, revRel + "romfs.std", new byte[64]);
+        check(BootContract.open(imageRoot).modules.size() == 1, "romfs.std image layout is accepted");
+        File imageMissing = valid();
+        replaceArtifact(imageMissing, imageArtifact);
+        expectBad(imageMissing, "artifact names romfs.std but the revision has only romfs/");
+
         File extended = valid();
         String extension = "\"extensions\": {\"org.example.build\": {\"note\": \"optional\"}}, \"requiredFeatures\": [], ";
         replaceArtifact(extended, artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
@@ -366,7 +405,8 @@ public final class BootContractTest {
         replaceArtifact(graphicsNoFeature, artifact(BootContract.REWRITE_ABI, "modules/main.patched.bin", "modules/main.fixups.tsv")
             .replaceFirst("\\{", "{\"extensions\": {\"org.s2arm.graphics.v1\": {\"manifest\": \"shaders/vulkan/direct/graphics.v1.json\", "
                 + "\"sha256\": \"" + graphicsHash + "\", \"bytes\": " + descriptor.length + "}}, "));
-        expectBad(graphicsNoFeature, "graphics extension without required feature");
+        BootContract.Game noFeature = BootContract.open(graphicsNoFeature);   // 扩展在、只是没登记：照常接受并用上（不堵门）
+        check(noFeature.graphics != null && noFeature.graphics.sha256.equals(graphicsHash), "graphics extension without required feature still used");
 
         File graphicsWrongHash = valid();
         write(graphicsWrongHash, graphicsPath, descriptor);
@@ -441,6 +481,24 @@ public final class BootContractTest {
             "# BUILD_ID\t00\n# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n# REWRITE_ABI\tandroid-sp-safe-v1\n");
         expectBad(duplicateAbi, "duplicate ABI header");
 
+        // 12-04 走查 P5：头只读开头几行，表多大都不影响（原先整份读、上限 1 MiB，超了报坏）。期望按约定手写：
+        //   头 + 2 MiB 表行 → 照常打开；头之后（第一行表行之后）才出现的 # 行不算头 → 缺 REWRITE_ABI 照拒
+        StringBuilder rows = new StringBuilder();
+        while (rows.length() < (2 << 20)) rows.append("0x00001000\tx18\t0x0000beef\n");
+        File bigFixups = valid();
+        write(bigFixups, "revisions/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/modules/main.fixups.tsv",
+            "# BUILD_ID\t00\n# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n" + rows);
+        try {
+            BootContract.Game big = BootContract.open(bigFixups);
+            check(big.rewriteAbi.equals(BootContract.REWRITE_ABI), "fixups.tsv of " + (rows.length() >> 20) + " MiB: header read, game opens");
+        } catch (BootContract.BadGame e) {
+            check(false, "fixups.tsv of " + (rows.length() >> 20) + " MiB rejected: " + e.getMessage());
+        }
+        File lateHeader = valid();
+        write(lateHeader, "revisions/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/modules/main.fixups.tsv",
+            "# BUILD_ID\t00\n# TARGET\tandroid\n" + rows + "# REWRITE_ABI\tandroid-sp-safe-v1\n");
+        expectBad(lateHeader, "# REWRITE_ABI after the first table row is not header");
+
         File missing = valid();
         check(new File(missing, "revisions/sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/modules/main.patched.bin").delete(),
             "delete module");
@@ -465,19 +523,24 @@ public final class BootContractTest {
         writeModule(wrongOrder, "subsdk0");
         writeModule(wrongOrder, "sdk");
         replaceArtifact(wrongOrder, artifactWithModules("main", "sdk", "subsdk0"));
-        expectBad(wrongOrder, "old alphabetical order sdk before subsdk0");
+        BootContract.Game reordered = BootContract.open(wrongOrder);   // 旧字母序包不拒收：按 Horizon 装载序排好（不堵门）
+        check(reordered.modules.size() == 3 && reordered.modules.get(0).name.equals("main")
+            && reordered.modules.get(1).name.equals("subsdk0") && reordered.modules.get(2).name.equals("sdk"),
+            "old alphabetical order reordered to main/subsdk0/sdk");
 
         File badNumeric = valid();
         writeModule(badNumeric, "subsdk2");
         writeModule(badNumeric, "subsdk10");
         writeModule(badNumeric, "sdk");
         replaceArtifact(badNumeric, artifactWithModules("main", "subsdk10", "subsdk2", "sdk"));
-        expectBad(badNumeric, "subsdk numeric order violated");
+        BootContract.Game numeric = BootContract.open(badNumeric);   // subsdk 数字序错：排好（不堵门）
+        check(numeric.modules.get(1).name.equals("subsdk2") && numeric.modules.get(2).name.equals("subsdk10"), "subsdk numeric order restored");
 
         File mainNotFirst = valid();
         writeModule(mainNotFirst, "subsdk0");
         replaceArtifact(mainNotFirst, artifactWithModules("subsdk0", "main"));
-        expectBad(mainNotFirst, "main not first");
+        BootContract.Game mainFirst = BootContract.open(mainNotFirst);   // main 不在第一：排到第一（不堵门）
+        check(mainFirst.modules.get(0).name.equals("main") && mainFirst.modules.get(1).name.equals("subsdk0"), "main moved first");
 
         System.out.println(failures == 0 ? "BootContract: ok" : "BootContract: " + failures + " FAILED");
         if (failures != 0) System.exit(1);

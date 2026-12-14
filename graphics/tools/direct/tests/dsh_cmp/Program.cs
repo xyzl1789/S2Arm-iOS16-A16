@@ -1,6 +1,6 @@
 // S2A.Dsh 对拍：直连包记录（<pkg>/*.bin，按 shader_map.tsv 找）逐键调现编，产物与离线链目录（b-<链版本>/）比。
 //   .metal 逐字节；.json 按语义（字段同、值同），比之前两边都去掉三项：chain_metal（编法记录：离线 xcrun / 本库 newLibraryWithSource）、
-//   vin / fetch（_bv / _bf 两个副库的索引，本库不出，见 dsh/DshCApi.cs 文件头）。三项各自的出现次数另报。
+//   vin / pull / fetch（_bv / _bp / _bf 三个副库的索引，出库层 Build.cs 写进 _b.json，本库不出，见 dsh/DshCApi.cs 文件头）。各项的出现次数另报。
 // 用法：dsh_cmp --ref <b-目录> --pkg <包目录> --map <shader_map.tsv> --tables <答案表 / 配对表目录> --out <输出目录>
 //               [--backend cli|nxgal] [--dsx <libdsx.dylib>] [--keys all|sample:<N>|file:<键清单>] [--seed-pairs] [--print-keys] [-j <并发>] [--capi]
 //               [--abi-only] [--mtl-list <文件>] [--report <tsv>]
@@ -9,7 +9,7 @@
 //   --seed-pairs：抽样时，样本里顶点着色器的配对片元不在样本里的，先把离线那份 _b.metal 拷进输出目录（vs_pad 读它）
 //   --abi-only：只比 json 的 bindings 与各入口名（内置 SPIRV-Cross 后端版本不同，MSL 可以不逐字同）；--mtl-list 写「.metal 路径<TAB>入口,…」给 Metal 校验器
 //   --shd <目录>（要 --capi）：设备 DM_NVN_SHDUMP 转存的 <键>.ctl / <键>.code 逐个过导出入口（阶段同宿主 dsh_miss.inc dsh_stage：NVN 头 78563412 时 SPH 字 0 第 10..13 位
-//     1 顶点 4 几何 5 像素，其余计算），--keys file:<清单> 只跑清单里的；每键打一行「shd <键> <阶段> <ms> ms <分配 MB> MB rc=<rc>」（本线程托管分配，量现编吃多少内存）
+//     1 顶点 4 几何 5 像素 2 / 3 曲面外壳 / 域，其余计算），--keys file:<清单> 只跑清单里的；每键打一行「shd <键> <阶段> <ms> ms <分配 MB> MB rc=<rc>」（本线程托管分配，量现编吃多少内存）
 //   --capi：走导出入口 s2a_dsh_compile 的本体（S2A_GAME_DATA 指向临时目录，表链过去）；不给 --ref 时只出不比，产物留在 --out（与设备首遇现编写进兜底目录 DM_MSL_FALLBACK 的同一份）
 //   --cover（不给 --ref）：覆盖率度量（11-04 Switch 2 接口面全量补齐）：每键照出包（PackOut）出一遍、不比不落盘，--report 每行
 //     键 / 阶段 / ok|bad / 原因 / 静态扫到的未登记 Ampere 操作码（NVN2 键：指令区逐条查 AmpereTable，不被第一处失败遮住）/ 各产物 sha256 前 16 位（名=值，按名排序）；
@@ -28,7 +28,7 @@ using System.Threading.Tasks;
 
 static unsafe class DshCmp
 {
-    static readonly string[] Excluded = { "chain_metal", "vin", "fetch", "fn_prefix", "fn_lib", "writes_layer", "xfp" };   // xfp：现编 json 才带的翻译器指纹（离线库不带）；其前三项：离线成批合编（dmsh_build.py unity_flush）才有，设备现编不分批
+    static readonly string[] Excluded = { "chain_metal", "vin", "pull", "fetch", "fn_prefix", "fn_lib", "writes_layer", "xfp" };   // xfp：现编 json 才带的翻译器指纹（离线库不带）；其前三项：离线成批合编（dmsh_build.py unity_flush）才有，设备现编不分批
     static readonly string[] Entries = { "entry", "entry_z", "entry_geometry_capture", "entry_tf", "entry_layer", "entry_layer_z", "entry_u" };
     [DllImport("libc")] static extern int setenv(string name, string value, int overwrite);
 
@@ -86,15 +86,27 @@ static unsafe class DshCmp
                 if (only != null && !only.Contains(key)) continue;
                 byte[] ctl = File.ReadAllBytes(cp), code = File.ReadAllBytes(Path.ChangeExtension(cp, ".code"));
                 int st = 2;
-                if (code.Length >= 0x34 && BitConverter.ToUInt32(code, 0) == 0x12345678)
+                if (ctl.Length >= 0x57 && BitConverter.ToUInt32(ctl, 0) == 0x98761234u && BitConverter.ToUInt32(ctl, 4) == 0xc9u)
+                {
+                    // NVN2 控制段（同宿主 dsh_miss.inc dsh_stage_raw）：阶段在 +0x56（0 顶点 1 像素 2 几何 5 计算 6 任务 7 网格）；图形阶段的代码不以 SPH 起头的按计算。
+                    //   原先只认旧格式 NVN1 的 SPH 魔数，NVN2 的顶点 / 像素 / 任务 / 网格全按计算翻、全失败，受影响键清单（xlate_affected_gen.py）只比到计算着色器
+                    int b = ctl[0x56];
+                    st = b == 0 ? 0 : b == 1 ? 1 : b == 2 ? 3 : b == 6 ? 4 : b == 7 ? 5 : 2;
+                    if ((st == 0 || st == 1 || st == 3) && code.Length >= 4)
+                    {
+                        uint w0 = BitConverter.ToUInt32(code, 0), ty = w0 & 0x1f, sg = w0 >> 10 & 0xf;
+                        if ((ty != 1 && ty != 2) || sg < 1 || sg > 5) st = 2;
+                    }
+                }
+                else if (code.Length >= 0x34 && BitConverter.ToUInt32(code, 0) == 0x12345678)
                 {
                     uint kind = BitConverter.ToUInt32(code, 0x30) >> 10 & 15;
-                    st = kind == 1 ? 0 : kind == 4 ? 3 : kind == 5 ? 1 : (BitConverter.ToUInt32(code, 0x30) == 0x61 ? 0 : 2);
+                    st = kind == 1 ? 0 : kind == 4 ? 3 : kind == 5 ? 1 : kind == 2 ? 6 : kind == 3 ? 7 : (BitConverter.ToUInt32(code, 0x30) == 0x61 ? 0 : 2);   // 6 / 7 曲面外壳 / 域（D-KZH5 起设备现编）
                 }
                 byte[] k8 = Encoding.UTF8.GetBytes(key + "\0"), o8 = Encoding.UTF8.GetBytes(outDir + "\0");
                 long a0 = GC.GetAllocatedBytesForCurrentThread(); var t0 = Stopwatch.StartNew(); int rc;
                 fixed (byte* kp = k8, cpp = code, tp = ctl, op = o8) rc = DshCApi.CompileCore(kp, st, cpp, (nuint)code.Length, tp, (nuint)ctl.Length, op, xc);
-                Console.WriteLine($"shd {key} {new[] { "vs", "ps", "cs", "gs" }[st]} {t0.Elapsed.TotalMilliseconds:F1} ms {(GC.GetAllocatedBytesForCurrentThread() - a0) / 1048576.0:F1} MB rc={rc}");
+                Console.WriteLine($"shd {key} {DshCompiler.StageName(st)} {t0.Elapsed.TotalMilliseconds:F1} ms {(GC.GetAllocatedBytesForCurrentThread() - a0) / 1048576.0:F1} MB rc={rc}");
                 if (rc != 0) bad++;
             }
             return bad == 0 ? 0 : 1;
@@ -313,9 +325,9 @@ static unsafe class DshCmp
             if (ok) good++;
             Console.WriteLine($"  {(ok ? "✓" : "✗")} {c.Name}：返回 {rc}，stderr「{line}」");
         }
-        // 缺配对表（10-24 直连线）：第一个键返回非 0 并打一行【红】，之后的键返回非 0、不再打（同一份缺的表只报一次）
-        string gd2 = Path.Combine(work, "gd_nopairs"), d2 = Path.Combine(gd2, "shaders", "direct"); Directory.CreateDirectory(d2);
-        File.Copy(Path.Combine(tables, "shader_facts.tsv"), Path.Combine(d2, "shader_facts.tsv"), true); File.Delete(Path.Combine(d2, "shader_pairs.tsv"));
+        // 配对表坏了（10-24 直连线；11-13 起缺表按空表，不再算失败，这里改用「表在但行格式坏」）：第一个键返回非 0 并打一行【红】，之后的键返回非 0、不再打（同一份坏表只报一次）
+        string gd2 = Path.Combine(work, "gd_badpairs"), d2 = Path.Combine(gd2, "shaders", "direct"); Directory.CreateDirectory(d2);
+        File.Copy(Path.Combine(tables, "shader_facts.tsv"), Path.Combine(d2, "shader_facts.tsv"), true); File.WriteAllText(Path.Combine(d2, "shader_pairs.tsv"), "only-one-column\n");
         setenv("S2A_GAME_DATA", gd2, 1);
         int good2 = 0;
         for (int i = 0; i < 2; i++)
@@ -325,12 +337,26 @@ static unsafe class DshCmp
             try { fixed (byte* kp = k8, cp = code, tp = ctl, op = o8) rc = DshCApi.CompileCore(kp, 1, cp, (nuint)code.Length, tp, (nuint)ctl.Length, op, xc); }
             finally { Console.SetError(old); }
             string line = cap.ToString().Trim();
-            bool ok = rc != 0 && (i == 0 ? line.StartsWith("【红】") && line.Contains("no pairs table") && !line.Contains('\n') : line.Length == 0);
+            bool ok = rc != 0 && (i == 0 ? line.StartsWith("【红】") && line.Contains("bad pairs table") && !line.Contains('\n') : line.Length == 0);
             if (ok) good2++;
-            Console.WriteLine($"  {(ok ? "✓" : "✗")} 缺配对表第 {i + 1} 个键：返回 {rc}，stderr「{line}」（期望{(i == 0 ? "一行【红】" : "不再打")}）");
+            Console.WriteLine($"  {(ok ? "✓" : "✗")} 坏配对表第 {i + 1} 个键：返回 {rc}，stderr「{line}」（期望{(i == 0 ? "一行【红】" : "不再打")}）");
         }
-        Console.WriteLine($"导出入口失败路径：{good + good2}/{cases.Length + 2} 例（返回非 0；缺表只报第一次）");
-        return good == cases.Length && good2 == 2 ? 0 : 1;
+        // 两张表都不在（11-13 D-QW2Q：玩家导入不带 shaders/ 的 game.img）：不报「no answer table / no pairs table」，按空表照常往下编
+        string gd3 = Path.Combine(work, "gd_notables"), d3 = Path.Combine(gd3, "shaders", "direct"); Directory.CreateDirectory(d3);
+        setenv("S2A_GAME_DATA", gd3, 1);
+        int good3 = 0;
+        {
+            var old = Console.Error; var cap = new StringWriter(); Console.SetError(cap);
+            int rc; byte[] k8 = Encoding.UTF8.GetBytes("00112233445566ff\0"), o8 = Encoding.UTF8.GetBytes(outDir + "\0");
+            try { fixed (byte* kp = k8, cp = code, tp = ctl, op = o8) rc = DshCApi.CompileCore(kp, 1, cp, (nuint)code.Length, tp, (nuint)ctl.Length, op, xc); }
+            finally { Console.SetError(old); }
+            string err = cap.ToString();
+            bool ok = !err.Contains("no answer table") && !err.Contains("no pairs table") && err.Contains("按空答案表");
+            if (ok) good3++;
+            Console.WriteLine($"  {(ok ? "✓" : "✗")} 两张表都不在：返回 {rc}，不报缺表、按空表现编（stderr「{err.Trim().Replace('\n', ' ')}」）");
+        }
+        Console.WriteLine($"导出入口失败路径：{good + good2 + good3}/{cases.Length + 3} 例（返回非 0；坏表只报第一次；缺表按空表）");
+        return good == cases.Length && good2 == 2 && good3 == 1 ? 0 : 1;
     }
     [DllImport("libc")] static extern int unsetenv(string name);
 

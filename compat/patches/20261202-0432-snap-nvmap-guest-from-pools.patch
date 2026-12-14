@@ -1,0 +1,48 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvMap/NvMapDeviceFile.cs b/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvMap/NvMapDeviceFile.cs
+index a3df662fc70c070b46bfd6b17641098fd9a8764c..e7f8d24dfc8d3749919966983c654e7fead43cfb 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvMap/NvMapDeviceFile.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Nv/NvDrvServices/NvMap/NvMapDeviceFile.cs
+@@ -363,17 +363,29 @@ namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
+             }
+ 
+             int n = r.ReadInt32();
++            var list = new List<(int Id, ulong Address, uint Size)>(n);
+ 
++            for (int i = 0; i < n; i++)
++            {
++                int id = r.ReadInt32();
++                ulong address = r.ReadUInt64();
++                uint size = r.ReadUInt32();
++                list.Add((id, address, size));
++            }
++
++            return S2AGuestBegin(list);
++        }
++
++        // 同上，号表来自别处（旧快照没有 nvmap.bin：从恢复好的游戏内存里直连层池对象读，SnapLog.BeginNvGuest）；尺寸按页对齐（同 S2AFromGuest）
++        internal static int S2AGuestBegin(IReadOnlyList<(int Id, ulong Address, uint Size)> list)
++        {
+             lock (_s2aGuest)
+             {
+                 _s2aPending.Clear();
+ 
+-                for (int i = 0; i < n; i++)
++                foreach ((int id, ulong address, uint size) in list)
+                 {
+-                    int id = r.ReadInt32();
+-                    ulong address = r.ReadUInt64();
+-                    uint size = r.ReadUInt32();
+-                    _s2aPending[id] = (address, size);
++                    _s2aPending[id] = (address, BitUtils.AlignUp(size, (uint)MemoryManager.PageSize));
+                 }
+ 
+                 _s2aPendingCount = _s2aPending.Count;
+@@ -381,7 +393,7 @@ namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
+ 
+             S2AFillPending();
+ 
+-            return n;
++            return list.Count;
+         }
+ 
+         // 重放完：还没放的（存档时最后一次 Create 之后才占的号）按号放回。回 (放了几个, 其中号与顺序接不上的几个：两边状态分岔)

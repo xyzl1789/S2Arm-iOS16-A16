@@ -11,5 +11,6 @@
     <Compile Include="../AndroidServiceState.cs" Link="Production/AndroidServiceState.cs" />
     <Compile Include="../AndroidHostUi.cs" Link="Production/AndroidHostUi.cs" />
     <Compile Include="../AndroidKeyboard.cs" Link="Production/AndroidKeyboard.cs" />
+    <Compile Include="../AndroidTextInput.cs" Link="Production/AndroidTextInput.cs" />
   </ItemGroup>
 </Project>

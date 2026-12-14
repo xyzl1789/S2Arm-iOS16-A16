@@ -8,7 +8,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     class BindlessElimination
     {
-        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        public static void RunPass(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, GuardedValue guards)
         {
             // We can turn a bindless into regular access by recognizing the pattern
             // produced by the compiler for separate texture and sampler.
@@ -32,7 +32,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     continue;
                 }
 
-                if (!TryConvertBindless(block, resourceManager, gpuAccessor, texOp) &&
+                if (!TryConvertBindless(block, resourceManager, gpuAccessor, guards, texOp) &&
                     !GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
                 {
                     // If we can't do bindless elimination, remove the texture operation.
@@ -68,24 +68,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return false;
             }
 
+            // S2A：句柄从哪来都走整池数组（上游只放行常量缓冲 / 输入 / 存储缓冲读出的句柄，其余删掉取样、结果当 0，是为避开整池绑定开销的人为限制）。
+            //   句柄经算术、共享 / 全局内存、守卫下拼成的 phi（#82）等来源原先读成 0、物体全黑；硬件就是按句柄的值读池，这里同样按值读。
+            //   宿主按池表整段绑（iOS 池表指针、安卓整池描述符数组、通用宿主 TextureBindingsArrayCache），代价只落在原先就画错的着色器上
             Operand bindlessHandle = texOp.GetSource(0);
-
-            if (bindlessHandle.AsgOp is PhiNode phi)
-            {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    if (phiSource.AsgOp is not PhiNode && !IsBindlessAccessAllowed(phiSource))
-                    {
-                        return false;
-                    }
-                }
-            }
-            else if (!IsBindlessAccessAllowed(bindlessHandle))
-            {
-                return false;
-            }
 
             Operand textureHandle = OperandHelper.Local();
             Operand samplerHandle = OperandHelper.Local();
@@ -94,12 +80,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             block.Operations.AddBefore(node, new Operation(Instruction.BitwiseAnd, textureHandle, bindlessHandle, OperandHelper.Const(0xfffff)));
             block.Operations.AddBefore(node, new Operation(Instruction.ShiftRightU32, samplerHandle, bindlessHandle, OperandHelper.Const(20)));
 
-            // S2A（直连）：采样贴图（非贴图缓冲）按整个池长、宿主按编号建池表；贴图缓冲与图像按槽绑，数组长 QueryBindlessSlotArrayLength（0 = 也按池长，上游原样）。
-            //   上游参考实现（MIT）BindlessElimination pooled / NvnSlotArrayLength 同此分法
-            int slotArrayLength = gpuAccessor.QueryBindlessSlotArrayLength();
-            bool pooled = slotArrayLength <= 0 || (!texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer);
-
-            int texturePoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool()) : slotArrayLength;
+            // S2A（直连）：采样贴图、贴图缓冲、图像一律按整个池长，宿主按编号建池表（iOS nvn_mtl.m pool_gpu 按元素类型分表：采样 / 贴图缓冲 / 可写图像）。
+            //   原先贴图缓冲与图像按 32 槽绑（QueryBindlessSlotArrayLength，上游参考实现 pooled / NvnSlotArrayLength 的分法），宿主只能把 c2 里的句柄改成槽号；
+            //   句柄从存储缓冲 / 游戏 uniform 缓冲等别处读来时改不到，写进 / 读出的是槽里碰巧放着的那张（一款双人合作游戏 119 支计算着色器贴图缓冲写）
+            int texturePoolLength = Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QueryTextureArrayLengthFromPool());
 
             block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, textureIndex, textureHandle, OperandHelper.Const(texturePoolLength - 1)));
 
@@ -121,7 +105,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 Operand samplerIndex = OperandHelper.Local();
 
-                int samplerPoolLength = pooled ? Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool()) : slotArrayLength;
+                int samplerPoolLength = Math.Max(BindlessToArray.MinimumArrayLength, gpuAccessor.QuerySamplerArrayLengthFromPool());
 
                 block.Operations.AddBefore(node, new Operation(Instruction.MinimumU32, samplerIndex, samplerHandle, OperandHelper.Const(samplerPoolLength - 1)));
 
@@ -146,31 +130,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return true;
         }
 
-        private static bool IsBindlessAccessAllowed(Operand bindlessHandle)
-        {
-            if (bindlessHandle.Type == OperandType.ConstantBuffer)
-            {
-                // Bindless access with handles from constant buffer is allowed.
-
-                return true;
-            }
-
-            if (bindlessHandle.AsgOp is not Operation handleOp ||
-                handleOp.Inst != Instruction.Load ||
-                (handleOp.StorageKind != StorageKind.Input && handleOp.StorageKind != StorageKind.StorageBuffer))
-            {
-                // Right now, we only allow bindless access when the handle comes from a shader input or storage buffer.
-                // This is an artificial limitation to prevent it from being used in cases where it
-                // would have a large performance impact of loading all textures in the pool.
-                // It might be removed in the future, if we can mitigate the performance impact.
-
-                return false;
-            }
-
-            return true;
-        }
-
-        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
+        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, GuardedValue guards, TextureOperation texOp)
         {
             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
             {
@@ -183,7 +143,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     bindlessHandle = shuffleOp.GetSource(0);
                 }
 
-                bindlessHandle = Utils.FindLastOperation(bindlessHandle, block, undefTopOnly: gpuAccessor.QueryBindlessPhiSeeThrough());
+                // S2A（直连）：先按守卫条件追，追到常量缓冲字或拼句柄的 OR 才采用；追不到底照旧走下面按层猜的那一套。
+                GuardedValue.Result? guarded = null;
+
+                if (guards != null && bindlessHandle.AsgOp is PhiNode)
+                {
+                    GuardedValue.Result result = guards.Resolve(bindlessHandle, block);
+
+                    if (result.Value.Type == OperandType.ConstantBuffer || result.Value.AsgOp is Operation { Inst: Instruction.BitwiseOr })
+                    {
+                        guarded = result;
+                    }
+                }
+
+                bindlessHandle = guarded?.Value ??
+                    Utils.FindLastOperation(bindlessHandle, block, undefTopOnly: gpuAccessor.QueryBindlessPhiSeeThrough());
 
                 // Some instructions do not encode an accurate sampler type:
                 // - Most instructions uses the same type for 1D and Buffer.
@@ -219,8 +193,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return false;
                 }
 
-                Operand src0 = Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
-                Operand src1 = Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
+                Operand src0 = guarded != null ? guards.ResolveSource(guarded.Value, 0).Value : Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
+                Operand src1 = guarded != null ? guards.ResolveSource(guarded.Value, 1).Value : Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
 
                 // For cases where we have a constant, ensure that the constant is always
                 // the second operand.

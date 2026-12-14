@@ -1,7 +1,10 @@
 #!/bin/bash
 # Mac 入口（测试层契约 tests/真机契约.md 第 6 节）：runtime/run_mac.sh <款> <局目录> <秒>
 # 输入 S2A_IN（产物根快照，只读）：里面有改写器产物（<模块>.patched.bin / .fixups.tsv / .gates.tsv）与 main.npdm 就直接用；
-#   只有原版 exefs/（NSO + main.npdm）时，在 <局目录>/mods 里现改写（runtime/rewriter，单模块 ≤600 秒）。
+#   只有原版 exefs/（NSO + main.npdm）时，把它克隆进 <局目录>/roots，在克隆上跑出包的改写阶段 pack/stage_rewrite.sh（与玩家出包同一份实现：
+#   romfs 里的 NRO、宽屏扫描、社区补丁、帧率表、NRO 导出表、GPU 驱动表都在里面），本局用改写后的那一版。不在这里另写一套改写
+#   （11-28：这里原先只改 exefs 的 main / sdk / subsdk，漏了 romfs 里的 NRO 等，开发局和玩家看到的不一样；tests/launch_rewrite_lint_test.sh 防再长出来）。
+#   克隆同卷走 APFS clonefile（不占空间、秒级）；跨卷退回整份复制。
 # 局目录写 host.log（宿主 stderr）；frames.tsv 由渲染器按 S2A_FRAMES_TSV 写（帧率能耗线）。到秒数宿主自行优雅收局（S2A_RUN_S），退出码 0 = 正常收局。
 # 调用方要「排队不计入局时限」：bash "维护方工具" run <名> <局时限> -- bash runtime/run_mac.sh …（S2A_MAC_SLOT_HELD=1，本脚本不再拿槽）
 # 起宿主带墙钟上限（秒数 + 30 + 局时顺延上限 S2A_RUN_EXTEND_MAX）与内存上限（S2A_MEM_MB，缺省 16384 MB，超即杀并判红）。
@@ -17,14 +20,14 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd); PY=${S2A_PY:-$(bash "$ROOT/tools/machine
 mkdir -p "$D"
 if ls "$IN"/*.patched.bin > /dev/null 2>&1; then MODS=$IN
 elif [ -d "$IN/exefs" ]; then
-  MODS=$D/mods; mkdir -p "$MODS"; REW=$("$PY" "$ROOT/pack/rewriter.py" c-path) || { echo "🔴 $G 取不到 C 改写器（pack/rewriter.py c-path）"; exit 1; }
-  for f in "$IN"/exefs/*; do m=$(basename "$f"); case $m in main|sdk|subsdk[0-9]) ;; *) continue;; esac   # Horizon 装载器认的模块名（同 pack/stage_rewrite.sh；逆转裁判456 exefs 里有文本 main.moduleconfig）
-    timeout 600 "$REW" "$f" "$MODS" "$m" > "$MODS/$m.rewrite.log" 2>&1 || { echo "🔴 $G 改写 $m 失败（见 $MODS/$m.rewrite.log）"; exit 1; }
-  done
-  cp "$IN/exefs/main.npdm" "$MODS/"
-  "$PY" "$ROOT/graphics/nvn/games/profile_guess.py" --gpu-drivers "$IN/exefs" > "$MODS/gpu_drivers.tsv" || { echo "🔴 $G 判 GPU 驱动模块失败"; exit 1; }   # 直连跳过的驱动模块（同 pack/stage_rewrite.sh）
+  RR=$D/roots; [ ! -e "$RR" ] || rm -rf -- "$RR"; mkdir -p "$RR"   # 同一局目录重跑：上次的克隆与改写版本不留（每局从 S2A_IN 重新来）
+  "$PY" -B "$ROOT/tools/clonedir.py" "$IN" "$RR/$G@in" || { echo "🔴 $G 克隆产物根 $IN 到 $RR 失败"; exit 1; }
+  printf '%s\n' "$G@in" > "$RR/$G@现行"
+  S2A_ROOTS=$RR bash "$ROOT/pack/stage_rewrite.sh" "$G" > "$D/stage_rewrite.log" 2>&1 || { echo "🔴 $G 改写阶段失败（见 $D/stage_rewrite.log）：$(tail -1 "$D/stage_rewrite.log" | cut -c1-200)"; exit 1; }
+  IN=$RR/$(tr -d '\n' < "$RR/$G@现行"); MODS=$IN
+  ls "$IN"/*.patched.bin > /dev/null 2>&1 || { echo "🔴 $G 改写阶段跑完，$IN 里没有改写产物（见 $D/stage_rewrite.log）"; exit 1; }
 else echo "🔴 ${G}：S2A_IN=$IN 里既没有改写产物也没有 exefs/"; exit 1; fi
-# S2A_HOST_PREBUILT=1：调用方已在局时限外编好宿主（tools/entry_check.sh），这里不再 make（10-29 本机：多棵工作树共用 NativeAOT 缓存，
+# S2A_HOST_PREBUILT=1：调用方已在局时限外编好宿主（维护方 entry_check.sh），这里不再 make（10-29 本机：多棵工作树共用 NativeAOT 缓存，
 #   排局槽空档里别的工作树一编，这里的 make 就重新链接，几十秒算进局时，游戏正常收局却被 335 秒局槽杀、记成偶发崩溃）
 if [ "${S2A_HOST_PREBUILT:-}" = 1 ]; then [ -x "$ROOT/build/s2arm-host" ] || { echo "🔴 S2A_HOST_PREBUILT=1 但没有 $ROOT/build/s2arm-host"; exit 1; }
 else bash "$ROOT/tools/host_build.sh" || { echo "🔴 构建失败"; exit 1; }; fi   # 11-04：同树一把锁、S2A_CS 只升不降（tools/host_build.sh）
@@ -36,12 +39,13 @@ export S2A_MACRO_DUMP=${S2A_MACRO_DUMP:-$D/macro}; mkdir -p "$S2A_MACRO_DUMP"
 #   暖局要复用缓存就由调用方显式给同一个目录
 export S2A_DOCS=${S2A_DOCS:-$D} S2A_AUTOPLAY_OUT=${S2A_AUTOPLAY_OUT:-$D}
 export S2A_RYU_DATA=${S2A_RYU_DATA:-$D/ryu} NXGAL_SHADER_CACHE_DIR=${NXGAL_SHADER_CACHE_DIR:-$D/gal}; mkdir -p "$S2A_RYU_DATA" "$NXGAL_SHADER_CACHE_DIR"
-# 游戏数据（服务接入线 S2A_Init 登记游戏用：exefs/main.npdm、romfs/、ctl/control.nacp）：没给就用产物根本身
-[ -z "${S2A_GAME_DATA:-}" ] && [ -d "$IN/romfs" ] && export S2A_GAME_DATA=$IN
+# 游戏数据（服务接入线 S2A_Init 登记游戏用：exefs/main.npdm、romfs/ 或标准 RomFS 镜像 romfs.std 或 0.6.0 起与 iPhone 资源包共用的 game.img、ctl/control.nacp）：没给就用产物根本身
+[ -z "${S2A_GAME_DATA:-}" ] && { [ -d "$IN/romfs" ] || [ -f "$IN/romfs.std" ] || [ -f "$IN/game.img" ]; } && export S2A_GAME_DATA=$IN
 # 存档：没显式给 S2A_SAVE_DIR 就用和真机局同一份正式局存档的副本（tools/mac_save.sh，10-24 维护者）
 source "$ROOT/tools/mac_save.sh"; mac_save_prep "$G" "$IN" "$D" > "$D/save.txt" || exit 1
 mac_slot_acquire() { :; }; mac_slot_release() { :; }; [ -z "${S2A_PRIVATE_TOOLS:-}" ] || source "$S2A_PRIVATE_TOOLS/mac_slot_frozen.sh" || exit 1; [ -n "${S2A_MAC_SLOT_HELD:-}" ] || { mac_slot_acquire "$G $D" || exit 1; export S2A_MAC_SLOT_HELD=1; }; trap mac_slot_release EXIT   # Mac 局全机并发上限（维护方设施：设了 S2A_PRIVATE_TOOLS 才排队，没设单机直接起）
-"$ROOT/build/s2arm-host" "$MODS" > "$D/host.log" 2>&1 & PID=$!
+# 宿主内存看门狗（graphics/nvn/gfx/nvn/mem_cap.h）：玩家包不设上限，开发 / 测试局在这里显式给 24 GB 防宿主失控拖垮整机（调用方已设的照用）
+DM_MEM_CAP_GB=${DM_MEM_CAP_GB:-24} "$ROOT/build/s2arm-host" "$MODS" > "$D/host.log" 2>&1 & PID=$!
 LIM=$(( ${S2A_MEM_MB:-16384} * 1024 )); T0=$SECONDS; why=
 # 测试成本账本（维护方设施 维护方工具，没设不记）：每局收局记一行，线 / 为什么来自调用方的 COST_LINE / COST_WHY；mac_health.sh 自己记，设 S2A_COST_BY_CALLER=1 免重记
 cost_log() { :; }; [ -z "${S2A_PRIVATE_TOOLS:-}" ] || source "$S2A_PRIVATE_TOOLS/cost_log.sh"; trap 'mac_slot_release; [ -n "${S2A_COST_BY_CALLER:-}" ] || cost_log mac "$G" $((SECONDS - T0)) "rc=${rc:-?}${why:+ $why}" "$D"' EXIT   # 退出时放 Mac 局槽

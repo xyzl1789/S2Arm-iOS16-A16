@@ -7,8 +7,8 @@ using System.Diagnostics;
 
 namespace S2A.Services.Tests
 {
-    // 声音完成额度（PlaybackCredit，11-02 Pokopia iPhone 断续 / 杂音）。假设备同 iPhone 扬声器：每 21333 µs 拉一次 1024 帧（4096 B），只交还整块拿完的缓冲，
-    //   同一次拉的交还相隔 1 µs；客人同 Pokopia 的 AudioOut：缓冲 240 帧（960 B，48 kHz 下 5 ms），始终留 4 块没放回，放回一块就补一块。
+    // 声音完成额度（PlaybackCredit，11-02 0400A3A01EE4C000 iPhone 断续 / 杂音）。假设备同 iPhone 扬声器：每 21333 µs 拉一次 1024 帧（4096 B），只交还整块拿完的缓冲，
+    //   同一次拉的交还相隔 1 µs；客人同 0400A3A01EE4C000 的 AudioOut：缓冲 240 帧（960 B，48 kHz 下 5 ms），始终留 4 块没放回，放回一块就补一块。
     //   时间按 50 µs 一步走（同会话的放回节拍线程：每步都问一次额度），跑 100 个周期，看第 20–99 个周期。期望手算：
     //   ① 没有提前量（上限 0 = 最早的行为）：每次拉时设备里只有 4 × 960 = 3840 B，每周期缺 4096 − 3840 = 256 B = 64 帧，80 个周期缺 5120 帧；
     //      放回只在交还那一刻，一次 4 块：任意 1 ms 内最多放回 4 块
@@ -25,7 +25,7 @@ namespace S2A.Services.Tests
 
         private static (long ShortFrames, long LeadFrames, int Held, int Over, int MaxPerMs) Sim(long maxLeadBytes)
         {
-            var c = new PlaybackCredit(Bpf, (long)Bpf * Rate, maxLeadBytes, Tk(2000));
+            var c = new PlaybackCredit(Bpf, (long)Bpf * Rate, maxLeadBytes, Tk(2000), Tk(40000));   // 停回调阈值 40 ms：设备每 21.3 ms 一拉，从不触发（见 PlaybackCreditStallTest）
             var dev = new Queue<int>();   // 设备里每块剩余字节
             var releases = new List<long>();   // 第 20 个周期起每块放回的时刻（µs）
             long submitted = 0, credited = 0, appended = 0, shortBytes = 0, released = 0;

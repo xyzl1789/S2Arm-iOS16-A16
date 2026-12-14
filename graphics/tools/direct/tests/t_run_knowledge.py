@@ -77,6 +77,12 @@ with tempfile.TemporaryDirectory() as t:
     ck('有 unpack.tsv → 取它的 title_id（大写）定来源目录（空目录：0 份）', r.returncode == 0 and '来源 0 份' in r.stdout)
     r, k6 = snap(p('k6'), p('root'), env=dict(env, S2A_PSO_SOURCES=p('m1', 'a.tsv') + ':' + p('m1', 'dev')))
     ck('S2A_PSO_SOURCES（冒号分隔）盖过缺省来源 → 与显式给来源逐字节同', r.returncode == 0 and k6 == k1)
+    # 补丁包带的众包管线种子（pack/jobs/patches.py 交 S2A_PSO_SOURCES_EXTRA，系统分隔符）接在缺省 / S2A_PSO_SOURCES 来源之后：
+    #   缺省来源是空目录（0100FFFF…）+ 种子给 a.tsv、dev → 与显式给这两份逐字节同；修前不读这个变量 → 0 份、只有表头
+    r, k8 = snap(p('k8'), p('root'), env=dict(env, S2A_PSO_SOURCES_EXTRA=p('m1', 'a.tsv') + os.pathsep + p('m1', 'dev')))
+    ck(f'众包种子 S2A_PSO_SOURCES_EXTRA 接在缺省来源（空目录）后 → 与显式给同两份逐字节同（{r.stdout.strip()[:60]}）', r.returncode == 0 and '来源 2 份' in r.stdout and k8 == k1)
+    r, k9 = snap(p('k9'), p('root'), env=dict(env, S2A_PSO_SOURCES=p('m1', 'a.tsv'), S2A_PSO_SOURCES_EXTRA=p('m1', 'dev')))
+    ck('S2A_PSO_SOURCES 与众包种子并用：种子排在后面 → 与显式给 a.tsv、dev 逐字节同', r.returncode == 0 and k9 == k1)
     r, k7 = snap(p('k7'), 'x', p('没有'))
     ck('反证：没有任何来源 → 四张表只有表头', r.returncode == 0 and all(data(k7[t]) == [] for t in TABLES))
 # vk_spv（11-05，Vulkan 款出包不起局：设备首遇现编存下的游戏 SPIR-V 经快照翻进下一包离线库）。来源目录 v1/ 的 vk_spv/：A（文件名不对）、A 的同内容副本、
@@ -96,5 +102,12 @@ with tempfile.TemporaryDirectory() as t2:
     ck(f'vk_spv：按内容重算键去重、跳过非 SPIR-V，来源是文件取旁边的 vk_spv/（{sorted(got)}）', r.returncode == 0 and got == want and 'Vulkan 现编 SPIR-V 2' in r.stdout)
     r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'run_knowledge.py'), q('out2'), '0100abcd00000000', q('没有')], capture_output=True, text=True)
     ck('vk_spv 反证：来源都没有 vk_spv/ → 快照里没有 vk_spv/', r.returncode == 0 and not os.path.exists(q('out2', 'vk_spv')))
+# 开局标记 F 行（12-10，nvn_mtl.m warm_front_apply）：键同 R 行格式核（长度 = 2 × pso_skey 字节数的小写十六进制）、第 3 列帧号是数字，按首用序进 seen.tsv；长度不对、没帧号的不进
+with tempfile.TemporaryDirectory() as t:
+    q = lambda *a: os.path.join(t, *a)
+    F1 = 'F' + R1[1:] + '\t12'
+    open(q('f.tsv'), 'w').write(f'{F1}\n{R1}\nF\t00ff\t3\n{"F" + R1[1:]}\n{F1}\n')
+    r, kf = snap(q('kf'), '0100abcd00000000', q('f.tsv'))
+    ck(f'F 行进 seen.tsv：F1 / R1，坏长度、没帧号与重复不进（{data(kf.get("seen", b""))[:2] and len(data(kf.get("seen", b"")))} 行）', r.returncode == 0 and data(kf.get('seen', b'')) == [F1, R1])
 print(f't_run_knowledge：{n} 项，失败 {bad}')
 sys.exit(1 if bad else 0)

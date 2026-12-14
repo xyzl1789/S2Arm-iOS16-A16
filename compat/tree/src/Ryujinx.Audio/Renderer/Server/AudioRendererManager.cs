@@ -40,6 +40,9 @@ namespace Ryujinx.Audio.Renderer.Server
         /// The <see cref="AudioRenderSystem"/> sessions instances.
         /// </summary>
         private readonly AudioRenderSystem[] _sessions;
+        // S2Arm 即时存档：会话表与会话锁（持锁时工作线程停在两次处理之间）
+        public AudioRenderSystem[] S2ASessions => _sessions;
+        public Lock S2ASessionLock => _sessionLock;
 
         /// <summary>
         /// The count of active sessions.
@@ -241,21 +244,66 @@ namespace Ryujinx.Audio.Renderer.Server
 
             Processor.Wait();
 
+            long s2aCmd = 0;
+
             while (_isRunning)
             {
                 Ryujinx.Common.S2AThreadAlloc.Tick("声音渲染调度"); // S2Arm: per-thread allocation accounting
 
+                long s2aT0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                AudioRenderSystem.S2ARenderLockWaitTicks = 0;
+                Volatile.Write(ref AudioRenderSystem.S2AUpdateHoldMaxTicks, 0);
+
                 lock (_sessionLock)
                 {
+                    long s2aT1 = System.Diagnostics.Stopwatch.GetTimestamp();
+
                     foreach (AudioRenderSystem renderer in _sessions)
                     {
                         renderer?.SendCommands();
                     }
+
+                    s2aT0 = s2aT1 - s2aT0;   // session lock wait
+                    s2aCmd = System.Diagnostics.Stopwatch.GetTimestamp() - s2aT1;
                 }
 
+                long s2aT2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                S2ATaskFaults.Read(out long s2aF0, out long s2aP0);
                 Processor.Signal();
+                // S2Arm (#1598): the wait for a frozen guest to resume is not DSP time (inline Signal waits on the pause event first)
+                long s2aDsp = System.Diagnostics.Stopwatch.GetTimestamp() - s2aT2 - Processor.S2ALastPauseWaitTicks;
+                S2ATaskFaults.Read(out long s2aF1, out long s2aP1);
+                S2ALogSlowPeriod(s2aT0, s2aCmd, s2aDsp, s2aF1 - s2aF0, s2aP1 - s2aP0);
                 Processor.Wait();
             }
+        }
+
+        // S2Arm (11-13 断音): a period that took > 10 ms on this thread (the output holds ~30 ms): where it went. Session lock, building
+        //   the command lists (of which: waiting for a renderer lock the game's RequestUpdate holds; longest Update hold that ended in the
+        //   period), the DSP itself. At most 40 lines a run
+        private static int s_s2aSlowLines;
+
+        //   faults / pageins: whole-process fault and page-in counts during the DSP pass (#1240: a DSP pass of 0.3–2 s with no lock wait and no
+        //   command time on an 8 GB Mac, where guest memory is file-backed; page-ins here say the pass waited for pages)
+        private static void S2ALogSlowPeriod(long sessionWait, long cmd, long dsp, long faults, long pageins)
+        {
+            long f = System.Diagnostics.Stopwatch.Frequency;
+            long total = sessionWait + cmd + dsp;
+
+            if (total * 1000 < 10 * f)
+            {
+                return;
+            }
+
+            long hold = Interlocked.Exchange(ref AudioRenderSystem.S2AUpdateHoldMaxTicks, 0);
+
+            if (Interlocked.Increment(ref s_s2aSlowLines) > 40)
+            {
+                return;
+            }
+
+            Console.Error.WriteLine($"[声] 渲染一拍用了 {total * 1000.0 / f:F1} ms：等会话锁 {sessionWait * 1000.0 / f:F1} ms、生成命令 {cmd * 1000.0 / f:F1} ms" +
+                                    $"（其中等游戏 Update 占着的锁 {AudioRenderSystem.S2ARenderLockWaitTicks * 1000.0 / f:F1} ms；这一拍里游戏 Update 最长持锁 {hold * 1000.0 / f:F1} ms）、DSP {dsp * 1000.0 / f:F1} ms（这段里全进程缺页 {faults} 次、读盘换入 {pageins} 次）");
         }
 
         /// <summary>

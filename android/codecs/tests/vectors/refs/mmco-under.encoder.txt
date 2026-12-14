@@ -1,0 +1,64 @@
+# low: frames 0..7, -x264-params aud=1:repeat-headers=1:slices=1:ref=1:bframes=0:cabac=1:keyint=250:min-keyint=250:weightp=0:scenecut=0:threads=1
+[in#0/rawvideo @ 0x7a60c18000] Estimating duration from bitrate, this may be inaccurate
+Input #0, rawvideo, from '<low.yuv>':
+  Duration: 00:00:00.27, start: 0.000000, bitrate: 4423 kb/s
+  Stream #0:0: Video: rawvideo (I420 / 0x30323449), yuv420p, 128x96, 4423 kb/s, 30 tbr, 30 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (rawvideo (native) -> h264 (libx264))
+Press [q] to stop, [?] for help
+[libx264 @ 0x7a60c20a80] using cpu capabilities: ARMv8 NEON DotProd I8MM
+[libx264 @ 0x7a60c20a80] profile High, level 1.0, 4:2:0, 8-bit
+Output #0, h264, to '<low.h264>':
+  Metadata:
+    encoder         : Lavf63.16.100
+  Stream #0:0: Video: h264, yuv420p(tv, progressive), 128x96, q=2-31, 30 fps, 30 tbn
+    Metadata:
+      encoder         : Lavc63.24.100 libx264
+    Side data:
+      CPB properties: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+[out#0/h264 @ 0x7a60c1c240] video:3KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.000000%
+frame=    8 fps=0.0 q=29.0 Lsize=       3KiB time=00:00:00.26 bitrate=  81.8kbits/s speed= 111x elapsed=0:00:00.00    
+[libx264 @ 0x7a60c20a80] frame I:1     Avg QP:28.44  size:   873
+[libx264 @ 0x7a60c20a80] frame P:7     Avg QP:28.56  size:   265
+[libx264 @ 0x7a60c20a80] mb I  I16..4: 66.7% 27.1%  6.2%
+[libx264 @ 0x7a60c20a80] mb P  I16..4: 65.2% 27.4%  7.4%  P16..4:  0.0%  0.0%  0.0%  0.0%  0.0%    skip: 0.0%
+[libx264 @ 0x7a60c20a80] 8x8 transform intra:27.3%
+[libx264 @ 0x7a60c20a80] coded y,uvDC,uvAC intra: 22.9% 61.5% 0.5%
+[libx264 @ 0x7a60c20a80] i16 v,h,dc,p:  0%  0%  0% 100%
+[libx264 @ 0x7a60c20a80] i8 v,h,dc,ddl,ddr,vr,hd,vl,hu:  0% 53%  2% 43%  0%  0%  0%  2%  0%
+[libx264 @ 0x7a60c20a80] i4 v,h,dc,ddl,ddr,vr,hd,vl,hu:  1%  2% 64% 32%  1%  0%  0%  0%  0%
+[libx264 @ 0x7a60c20a80] i8c dc,h,v,p: 27%  0%  5% 68%
+[libx264 @ 0x7a60c20a80] kb/s:81.81
+
+# high: frames 8..31, -x264-params aud=1:repeat-headers=1:slices=1:ref=2:bframes=0:cabac=1:keyint=250:min-keyint=250:weightp=0:scenecut=0:threads=1
+[in#0/rawvideo @ 0x7828c18000] Estimating duration from bitrate, this may be inaccurate
+Input #0, rawvideo, from '<high.yuv>':
+  Duration: 00:00:00.80, start: 0.000000, bitrate: 4423 kb/s
+  Stream #0:0: Video: rawvideo (I420 / 0x30323449), yuv420p, 128x96, 4423 kb/s, 30 tbr, 30 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (rawvideo (native) -> h264 (libx264))
+Press [q] to stop, [?] for help
+[libx264 @ 0x7828c20a80] using cpu capabilities: ARMv8 NEON DotProd I8MM
+[libx264 @ 0x7828c20a80] profile High, level 1.0, 4:2:0, 8-bit
+Output #0, h264, to '<high.h264>':
+  Metadata:
+    encoder         : Lavf63.16.100
+  Stream #0:0: Video: h264, yuv420p(tv, progressive), 128x96, q=2-31, 30 fps, 30 tbn
+    Metadata:
+      encoder         : Lavc63.24.100 libx264
+    Side data:
+      CPB properties: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+[out#0/h264 @ 0x7828c1c240] video:5KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.000000%
+frame=   24 fps=0.0 q=29.0 Lsize=       5KiB time=00:00:00.80 bitrate=  52.2kbits/s speed= 128x elapsed=0:00:00.00    
+[libx264 @ 0x7828c20a80] frame I:1     Avg QP:28.81  size:   924
+[libx264 @ 0x7828c20a80] frame P:23    Avg QP:29.57  size:   187
+[libx264 @ 0x7828c20a80] mb I  I16..4: 60.4% 33.3%  6.2%
+[libx264 @ 0x7828c20a80] mb P  I16..4: 47.7%  2.6%  0.4%  P16..4: 43.6%  3.8%  1.9%  0.0%  0.0%    skip: 0.0%
+[libx264 @ 0x7828c20a80] 8x8 transform intra:7.4% inter:56.7%
+[libx264 @ 0x7828c20a80] coded y,uvDC,uvAC intra: 5.1% 62.7% 2.0% inter: 1.4% 100.0% 16.4%
+[libx264 @ 0x7828c20a80] i16 v,h,dc,p:  0%  0%  0% 100%
+[libx264 @ 0x7828c20a80] i8 v,h,dc,ddl,ddr,vr,hd,vl,hu:  0% 44%  4% 48%  0%  0%  0%  2%  1%
+[libx264 @ 0x7828c20a80] i4 v,h,dc,ddl,ddr,vr,hd,vl,hu:  0%  1% 32% 66%  0%  0%  0%  1%  0%
+[libx264 @ 0x7828c20a80] i8c dc,h,v,p:  5% 12% 13% 69%
+[libx264 @ 0x7828c20a80] ref P L0:  0.0% 100.0%
+[libx264 @ 0x7828c20a80] kb/s:52.20

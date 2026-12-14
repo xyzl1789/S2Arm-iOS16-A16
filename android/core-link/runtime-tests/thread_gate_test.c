@@ -7,6 +7,10 @@
 #undef s2a_thread_main_init
 #undef main
 static const char *gate_mode;
+// 安卓分支后来接上的两个出口（合成端点，同 save_running_test.c）：宿主没有 liblog；文档目录绑定不在本夹具范围
+#include <android/log.h>   // 实际 NDK 头；替身按它的声明定义
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) { (void)prio; (void)tag; (void)fmt; return 1; }
+int s2a_android_docs_bind(const char *dir) { assert(dir); return 0; }
 // 本夹具隔离线程准入；真实 os.c 文件/描述符与 runtime 消费路径由 session-log 测试覆盖。
 int s2a_android_session_log_start(const char *dir, uint64_t id) {
     assert(dir && id == session); return 0;

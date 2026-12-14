@@ -30,6 +30,22 @@ python3 -I -S -B pack/jobs/target_main.py --request <0600-请求文件>
 （`library.check_pack_space`）不足也不拦，只记一条 `disk_full` 警告诊断，任务记录
 `space.override=true`；真写满由出包中途的磁盘写满识别报错。其他操作或非布尔值拒绝。
 
+## 不带着色器库也出（12-11）
+
+`operation` 为 `build` / `ipa` 时可选 `withoutShaders: true`：这台电脑出不了着色器库
+（Linux 没装好 Darling + Apple Metal Toolchain）时，玩家明说不带着色器库也出才出；没有它，
+出包一开头就停、说明缺什么怎么装（`pack/orch/oneclick_win.py no_shader_gate`，错误码
+`metal_unavailable`）。导出编排的计划里同名字段原样带给 Mac / iPhone / Apple TV 子作业。
+其他操作或非布尔值拒绝。Windows 缺 Metal 不经这里：由启动器出包前的确认页告知、玩家自选。
+
+## 同一次出包后面还有平台（11-11）
+
+`operation` 为 `ipa` 时可选 `followUp: true`：同一款这次还要接着出别的平台。出包收尾照常交付、
+照常裁编库缓存，但不清本款解包与中间产物（`library.prune_build`），后面那个平台不用重新解包；
+最后一个平台不带这个字段，照常清。启动器只说「后面还有」，清什么由作业层定（剃刀 M21：原先启动器
+为躲开收尾清理把 Mac 排在 iPhone 前，前端得懂后端清理细节）。后面那个平台没出成（取消 / 失败）时
+解包留着，与只出 Mac 时相同。其他操作或非布尔值拒绝。
+
 ## 四份格式
 
 | 契约 | 文件 | 版本与兼容规则 |

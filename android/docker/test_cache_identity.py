@@ -92,6 +92,11 @@ class CacheIdentityTest(unittest.TestCase):
         subprocess.run(['git', '-C', str(self.root), 'add', 'nested/c.csproj'], check=True)
         (self.root / 'services/Directory.Build.props').write_text('<Project><PropertyGroup><RyuGpu>elsewhere</RyuGpu></PropertyGroup></Project>')
         with self.assertRaises(ValueError): self.value()
+        (self.root / 'services/Directory.Build.props').write_text('<Project><PropertyGroup><X>$(ryugpu)</X></PropertyGroup></Project>')
+        with self.assertRaises(ValueError): self.value()   # 引用（不分大小写）也算提到
+        (self.root / 'services/Directory.Build.props').write_text(
+            '<Project><!-- ryugpu_cache_id、RyuGpuExtra 只是名字里含它 --><PropertyGroup><UseWindowsThreadPool>false</UseWindowsThreadPool></PropertyGroup></Project>')
+        self.value()   # 名字里含属性名的别的词不是覆盖（12-06：注释 nx_unpack_id 被当成覆盖 $(Nx)）
         (self.root / 'services/Directory.Build.props').write_text('no overrides')
         project.write_text(project.read_text().replace('$(MSBuildThisFileDirectory)../nested', '$(Unknown)/nested'))
         with self.assertRaises(ValueError): self.value()

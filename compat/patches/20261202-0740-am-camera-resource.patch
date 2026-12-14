@@ -1,0 +1,33 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ICommonStateGetter.cs b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ICommonStateGetter.cs
+index 40ebc7bbe1cabeba98f531b375a2909ada655bb6..5f4f5546a1551a19538c5df48baab6ca4b05f9c7 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ICommonStateGetter.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ICommonStateGetter.cs
+@@ -330,6 +330,28 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Sys
+             return ResultCode.Success;
+         }
+ 
++        [CommandCmif(650)]
++        // BeginUsingCameraResource()：S2Arm（Switch 2 SDK）——nn::applet::BeginUsingCameraResource 起局就调，不带参数、只看结果码
++        //   （sdk 代理 650 / 651 同走「只发命令号」的组包，0400380020056000 sdk 0x1c8e64 / 0x1c8e70）。未实现回 2010-0221 游戏即 AbortImpl
++        //   （0400E88025B1A000，D-JZE3）。宿主没有主机那颗摄像头资源要和别的小程序抢，占用总是成功；记下在用，651 放掉
++        public ResultCode BeginUsingCameraResource(ServiceCtx context)
++        {
++            _usingCameraResource = true;
++
++            return ResultCode.Success;
++        }
++
++        [CommandCmif(651)]
++        // EndUsingCameraResource()：同上，放掉占用
++        public ResultCode EndUsingCameraResource(ServiceCtx context)
++        {
++            _usingCameraResource = false;
++
++            return ResultCode.Success;
++        }
++
++        private bool _usingCameraResource;
++
+         [CommandCmif(900)] // 11.0.0+
+         // SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled()
+         public ResultCode SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled(ServiceCtx context)

@@ -1,0 +1,14 @@
+# 由 tools/nxn_rules.py 从 nxnative（seedds/nxnative，MIT）34a7b06a96d9 dm/games/01001F5010DFA000/patches.py MATCH_CUTS 生成，勿手改；
+# 社区实测，我方未验：指纹唯一命中、原字逐字全对、一组全有全无才打（pack/fn_match.py source）。
+group nxn1   # capture demo: the empty result when the weak reference at +0x88 is unset or dead
+source nxnative 34a7b06a96d9
+match f1 main a70 nxn:123f93c4fa74d68f6100dab6ec8310a5047b2b3535b72361b6e658e3e48d792e
+c	main	+30	word	f81a03bf	14000264	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: no reference at +0x88 (as 1.1.1 main+0x16e341c)
+c	main	+43c	word	17fffefe	1400015f	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: after the lock (as 1.1.1 main+0x16e3828)
+c	main	+5c8	word	54001f81	54001ea1	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: frees a duplicate block (as 1.1.1 main+0x16e39b4)
+c	main	+610	word	54001d81	54001c61	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: frees a duplicate block (as 1.1.1 main+0x16e39fc)
+c	main	+9b8	word	2a1f03f7	f85a03a8	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: the null check and the empty result (as 1.1.1 main+0x16e3da4)
+c	main	+9bc	word	17ffff1b	b5ffb3c8	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: the null check and the empty result (as 1.1.1 main+0x16e3da4)
+c	main	+9c0	word	2a1f03f7	a9007e9f	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: the null check and the empty result (as 1.1.1 main+0x16e3da4)
+c	main	+9c4	word	17ffff19	17ffffc8	# capture demo: the empty result when the weak reference at +0x88 is unset or dead: the null check and the empty result (as 1.1.1 main+0x16e3da4)
+end

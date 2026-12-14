@@ -1,5 +1,14 @@
 {
   "version": 1,
+  "reviewed_archives": [
+    {
+      "id": "sparkle_2_10_1_swiftpm",
+      "path": "launchers/macos/frontend/Vendor/Sparkle-2.10.1.zip",
+      "sha256": "4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a",
+      "reason": "Sparkle 2.10.1 官方 SwiftPM ZIP 原样离线依赖，MIT 许可见同目录 Sparkle-LICENSE.txt；SHA-256 与改为本地包前 Package.swift 的钉值一致。仅核对归档字节，不扫描正文。",
+      "source": "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-for-Swift-Package-Manager.zip"
+    }
+  ],
   "content_rules": [
     {
       "id": "home",
@@ -59,16 +68,6 @@
       "regex": "(?<![A-Za-z0-9_-])jhz(?![A-Za-z0-9_-])"
     },
     {
-      "id": "maintainer_alias",
-      "category": "internal_name",
-      "regex": "总指挥|天眼(?:（Windows 出包机）|\\(Windows 出包机\\))?"
-    },
-    {
-      "id": "internal_device_word",
-      "category": "internal_name",
-      "regex": "测试机"
-    },
-    {
       "id": "private_host_mini",
       "category": "internal_name",
       "regex": "(?<![A-Za-z0-9_./-])(?<!iPad )(?<!Mac )(?<!mac )mini(?![A-Za-z0-9_-])"
@@ -82,9 +81,45 @@
       "id": "private_host_air",
       "category": "internal_name",
       "regex": "(?<![A-Za-z0-9_./-])(?<!iPad )(?<!MacBook )(?<!Kirby )Air(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_])mac[-_]air(?![A-Za-z0-9_])"
+    },
+    {
+      "id": "compliance_readme_decrypt_tools",
+      "category": "compliance_copy",
+      "regex": "(?i)libhac|hactool",
+      "paths": [
+        "README.md",
+        "README.*.md",
+        "docs/site/index.html"
+      ],
+      "reason_note": "11-09 维护者批合规文案：README / 下载页不单列解密相关组件；许可声明留在 NOTICE / THIRD_PARTY_LICENSES"
+    },
+    {
+      "id": "compliance_first_party_titles",
+      "category": "compliance_copy",
+      "regex": "(?i)(?:塞尔达|旷野之息|王国之泪|时之笛|马力欧|马里奥|马车8|动森|动物森友会|宝可梦|斯普拉遁|喷射战士|异度神剑|火焰纹章|星之卡比|密特罗德|银河战士|皮克敏|大乱斗|大金刚|脑锻炼|健身环|奇诺比奥|奥德赛|Zelda|Mario|Animal Crossing|Pok[eé]mon|Pokopia|Splatoon|Xenoblade|Fire Emblem|Kirby|Metroid|Pikmin|Smash Bros|Donkey Kong|Ring Fit|Captain Toad|Ocarina of Time|Tears of the Kingdom|Breath of the Wild|\\bacnh\\b|\\bbotw\\b|\\btotk\\b|\\bmk8d?\\b|\\bsmg2\\b|\\bxc3\\b|猎天使魔女|魔兵惊天录|Bayonetta|异界锁链|Astral Chain|耀西|\\bYoshi\\b|路易吉|\\bLuigi\\b|瓦力欧|\\bWario\\b|星际火狐|Star Fox|高级战争|Advance Wars|1-2-Switch|超级机器人大战X?|Daemon X Machina|机甲战魔)|(?-i:\\bARMS\\b)",
+      "paths": [
+        "README.md",
+        "README.*.md",
+        "docs/site/*",
+        "docs/validation/*",
+        "docs/兼容性清单.md",
+        "docs/名单_*",
+        "docs/名单_*/*",
+        "docs/*.md"
+      ],
+      "added_only_outside_paths": true,
+      "messages": true,
+      "reason_note": "11-09 维护者批统一规则：公开仓不出现任天堂第一方游戏名（11-10 jhz 定：第一方按「任天堂发行」算，不论哪家工作室开发，如猎天使魔女 2 / 3、异界锁链）；第三方只在说明性场合保留。先管给人看的文档与名单（11-09 晚起含 docs/ 下全部 Markdown，坑记录也算）与提交信息（messages: true），代码注释另议；pack/display_names.tsv 第一列是与 pack/oneclick/titles.tsv 对上的内部键，不在本规则内（显示名已是程序号）；12-07 加 added_only_outside_paths：上面 paths 里照旧全量判，paths 以外（代码 / 单测 / 补丁）只判新增行——外部 PR 在代码与单测里新加的游戏名原先 0 命中；上游带来的存量（如上游游戏 ID 表）不追溯"
     }
   ],
   "metadata_rules": [
+    {
+      "category": "internal_doc",
+      "reason_note": "11-23：坑记录这类维护方内部过程文档不进公开仓（11-08 维护者定；正本在维护方私有仓）。只拦新增 / 改名进来的文件；排查经验写进 PR 正文或代码注释",
+      "globs": [
+        "*坑记录*"
+      ]
+    },
     {
       "category": "game_macro",
       "globs": [
@@ -122,6 +157,19 @@
       "reason": "上游 Ryujinx（MIT）原样 SVG 里 Inkscape 记下的原作者导出路径；compat/tree 须与上游逐字节一致（verify.sh 核对），不改。"
     },
     {
+      "id": "darling_system_root_volume",
+      "categories": [
+        "home_path"
+      ],
+      "paths": [
+        "pack/metal/tests/test_xcrun.py",
+        "tools/darling-metal/xcrun"
+      ],
+      "regex": "SystemRoot\\.?",
+      "line_regex": "/Volumes[/]SystemRoot",
+      "reason": "Darling guest 的根是 SystemRoot 卷挂载点（guest 里 metal 看到的路径），不是维护者的 home 目录；测试与 xcrun 包装都按这个挂载点写。"
+    },
+    {
       "id": "upstream_ryujinx_images",
       "categories": [
         "game_screenshot"
@@ -138,9 +186,60 @@
         "game_screenshot"
       ],
       "paths": [
-        "launchers/macos/Branding/AppIcon-1024.png"
+        "launchers/macos/Branding/AppIcon-1024.png",
+        "launchers/macos/Branding/AppIcon-iOS.png",
+        "launchers/macos/Branding/AppIcon-macOS-1024.png",
+        "launchers/macos/Branding/AppIcon-source.jpg",
+        "launchers/macos/Branding/wordmark-transparent.png",
+        "launchers/macos/Branding/s-gold.png",
+        "shell/Sources/ShellUI/Resources/s-gold.png",
+        "android/app/src/main/res/mipmap-*/ic_s2arm_background.png",
+        "android/app/src/main/res/mipmap-*/ic_s2arm_foreground.png",
+        "android/app/src/main/res/drawable-*/ic_stat_s2arm.png"
       ],
-      "reason": "自家 S2Arm 应用图标（同目录 AppIcon.svg 为源稿）。"
+      "reason": "自家 S2Arm 应用图标（同目录 AppIcon.svg 为源稿）、透明底字标，和由应用图标生成的金色 S（毛玻璃双色：香槟金 + 玫瑰金，make_s_gold.py）；安卓自适应图标两层由同一张 AppIcon-1024.png 缩放 / 取边缘色生成；通知栏小图标是同一张图里 S 的轮廓（白色 + 透明度）。"
+    },
+    {
+      "id": "own_v060_posters",
+      "categories": [
+        "game_screenshot"
+      ],
+      "paths": [
+        "docs/images/v060/poster-*.png"
+      ],
+      "reason": "0.6.0 README / 官网用的五张功能海报（中文、英文各一套）：HTML + CSS 画的界面示意、几何图形和文字，由无头浏览器渲染，不含任何游戏画面或角色。"
+    },
+    {
+      "id": "own_feature_spotlight_art",
+      "categories": [
+        "game_screenshot"
+      ],
+      "paths": [
+        "docs/site/feature/*.jpg"
+      ],
+      "reason": "启动器新功能大窗的示意图（HTML 画的界面示意与抽象风景，生成脚本在维护者本机），不含任何游戏画面。"
+    },
+    {
+      "id": "own_installer_ui",
+      "categories": [
+        "game_screenshot"
+      ],
+      "paths": [
+        "launchers/windows/installer/*.bmp"
+      ],
+      "reason": "Windows 安装程序界面素材：同目录 make_header.py 生成的纯色底、圆角按钮 / 卡片 / 进度条、复选框和自家字标，不是游戏画面。"
+    },
+    {
+      "id": "inno_setup_dll_import",
+      "categories": [
+        "email"
+      ],
+      "paths": [
+        "launchers/windows/installer/*.iss"
+      ],
+      "regex": "^[A-Za-z0-9_]+@[A-Za-z0-9_]+\\.dll$",
+      "line_regex": "external '",
+      "reason": "Inno Setup 脚本里从系统库导入函数的外部声明（函数名、at 号、user32.dll 这样连写），形似邮箱、不是邮箱；只认 installer 目录下 .iss、整条命中为「名字@名字.dll」且所在行有 external 声明。"
     },
     {
       "id": "own_ui_docs",
@@ -156,6 +255,7 @@
         "docs/images/launcher-oneclick.png",
         "docs/images/launcher-success.png",
         "docs/images/launcher-welcome.png",
+        "docs/images/s2arm-wordmark-transparent.png",
         "docs/images/s2arm-wordmark.png",
         "docs/images/内测教程/01-引导页.jpg",
         "docs/images/内测教程/02-已放密钥.jpg",
@@ -163,9 +263,12 @@
         "docs/images/内测教程/04-都放好了.jpg",
         "docs/images/内测教程/05-打包进度.jpg",
         "docs/images/内测教程/07-iPhone导入中.jpg",
-        "docs/images/内测教程/08-iPhone导入完成.jpg"
+        "docs/images/内测教程/08-iPhone导入完成.jpg",
+        "docs/site/preview/desktop-mac-zh.jpg",
+        "docs/site/preview/desktop-windows-en.jpg",
+        "docs/site/preview/mobile-iphone.jpg"
       ],
-      "reason": "文档用自家界面截图：内测教程 8 张为启动器 / iPhone 导入界面，metal-hud 为无游戏清屏探针窗口加系统 HUD；均无游戏画面。"
+      "reason": "文档用自家界面截图：内测教程 8 张为启动器 / iPhone 导入界面，metal-hud 为无游戏清屏探针窗口加系统 HUD，docs/site/preview 3 张为下载页整页截图；均无游戏画面。"
     },
     {
       "id": "upstream_gommon_pdb_path",
@@ -190,6 +293,16 @@
         "compat/tree/src/Ryujinx.HLE/Homebrew.npdm"
       ],
       "reason": "上游 Ryujinx（MIT）原样提交的预编译 SPIR-V 着色器、JIT 支持库与自制程序 npdm，构建要用。"
+    },
+    {
+      "id": "generated_synthetic_systemdata_tar",
+      "categories": [
+        "uncovered_unreviewed_type"
+      ],
+      "paths": [
+        "services/S2A.Services/systemdata_synth.tar"
+      ],
+      "reason": "本库 tools/make_sysdata_synth_tar.py 从 pack/sysdata_synth.py 常量生成的空结构系统数据，不读取游戏、固件或密钥；tests/sysdata_synth_tar_test.py 逐字节重算核对。仅保留这一精确路径的未扫描正文边界，不泛化到其他 tar。"
     },
     {
       "id": "upstream_nuget_packages",
@@ -245,6 +358,17 @@
       "reason": "维护方指定的合成团队号占位（与零芯片号同一口径）。"
     },
     {
+      "id": "python_env_name",
+      "categories": [
+        "team_id"
+      ],
+      "paths": [
+        "*"
+      ],
+      "regex": "PYTHONUTF8",
+      "reason": "CPython 环境变量名（UTF-8 模式开关），恰好是 10 位大写字母加数字、被引号包着，形似团队号；手机出包宿主设 Python 环境时写到。"
+    },
+    {
       "id": "diagredact_synthetic",
       "categories": [
         "device_id"
@@ -287,6 +411,7 @@
       "paths": [
         "graphics/metal/shaders/AA-LICENSE.txt",
         "runtime/rewriter/LICENSES/*",
+        "launchers/macos/frontend/Vendor/Sparkle-LICENSE.txt",
         "compat/tree/*/Smaa*.glsl",
         "compat/tree/*/SMAA*.glsl"
       ],
@@ -436,6 +561,32 @@
       ],
       "regex": "[a-z0-9-]+@openssh\\.com",
       "reason": "OpenSSH 算法 / 扩展名的命名约定（如 ssh -c aes128-gcm@openssh.com），不是邮箱。"
+    },
+    {
+      "id": "readme_contributor_login_imariohiro",
+      "categories": [
+        "compliance_copy"
+      ],
+      "paths": [
+        "README.md",
+        "README.zh-CN.md",
+        "README.tr.md"
+      ],
+      "regex": "(?i)mario",
+      "line_regex": "\\*\\*(?:联合开发者|Co-developers|Ortak geliştiriciler)\\*\\*.*\\[@imariohiro\\]\\(https://github\\.com/imariohiro\\)",
+      "reason": "README 联合开发者名单里的 GitHub 账号名 imariohiro 含 mario 字样（贡献者真实账号，不是游戏名）：命中文字须正好是 mario、所在行须是名单行且含这个账号链接才放；名单外照拦。"
+    },
+    {
+      "id": "first_party_titles_internal_keys",
+      "categories": [
+        "compliance_copy"
+      ],
+      "paths": [
+        "tools/public_repo_scan_rules.json",
+        "pack/display_names.tsv",
+        "pack/oneclick/titles.tsv"
+      ],
+      "reason": "规则表自身须写出被拦的游戏名才能匹配；display_names.tsv 第一列与 oneclick/titles.tsv 是对上的内部键（显示名映射源），12-07 游戏名规则扩到 paths 以外的新增行后这三处改动照常放行"
     }
   ],
   "boundaries": {
@@ -476,16 +627,18 @@
       "android/codecs/tests/vectors/*.h264",
       "android/codecs/tests/vectors/*.headers",
       "android/codecs/tests/vectors/*.pps-change",
+      "android/tests/fixtures/input-identity-v1/*.bin",
       "compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures/*.bin",
-      "graphics/tools/shbake/tests/refpso/*.gz",
       "launchers/windows/launcher/App/Assets/Fonts/*.ttf",
+      "launchers/linux/launcher/App/Assets/Fonts/*.ttf",
+      "launchers/linux/launcher/App/Assets/S2Arm.ico",
       "shell/Sources/ShellUI/Resources/*.ttf",
       "runtime/tests/cpatch_loader/module.nso",
       "tests/fixtures/shader_split_reuse/fixture.nso",
-      "tests/fixtures/merge_reconcile/*.bundle",
       "tests/fixtures/iml_signed/*",
       "android/tests/replay_fixture/samples/*.rfx",
       "services/S2A.Services.Tests/data/*.ivf",
+      "tests/data/vp9_synth/*.ivf",
       "translator/dmsh_xlate_bin/*.dll",
       "translator/dmsh_xlate_bin/*.pdb",
       "translator/dmsh_xlate_bin/dmsh_xlate",
@@ -498,25 +651,38 @@
       "tests/fixtures/iml_signed/*"
     ],
     "reviewed_text_globs": [
+      "tests/lib/*.awk",
       "graphics/nvn/games/*.tsv",
       "graphics/nvn/games/*.py",
       "graphics/widen/tables/*.tsv",
       "runtime/fps/*.tsv",
       "runtime/tests/cpatch/*.tsv",
       "graphics/tools/shbake/tests/trlog_baseline.tsv",
-      "graphics/tools/shbake/tests/refpso/*.tsv",
       "android/codecs/tests/vectors/*.txt",
       "android/codecs/tests/vectors/*.json",
       "android/codecs/tests/vectors/*.hex",
       "android/tests/fixtures/storage-stages/*.hex",
+      "pack/jobs/tests/fixtures/progress_*.jsonl",
+      "pack/jobs/tests/fixtures/extract_hash_mismatch_1411.log",
       "compat/tree/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/Resources/*.svg",
       "launchers/macos/adapter/Sources/S2ArmAppleAdapter/Resources/*.json",
+      "android/tests/devprofiles/*.policy.golden",
+      "android/app/src/main/assets/touch-layouts/*.json",
+      "android/cpatch/gfx/*/*.pchtxt",
+      "ohos/app/AppScope/resources/base/element/*.json",
+      "ohos/app/AppScope/resources/base/media/*.svg",
+      "ohos/app/entry/src/main/resources/base/element/*.json",
+      "ohos/app/entry/src/main/resources/base/media/*.svg",
+      "ohos/app/entry/src/main/resources/base/profile/*.json",
       "launchers/windows/launcher/App/Assets/Fonts/*.txt",
+      "launchers/linux/launcher/App/Assets/Fonts/*.txt",
+      "launchers/linux/third_party/usbmuxd/*.rules",
       "launchers/windows/launcher/Protocol.Tests/Fixtures/*.ndjson",
       "shell/Sources/ShellUI/Resources/*.txt",
       "shell/Sources/ShellUI/Resources/*.xcstrings",
       "shell/Tests/S2ArmShellHostTests/Fixtures/*.json",
       "tools/diag_default.env",
+      "tools/perfetto/s2a_full.pbtx",
       "tools/toolchain.env",
       "graphics/widen/tables/*/来源.txt",
       "graphics/widen/tables/*/source.txt"
@@ -541,7 +707,6 @@
       "graphics/widen/tables/*",
       "runtime/fps/*.tsv",
       "runtime/tests/cpatch/*.tsv",
-      "graphics/tools/shbake/tests/refpso/*",
       "graphics/tools/shbake/tests/trlog_baseline.tsv"
     ],
     "payload_directories": [
@@ -582,6 +747,8 @@
       ".ts"
     ],
     "text_suffixes": [
+      ".ets",
+      ".json5",
       ".spvasm",
       ".svg",
       ".lock",
@@ -662,7 +829,10 @@
       ".yaml",
       ".yml",
       ".patch",
-      ".diff"
+      ".diff",
+      ".iss",
+      ".isl",
+      ".ps1"
     ],
     "text_names": [
       "Makefile",

@@ -15,7 +15,8 @@ const char gl_slice_gl_prog = 1;   // 分片锚（gl_core.m 引用：静态链�
 
 enum { GL_FRAGMENT_SHADER = 0x8B30, GL_VERTEX_SHADER = 0x8B31, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82, GL_INFO_LOG_LENGTH = 0x8B84,
        GL_INVALID_ENUM = 0x0500, GL_INVALID_VALUE = 0x0501, GL_INVALID_OPERATION = 0x0502 };
-#define CTX(ret) do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
+enum { GL_BMEMBER_MAX = 1024 };   // 每个程序收的命名统一块成员上限（反射查询用；超了报红、多出的查不到，不影响链接与绘制）
+#define CTX(ret) GL_LOCK(); do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
 
 // ---------- 库 ----------
 typedef struct { char key[17]; int frag; char *fields; } librow;
@@ -32,14 +33,16 @@ static void lib_load(void) {
     if (!fgets(line, sizeof line, f) || strncmp(line, S2A_GL_LIB_TAG, strlen(S2A_GL_LIB_TAG)) || (abi = atoi(line + strlen(S2A_GL_LIB_TAG))) < S2A_GL_LIB_ABI_MIN || abi > S2A_GL_LIB_ABI) {
         GLOG("【红】 着色器表 %s 不是口径 %d–%d（第一行：%.60s）：重出包", p, S2A_GL_LIB_ABI_MIN, S2A_GL_LIB_ABI, line); fclose(f); return;
     }
-    while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *fields = strsep(&rest, "\t\n");
+    // 行不设长度上限（getline）：带命名统一块成员 m: 的大着色器一行可过 8 KB，定长缓冲会把一行截成两半、后半当新行丢掉、前半字段残缺
+    char *row = NULL; size_t rowcap = 0;
+    while (getline(&row, &rowcap, f) > 0) {
+        if (row[0] == '#' || row[0] == '\n') continue;
+        char *rest = row, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *fields = strsep(&rest, "\t\n");
         if (!key || !stage || strlen(key) != 16) continue;
         if (g_nrows == cap) { cap = cap ? cap * 2 : 128; g_rows = realloc(g_rows, cap * sizeof *g_rows); }
         librow *r = &g_rows[g_nrows++]; memcpy(r->key, key, 17); r->frag = !strcmp(stage, "frag"); r->fields = strdup(fields ? fields : "");
     }
-    fclose(f);
+    free(row); fclose(f);
     if (g_nrows) {   // 离线 0 支的款（GameMaker：运行时拼 GLSL）只有表头、没有库：全部首遇现编（下面的运行时兜底）
         snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d); NSError *e = nil;
         g_lib = [gl_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&e];
@@ -155,6 +158,29 @@ static void rt_preload(void) {
     pthread_mutex_unlock(&g_rt_mu); closedir(dp);
     if (n) GLOG("现编：开机预编上次缓存的 %d 支（%s）", n, d);
 }
+// 翻译失败的源码进日志（D-YYEQ 11-25：暗黑地牢片元报「0:54: 'sampler/image' : cannot construct this type」，日志只有报错行、没有源码，
+//   本机没有这款，定不了第 54 行写的是什么）。按行编号「  54| …」写成一段，诊断包里的日志就带着；有界：一局最多 GL_SRC_LOG_MAX 支、每支最多 6 KB、
+//   每行最多 200 字。纯函数（t_gl_rt C 测）：把 src 写成带行号的文本，回写入字节数（不含结尾 0）
+enum { GL_SRC_LOG_MAX = 8 };
+uint64_t gl_rt_src_logged;   // 已写进日志的失败源码支数（单测读）
+size_t s2a_gl_src_numbered(const char *src, size_t len, char *out, size_t cap) {
+    size_t o = 0; int line = 1; const char *p = src, *end = src + len;
+    if (!cap) return 0;
+    while (p < end && o + 16 < cap) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p)); size_t n = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        int w = snprintf(out + o, cap - o, "%4d| %.*s%s\n", line++, (int)(n > 200 ? 200 : n), p, n > 200 ? "…" : "");
+        if (w < 0 || (size_t)w >= cap - o) { o = cap - 1; break; }
+        o += (size_t)w; p = nl ? nl + 1 : end;
+    }
+    out[o] = 0; return o;
+}
+static void rt_log_src(const char *key, int frag, const char *src, size_t len) {
+    if (__atomic_fetch_add(&gl_rt_src_logged, 1, __ATOMIC_RELAXED) >= GL_SRC_LOG_MAX) return;
+    char *buf = malloc(6144); if (!buf) return;
+    s2a_gl_src_numbered(src, len, buf, 6144);
+    GLOG("现编：%s %s 翻译失败的源码（%zu 字节，按行编号）：\n%s", key, frag ? "片元" : "顶点", len, buf);
+    free(buf);
+}
 // 库里没有的一支：有就复用（同源码同阶段只翻一次），没有先读缓存、再交后台翻译 + Metal 编译
 static struct gl_rt *rt_get(const gl_shader *s) {
     int frag = s->type == GL_FRAGMENT_SHADER;
@@ -172,9 +198,11 @@ static struct gl_rt *rt_get(const gl_shader *s) {
     char *src = strdup(s->src); size_t n = s->len;   // 游戏随后可能改源码：拷一份交后台
     dispatch_async(rt_queue(), ^{
         char *msl = NULL, *fields = NULL, err[600] = ""; uint64_t t0 = mach_absolute_time();
-        int rc = s2a_gl_xlate(src, n, frag, e->key, &msl, &fields, err, sizeof err); free(src);
+        int rc = s2a_gl_xlate(src, n, frag, e->key, &msl, &fields, err, sizeof err);
         double ms_x = rt_ms(t0, mach_absolute_time());
-        if (rc) { snprintf(e->why, sizeof e->why, "翻译失败：%.560s", err); GLOG("【红】 现编：%s %s %s", e->key, frag ? "片元" : "顶点", e->why); gl_bad_err++; g_rt_bad++; free(msl); free(fields); rt_set(e, 3); return; }
+        if (rc) { snprintf(e->why, sizeof e->why, "翻译失败：%.560s", err); GLOG("【红】 现编：%s %s %s", e->key, frag ? "片元" : "顶点", e->why); rt_log_src(e->key, frag, src, n); free(src);
+            gl_bad_err++; g_rt_bad++; free(msl); free(fields); rt_set(e, 3); return; }
+        free(src);
         e->fields = fields; rt_set(e, 1);
         rt_metal(e, msl, 0, ms_x);
     });
@@ -246,6 +274,16 @@ GL(glGetShaderiv, void, GLuint name, GLenum what, GLint *v) {
         default: gl_set_error(GL_INVALID_ENUM); break;
     }
 }
+// glGetShaderPrecisionFormat（ES 3.2 §7.13；D-S6VQ 开局调它，原先是核心函数空实现、range / precision 不写）：本层着色器一律按 Metal 32 位 float / int 编，
+//   精度限定符不降精度，所以 LOW / MEDIUM / HIGH 三档同值——浮点 range {127, 127}、precision 23（IEEE 单精度），整数 range {31, 30}、precision 0。
+//   着色器类型只收 VERTEX / FRAGMENT、精度类型只收 0x8DF0–0x8DF5，别的置 INVALID_ENUM 且不写输出
+GL(glGetShaderPrecisionFormat, void, GLenum stype, GLenum ptype, GLint *range, GLint *precision) {
+    CTX();
+    if ((stype != GL_VERTEX_SHADER && stype != GL_FRAGMENT_SHADER) || ptype < 0x8DF0 || ptype > 0x8DF5) { gl_set_error(GL_INVALID_ENUM); return; }
+    int flt = ptype <= 0x8DF2;   // LOW / MEDIUM / HIGH_FLOAT；其后三个是 LOW / MEDIUM / HIGH_INT
+    if (range) { range[0] = flt ? 127 : 31; range[1] = flt ? 127 : 30; }
+    if (precision) *precision = flt ? 23 : 0;
+}
 GL(glGetShaderInfoLog, void, GLuint name, GLsizei cap, GLsizei *len, GLchar *log) {
     CTX(); gl_shader *s = gl_name_get(&gl_shaders, name); int n = 0;
     if (cap > 0) n = snprintf(log, (size_t)cap, "%s", s && !shader_ok(s) ? (s->rt && s->rt->why[0] ? s->rt->why : SHADER_LOG) : "");
@@ -256,7 +294,7 @@ GL(glGetShaderInfoLog, void, GLuint name, GLsizei cap, GLsizei *len, GLchar *log
 GL(glCreateProgram, GLuint, void) { CTX(0); struct gl_program *p = calloc(1, sizeof *p); return gl_name_new(&gl_programs, p); }
 static void program_destroy(void *object) {
     struct gl_program *p = object;
-    p->fn[0] = p->fn[1] = nil; p->pso = nil; free(p->ub[0]); free(p->ub[1]); free(p->u); free(p);
+    p->fn[0] = p->fn[1] = nil; p->pso = nil; free(p->ub[0]); free(p->ub[1]); free(p->u); free(p->bm); free(p->lsrc[0]); free(p->lsrc[1]); free(p);
 }
 GL(glDeleteProgram, void, GLuint name) {
     CTX(); struct gl_program *p = gl_name_del(&gl_programs, name); if (!p) return;
@@ -296,15 +334,17 @@ GL(glGetProgramInfoLog, void, GLuint prog, GLsizei bufsize, GLsizei *length, GLc
     CTX(); (void)prog; if (length) *length = 0; if (log && bufsize > 0) log[0] = 0;
 }
 // 链接：两阶段都在库里、取到函数；按库表填顶点输入、默认 uniform 块（槽、大小、成员偏移）。顶点输出 / 片元输入按名字配对（出包工具已改成按名字的 user 属性）
+static int glsl_bool_decl(const char *g, const char *name, char *out, size_t n);   // 见下（type_enum 前）：源码声明是 bool 时纠正库表 / 现编字段里的 uint
 GLB(glLinkProgram, void, GLuint name) { @autoreleasepool {
     CTX(); struct gl_program *p = gl_name_get(&gl_programs, name); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
-    lib_load(); p->linked = 0; p->validated = 0; p->nu = 0; p->nattr = 0; p->nsmp = 0; p->nblk = 0; p->writes_depth = 0;
+    lib_load(); p->linked = 0; p->validated = 0; p->nu = 0; p->nattr = 0; p->nsmp = 0; p->nblk = 0; p->nbm = 0; p->writes_depth = 0;
     p->fn[0] = p->fn[1] = nil; p->rt[0] = p->rt[1] = NULL;
     for (int st = 0; st < 2; st++) {
         // 库里的：取函数、读库表字段；现编的：等翻译出字段（毫秒级），函数留到第一次画时取（gl_prog_fns），不在这里等 Metal 编译
         gl_shader *s = gl_name_get(&gl_shaders, p->sh[st]); const librow *r = s && !s->rt && s->compiled ? lib_find(s->key, st) : NULL;
         struct gl_rt *rt = s && s->rt && shader_ok(s) ? s->rt : NULL;
         if (!r && !rt) { GLOG("【红】 链接程序 %u：%s着色器没有、不在库里也没现编成", name, st ? "片元" : "顶点"); return; }
+        memcpy(p->lkey[st], s->key, sizeof p->lkey[st]); free(p->lsrc[st]); p->lsrc[st] = rt ? strdup(s->src) : NULL;
         if (r) {
             p->fn[st] = [g_lib newFunctionWithName:[NSString stringWithFormat:@"gl_%s_%c", r->key, st ? 'f' : 'v']];
             if (!p->fn[st]) { GLOG("【红】 链接程序 %u：库里没有函数 gl_%s_%c", name, r->key, st ? 'f' : 'v'); return; }
@@ -312,7 +352,7 @@ GLB(glLinkProgram, void, GLuint name) { @autoreleasepool {
         p->ub_slot[st] = -1; p->ub_size[st] = 0;
         char *fl = strdup(r ? r->fields : rt->fields), *save = NULL;
         for (char *t = strtok_r(fl, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
-            char nm[64], ty[8]; int a, b, c, d;
+            char nm[64], bn[64], ty[8]; int a, b, c, d;
             if (t[0] == 'a' && sscanf(t, "a:%63[^=]=%d:%7s", nm, &a, ty) == 3 && !st && p->nattr < 16) { strlcpy(p->attr[p->nattr].name, nm, 64); strlcpy(p->attr[p->nattr].type, ty, 8); p->attr[p->nattr].loc = a; p->attr[p->nattr++].slot = a; }
             else if (t[0] == 'b' && sscanf(t, "b:%d:%d", &a, &b) == 2) { p->ub_slot[st] = a; p->ub_size[st] = b; }
             else if (t[0] == 'D' && !t[1] && st) p->writes_depth = 1;
@@ -324,7 +364,20 @@ GLB(glLinkProgram, void, GLuint name) { @autoreleasepool {
                 }
                 p->blk[k].slot[st] = a; if (b > p->blk[k].size) p->blk[k].size = b;
             }
-            else if (t[0] == 'u' && sscanf(t, "u:%63[^=]=%d:%7[^:]:%d:%d", nm, &a, ty, &c, &d) == 5) { gl_uniform *u = uni(p, nm); u->off[st] = a; u->count = c; u->stride = d; strlcpy(u->type, ty, sizeof u->type); }
+            else if (t[0] == 'm' && sscanf(t, "m:%63[^:]:%63[^=]=%d:%7[^:]:%d:%d", bn, nm, &a, ty, &c, &d) == 6) {   // 命名统一块成员（反射查询用）：块的 B: 在它前面；两阶段同块同名算一个
+                int k; for (k = 0; k < p->nblk && strcmp(p->blk[k].name, bn); k++) ;
+                int j; for (j = 0; j < p->nbm && (p->bm[j].blk != k || strcmp(p->bm[j].name, nm)); j++) ;
+                if (k < p->nblk && j == p->nbm) {
+                    if (j == GL_BMEMBER_MAX) { GLRED1("程序超过 %d 个命名统一块成员：多出的反射查询不到", GL_BMEMBER_MAX); gl_bad_feat++; }
+                    else {
+                        if (!(j & 31)) p->bm = realloc(p->bm, (size_t)(j + 32) * sizeof *p->bm);
+                        gl_bmember *m = &p->bm[p->nbm++]; memset(m, 0, sizeof *m); strlcpy(m->name, nm, sizeof m->name); strlcpy(m->type, ty, sizeof m->type);
+                        m->blk = k; m->off = a; m->count = c; m->stride = d;
+                    }
+                }
+            }
+            else if (t[0] == 'u' && sscanf(t, "u:%63[^=]=%d:%7[^:]:%d:%d", nm, &a, ty, &c, &d) == 5) { gl_uniform *u = uni(p, nm); u->off[st] = a; u->count = c; u->stride = d; strlcpy(u->type, ty, sizeof u->type);
+                if ((!strcmp(ty, "uint") || !strncmp(ty, "uvec", 4)) && !strchr(nm, '.') && s) glsl_bool_decl(s->src, nm, u->type, sizeof u->type); }   // 源码声明是 bool：如实报（存储同为 4 字节一个分量）
             else if (t[0] == 't') {   // 采样器；口径 2 起数组带个数（t:<名>=<槽>:<类型>:<个数>，占槽 槽 … 槽 + 个数 − 1），每个元素登记一项、同一数组的各项连续
                 char type[32]; int n = 1, got = sscanf(t, "t:%63[^=]=%d:%31[^:]:%d", nm, &a, type, &n);
                 if (got < 3 || n < 1 || a < 0 || a + n > 16 || gl_tex_sampler_slot(type) < 0) {
@@ -371,18 +424,51 @@ GL(glGetProgramiv, void, GLuint name, GLenum what, GLint *v) {
     if (what == GL_LINK_STATUS) *v = p->linked; else if (what == GL_INFO_LOG_LENGTH) *v = p->linked ? 0 : 64;
     else if (what == 0x8B83) *v = p->validated;   // GL_VALIDATE_STATUS
     else if (what == 0x8B89) *v = p->nattr;   // GL_ACTIVE_ATTRIBUTES
-    else if (what == 0x8B86) *v = p->nu + smp_heads(p);   // GL_ACTIVE_UNIFORMS：默认块成员 + 采样器（数组算一个），下标同 glGetActiveUniform
+    else if (what == 0x8B86) *v = p->nu + smp_heads(p) + p->nbm;   // GL_ACTIVE_UNIFORMS：默认块成员 + 采样器（数组算一个）+ 命名统一块成员，下标同 glGetActiveUniform
     else if (what == 0x8B8A || what == 0x8B87) {   // GL_ACTIVE_ATTRIBUTE_MAX_LENGTH / GL_ACTIVE_UNIFORM_MAX_LENGTH：最长名字含结尾 0（数组成员带「[0]」）
         GLint m = 0;
         if (what == 0x8B8A) for (int i = 0; i < p->nattr; i++) m = MAX(m, (GLint)strlen(p->attr[i].name) + 1);
-        else { for (int i = 0; i < p->nu; i++) m = MAX(m, (GLint)strlen(p->u[i].name) + (p->u[i].count ? 4 : 1)); for (int i = 0; i < p->nsmp; i++) m = MAX(m, (GLint)strlen(p->smp[i].name) + (p->smp[i].arr > 1 ? 4 : 1)); }
+        else { for (int i = 0; i < p->nu; i++) m = MAX(m, (GLint)strlen(p->u[i].name) + (p->u[i].count ? 4 : 1)); for (int i = 0; i < p->nsmp; i++) m = MAX(m, (GLint)strlen(p->smp[i].name) + (p->smp[i].arr > 1 ? 4 : 1));
+               for (int i = 0; i < p->nbm; i++) m = MAX(m, (GLint)strlen(p->bm[i].name) + (p->bm[i].count ? 4 : 1)); }
         *v = m;
-    } else { GLRED1("glGetProgramiv %#x 没实现", what); gl_set_error(GL_INVALID_ENUM); }
+    }
+    else if (what == 0x8A36) *v = p->nblk;   // GL_ACTIVE_UNIFORM_BLOCKS
+    else if (what == 0x8A35) { GLint m = 0; for (int k = 0; k < p->nblk; k++) m = MAX(m, (GLint)strlen(p->blk[k].name) + 1); *v = m; }   // GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH：含结尾 0，没有块 0
+    else { GLRED1("glGetProgramiv %#x 没实现", what); gl_set_error(GL_INVALID_ENUM); }
+}
+// 源码里 name 是不是声明成 bool / bvecN（「uniform / extern [精度] bool a, b[2];」，LÖVE 着色器头 #define extern uniform）：是就把类型名写进 out。
+//   默认块里的 bool 编成 SPIR-V 时被换成 uint（SPIR-V 的 uniform 块不收 bool），库表 / 现编字段只看得到 uint；glGetActiveUniform 报 GL_UNSIGNED_INT 后
+//   LÖVE 的 Shader:send 拒收布尔值（小丑牌 engine/sprite.lua:105「bad argument #2 to 'send' (number expected, got boolean)」→ Lua 报错、游戏退出）。
+//   在宿主链接时按游戏给的源码纠正：老包离线表、现编字段、旧缓存一处全管，不用重出包
+static int idch(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static int glsl_bool_decl(const char *g, const char *name, char *out, size_t n) {
+    static const char *const kw[] = {"uniform", "extern"}, *const ty[] = {"bvec2", "bvec3", "bvec4", "bool"};
+    size_t nl = strlen(name);
+    for (int k = 0; k < 2 && g; k++) for (const char *p = strstr(g, kw[k]); p; p = strstr(p + 1, kw[k])) {
+        size_t kl = strlen(kw[k]); if ((p != g && idch(p[-1])) || idch(p[kl])) continue;
+        const char *q = p + kl;
+        for (;;) {   // 精度修饰
+            while (*q == ' ' || *q == '\t') q++;
+            if (!strncmp(q, "lowp", 4) && !idch(q[4])) { q += 4; continue; }
+            if (!strncmp(q, "mediump", 7) && !idch(q[7])) { q += 7; continue; }
+            if (!strncmp(q, "highp", 5) && !idch(q[5])) { q += 5; continue; }
+            break;
+        }
+        const char *t = NULL; for (int j = 0; j < 4; j++) { size_t l = strlen(ty[j]); if (!strncmp(q, ty[j], l) && !idch(q[l])) { t = ty[j]; q += l; break; } }
+        if (!t) continue;
+        while (*q && *q != ';') {   // 声明列表：a, b[2], c
+            while (*q == ' ' || *q == '\t' || *q == ',') q++;
+            const char *id = q; while (idch(*q)) q++;
+            if ((size_t)(q - id) == nl && !strncmp(id, name, nl)) { snprintf(out, n, "%s", t); return 1; }
+            while (*q && *q != ',' && *q != ';') q++;
+        }
+    }
+    return 0;
 }
 // GLSL 类型名（着色器表反射）→ GL 类型枚举；认不出的回 0
 static GLenum type_enum(const char *t) {
     static const struct { const char *n; GLenum e; } m[] = {{"float", 0x1406}, {"vec2", 0x8B50}, {"vec3", 0x8B51}, {"vec4", 0x8B52}, {"int", 0x1404}, {"ivec2", 0x8B53}, {"ivec3", 0x8B54},
-        {"ivec4", 0x8B55}, {"uint", 0x1405}, {"bool", 0x8B56}, {"mat2", 0x8B5A}, {"mat3", 0x8B5B}, {"mat4", 0x8B5C}, {"sampler2D", 0x8B5E}, {"samplerCube", 0x8B60},
+        {"ivec4", 0x8B55}, {"uint", 0x1405}, {"bool", 0x8B56}, {"bvec2", 0x8B57}, {"bvec3", 0x8B58}, {"bvec4", 0x8B59}, {"uvec2", 0x8DC6}, {"uvec3", 0x8DC7}, {"uvec4", 0x8DC8}, {"mat2", 0x8B5A}, {"mat3", 0x8B5B}, {"mat4", 0x8B5C}, {"sampler2D", 0x8B5E}, {"samplerCube", 0x8B60},
         {"sampler2DShadow", 0x8B62}, {"samplerCubeShadow", 0x8DC5}, {"sampler2DArray", 0x8DC1}, {"sampler2DArrayShadow", 0x8DC4}, {"sampler3D", 0x8B5F}};
     for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (!strcmp(m[i].n, t)) return m[i].e;
     return 0;
@@ -399,9 +485,73 @@ GL(glGetActiveAttrib, void, GLuint name, GLuint i, GLsizei cap, GLsizei *len, GL
 }
 GL(glGetActiveUniform, void, GLuint name, GLuint i, GLsizei cap, GLsizei *len, GLint *size, GLenum *type, GLchar *out) {
     CTX(); struct gl_program *p = gl_name_get(&gl_programs, name); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
-    if (i >= (GLuint)(p->nu + smp_heads(p))) { gl_set_error(GL_INVALID_VALUE); return; }
+    int nh = smp_heads(p); if (i >= (GLuint)(p->nu + nh + p->nbm)) { gl_set_error(GL_INVALID_VALUE); return; }
     if (i < (GLuint)p->nu) { const gl_uniform *u = &p->u[i]; if (size) *size = u->count ? u->count : 1; if (type) *type = type_enum(u->type); active_out(u->name, u->count ? "[0]" : "", cap, len, out); }
-    else { int k = smp_head(p, (int)(i - (GLuint)p->nu)); if (size) *size = p->smp[k].arr; if (type) *type = type_enum(p->smp[k].type); active_out(p->smp[k].name, p->smp[k].arr > 1 ? "[0]" : "", cap, len, out); }
+    else if (i < (GLuint)(p->nu + nh)) { int k = smp_head(p, (int)(i - (GLuint)p->nu)); if (size) *size = p->smp[k].arr; if (type) *type = type_enum(p->smp[k].type); active_out(p->smp[k].name, p->smp[k].arr > 1 ? "[0]" : "", cap, len, out); }
+    else { const gl_bmember *m = &p->bm[i - (GLuint)(p->nu + nh)]; if (size) *size = m->count ? m->count : 1; if (type) *type = type_enum(m->type); active_out(m->name, m->count ? "[0]" : "", cap, len, out); }
+}
+// ---------- 统一块反射（GLES 3.0 §7.6.2 / GL 4.5 §7.3.1）：引擎靠它找块、找成员偏移，再 glUniformBlockBinding + glBindBufferBase ----------
+// 活动 uniform 下标：默认块成员 [0, nu)、采样器（数组算一个）随后、命名统一块成员（库表 m:）接在最后。块成员没有位置（glGetUniformLocation 回 −1，规范）
+static GLuint uni_index(const struct gl_program *p, const char *nm) {
+    if (!nm) return 0xFFFFFFFFu;
+    int nh = smp_heads(p); char base[64] = {0}; size_t l = strlen(nm);
+    if (l > 3 && l - 3 < sizeof base && !strcmp(nm + l - 3, "[0]")) memcpy(base, nm, l - 3);   // 数组可写「名字」或「名字[0]」（规范）
+    for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm) || (base[0] && p->u[i].count && !strcmp(p->u[i].name, base))) return (GLuint)i;
+    for (int i = 0; i < nh; i++) { int k = smp_head(p, i); if (!strcmp(p->smp[k].name, nm) || (base[0] && p->smp[k].arr > 1 && !strcmp(p->smp[k].name, base))) return (GLuint)(p->nu + i); }
+    for (int i = 0; i < p->nbm; i++) if (!strcmp(p->bm[i].name, nm) || (base[0] && p->bm[i].count && !strcmp(p->bm[i].name, base))) return (GLuint)(p->nu + nh + i);
+    return 0xFFFFFFFFu;
+}
+GL(glGetUniformIndices, void, GLuint prog, GLsizei count, const GLchar *const *names, GLuint *indices) {
+    CTX(); struct gl_program *p = gl_name_get(&gl_programs, prog); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+    for (GLsizei i = 0; i < count && names && indices; i++) indices[i] = uni_index(p, names[i]);   // 查不到 = GL_INVALID_INDEX
+}
+GL(glGetActiveUniformsiv, void, GLuint prog, GLsizei count, const GLuint *idx, GLenum pname, GLint *params) {
+    CTX(); struct gl_program *p = gl_name_get(&gl_programs, prog); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+    int nh = smp_heads(p), n = p->nu + nh + p->nbm;
+    if (pname < 0x8A37 || pname > 0x8A3E) { GLRED1("glGetActiveUniformsiv %#x 没实现", pname); gl_set_error(GL_INVALID_ENUM); return; }
+    for (GLsizei i = 0; i < count; i++) if (!idx || idx[i] >= (GLuint)n) { gl_set_error(GL_INVALID_VALUE); return; }   // 有一个越界：整批不写（规范）
+    for (GLsizei i = 0; i < count && params; i++) {
+        GLuint u = idx[i]; const gl_bmember *m = u >= (GLuint)(p->nu + nh) ? &p->bm[u - (GLuint)(p->nu + nh)] : NULL;
+        const char *nm, *ty; int arr;   // arr：GL 的 SIZE（非数组 1）；名字带「[0]」的条件是数组
+        if (m) { nm = m->name; ty = m->type; arr = m->count ? m->count : 1; }
+        else if (u < (GLuint)p->nu) { nm = p->u[u].name; ty = p->u[u].type; arr = p->u[u].count ? p->u[u].count : 1; }
+        else { int k = smp_head(p, (int)(u - (GLuint)p->nu)); nm = p->smp[k].name; ty = p->smp[k].type; arr = p->smp[k].arr; }
+        int is_arr = m ? m->count > 0 : u < (GLuint)p->nu ? p->u[u].count > 0 : arr > 1;
+        switch (pname) {
+        case 0x8A37: params[i] = (GLint)type_enum(ty); break;                              // GL_UNIFORM_TYPE
+        case 0x8A38: params[i] = arr; break;                                                // GL_UNIFORM_SIZE
+        case 0x8A39: params[i] = (GLint)strlen(nm) + (is_arr ? 4 : 1); break;               // GL_UNIFORM_NAME_LENGTH：含结尾 0，数组带「[0]」
+        case 0x8A3A: params[i] = m ? m->blk : -1; break;                                   // GL_UNIFORM_BLOCK_INDEX：默认块 −1
+        case 0x8A3B: params[i] = m ? m->off : -1; break;                                   // GL_UNIFORM_OFFSET：块内字节偏移，默认块 −1
+        case 0x8A3C: params[i] = m ? (m->count ? m->stride : 0) : -1; break;               // GL_UNIFORM_ARRAY_STRIDE：非数组 0，默认块 −1
+        case 0x8A3D: params[i] = m ? (!strncmp(m->type, "mat", 3) ? 16 : 0) : -1; break;   // GL_UNIFORM_MATRIX_STRIDE：std140 每列 16 字节，非矩阵 0，默认块 −1
+        default: params[i] = 0; break;                                                      // 0x8A3E GL_UNIFORM_IS_ROW_MAJOR：本层只出列主序
+        }
+    }
+}
+GL(glGetActiveUniformBlockiv, void, GLuint prog, GLuint k, GLenum pname, GLint *params) {
+    CTX(); struct gl_program *p = gl_name_get(&gl_programs, prog); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (k >= (GLuint)p->nblk) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (!params) return;
+    int base = p->nu + smp_heads(p), n = 0;
+    switch (pname) {
+    case 0x8A3F: *params = (GLint)p->blk[k].binding; break;                                 // GL_UNIFORM_BLOCK_BINDING
+    case 0x8A40: *params = p->blk[k].size; break;                                           // GL_UNIFORM_BLOCK_DATA_SIZE：反射的块大小（两阶段取大）
+    case 0x8A41: *params = (GLint)strlen(p->blk[k].name) + 1; break;                        // GL_UNIFORM_BLOCK_NAME_LENGTH：含结尾 0
+    case 0x8A42: for (int i = 0; i < p->nbm; i++) n += p->bm[i].blk == (int)k; *params = n; break;   // GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS
+    case 0x8A43: for (int i = 0; i < p->nbm; i++) if (p->bm[i].blk == (int)k) params[n++] = base + i; break;   // GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES
+    case 0x8A44: *params = p->blk[k].slot[0] >= 0; break;                                   // GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER
+    case 0x8A46: *params = p->blk[k].slot[1] >= 0; break;                                   // GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER
+    case 0x8A45: case 0x84F0: case 0x84F1: case 0x90EC: *params = 0; break;                 // 几何 / 细分控制 / 细分求值 / 计算阶段：本层没有这些阶段
+    default: GLRED1("glGetActiveUniformBlockiv %#x 没实现", pname); gl_set_error(GL_INVALID_ENUM); break;
+    }
+}
+GL(glGetActiveUniformBlockName, void, GLuint prog, GLuint k, GLsizei cap, GLsizei *len, GLchar *out) {
+    CTX(); struct gl_program *p = gl_name_get(&gl_programs, prog); if (!p) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (k >= (GLuint)p->nblk) { gl_set_error(GL_INVALID_VALUE); return; }
+    active_out(p->blk[k].name, "", cap, len, out);
 }
 GL(glUseProgram, void, GLuint name) {
     CTX(); struct gl_program *p = gl_name_get(&gl_programs, name);
@@ -416,7 +566,9 @@ GL(glGetAttribLocation, GLint, GLuint name, const GLchar *nm) {
 enum { ELEM = 4096 };   // 位置编码：成员号 < 4096，数组元素号放高位
 GL(glGetUniformLocation, GLint, GLuint name, const GLchar *nm) {
     CTX(-1); struct gl_program *p = gl_name_get(&gl_programs, name); if (!p || !p->linked) { gl_set_error(GL_INVALID_OPERATION); return -1; }
-    char base[64]; strlcpy(base, nm, sizeof base); int elem = 0; char *br = strchr(base, '[');
+    // 结构体数组展开出的成员（「Lights[1].color」）按全名登记：先比全名；再按 GL 规则只认末尾的「[n]」是数组下标（「Lights[1].pos[2]」= 成员数组 Lights[1].pos 的第 2 项）
+    for (int i = 0; i < p->nu && i < ELEM; i++) if (!strcmp(p->u[i].name, nm)) return i;
+    char base[64]; strlcpy(base, nm, sizeof base); int elem = 0; char *br = strrchr(base, '[');
     if (br) { char *end; long e = strtol(br + 1, &end, 10); if (end == br + 1 || *end != ']' || end[1] || e < 0) return -1; elem = (int)e; *br = 0; }
     for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, base)) return elem < (p->u[i].count ? p->u[i].count : 1) && i < ELEM ? i + elem * ELEM : -1;
     for (int i = 0; i < p->nsmp; i++) if (!strcmp(p->smp[i].name, base) && p->smp[i].elem == elem && (!br || p->smp[i].arr > 1)) return p->nu + i;   // 采样器数组：「tex」=「tex[0]」，「tex[i]」= 第 i 项
@@ -425,8 +577,8 @@ GL(glGetUniformLocation, GLint, GLuint name, const GLchar *nm) {
 // 写当前程序的 uniform：两个阶段的默认块影子里有它就都写（同一名字在两阶段是同一个 uniform）。
 // count 个元素、每个 comps 个 32 位分量，从位置里的元素号起按反射的数组步长排；超出数组的截掉（规范）；矩阵 transpose 按行主序转列主序
 static int type_comps(const char *t) {
-    return !strcmp(t, "float") || !strcmp(t, "int") || !strcmp(t, "uint") || !strcmp(t, "bool") ? 1 : !strcmp(t, "vec2") || !strcmp(t, "ivec2") ? 2 :
-           !strcmp(t, "vec3") || !strcmp(t, "ivec3") ? 3 : !strcmp(t, "mat4") ? 16 : 4;
+    return !strcmp(t, "float") || !strcmp(t, "int") || !strcmp(t, "uint") || !strcmp(t, "bool") ? 1 : !strcmp(t, "vec2") || !strcmp(t, "ivec2") || !strcmp(t, "bvec2") ? 2 :
+           !strcmp(t, "vec3") || !strcmp(t, "ivec3") || !strcmp(t, "bvec3") ? 3 : !strcmp(t, "mat4") ? 16 : 4;
 }
 static void uwrite(GLint loc, GLsizei count, const void *v, int comps, int transpose) {
     if (loc == -1) return;   // 规范：位置 −1 静默忽略
@@ -478,7 +630,7 @@ GL(glUniform1iv, void, GLint loc, GLsizei count, const GLint *value) {
     CTX(); if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; } if (!count || loc == -1) return;
     if (sampler_set(loc, count, value)) return;
     struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog);
-    if (!p || loc < 0 || loc >= p->nu || strcmp(p->u[loc].type, "int")) { gl_set_error(GL_INVALID_OPERATION); return; }
+    if (!p || loc < 0 || loc >= p->nu || (strcmp(p->u[loc].type, "int") && strcmp(p->u[loc].type, "bool"))) { gl_set_error(GL_INVALID_OPERATION); return; }   // bool 也收整数（规范；LÖVE 发 bool 走它）
     gl_uniform *u = &p->u[loc];
     if (count != 1 || u->count) { GLRED1("glUniform1iv 普通 uniform 数组尚未实现"); gl_bad_feat++; gl_set_error(GL_INVALID_OPERATION); return; }
     uset(loc, value, 4);
@@ -487,35 +639,89 @@ GL(glUniformMatrix4fv, void, GLint loc, GLsizei n, GLuint transpose, const GLflo
 // 整数向量：成员类型必须是同分量数的 ivec（规范：类型不符 INVALID_OPERATION）；数组照 uwrite 的步长与截断
 static void ivwrite(GLint loc, GLsizei count, const GLint *v, int comps) {
     if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; } if (loc == -1) return;
-    struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog); char want[8]; snprintf(want, sizeof want, "ivec%d", comps);
-    if (!p || loc < 0 || loc % ELEM >= p->nu || strcmp(p->u[loc % ELEM].type, want)) { gl_set_error(GL_INVALID_OPERATION); return; }
+    struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog); char want[8], wantb[8]; snprintf(want, sizeof want, "ivec%d", comps); snprintf(wantb, sizeof wantb, "bvec%d", comps);
+    if (!p || loc < 0 || loc % ELEM >= p->nu || (strcmp(p->u[loc % ELEM].type, want) && strcmp(p->u[loc % ELEM].type, wantb))) { gl_set_error(GL_INVALID_OPERATION); return; }   // bvecN 也收整数（规范）
     uwrite(loc, count, v, comps, 0);
 }
 GL(glUniform2iv, void, GLint loc, GLsizei n, const GLint *v) { CTX(); ivwrite(loc, n, v, 2); }
 GL(glUniform3iv, void, GLint loc, GLsizei n, const GLint *v) { CTX(); ivwrite(loc, n, v, 3); }
 GL(glUniform4iv, void, GLint loc, GLsizei n, const GLint *v) { CTX(); ivwrite(loc, n, v, 4); }
+// 标量版本（D-FTA8：游戏调 glUniform2i，原先只有 iv 版本、标量版交空实现，uniform 没写进去）：同 iv 版本写一个元素
+GL(glUniform2i, void, GLint loc, GLint a, GLint b) { CTX(); const GLint v[2] = {a, b}; ivwrite(loc, 1, v, 2); }
+GL(glUniform3i, void, GLint loc, GLint a, GLint b, GLint c) { CTX(); const GLint v[3] = {a, b, c}; ivwrite(loc, 1, v, 3); }
+GL(glUniform4i, void, GLint loc, GLint a, GLint b, GLint c, GLint d) { CTX(); const GLint v[4] = {a, b, c, d}; ivwrite(loc, 1, v, 4); }
 // mat2 / mat3：默认 uniform 块按 std140（glslang -R 的 gl_DefaultUniformBlock），每列占 16 字节（列内 2 / 3 个 float），数组元素步长取反射的 stride；
 //   transpose = 源按行主序给（GL ES 3.0 起允许），换成列主序写
-static void mwrite(GLint loc, GLsizei count, const GLfloat *v, int n, int transpose) {
+//   非方阵（GL 2.1 glUniformMatrixCxRfv：C 列 R 行）同样每列 16 字节、列内 R 个 float
+static void mwrite_cr(GLint loc, GLsizei count, const GLfloat *v, int cols, int rows, int transpose) {
     if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; } if (loc == -1) return;
-    struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog); int i = loc % ELEM, el = loc / ELEM; char want[8]; snprintf(want, sizeof want, "mat%d", n);
-    if (!p || loc < 0 || i >= p->nu || strcmp(p->u[i].type, want)) { gl_set_error(GL_INVALID_OPERATION); return; }
+    struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog); int i = loc % ELEM, el = loc / ELEM; char want[8], alt[8];
+    if (cols == rows) { snprintf(want, sizeof want, "mat%d", cols); snprintf(alt, sizeof alt, "mat%dx%d", cols, rows); }
+    else { snprintf(want, sizeof want, "mat%dx%d", cols, rows); strlcpy(alt, want, sizeof alt); }
+    if (!p || loc < 0 || i >= p->nu || (strcmp(p->u[i].type, want) && strcmp(p->u[i].type, alt))) { gl_set_error(GL_INVALID_OPERATION); return; }
     gl_uniform *u = &p->u[i]; int m = u->count ? u->count : 1;
     if (!u->count && count > 1) { gl_set_error(GL_INVALID_OPERATION); return; }
     if (el + count > m) count = m - el;
-    size_t stride = u->stride ? (size_t)u->stride : (size_t)n * 16;
+    size_t stride = u->stride ? (size_t)u->stride : (size_t)cols * 16;
     for (int st = 0; st < 2; st++) {
         int o = u->off[st]; if (o < 0 || !p->ub[st]) continue;
         for (GLsizei k = 0; k < count; k++) {
-            size_t at = (size_t)o + (size_t)(el + k) * stride; if (at + (size_t)(n - 1) * 16 + (size_t)n * 4 > (size_t)p->ub_size[st]) break;
-            const float *src = v + (size_t)k * n * n;
-            for (int c = 0; c < n; c++) for (int r = 0; r < n; r++) ((float *)(p->ub[st] + at + (size_t)c * 16))[r] = transpose ? src[r * n + c] : src[c * n + r];
+            size_t at = (size_t)o + (size_t)(el + k) * stride; if (at + (size_t)(cols - 1) * 16 + (size_t)rows * 4 > (size_t)p->ub_size[st]) break;
+            const float *src = v + (size_t)k * cols * rows;
+            for (int c = 0; c < cols; c++) for (int r = 0; r < rows; r++) ((float *)(p->ub[st] + at + (size_t)c * 16))[r] = transpose ? src[r * cols + c] : src[c * rows + r];
         }
     }
     gl_cur->dirty |= GLD_RES;
 }
+static void mwrite(GLint loc, GLsizei count, const GLfloat *v, int n, int transpose) { mwrite_cr(loc, count, v, n, n, transpose); }
 GL(glUniformMatrix2fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite(loc, n, v, 2, (transpose & 0xff) != 0); }
 GL(glUniformMatrix3fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite(loc, n, v, 3, (transpose & 0xff) != 0); }
+GL(glUniformMatrix2x3fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 2, 3, (transpose & 0xff) != 0); }
+GL(glUniformMatrix3x2fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 3, 2, (transpose & 0xff) != 0); }
+GL(glUniformMatrix2x4fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 2, 4, (transpose & 0xff) != 0); }
+GL(glUniformMatrix4x2fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 4, 2, (transpose & 0xff) != 0); }
+GL(glUniformMatrix3x4fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 3, 4, (transpose & 0xff) != 0); }
+GL(glUniformMatrix4x3fv, void, GLint loc, GLsizei n, GLuint transpose, const GLfloat *v) { CTX(); mwrite_cr(loc, n, v, 4, 3, (transpose & 0xff) != 0); }
+// 无符号整数向量（GL 3.0 / ES 3.0）：成员类型必须是 uint / uvecN（规范：类型不符 INVALID_OPERATION）
+static void uvwrite(GLint loc, GLsizei count, const GLuint *v, int comps) {
+    if (count < 0) { gl_set_error(GL_INVALID_VALUE); return; } if (loc == -1) return;
+    struct gl_program *p = gl_name_get(&gl_programs, gl_cur->prog); char want[8]; if (comps == 1) strlcpy(want, "uint", sizeof want); else snprintf(want, sizeof want, "uvec%d", comps);
+    if (!p || loc < 0 || loc % ELEM >= p->nu || strcmp(p->u[loc % ELEM].type, want)) { gl_set_error(GL_INVALID_OPERATION); return; }
+    uwrite(loc, count, v, comps, 0);
+}
+GL(glUniform1uiv, void, GLint loc, GLsizei n, const GLuint *v) { CTX(); uvwrite(loc, n, v, 1); }
+GL(glUniform2uiv, void, GLint loc, GLsizei n, const GLuint *v) { CTX(); uvwrite(loc, n, v, 2); }
+GL(glUniform3uiv, void, GLint loc, GLsizei n, const GLuint *v) { CTX(); uvwrite(loc, n, v, 3); }
+GL(glUniform4uiv, void, GLint loc, GLsizei n, const GLuint *v) { CTX(); uvwrite(loc, n, v, 4); }
+// 读回 uniform 当前值（GL 4.5 §7.6.2 / ES 3.0 §2.12.6）：从默认块影子里按写入时的排法读（矩阵每列 16 字节、其余分量连续），采样器读它绑的纹理单元。
+//   LÖVE 引擎建着色器后逐个读回 uniform 的初值存进自己的表（Balatro），原先查表回空
+static void uread(GLuint prog, GLint loc, void *out, int as_float) {
+    struct gl_program *p = gl_name_get(&gl_programs, prog);
+    if (!p || !p->linked) { gl_set_error(p ? GL_INVALID_OPERATION : GL_INVALID_VALUE); return; }
+    if (loc >= p->nu && loc < p->nu + p->nsmp) { int unit = p->smp[loc - p->nu].unit; if (as_float) *(GLfloat *)out = (GLfloat)unit; else *(GLint *)out = unit; return; }
+    int i = loc % ELEM, el = loc / ELEM; if (loc < 0 || i >= p->nu) { gl_set_error(GL_INVALID_OPERATION); return; }
+    const gl_uniform *u = &p->u[i]; const char *t = u->type; int cols = 0, rows = 0;
+    if (!strncmp(t, "mat", 3)) { cols = t[3] - '0'; rows = t[4] == 'x' ? t[5] - '0' : cols; }
+    int tc = cols ? 0 : type_comps(t); if (!strcmp(t, "uvec2")) tc = 2; else if (!strcmp(t, "uvec3")) tc = 3;
+    size_t stride = u->stride ? (size_t)u->stride : cols ? (size_t)cols * 16 : (size_t)tc * 4;
+    int isint = !cols && (t[0] == 'i' || t[0] == 'u' || t[0] == 'b');
+    for (int st = 0; st < 2; st++) {
+        int o = u->off[st]; if (o < 0 || !p->ub[st]) continue;
+        const uint8_t *base = p->ub[st] + (size_t)o + (size_t)el * stride; int n = 0; uint32_t w[16];
+        if (cols) { for (int c = 0; c < cols; c++) for (int r = 0; r < rows; r++) w[n++] = ((const uint32_t *)(base + (size_t)c * 16))[r]; }
+        else { n = tc; memcpy(w, base, (size_t)n * 4); }
+        for (int k = 0; k < n; k++) {
+            float f; int32_t s; memcpy(&f, &w[k], 4); memcpy(&s, &w[k], 4);
+            if (as_float) ((GLfloat *)out)[k] = isint ? (GLfloat)s : f; else ((GLint *)out)[k] = isint ? s : (GLint)f;
+        }
+        return;
+    }
+    // 两个阶段都没用到这个 uniform（被优化掉）：读到初值 0
+    int n = cols ? cols * rows : type_comps(t); memset(out, 0, (size_t)n * 4);
+}
+GL(glGetUniformfv, void, GLuint prog, GLint loc, GLfloat *v) { CTX(); uread(prog, loc, v, 1); }
+GL(glGetUniformiv, void, GLuint prog, GLint loc, GLint *v) { CTX(); uread(prog, loc, v, 0); }
+GL(glGetUniformuiv, void, GLuint prog, GLint loc, GLuint *v) { CTX(); uread(prog, loc, v, 0); }
 
 // ---------- 名字查询与程序 / 着色器杂项 ----------
 GL(glIsShader, GLboolean, GLuint name) { CTX(0); return gl_name_get(&gl_shaders, name) != NULL; }     // glCreateShader 即建对象（不同于 Gen 类）
@@ -557,4 +763,66 @@ int s2a_gl_lib_ready(const char *game_data) {
     fclose(f);
     if (ok && rows) { snprintf(p, sizeof p, "%s/shaders/direct/gl/gl_shaders.metallib", game_data); if (stat(p, &st) || !st.st_size) { GLOG("【红】 直连 OpenGL 表有 %d 行却没有库 %s：不算就绪", rows, p); return 0; } }
     return ok;
+}
+
+// ---------- 即时存档：着色器与程序 ----------
+// 着色器：类型、源码、编译 / 挂接 / 删除标记；现编的按源码重新交兜底（同键读上次缓存，不再翻译）。程序：链接结果整份存（反射出的槽、uniform 表与 CPU 影子、
+//   采样器单元、块绑定、属性号），函数按链接时记下的键重取（库里的 newFunctionWithName，现编的交兜底、第一次画时等），不重新链接（游戏链接后常删掉着色器）
+enum { GH_NAME = 1, GH_TYPE, GH_SRC, GH_COMPILED, GH_ATTACHED, GH_DELETED,
+       GG_NAME = 1, GG_SH, GG_LINKED, GG_VALID, GG_UBSLOT, GG_UBSIZE, GG_UB0, GG_UB1, GG_SMP, GG_NSMP, GG_U, GG_NU, GG_WDEPTH, GG_BLK, GG_NBLK, GG_ATTR, GG_NATTR, GG_BIND, GG_NBIND, GG_LKEY, GG_LSRC0, GG_LSRC1 };
+static void sh_key(gl_shader *s) { uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(s->src, (CC_LONG)s->len, md); for (int i = 0; i < 8; i++) snprintf(s->key + 2 * i, 3, "%02x", md[i]); }
+int gl_prog_snap_save(FILE *f) {
+    sfw w; sfw_sec(&w, f, "gl.shader", 1);
+    for (GLuint i = 1; i < gl_shaders.n; i++) { gl_shader *s = gl_shaders.v[i]; if (!s) continue;
+        sfw_rec(&w); GLSF_W(&w, GH_NAME, i); GLSF_W(&w, GH_TYPE, s->type); if (s->src) sfw_blob(&w, GH_SRC, s->src, (uint32_t)s->len);
+        GLSF_W(&w, GH_COMPILED, s->compiled); GLSF_W(&w, GH_ATTACHED, s->attached); GLSF_W(&w, GH_DELETED, s->deleted); sfw_end_rec(&w); }
+    if (sfw_end(&w)) return -1;
+    sfw_sec(&w, f, "gl.program", 1); uint32_t np = 0;
+    for (GLuint i = 1; i < gl_programs.n; i++) { struct gl_program *p = gl_programs.v[i]; if (!p) continue;
+        sfw_rec(&w); GLSF_W(&w, GG_NAME, i); GLSF_W(&w, GG_SH, p->sh); GLSF_W(&w, GG_LINKED, p->linked); GLSF_W(&w, GG_VALID, p->validated); GLSF_W(&w, GG_UBSLOT, p->ub_slot); GLSF_W(&w, GG_UBSIZE, p->ub_size);
+        if (p->ub[0]) sfw_blob(&w, GG_UB0, p->ub[0], (uint32_t)p->ub_size[0]); if (p->ub[1]) sfw_blob(&w, GG_UB1, p->ub[1], (uint32_t)p->ub_size[1]);
+        GLSF_W(&w, GG_SMP, p->smp); GLSF_W(&w, GG_NSMP, p->nsmp); if (p->nu) sfw_blob(&w, GG_U, p->u, (uint32_t)(p->nu * sizeof *p->u)); GLSF_W(&w, GG_NU, p->nu);
+        GLSF_W(&w, GG_WDEPTH, p->writes_depth); GLSF_W(&w, GG_BLK, p->blk); GLSF_W(&w, GG_NBLK, p->nblk); GLSF_W(&w, GG_ATTR, p->attr); GLSF_W(&w, GG_NATTR, p->nattr);
+        GLSF_W(&w, GG_BIND, p->bind); GLSF_W(&w, GG_NBIND, p->nbind); GLSF_W(&w, GG_LKEY, p->lkey);
+        if (p->lsrc[0]) sfw_blob(&w, GG_LSRC0, p->lsrc[0], (uint32_t)strlen(p->lsrc[0])); if (p->lsrc[1]) sfw_blob(&w, GG_LSRC1, p->lsrc[1], (uint32_t)strlen(p->lsrc[1]));
+        sfw_end_rec(&w); np++; }
+    GLOG("即时存档：GL 程序 %u 个", np);
+    return sfw_end(&w);
+}
+static char *blob_str(const sfr *r, uint16_t id, size_t *len) { uint32_t n; const char *p = sfr_get(r, id, &n); if (!p) return NULL; char *s = malloc(n + 1); memcpy(s, p, n); s[n] = 0; if (len) *len = n; return s; }
+int gl_prog_snap_restore(FILE *f) {
+    lib_load();
+    sfr r; if (sfr_sec(&r, f, "gl.shader", 1)) return -1; int bad = 0, nfn = 0, nrt = 0, nmiss = 0;
+    while (sfr_rec(&r) == 1) {
+        GLuint nm = 0; GLSF_R(&r, GH_NAME, nm); gl_shader *s = calloc(1, sizeof *s); if (!nm || !s) { free(s); continue; }
+        GLSF_R(&r, GH_TYPE, s->type); s->src = blob_str(&r, GH_SRC, &s->len); GLSF_R(&r, GH_COMPILED, s->compiled); GLSF_R(&r, GH_ATTACHED, s->attached); GLSF_R(&r, GH_DELETED, s->deleted);
+        if (s->src) { s->len = strlen(s->src); sh_key(s); }
+        if (s->compiled && s->src && !lib_find(s->key, s->type == GL_FRAGMENT_SHADER)) s->rt = rt_get(s);
+        if (!gl_name_put(&gl_shaders, nm, s)) { shader_destroy(s); bad = 1; }
+    }
+    sfr_done(&r);
+    if (bad || sfr_sec(&r, f, "gl.program", 1)) return -1;
+    while (sfr_rec(&r) == 1) {
+        GLuint nm = 0; GLSF_R(&r, GG_NAME, nm); struct gl_program *p = calloc(1, sizeof *p); if (!nm || !p) { free(p); continue; }
+        GLSF_R(&r, GG_SH, p->sh); GLSF_R(&r, GG_LINKED, p->linked); GLSF_R(&r, GG_VALID, p->validated); GLSF_R(&r, GG_UBSLOT, p->ub_slot); GLSF_R(&r, GG_UBSIZE, p->ub_size);
+        for (int st = 0; st < 2; st++) if (p->ub_size[st] > 0) { p->ub[st] = calloc(1, (size_t)p->ub_size[st]); sfr_into(&r, st ? GG_UB1 : GG_UB0, p->ub[st], (uint32_t)p->ub_size[st]); }
+        GLSF_R(&r, GG_SMP, p->smp); GLSF_R(&r, GG_NSMP, p->nsmp); GLSF_R(&r, GG_NU, p->nu);
+        if (p->nu > 0) { p->u = calloc((size_t)p->nu, sizeof *p->u); sfr_into_conv(&r, GG_U, p->u, (uint32_t)(p->nu * sizeof *p->u), "gl.uniform", (uint32_t)sizeof *p->u); }
+        GLSF_R(&r, GG_WDEPTH, p->writes_depth); GLSF_R(&r, GG_BLK, p->blk); GLSF_R(&r, GG_NBLK, p->nblk); GLSF_R(&r, GG_ATTR, p->attr); GLSF_R(&r, GG_NATTR, p->nattr);
+        GLSF_R(&r, GG_BIND, p->bind); GLSF_R(&r, GG_NBIND, p->nbind); GLSF_R(&r, GG_LKEY, p->lkey); p->lsrc[0] = blob_str(&r, GG_LSRC0, NULL); p->lsrc[1] = blob_str(&r, GG_LSRC1, NULL);
+        if (p->linked) {
+            for (int st = 0; st < 2; st++) {
+                const librow *lr = lib_find(p->lkey[st], st);
+                if (lr) { p->fn[st] = [g_lib newFunctionWithName:[NSString stringWithFormat:@"gl_%s_%c", lr->key, st ? 'f' : 'v']]; nfn += p->fn[st] != nil; if (!p->fn[st]) nmiss++; }
+                else if (p->lsrc[st]) { gl_shader tmp = {0}; memcpy(tmp.key, p->lkey[st], sizeof tmp.key); tmp.type = st ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER; tmp.src = p->lsrc[st]; tmp.len = strlen(p->lsrc[st]);
+                    p->rt[st] = rt_get(&tmp); nrt++; }
+                else nmiss++;
+            }
+            p->pso = [NSMutableDictionary new];
+        }
+        if (!gl_name_put(&gl_programs, nm, p)) { program_destroy(p); bad = 1; }
+    }
+    sfr_done(&r);
+    GLOG("%s即时存档恢复：GL 程序函数 库里取 %d 支、交现编 %d 支、取不到 %d 支", nmiss ? "【红】 " : "", nfn, nrt, nmiss);
+    return bad ? -1 : 0;
 }

@@ -32,13 +32,19 @@ int main(void) {
     printf("  \"merged\": %zu,\n  \"fz\": %zu,\n", offsetof(pso_skey, merged), offsetof(pso_skey, fz));
     printf("  \"cfmt\": %zu,\n  \"blend_en\": %zu,\n  \"blend0\": %zu,\n  \"lmap\": %zu,\n",
            k + offsetof(pso_key, cfmt), k + offsetof(pso_key, blend_en), k + offsetof(pso_key, blend), k + offsetof(pso_key, lmap));
+    printf("  \"dfmt\": %zu,\n  \"sfmt\": %zu,\n", k + offsetof(pso_key, dfmt), k + offsetof(pso_key, sfmt));
     printf("  \"blend_bits\": {\n");
     bits("src_rgb", s_src_rgb, 0); bits("dst_rgb", s_dst_rgb, 0); bits("src_a", s_src_a, 0); bits("dst_a", s_dst_a, 1);
     printf("  },\n");
     for (int kind = 1; kind <= 2; kind++) {   // pf_int_kind：1 = 无符号整数、2 = 有符号整数（MTLPixelFormat 取值都在 0–1023 内）
         printf("  \"%s\": [", kind == 1 ? "uint_formats" : "sint_formats"); int first = 1;
         for (unsigned f = 0; f < 1024; f++) if (pf_int_kind((MTLPixelFormat)f) == kind) { printf("%s%u", first ? "" : ", ", f); first = 0; }
-        printf("]%s\n", kind == 1 ? "," : "");
+        printf("],\n");
+    }
+    for (int ds = 0; ds < 2; ds++) {   // pso_pf_depth / pso_pf_stencil（nvn_pso_skey.h pso_key_fmt_bad 的判据，pso_seed.py 出包合种子同用）
+        printf("  \"%s\": [", ds ? "stencil_formats" : "depth_formats"); int first = 1;
+        for (unsigned f = 0; f < 1024; f++) if (ds ? pso_pf_stencil(f) : pso_pf_depth(f)) { printf("%s%u", first ? "" : ", ", f); first = 0; }
+        printf("]%s\n", ds ? "" : ",");
     }
     printf("}\n");
     return 0;

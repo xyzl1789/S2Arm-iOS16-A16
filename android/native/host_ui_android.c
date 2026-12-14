@@ -129,7 +129,7 @@ static void *selftest_waiter(void *opaque) {
 }
 
 int s2a_android_ui_selftest(int mode, int min, int max) {
-    if (mode < 0 || (mode > 3 && mode != 5) || min < 0 || max < min || max > 1024) return 0;
+    if (mode < 0 || min < 0 || max < min || max > 1024) return 0;   // 键盘模式不设白名单（数字 / ASCII 之外一律全键盘）
     pthread_mutex_lock(&producer_lock);
     int result = 0;
     if (ready && !stopped && broker) {

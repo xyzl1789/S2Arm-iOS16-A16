@@ -96,6 +96,10 @@ static void roll(int fd) {
 static void roll(int fd) { (void)fd; }   // 安卓日志走另一套（runtime 私有目录），这里不滚
 #endif
 
+// 给不引 native.h 的原生代码（如 android/native/gpu_turbo.c，弱引用）写一行进宿主日志：同 LOG 的格式与出口。
+//   12-05：帧间隔直方图原先只进 logcat，logcat 收不到游戏进程的日志时（时有时无），那一局的帧率读数整个丢掉；宿主日志有直取工具，不靠 logcat
+void s2a_log_text(const char *line) { if (line) s2a_log_line("[s2a] %s", line); }
+
 void s2a_log_out(int fd, const char *p, size_t n) {
     if (g_in) { write_all(fd, p, n); return; }
     g_in = 1;

@@ -140,6 +140,49 @@ namespace Ryujinx.Audio.Backends.Common
         }
 
         /// <summary>
+        /// S2Arm: drop up to <paramref name="bytes"/> from the head of the stream unread (stale samples the device will never be given).
+        /// </summary>
+        /// <returns>The number of bytes dropped</returns>
+        public long Skip(long bytes)
+        {
+            lock (_lock)
+            {
+                long total = 0;
+
+                while (total < bytes && _count > 0)
+                {
+                    ref Segment s = ref _segments[_head];
+
+                    long n = Math.Min(s.Size - s.Offset, bytes - total);
+
+                    if (s.Buffer == null)
+                    {
+                        long fromRing = Math.Clamp(s.Stored - s.Offset, 0, n);
+
+                        if (fromRing > 0)
+                        {
+                            _ring.Clear((int)fromRing);
+                        }
+                    }
+
+                    s.Offset += n;
+                    total += n;
+                    _length -= n;
+
+                    if (s.Offset == s.Size)
+                    {
+                        s = default;
+                        _head = (_head + 1) % _segments.Length;
+                        _count--;
+                        _firstGuest = Math.Max(_firstGuest - 1, 0);
+                    }
+                }
+
+                return total;
+            }
+        }
+
+        /// <summary>
         /// The buffer goes back to its owner: copy in whatever of it has not been read yet.
         /// </summary>
         public void Release(AudioBuffer buffer)

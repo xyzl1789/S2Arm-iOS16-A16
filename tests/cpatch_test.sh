@@ -11,7 +11,7 @@
 #      D 0x100 → mov w0,#9（与 A 同处不同值）→ 不收；E 0x104（产物根 main.sites.tsv 登记的改写点）→ 不收
 #   ⑤ prune：main.gaps.tsv 有一条 0x100 cpatch 缺口 → 退出码 10、A 进 cpatch_excluded.tsv；重跑 plan → A 不在、D2 轮上（p 行 0x100 新字 0x52800120、位 2：A 出局后 B 0、C2 1、D2 2）
 #   ⑥ 多 @nsobid 块各自绑定构建号与 offset_shift；真实 scan 只匹配目标块、缺构建号及非法段不收
-#   ⑧ 抢同一处按目标选（11-01）：60 帧优先于 120 帧 / 取不到帧数；同 60 帧不缺 romfs 参数表优先；IPS 与写入相同的 pchtxt 共用参数表结论；平手按原顺序（细节见 ⑧ 段）
+#   ⑧ 抢同一处按目标选（11-01）：60 / 120 帧两档都收（11-13）、60 帧优先于取不到帧数；同 60 帧不缺 romfs 参数表优先；IPS 与写入相同的 pchtxt 共用参数表结论；平手按原顺序（细节见 ⑧ 段）
 #   ⑦ 数据流旁路（11-01 动森 fps:370eb70 定因）：补丁设又读的寄存器，原版有 cbz / 跳转表从区间外跳进两者之间 → 不收；跳到用之后、读原代码设的寄存器、表项在区间外 → 收（细节见 ⑦ 段）
 # 旧代码反证：本单测随 pack/cpatch.py 首次加入（之前没有补丁应用层，pack/cpatch.py 不存在 → 全红）；④⑤ 的 plan / prune 在 10-27 双路改版时替换「叠加安全」check / apply
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
@@ -53,6 +53,28 @@ ck('①b offset_shift 0x80 与中途 -0x10 都按行生效', s4[0]['writes'] == 
 #   空行结束当前段：空行后的字节行没有段，不收
 _, s5 = cpatch.parse_pchtxt('@nsobid-AA\n@enabled\n00000204 00000000\n\n00000208 FFFFFFFF\n')
 ck('①b 空行结束段：只收空行前的 0x104', len(s5) == 1 and s5[0]['writes'] == [(0x104, bytes(4))])
+#   段名：段前紧挨着的几行注释连在一起；隔空行的旧注释不算（#1493）
+_, s6 = cpatch.parse_pchtxt('@nsobid-AA\n# 文件标题\n\n// 10320x4320 Docked\n// Use Extended Memory Layout\n\n@enabled\n00000204 00000000\n')
+ck(f'①b 连续两行注释合成段名：{s6[0]["name"]}', s6[0]['name'] == '10320x4320 Docked · Use Extended Memory Layout')
+_, s7 = cpatch.parse_pchtxt('@nsobid-AA\n// 60 FPS\n@enabled\n00000204 00000000\n\n// 30 FPS\n@enabled\n00000208 00000000\n')
+ck('①b 单行注释段名照旧、两段各自取名', [x['name'] for x in s7] == ['60 FPS', '30 FPS'])
+# ①c 不可见字符（#1775 风花雪月：金手指地址「00000AFCC4」后夹 U+202C，int(…, 16) 抛错、整次出包停在改写）：
+#   格式字符（零宽空格、BOM、方向控制符）去掉后照常解析；去掉后仍看不懂的那一条交运行时（writes None），别的条目照收。期望手算：0x0AFCC4 = 720068
+_, ec = cpatch.parse_cheats('[A]\n04000000 00000AFCC4\u202c 52800020\n[B]\n04000000 0000ZZZZ 52800020\n[C]\n\ufeff04000000 00000100 d503201f\n')
+ec = {e['name']: e['writes'] for e in ec}
+ck('①c 金手指：去掉 U+202C / BOM 照常编进包；看不懂的那条交运行时、不抛错', ec == {'A': [(720068, bytes.fromhex('20008052'))], 'B': None, 'C': [(0x100, bytes.fromhex('1f2003d5'))]})
+# ①d 偏移寄存器按「主代码 + 本条自己」判（D-99H5 超级马力欧 RPG nxcheats：有一条给 E 装常量，别的拿 E 当偏移的开关条目原先整份判成交运行时、在苹果上被停用）。
+#   期望手算（同我们运行时：每条一套寄存器、起始 0；主代码跟着跑）：A、C 自己不写 E、主代码也不写 → 编进包（0x100 / 0x108 + E=0）；B 自己写 E → 交运行时；
+#   第二份：主代码写了 E → 文件里所有拿 E 当偏移的条目都交运行时
+_, er = cpatch.parse_cheats('{M}\n080E0000 00000200 00000000 00000000\n[A]\n040E0000 00000100 00000001\n[B]\n400E0000 00000000 000000CC\n040E0000 00000300 00000002\n[C]\n040E0000 00000108 00000003\n')
+er = {e['name']: e['writes'] for e in er}
+ck('①d 寄存器：A、C（自己不写 E）编进包，B（自己写 E）交运行时，主代码编进包',
+   er == {'M': [(0x200, bytes(8))], 'A': [(0x100, bytes.fromhex('01000000'))], 'B': None, 'C': [(0x108, bytes.fromhex('03000000'))]})
+_, em = cpatch.parse_cheats('{M}\n400E0000 00000000 00000010\n[D]\n040E0000 00000100 00000001\n')
+ck('①d 主代码写了 E：拿 E 当偏移的条目交运行时', {e['name']: e['writes'] for e in em} == {'M': None, 'D': None})
+_, sc = cpatch.parse_pchtxt('@nsobid-AB\n@enabled\n00000200\u200b 1F2003D5\n')
+ck('①c pchtxt：地址后的零宽空格去掉，偏移照算（0x200 − 0x100 = 0x100）', sc and sc[0]['writes'] == [(0x100, bytes.fromhex('1F2003D5'))] and not sc[0]['bad'])
+
 # ②
 ips = b'PATCH' + (0x204).to_bytes(3, 'big') + (4).to_bytes(2, 'big') + bytes.fromhex('1F2003D5') + (0x300).to_bytes(3, 'big') + (0).to_bytes(2, 'big') + (3).to_bytes(2, 'big') + b'\xaa' + b'EOF'
 ck('② IPS：0x204 → 0x104、行程 0x300 → 0x200 三个 AA', cpatch.parse_ips(ips) == [(0x104, bytes.fromhex('1F2003D5')), (0x200, b'\xaa\xaa\xaa')])
@@ -251,7 +273,7 @@ for tag, cbz, use, entry, want, *w in (
     got = flow_case(tag, cbz, use, entry, *w)
     ck(f'⑦ {tag}：期望 {want}（实得 {got}）', got == want)
 # ⑧ 抢同一处按目标选（11-01）：合成 main 同 ④（0x100 原字 mov w0,#1），帧率索引（有 target_fps 列 → fps 类），各份都改 0x100、值各不同（内容不同 → 编号不同）
-#    a 120 帧在前、b 60 帧在后 → 收 b、a 落选（旧代码先到先得收 a → 红）
+#    a 120 帧在前、b 60 帧在后 → 两份都收（11-13 起：目标不同的帧率补丁是兄弟，同处多路、运行时按玩家选的档只开一份），按目标排序 b 在前
 #    c 60 帧、模组目录下有 romfs 行（缺参数表）在前，d 60 帧、无 romfs 行在后 → 收 d（旧代码收 c → 红）
 #    e、f 都 60 帧都不缺 → 平手按原顺序收 e
 #    g target_fps 空、路径里也没写帧数（取不到）在前，h 60 帧在后 → 收 h
@@ -271,13 +293,87 @@ def pick_case(tag, items):
     return [names[l.split('\t')[1]] for l in open(r8 + '/cpatch_plan.log').read().splitlines() if l.startswith('收\t')]
 IPSN = 'm/exefs_patches/N/' + BID + '.ips'
 for tag, items, want in (
-    ('1', [('a', 'a/exefs/m.pchtxt', '120', '40008052', 0), ('b', 'b/exefs/m.pchtxt', '60', '60008052', 0)], ['b']),
+    ('1', [('a', 'a/exefs/m.pchtxt', '120', '40008052', 0), ('b', 'b/exefs/m.pchtxt', '60', '60008052', 0)], ['b', 'a']),
     ('2', [('c', 'c/exefs/m.pchtxt', '60', '40008052', 1), ('d', 'd/exefs/m.pchtxt', '60', '60008052', 0)], ['d']),
     ('3', [('e', 'e/exefs/m.pchtxt', '60', '40008052', 0), ('f', 'f/exefs/m.pchtxt', '60', '60008052', 0)], ['e']),
     ('4', [('g', 'g/exefs/m.pchtxt', '', '40008052', 0), ('h', 'h/exefs/m.pchtxt', '60', '60008052', 0)], ['h']),
     ('5', [('i', IPSN, '60', '40008052', 0), ('j', IPSN.replace('/N/', '/M/'), '60', '60008052', 0), ('k', 'k/exefs/m.pchtxt', '60', '40008052', 1)], ['j'])):
     got = pick_case(tag, items)
     ck(f'⑧ {tag}：期望收 {want}（实得 {got}）', got == want)
+# ⑨ 玩家导入的 mod 代码补丁（11-15，pack/jobs/mods.py code_index：索引表头带 mod 列）：编号前缀 mod:、「来源」= <mod 名>/<文件>（运行时按第一段认 mod 开关）；
+#    与社区帧率补丁改同一处 0x100 → 收 mod、社区那份落选（玩家自己选的优先；旧代码按索引顺序先到先得：社区在前 → 收社区）
+r9 = f'{T}/mod9'; os.makedirs(r9); shutil.copytree(root + '/exefs', r9 + '/exefs')
+c9, m9 = f'{T}/mod9_fps', f'{T}/mod9_mod'; os.makedirs(c9); os.makedirs(m9 + '/Smooth')
+open(c9 + '/c.pchtxt', 'w').write(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n00000100 40008052\n@stop\n')
+open(c9 + '/INDEX.tsv', 'w').write('title_id\ttype\tpath\ttarget_fps\n0100A3501946E000\tpchtxt\tc.pchtxt\t60\n')
+open(m9 + '/Smooth/m.pchtxt', 'w').write(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n00000100 60008052\n@stop\n')
+open(m9 + '/INDEX.tsv', 'w').write('game\ttitle_id\tpath\ttype\tsource\tlicense\tin_pack\tsha256\tmod\torigin\n\t0100A3501946E000\tSmooth/m.pchtxt\tpchtxt\tmod\t\tyes\t\tSmooth\tSmooth/m.pchtxt\n')
+subprocess.run([sys.executable, H + '/pack/cpatch.py', 'plan', r9, '', c9, m9], capture_output=True, text=True)
+mid = 'mod:' + hashlib.sha256(open(m9 + '/Smooth/m.pchtxt', 'rb').read()).hexdigest()[:16]
+got9 = [l.split('\t')[:2] for l in open(r9 + '/cpatch_plan.log').read().splitlines() if l.startswith(('收\t', '不收\t'))]
+row9 = [l.split('\t') for l in open(r9 + '/cpatch.tsv').read().splitlines()[1:]] if os.path.exists(r9 + '/cpatch.tsv') else []
+ck(f'⑨ mod 先占位：期望收 {mid}、社区 fps 落选（实得 {got9}）', got9[:1] == [['收', mid]] and [g[0] for g in got9[1:]] == ['不收'])
+ck(f'⑨ cpatch.tsv：期望一行 {mid}、来源 Smooth/m.pchtxt（实得 {[(r[0], r[6]) for r in row9]}）', [(r[0], r[6]) for r in row9] == [(mid, 'Smooth/m.pchtxt')])
+# ⑩ mod 构建号对不上（11-15）：mod 索引里一份 pchtxt 的 @nsobid 是别的构建号 → 不收、原因「mod 构建号对不上」（完成页要列给玩家）；社区索引同样对不上的不记
+r10 = f'{T}/mod10'; os.makedirs(r10); shutil.copytree(root + '/exefs', r10 + '/exefs')
+m10 = f'{T}/mod10_mod'; os.makedirs(m10 + '/Old')
+open(m10 + '/Old/x.pchtxt', 'w').write('@nsobid-1111222233334444\n@enabled\n00000100 60008052\n@stop\n')
+open(m10 + '/INDEX.tsv', 'w').write('game\ttitle_id\tpath\ttype\tsource\tlicense\tin_pack\tsha256\tmod\torigin\n\t0100A3501946E000\tOld/x.pchtxt\tpchtxt\tmod\t\tyes\t\tOld\tOld/x.pchtxt\n')
+subprocess.run([sys.executable, H + '/pack/cpatch.py', 'plan', r10, '', m10], capture_output=True, text=True)
+lg10 = open(r10 + '/cpatch_plan.log').read() if os.path.exists(r10 + '/cpatch_plan.log') else ''
+ck(f'⑩ mod 版本对不上记「不收」（实得 {[l for l in lg10.splitlines() if l.startswith("不收")]}）', any(l.startswith('不收\tmod:') and 'mod 构建号对不上：mod 是 1111222233334444' in l for l in lg10.splitlines()))
+# ⑪ 调用改成空、整数返回值换成调用前的 32 位参数（11-15 奥德赛 1.3.0「Disable Dynamic Resolution」：+0x5ee438 的 bl 改 nop，x20 = 枚举小整数当字符串指针，读 0x2 崩）。
+#    合成 main（编码按 ARM 手册手写）：0x100 <W100>  0x104 bl 0x200（9400003F）  0x108 <W108>  0x10c ret  0x200 ret；补丁只把 0x104 改成 nop
+#    A W100 = ldr w0,[x19,#0xa0]（B940A260，32 位写 x0）、W108 = mov x20,x0（AA0003F4，64 位读）→ 不收，原因「调用改成空」
+#    B W100 = ldr x0,[x19,#0x10]（F9400A60，64 位写）、W108 同 A → 收（参数本来就是 64 位，按原样透传）
+#    C W100 同 A、W108 = mov w20,w0（2A0003F4，32 位读）→ 收（整数照整数用；上游满屏补丁删浮点调用让参数直接当结果的写法同属这一类，不误伤）
+#  旧代码反证：改动前「全是 nop 不引入读写」直接放行，A 也收（期望不收 → 红）
+def nopcall_case(tag, w100, w108):
+    r = f'{T}/nopcall_{tag}'; ix = f'{T}/nopcall_{tag}_idx'; os.makedirs(r + '/exefs'); os.makedirs(ix)
+    t = bytearray(0x3000)
+    for a, w in {0x100: w100, 0x104: 0x9400003F, 0x108: w108, 0x10c: 0xD65F03C0, 0x200: 0xD65F03C0}.items(): struct.pack_into('<I', t, a, w)
+    ro = bytes(0x1000); h = bytearray(0x100); h[:4] = b'NSO0'; h[0x40:0x50] = bytes.fromhex(BID)
+    for k, (mo, seg) in enumerate(((0, t), (0x3000, ro), (0x4000, bytes(0x1000)))):
+        struct.pack_into('<III', h, 0x10 + 0x10 * k, 0x100 + mo, mo, len(seg)); struct.pack_into('<I', h, 0x60 + 4 * k, len(seg))
+    open(r + '/exefs/main', 'wb').write(bytes(h) + bytes(t) + ro + bytes(0x1000))
+    shutil.copy(root + '/exefs/main.npdm', r + '/exefs/main.npdm')
+    open(ix + '/N.pchtxt', 'w').write(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n00000104 1F2003D5\n@stop\n')
+    open(ix + '/INDEX.tsv', 'w').write('title_id\tkind\tpath\tlicense\n0100A3501946E000\tpchtxt\tN.pchtxt\tMIT\n')
+    subprocess.run([sys.executable, H + '/pack/cpatch.py', 'plan', r, '', ix], capture_output=True, text=True)
+    lg = open(r + '/cpatch_plan.log').read().splitlines() if os.path.exists(r + '/cpatch_plan.log') else []
+    return [l.split('\t')[0] + ('\t' + l.split('\t')[4] if l.startswith('不收') else '') for l in lg if l.startswith(('收', '不收'))]
+WHY11 = '调用改成空：main+0x104 原是调用（9400003f），改成 nop 后返回值换成了调用前的 32 位参数 w0，接着按 64 位 x0 用（整数当指针）'
+for tag, w100, w108, want in (('A', 0xB940A260, 0xAA0003F4, ['不收\t' + WHY11]), ('B', 0xF9400A60, 0xAA0003F4, ['收']), ('C', 0xB940A260, 0x2A0003F4, ['收'])):
+    got = nopcall_case(tag, w100, w108)
+    ck(f'⑪ {tag}：期望 {want}（实得 {got}）', got == want)
+# ⑫ 其它类（11-15：认不出是画面的，tools/patch_index.py 归 other，pack/jobs/patches.py 按类别目录写索引）：索引目录名 other → 编号前缀 other:
+#    （运行时不默认开、iPhone 不开，runtime/src/cpatch.c；单测 t_cpatch ⑭）。合成 main 同 ⑪ A 的布局，补丁改 0x108 一个字
+r12 = f'{T}/other12'; os.makedirs(r12); shutil.copytree(root + '/exefs', r12 + '/exefs')
+o12 = f'{T}/other12_idx/other'; os.makedirs(o12)
+open(o12 + '/m.pchtxt', 'w').write(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n00000100 60008052\n@stop\n')
+open(o12 + '/INDEX.tsv', 'w').write('title_id\ttype\tpath\n0100A3501946E000\tpchtxt\tm.pchtxt\n')
+subprocess.run([sys.executable, H + '/pack/cpatch.py', 'plan', r12, '', o12], capture_output=True, text=True)
+ids12 = [l.split('\t')[0] for l in open(r12 + '/cpatch.tsv').read().splitlines()[1:]] if os.path.exists(r12 + '/cpatch.tsv') else []
+want12 = 'other:' + hashlib.sha256(open(o12 + '/m.pchtxt', 'rb').read()).hexdigest()[:16]
+ck(f'⑫ 其它类目录 → 编号 {want12}（实得 {ids12}）', ids12 == [want12])
+# ⑬ 画面类方向与满屏优先（11-16 维护者：iOS 收降负载画面补丁；和满屏补丁改同一处时满屏优先）。合成 main 同 ④；两个索引目录按 pack/jobs/patches.py fetch 的顺序
+#    gfx 在前、widescreen 在后（目录名排序）：gfx 索引带 dir 列——L（load）改 0x100、M（load）改 0x200；widescreen 索引 W（21:9）改 0x100、值不同
+#    期望：W 收、L 落选「与 widescreen:W 改同一处」（旧代码按索引顺序先到先得 → 收 L、W 落选 → 红）；M 收，cpatch.tsv 第 14 列方向 = load；W 那行第 14 列空
+r13 = f'{T}/dir13'; os.makedirs(r13); shutil.copytree(root + '/exefs', r13 + '/exefs'); shutil.copy(root + '/widen_sites.tsv', r13 + '/widen_sites.tsv')
+g13, w13 = f'{T}/dir13_idx/gfx', f'{T}/dir13_idx/widescreen'; os.makedirs(g13); os.makedirs(w13)
+for d, n, off, val in ((g13, 'L', 0x100, '40008052'), (g13, 'M', 0x200, '1F2003D5'), (w13, 'W', 0x100, '60008052')):
+    open(f'{d}/{n}.pchtxt', 'w').write(f'@nsobid-{BID}\n@flag offset_shift 0x100\n@enabled\n{off:08X} {val}\n@stop\n')
+open(g13 + '/INDEX.tsv', 'w').write('title_id\ttype\tpath\tdir\n0100A3501946E000\tpchtxt\tL.pchtxt\tload\n0100A3501946E000\tpchtxt\tM.pchtxt\tload\n')
+open(w13 + '/INDEX.tsv', 'w').write('title_id\ttype\tpath\taspect\n0100A3501946E000\tpchtxt\tW.pchtxt\t21:9\n')
+subprocess.run([sys.executable, H + '/pack/cpatch.py', 'plan', r13, '', g13, w13], capture_output=True, text=True)
+h13 = lambda d, n, pre: pre + hashlib.sha256(open(f'{d}/{n}.pchtxt', 'rb').read()).hexdigest()[:16]
+L13, M13, W13 = h13(g13, 'L', 'gfx:'), h13(g13, 'M', 'gfx:'), h13(w13, 'W', 'widescreen:')
+lg13 = open(r13 + '/cpatch_plan.log').read().splitlines() if os.path.exists(r13 + '/cpatch_plan.log') else []
+tab13 = {l.split('\t')[0]: l.split('\t') for l in open(r13 + '/cpatch.tsv').read().splitlines()[1:]} if os.path.exists(r13 + '/cpatch.tsv') else {}
+ck(f'⑬ 满屏优先：W 收、L 落选「与 {W13} 改同一处」（实得 {[l for l in lg13 if l.startswith(("收", "不收"))]}）',
+   W13 in tab13 and L13 not in tab13 and any(l.startswith('不收\t' + L13) and f'与 {W13} 改同一处' in l for l in lg13))
+ck(f'⑬ 第 14 列方向：M = load、W 空（实得 {[(k, v[13] if len(v) > 13 else None) for k, v in tab13.items()]}）',
+   len(tab13.get(M13, [])) == 14 and tab13[M13][13] == 'load' and len(tab13.get(W13, [])) == 14 and tab13[W13][13] == '')
 sys.exit(bad)
 EOF
 [ $bad = 0 ] && echo "✅ cpatch_test 全过" || { echo "🔴 cpatch_test 有不通项"; exit 1; }

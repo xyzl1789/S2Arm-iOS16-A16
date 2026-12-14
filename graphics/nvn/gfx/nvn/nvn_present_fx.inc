@@ -65,7 +65,7 @@ static NvPresentFX *present_fx_prepare(int slot, NSUInteger iw, NSUInteger ih, N
     MTLTextureUsage cu = [(id<MTLFXSpatialScalerBase>)sc colorTextureUsage], ou = [(id<MTLFXSpatialScalerBase>)sc outputTextureUsage];
     f->input = present_aa_texture(MTLPixelFormatBGRA8Unorm, iw, ih, cu | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     f->output = present_aa_texture(MTLPixelFormatBGRA8Unorm, ow, oh, ou | MTLTextureUsageShaderRead);
-    f->cropUV = [g_dev newBufferWithLength:8 * sizeof(float) options:MTLResourceStorageModeShared];
+    f->cropUV = [g_dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];   // PR3b：16 浮点（后 8 = present 模式参数——这份缓冲也喂过 present_blit_m4 的共享着色器，Crop 全量读）
     if (!f->input || !f->output || !f->cropUV) { MLOG("【红】 MetalFX：图 / 缓冲分配失败"); return nil; }
     NSError *error = nil;
     if (!g_m3) { f->cropTable = tab_new(1, 1, 1, &error); if (!f->cropTable) { MLOG("【红】 MetalFX 参数表：%s", error.localizedDescription.UTF8String); return nil; } }
@@ -81,7 +81,8 @@ static NvPresentFX *present_fx_prepare(int slot, NSUInteger iw, NSUInteger ih, N
 static NvPresentFX *present_fx_for(int slot, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], BOOL m4) {
     if (!g_present_fx) return nil;
     double cw = crop && (crop[2] || crop[3]) ? crop[2] : (double)src.width, ch = crop && (crop[2] || crop[3]) ? crop[3] : (double)src.height;
-    pf_vp pv = pf_viewport(dst.width, dst.height, cw, ch);
+    double ca = s2a_cpatch_present_aspect();   // 自适应画幅补丁开着：视口按当前画幅拉满（同 nvn_mtl.m present_blit）
+    pf_vp pv = ca > 0 ? pf_viewport(dst.width, dst.height, ca, 1) : pf_viewport(dst.width, dst.height, cw, ch);
     NSUInteger ow = (NSUInteger)pv.w, oh = (NSUInteger)pv.h;
     if (ow <= (NSUInteger)cw + 1 && oh <= (NSUInteger)ch + 1) return nil;
     return present_fx_prepare(slot, (NSUInteger)cw, (NSUInteger)ch, ow, oh, m4);

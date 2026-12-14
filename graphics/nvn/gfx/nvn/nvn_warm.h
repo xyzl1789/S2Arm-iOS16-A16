@@ -5,22 +5,65 @@
 //   宿主读 s2a_warm_progress（任何线程，读的是原子量和一个小环，O(1)，不碰出图线程）；玩家点「先开始玩」调 s2a_warm_play_now：剩下的清单转后台继续，
 //   之后首遇的管线按现有的首遇路径（后台编、编好前这笔绘制跳过，同 #800 B 的近似顶替）。
 //   预热缺省编完整张清单（去掉 10-26 的 15 秒硬上限）；护栏：长时间没有进展（DM_PSO_PREPARE_STALL_MS，缺省 20 秒）或总时长超过宽松上限
-//   （DM_PSO_PREPARE_MAX_MS，11-05 起缺省 15 秒〔维护者 判据：首装 loading ≤ 15 s〕，有前端也到点必放行；0 = 不设）就交还宿主（剩下的转后台 DM_PSO_BG_THREADS 路 utility）
+//   （DM_PSO_PREPARE_MAX_MS，缺省 30 秒；11-22 #502 起只管没有前端的宿主，有加载页前端时只由玩家「先开始玩」或前端的无进展护栏放行；0 = 不设）就交还宿主（剩下的转后台 DM_PSO_BG_THREADS 路 utility）
 #pragma once
 #include <stdint.h>
 
-typedef struct {
-    int phase;       // WARM_*：没有清单 / 加载页（首帧在等）/ 后台继续 / 全部完成
-    int why;         // 转后台的原因 WARM_WHY_*（phase 为后台或完成时有意义）
-    long total;      // 本款预热清单的行数（管线 / 着色器）
-    long done;       // 已完成的行数
-    double rate;     // 本机实测速率：最近 WARM_RATE_WIN_NS 内每秒完成几行（窗口内样本不足时按已有样本算，没有样本 0）
-    double elapsed;  // 预热开始以来的秒数
-} s2a_warm_state;
-enum { WARM_NONE, WARM_FRONT, WARM_BG, WARM_DONE };
-enum { WARM_WHY_NONE, WARM_WHY_PLAYER, WARM_WHY_STALL, WARM_WHY_LIMIT, WARM_WHY_CONFIG, WARM_WHY_TAIL };   // TAIL（11-06）：清单都已领走、只剩在编的几条，不再挡首帧（nvn_mtl.m warm_prepare）；CONFIG：DM_PSO_PREPARE=0（11-05 起缺省开、上限 15 s；11-02–11-05 曾缺省不开）一开始就在后台
+#include "s2a_warm.h"   // 宿主读的进度：s2a_warm_state、WARM_* / WARM_WHY_*、s2a_warm_progress（公开接口）
+void s2a_warm_cloud_arrived(const char *path);  // ios/cloud_seed.m：云端管线种子写好时调（path = 写下的 pso_cloud.tsv）
 
-int s2a_warm_progress(s2a_warm_state *out);   // 1 = 填好；out 为空返回 0
+// 云端管线种子按需建（11-29 #1842：0.6.11 把全体玩家的并集种子整张交给后台预热，iPad 上一款大型开放世界游戏（01007EF00011E000）8.7 万行 → 后台 2 路编 231 秒、常驻渲染管线 3 万条，
+//   进程实占约 5.3 GB（0.6.10 约 3.9 GB）、系统压缩内存翻倍，30% 的 300 帧窗口 p95 超过 100 ms）：云端种子不再进整张预热，只当按程序查的表——
+//   游戏登记一对着色器（顶点 + 片元，prog 登记在首次用它绘制之前）时，表里这一对的管线行才交给后台建，每行只建一次；没登记过的一行都不建。
+//   这里只放下标：键 = 这一对的 64 位指纹（warm_od_hash），nvn_mtl.m 持 WarmTask 与锁
+#include <stdlib.h>
+typedef struct { uint64_t *key; long *row; long n; uint8_t *claimed; long rows; } warm_od;
+static inline uint64_t warm_od_hash(const char *vk, const char *fk) {   // FNV-1a，「顶点键|片元键」
+    uint64_t h = 1469598103934665603ull; const char *p;
+    for (p = vk ? vk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
+    h ^= '|'; h *= 1099511628211ull;
+    for (p = fk ? fk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
+    return h;
+}
+// 建下标：keys[i] = 第 i 行的键（不是管线行的传 0，不进表）。0 = 好，-1 = 内存不够
+static inline int warm_od_build(warm_od *o, const uint64_t *keys, long rows) {
+    long n = 0; for (long i = 0; i < rows; i++) n += keys[i] != 0;
+    o->key = (uint64_t *)malloc((size_t)(n ? n : 1) * sizeof *o->key); o->row = (long *)malloc((size_t)(n ? n : 1) * sizeof *o->row);
+    o->claimed = (uint8_t *)calloc((size_t)(rows ? rows : 1), 1); o->n = 0; o->rows = rows;
+    if (!o->key || !o->row || !o->claimed) return -1;
+    for (long i = 0; i < rows; i++) if (keys[i]) {   // 按键插入排序（同键按行号先后），查用二分
+        long j = o->n++;
+        while (j > 0 && o->key[j - 1] > keys[i]) { o->key[j] = o->key[j - 1]; o->row[j] = o->row[j - 1]; j--; }
+        o->key[j] = keys[i]; o->row[j] = i;
+    }
+    return 0;
+}
+// 游戏登记了 key 这一对：表里这一对还没交出去的行记进 out（最多 cap 行）并标成已交，返回条数；没有这一对 / 都交过了返回 0
+static inline long warm_od_bump(warm_od *o, uint64_t key, long *out, long cap) {
+    if (!o->n || !key) return 0;
+    long lo = 0, hi = o->n;
+    while (lo < hi) { long m = (lo + hi) / 2; if (o->key[m] < key) lo = m + 1; else hi = m; }
+    long got = 0;
+    for (long i = lo; i < o->n && o->key[i] == key && got < cap; i++) { long r = o->row[i]; if (!o->claimed[r]) { o->claimed[r] = 1; out[got++] = r; } }
+    return got;
+}
+static inline void warm_od_free(warm_od *o) { free(o->key); free(o->row); free(o->claimed); o->key = NULL; o->row = NULL; o->claimed = NULL; o->n = o->rows = 0; }
+// 首装放行后的后台顺序（真首装，后台一局里编不完整张清单）：截断（首帧前台等那一段）之后 WARM_WIN_ROWS 行是窗口，窗内先编精确的——头 WARM_WIN_MESH 条网格（开场就要、单条最重）、
+//   图形 / 计算照清单序、其余网格；着色器库行（kind 0）不进窗，和窗外的行一起排在窗口之后。窗外的先建基础那一遍（照旧）和它之后的精确遍，离内存上限余量 < WARM_ROLL_MIN 时不跑
+//   （那一遍会把几万行的着色器库装进来），余量回来再接着；没轮到的首遇照旧跳过 / 等精确、后台建基础（nvn_hybrid.inc）
+enum { WARM_WIN_ROWS = 1540, WARM_WIN_MESH = 42 };
+#define WARM_ROLL_MIN (1536ull << 20)
+// kind[i]：清单行种类（0 库 / 1 图形 / 2 计算 / 4 网格）；窗口 = [w0, w0 + WARM_WIN_ROWS) 截到 n。out 里按上面顺序放行号（至多 WARM_WIN_ROWS 个），返回个数
+static inline long warm_win_order(const uint8_t *kind, long n, long w0, long *out) {
+    long e = w0 + WARM_WIN_ROWS < n ? w0 + WARM_WIN_ROWS : n, m = 0, mesh = 0;
+    for (long i = w0; i < e && mesh < WARM_WIN_MESH; i++) if (kind[i] == 4) { out[m++] = i; mesh++; }
+    for (long i = w0; i < e; i++) if (kind[i] == 1 || kind[i] == 2) out[m++] = i;
+    mesh = 0;
+    for (long i = w0; i < e; i++) if (kind[i] == 4 && ++mesh > WARM_WIN_MESH) out[m++] = i;
+    return m;
+}
+// 窗外的后台活低余量不跑：1 = 可以跑
+static inline int warm_roll_ok(int has_avail, uint64_t avail) { return !has_avail || avail >= WARM_ROLL_MIN; }
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
 // 加载页该不该交还宿主：优先玩家；其次长时间没进展（idle = 距上次完成数变化）；最后总时长。0 = 继续等

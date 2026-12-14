@@ -140,12 +140,13 @@ int main(void) {
     struct timespec settle = {0, 50000000};
     nanosleep(&settle, NULL);
 
-    long long t0 = mono_ms();
-    line = s2a_capprobe_run("occ", 5000);
-    long long elapsed = mono_ms() - t0;
+    /* Judged by the outcome, not wall time: the runner's limit is 60 s, so
+     * a helper wedged by the held lock answers "timeout" (or the step's
+     * guard ends the run) instead of "ok". The former 5 s limit with an
+     * "elapsed < 4000" check false-failed when the process was paused. */
+    line = s2a_capprobe_run("occ", 60000);
     check(line && strstr(line, "\"outcome\":\"ok\""),
           "spawned helper completes while sibling holds the lock");
-    check(elapsed < 4000, "probe returned promptly under held lock");
 
     /* Launch contract (#1482 owner): the exec'd file is the linker and
      * its first argument is the helper's "<apk>!/<entry>" spec — the
@@ -181,12 +182,14 @@ int main(void) {
           "negative control: forked child cannot answer under held lock");
 
     /* 4. wedged helper -> timeout contract line, not a hang. */
-    t0 = mono_ms();
+    long long t0 = mono_ms();
     line = s2a_capprobe_run("hang", 800);
-    elapsed = mono_ms() - t0;
+    long long elapsed = mono_ms() - t0;
     check(line && strstr(line, "\"outcome\":\"timeout\""),
           "wedged helper -> timeout line");
-    check(elapsed < 5000, "timeout path did not wait for the wedged child");
+    /* The wedged helper sleeps 60 s: returning before that means the
+     * runner did not wait for it (a 59 s margin, not a timing budget). */
+    check(elapsed < 60000, "timeout path did not wait for the wedged child");
     free(line);
 
     /* 5. fingerprint path goes through the same spawn. */

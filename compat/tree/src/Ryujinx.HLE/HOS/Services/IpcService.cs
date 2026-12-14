@@ -99,6 +99,8 @@ namespace Ryujinx.HLE.HOS.Services
             _selfId = -1;
         }
 
+        private const int DomainTargetNotFound = (261 << 9) | 10;
+
         private IdDictionary DomainObjects => _domainObjects ??= new IdDictionary();
 
         public int ConvertToDomain()
@@ -148,6 +150,16 @@ namespace Ryujinx.HLE.HOS.Services
 
                     context.ResponseData.Write(0L);
                     context.ResponseData.Write(0L);
+
+                    if (service == null)
+                    {
+                        // S2Arm: the object was closed (another guest thread unmounted it between this thread's requests) or never existed.
+                        // The real server framework answers sf::cmif ResultTargetNotFound (2010-0261) and the guest sees a failed call; going on would dereference null
+                        context.ResponseData.Write(IpcMagic.Sfco);
+                        context.ResponseData.Write((long)DomainTargetNotFound);
+                        Console.Error.WriteLine($"[s2a] 【黄】服务域请求落到不存在的对象：{GetType().Name} 域对象 {domainObjId}（已被关掉或从没建过），回 2010-0261，不往下执行");
+                        return;
+                    }
                 }
                 else if (domainCmd == 2)
                 {
@@ -337,6 +349,38 @@ namespace Ryujinx.HLE.HOS.Services
 
         private int Add(IpcService obj)
         {
+            // S2Arm instant snapshot replay: take the id this object had when the request was logged (S2AHooks.SnapForceDomainIds)
+            var forced = S2AHooks.SnapForceDomainIds;
+
+            if (forced != null && forced.Count > 0)
+            {
+                int id = forced.Dequeue();
+
+                if (DomainObjects.Add(id, obj))
+                {
+                    return id;
+                }
+
+                S2AHooks.SnapForceDomainIdMiss++;
+                // 原号被占：存档那局把这个号分给了后一个对象 = 占着的那个当时已经关了（旧快照的请求日志漏收了它的打开）→ 关掉它、号给该得的对象；
+                //   不关的话游戏按原号发的请求全落到它上面，改分出去的那个没人关（写模式文件 → 提交被拒 2002-6457，D-FF22）。会话根对象不动
+                IpcService stale = GetObject(id);
+                if (stale != null && !ReferenceEquals(stale, this) && !ReferenceEquals(stale, _parent))
+                {
+                    string was = stale.GetType().Name;
+                    Delete(id);
+                    if (DomainObjects.Add(id, obj))
+                    {
+                        Console.Error.WriteLine($"[s2a] 【黄】即时存档恢复：域对象原号 {id} 被旧快照漏收的 {was} 占着，已关掉它，{obj.GetType().Name} 用回原号");
+                        return id;
+                    }
+                }
+                // 还占着：点名谁占着、本该是谁、改分到几号
+                int got = DomainObjects.Add(obj);
+                Console.Error.WriteLine($"[s2a] 【黄】即时存档恢复：域对象原号 {id} 已被 {DomainObjects.GetData(id)?.GetType().Name ?? "?"} 占着，{obj.GetType().Name} 改分到 {got}（游戏按原号发给它的请求会落到占着的那个对象上）");
+                return got;
+            }
+
             return DomainObjects.Add(obj);
         }
 
@@ -362,6 +406,7 @@ namespace Ryujinx.HLE.HOS.Services
         internal bool S2AIsDomain => _isDomain;
 
         internal string S2ADomainObjectName(int id) => GetObject(id)?.GetType().Name;
+        internal string S2ADomainObjectFullName(int id) => GetObject(id)?.GetType().FullName;   // S2Arm 即时存档：同名接口（AM / FS 都有 IStorage）按命名空间分
 
         public void SetParent(IpcService parent)
         {

@@ -25,6 +25,22 @@ int s2a_gfx_mode(void) { return g_vk_direct_nvn ? 1 : 0; }
 int s2a_android_vk_nvn_guest(void) { return g_vk_direct_nvn ? 1 : 0; }
 void s2a_nro_table_load(const char *dir) { assert(dir); }
 void s2a_caps_apply(const char *dir) { (void)dir; }
+void s2a_game_defaults_apply(const char *dir, const char *caps) { (void)dir; (void)caps; }
+void s2a_fps_start(const char *dir) { assert(dir); }
+// runtime.c 后来接上的外部件（原先没有替身，本单测在 main 上链接不过）：一律回中性值，不加行为。
+// run_save_running.py 以 S2A_ENTRY_FIXTURE 引入本文件、自带这些件和真 session.c，那时不重复定义。
+#ifndef S2A_ENTRY_FIXTURE
+// 共用会话 session.c 的发布 / 停止语义由 run_save_running.py 用真 session.c 验，这里只验 HostApi 停止线性化。
+int s2a_android_dguard_launch(uint64_t program_id, const char *game_data_dir, unsigned direct_abi) { (void)program_id; (void)game_data_dir; (void)direct_abi; return 0; }
+unsigned s2a_android_fault_unsupported_record(void) { return 0; }
+int s2a_android_stall_off_apply(const char *docs) { assert(docs); return 0; }
+int s2a_capprobe_ensure(void) { return -1; }   // 夹具无能力探针，按不支持处理（同 save_running_test.c）
+int s2a_npdm_ounce(const char *path) { assert(path); return 0; }
+int s2a_host_session_state(void) { return 0; }
+unsigned s2a_session_generation(void) { return 1; }
+int s2a_session_running(unsigned generation) { (void)generation; return 0; }
+int s2a_session_stop_requested(void) { return 0; }
+#endif
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static int created, release_entry, sdk_started, release_sdk, result;

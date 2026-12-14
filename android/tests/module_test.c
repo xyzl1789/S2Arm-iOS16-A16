@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -126,8 +128,10 @@ int main(int argc, char **argv) {
     CHECK(s2a_module_map_mem("asset empty", text, text_len, near, 0, slots, &m, err, sizeof err) == EINVAL);
     // 当前改写合同只能有一份精确目标与 ABI；不能忽略尾部、NUL 或越界 FAR 映像。
     char bad[2048];
-    snprintf(bad, sizeof bad, "%.*s# LOAD_BIAS\t1000\n", (int)text_len, text);
-    CHECK(s2a_module_layout_mem(bad, strlen(bad), "nonzero bias", &l, err, sizeof err) == ENOEXEC);
+    snprintf(bad, sizeof bad, "%.*s# LOAD_BIAS\t1000\n", (int)text_len, text);   // 键页 0x4000 + 偏置 0x1000 不在宿主页网格上
+    CHECK(s2a_module_layout_mem(bad, strlen(bad), "misaligned bias", &l, err, sizeof err) == EINVAL);
+    snprintf(bad, sizeof bad, "%.*s# LOAD_BIAS\t800\n", (int)text_len, text);
+    CHECK(s2a_module_layout_mem(bad, strlen(bad), "sub-page bias", &l, err, sizeof err) == EINVAL);
     snprintf(bad, sizeof bad, "%.*s# LOAD_BIAS\t0\n", (int)text_len, text);
     CHECK(s2a_module_layout_mem(bad, strlen(bad), "zero bias", &l, err, sizeof err) == 0);
     snprintf(bad, sizeof bad, "%.*s# REWRITE_ABI\tandroid-sp-safe-v1\n", (int)text_len, text);
@@ -138,6 +142,10 @@ int main(int argc, char **argv) {
     CHECK(s2a_module_layout_mem(bad, text_len, "embedded NUL", &l, err, sizeof err) == EINVAL);
     snprintf(bad, sizeof bad, "%.*s0x100\tx18\n", (int)text_len, text);
     CHECK(s2a_module_layout_mem(bad, strlen(bad), "old table rows", &l, err, sizeof err) == EINVAL);
+    // 改写器每个兜底点写一行 # TRAP、每条远跳写一行 # FAR（多列、键重复）：表行跳过，不当单值表头解析（#2862）
+    snprintf(bad, sizeof bad, "%.*s# TRAP_SITES\t2\n# TRAP\t0x100\tx18\t3\t0xd503201f\n# TRAP\t0x104\tx18\t4\t0xd503201f\n"
+             "# FAR_JUMPS\t1\n# FAR\t0x200\t-0x20000\tE\n", (int)text_len, text);
+    CHECK(s2a_module_layout_mem(bad, strlen(bad), "trap and far rows", &l, err, sizeof err) == 0);
     snprintf(bad, sizeof bad, "%.*s# KEY_K18_IDX\t4294967296\n", (int)text_len, text);
     CHECK(s2a_module_layout_mem(bad, strlen(bad), "huge key", &l, err, sizeof err) == EINVAL);
     snprintf(bad, sizeof bad, "%.*s# PATCH_OFF\t-8000000000000000\n", (int)text_len, text);
@@ -145,6 +153,52 @@ int main(int argc, char **argv) {
     snprintf(bad, sizeof bad, "%.*s# PATCH_OFF\t-20000\n# IMAGE_SIZE\t10000\n# FILE_IMAGE_LEN\t18000\n", (int)text_len, text);
     CHECK(s2a_module_map_mem("FAR image overflow", bad, strlen(bad), near, 0x10010, slots, &m, err, sizeof err) == EINVAL && !m.base);
 
+
+    // 数据与代码段末页共页（D-7WE4：小模块代码段只到 0x3000，数据从 0x3000 起）。改写器给 LOAD_BIAS 0x1000：映射从 base − 0x1000 起，
+    //   base + 0x3000 落在宿主页边界（16 KB 宿主即 16 KB 边界；4 KB 宿主 mmap 只保证 4 KB 对齐），代码页只读可执行、数据页可写（起局重定位、游戏写全局都写这一页）
+    uint8_t *img = calloc(1, 0x10010);
+    memset(img, 0xd5, 0x3000);
+    memcpy(img + 0x3000, "shared-data", 11);
+    memcpy(img + 0xf000, "\x1f\x20\x03\xd5patch-area", 14);
+    write_file("shared.patched.bin", img, 0xf010);
+    const char *hdr = "# BUILD_ID\t000102\n# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n# PATCH_OFF\t%s\n# KEY_PAGE_OFF\t%s\n"
+                      "# KEY_PAGE_SIZE\t0x4000\n%s# TEXT_END\t0x3000\n# RO_OFF\t0x3000\n# DATA_OFF\t0x3000\n"
+                      "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n";
+    snprintf(text, sizeof text, hdr, "0xf000", "0x7000", "# LOAD_BIAS\t0x1000\n");
+    write_file("shared.fixups.tsv", text, strlen(text));
+    CHECK(s2a_module_map(dir, "shared", slots, &m, err, sizeof err) == 0);
+    if (m.base) {
+        CHECK(m.l.load_bias == 0x1000 && m.map == m.base - 0x1000 && ((uintptr_t)(m.base + 0x3000) & ((uintptr_t)sysconf(_SC_PAGESIZE) - 1)) == 0);
+        CHECK(!memcmp(m.base, img, 0x3000) && !memcmp(m.base + 0x3000, "shared-data", 11) && !memcmp(m.base + 0xf000, img + 0xf000, 14));
+        check_key_page(&m);
+        perms(m.base, p); CHECK(!strcmp(p, "r-xp"));
+        perms(m.base + 0x2ffc, p); CHECK(!strcmp(p, "r-xp"));
+        perms(m.base + 0x3000, p); CHECK(!strcmp(p, "rw-s"));
+        perms(m.base + 0x7000, p); CHECK(!strcmp(p, "r--p"));
+        perms(m.base + 0xb000, p); CHECK(!strcmp(p, "rw-s"));
+        perms(m.base + 0xf000, p); CHECK(!strcmp(p, "r-xp"));
+        *(volatile uint64_t *)(m.base + 0x3000) = 0x1234;   // 重定位写数据页
+        CHECK(*(volatile uint64_t *)(m.base + 0x3000) == 0x1234);
+        // 卸了再装：数据页按文件内容复原，同一偏置网格
+        CHECK(s2a_module_reset_writable("shared", text, strlen(text), img, 0xf010, m.base, err, sizeof err) == 0);
+        CHECK(!memcmp(m.base + 0x3000, "shared-data", 11));
+        s2a_module_unmap(&m);
+    }
+    // 负对照：同一布局去掉偏置（旧安卓改写器的输出），数据页被一起封成只读可执行，写它必收 SIGSEGV
+    write_file("nobias.patched.bin", img, 0x10010);
+    snprintf(text, sizeof text, hdr, "0x10000", "0x8000", "");
+    write_file("nobias.fixups.tsv", text, strlen(text));
+    CHECK(s2a_module_map(dir, "nobias", slots, &m, err, sizeof err) == 0);
+    if (m.base) {
+        perms(m.base + 0x3000, p); CHECK(!strcmp(p, "r-xp"));
+        fflush(NULL);
+        pid_t child = fork();
+        if (!child) { *(volatile uint64_t *)(m.base + 0x3000) = 0x1234; _exit(0); }
+        int st = 0;
+        CHECK(child > 0 && waitpid(child, &st, 0) == child && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+        s2a_module_unmap(&m);
+    }
+    free(img);
 
     // Refusals: Apple output (no TARGET line), another target, a zero slot, a missing key.
     fixups("apple", NULL, 0x10000, 0x4000, 0, 0);

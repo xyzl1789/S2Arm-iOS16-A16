@@ -9,7 +9,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <limits.h>
-#include "../direct/sha256.h"
+#include "../../../runtime/src/s2a_sha256.h"
 #if defined(__ANDROID__)
 #include "../debug_gate.h"
 #endif

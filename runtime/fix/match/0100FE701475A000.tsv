@@ -1,0 +1,8 @@
+# 由 tools/nxn_rules.py 从 nxnative（seedds/nxnative，MIT）34a7b06a96d9 dm/games/0100FE701475A000/patches.py MATCH_CUTS 生成，勿手改；
+# 社区实测，我方未验：指纹唯一命中、原字逐字全对、一组全有全无才打（pack/fn_match.py source）。
+group nxn1   # character selection without EOS lobby updates
+source nxnative 34a7b06a96d9
+match f1 main fc nxn:c8b98d1dcc4f80c626bd0b656e6b603b5643193b57410b1bbbbef876df4bbb61
+c	main	+94	word	97ffe9e7	d503201f	# character select offline: skip lobby flags update
+c	main	+ec	word	97ffea79	d503201f	# character select offline: skip lobby state update
+end

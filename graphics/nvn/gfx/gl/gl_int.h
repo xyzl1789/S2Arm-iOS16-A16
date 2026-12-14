@@ -29,6 +29,18 @@ typedef void *EGLDisplay, *EGLConfig, *EGLContext, *EGLSurface, *EGLNativeWindow
 #define GLOG(...) LOG("[gl] " __VA_ARGS__)
 #define GLRED1(...) do { static int once_; if (!once_) { once_ = 1; LOG("[gl] 【红】 " __VA_ARGS__); } } while (0)   // 未实现的参数组合：报红写名字，每处只报一次
 
+// ---------- 进程级 GL 锁（D-9ETK） ----------
+// 上下文按线程各绑各的（egl.m 文件头），但编码状态（命令缓冲 g_cb、编码器 g_re / g_be、挂起清除、提交序号）和各对象名字表全进程只有一份：
+//   两条游戏线程同时进 GL，一条在 gl_commit 里刚收完编码器，另一条随即在同一个命令缓冲上开新编码器，前者 encodeSignalEvent 撞上
+//   「with uncommitted encoder」断言中止整局（D-9ETK 收局 abort）。每个入口先拿这把锁：CTX 宏顺带拿、作用域结束自动放，同一线程可重入；
+//   egl 里做重活的入口（建 / 删表面与上下文、换绑、交换、等 GL）单独 GL_LOCK。等 GPU、等上屏、等别的队列的栅栏时用 GL_UNLOCK_SCOPE 整把放开、
+//   出作用域再拿回：不挡别的线程，也不会和 NVN 那边（nvnSyncInitializeFromFencedGLSync 进 gl_sync_event 要拿锁）互等。放开期间别的线程可能删对象，要用的字段先拷到局部
+int gl_lock_take(void); void gl_lock_drop(int *held);
+int gl_lock_suspend(void); void gl_lock_resume(int *depth);
+int gl_lock_depth(void);   // 本线程拿着几层（单测用）
+#define GL_LOCK() int gl_lk_ __attribute__((cleanup(gl_lock_drop), unused)) = gl_lock_take()
+#define GL_UNLOCK_SCOPE() int gl_ulk_ __attribute__((cleanup(gl_lock_resume), unused)) = gl_lock_suspend()
+
 // ---------- 分片锚 ----------
 // 各片的入口只登记在 __DATA,swgl 段里、没有对外被调用的符号：宿主把 libnvn.a 当静态库链接时，没被引用的 .o 整个不进来（10-25 数码宝贝：gl_buf.o 被丢，
 //   glGenBuffers / glGenVertexArrays 等 13 个入口查表回空，游戏调空指针崩）。每片定义一个锚，gl_core.m 的 gl_lookup 引用全部锚；新加一片要在这里和 gl_core.m 各加一行
@@ -49,12 +61,14 @@ struct gl_buffer {
     __strong NSMutableDictionary *fan32_cache;
     GLenum map_access; uint8_t used;   // map_access：glMapBuffer 的访问方式（0 = 没映射）；used：绑定过（glIsBuffer 规范：Gen 出的名字第一次绑定才成为缓冲对象）
     GLbitfield map_bits; size_t map_off, map_len;   // glMapBufferRange 的访问位与映射范围（glFlushMappedBufferRange 核范围用；glMapBuffer = 整块、位 0）
+    GLbitfield storage;   // glBufferStorage 的标志位（不可变存储；0 = glBufferData 建的可变存储）
 };   // idx16：整块 ubyte→ushort 副本；fan32_cache：本版内容按 (offset,count,type) 缓存的三角扇副本表。写入后失效；last_use 只跟踪原存储。
 typedef struct { GLuint buf; GLint size; GLenum type; GLuint norm, enabled; GLsizei stride; GLintptr off; GLuint divisor; } gl_attrib;
 struct gl_vao { gl_attrib a[16]; GLuint ebo; };                    // gl_buf.m
 struct gl_rt;   // gl_prog.m：运行时兜底现编的一支（库里没有的源码，进程内常驻）
 typedef struct { char key[17]; GLenum type; char *src; size_t len; int compiled, attached, deleted; struct gl_rt *rt; } gl_shader;   // gl_prog.m：key = 源码 sha256 前 16 位；attached：挂着它的程序数；deleted：glDeleteShader 时还挂着，等最后一个程序分离 / 删除才真删（DELETE_STATUS）；rt：库里没有、交运行时兜底的那一支（否则 NULL）
 typedef struct { char name[64]; int off[2], count, stride; char type[8]; } gl_uniform;   // off[阶段]：在该阶段默认 uniform 块里的偏移（−1 = 该阶段没有）
+typedef struct { char name[64]; int blk, off, count, stride; char type[8]; } gl_bmember;   // 命名统一块的成员（库表 m:）：GL 名、块下标、块内偏移、数组长（0 = 非数组）、数组步长、GLSL 类型名
 struct gl_program {                                                // gl_prog.m
     GLuint sh[2]; int linked, validated;                           // validated：glValidateProgram 的结果（GL_VALIDATE_STATUS）
     __strong id<MTLFunction> fn[2];                                // 顶点 / 片元
@@ -64,9 +78,11 @@ struct gl_program {                                                // gl_prog.m
     gl_uniform *u; int nu;                                          // uniform 位置 = 下标
     int writes_depth;                                               // 片元着色器写 gl_FragDepth（库表 D）：目标没深度时挂假深度（gl_draw.m）
     struct { char name[64]; int slot[2], size; GLuint binding; } blk[8]; int nblk;   // 命名统一块：块下标 = glGetUniformBlockIndex，每阶段 Metal 槽（-1 = 不用）、反射大小、glUniformBlockBinding 的绑定点（链接后为 0）
+    gl_bmember *bm; int nbm;                                        // 命名统一块的成员（反射查询用，两阶段同块同名算一个）：活动 uniform 下标 = 默认块成员数 + 采样器数（数组算一个）+ 本表下标
     struct { char name[64]; int slot, loc; char type[8]; } attr[16]; int nattr;   // 顶点输入：Metal 属性号 slot（库表 a:）、GL 属性号 loc（glGetAttribLocation 回它、绘制按它取数组）；type 是反射的 GLSL 类型名
     struct { char name[64]; GLuint idx; } bind[16]; int nbind;     // glBindAttribLocation 记下的「名字 → GL 属性号」，下一次链接生效（GL 语义）
     __strong NSMutableDictionary *pso;                              // gl_draw.m：按「顶点布局 + 目标格式 + 混合」取的管线
+    char lkey[2][17]; char *lsrc[2];                                // 链接时两阶段着色器的源码键、现编阶段的源码副本（即时存档按它重建函数：着色器链接后常被删掉）
 };
 typedef struct gl_texture gl_texture;    // gl_tex.m：__strong id<MTLTexture> tex; 目标、格式、各级尺寸；首次使用时按已给的级建
 typedef struct gl_sampler gl_sampler;    // gl_tex.m：__strong id<MTLSamplerState>
@@ -80,7 +96,7 @@ typedef struct {
     EGLenum api;                                          // 创建上下文时选择的 OpenGL / OpenGL ES API
     GLuint vao, prog, fb_draw, fb_read, buf_bound[16];   // 当前绑定（buf_bound 按 gl_buf_slot() 的目标序号）
     GLint unpack_align, unpack_row, pack_align; // 上下文像素存储；eglCreateContext 初始4/0/4（pack_align：glGetTexImage 等读回的行对齐）。
-    GLuint rb_bound; GLfloat poly_factor, poly_units, line_width;    // 当前渲染缓冲、多边形偏移（glPolygonOffset，开 GL_POLYGON_OFFSET_FILL 才生效）
+    GLuint rb_bound; GLfloat poly_factor, poly_units, line_width, point_size;    // 当前渲染缓冲、多边形偏移（glPolygonOffset，开 GL_POLYGON_OFFSET_FILL 才生效）
     GLuint tex_unit[32][8], smp_unit[32], active_unit;    // 纹理单元 × 目标（gl_tex_slot()）、采样器
     gl_texture *default_tex[4];                           // 默认 2D / cube / 2D 数组 / 3D：上下文私有，同目标跨单元共用；不进名字表
     GLuint ubo[32]; GLintptr ubo_off[32]; GLsizeiptr ubo_size[32];
@@ -97,7 +113,7 @@ typedef struct {
     struct gl_vao default_vao;                            // 0 号顶点数组（GLES 缺省顶点数组）：每个上下文一个、不共享（GLES 3.2 §10.3.1 容器对象）
     uint32_t dirty;                                       // GLD_*：哪些状态变了、下一笔绘制要重取管线 / 重绑
 } gl_state;
-enum { GLE_CULL = 1, GLE_DEPTH = 2, GLE_STENCIL = 4, GLE_SCISSOR = 16, GLE_POLY_OFFSET = 32, GLE_COLOR_TABLE = 64 };   // gl_state.enable 的位；混合开关在 color[i].blend
+enum { GLE_CULL = 1, GLE_DEPTH = 2, GLE_STENCIL = 4, GLE_SCISSOR = 16, GLE_POLY_OFFSET = 32, GLE_COLOR_TABLE = 64, GLE_FB_SRGB = 128, GLE_DEBUG = 256, GLE_DEBUG_SYNC = 512, GLE_CLIP0 = 1024 /* … GLE_CLIP0 << 7：GL_CLIP_DISTANCE0..7 */ };   // gl_state.enable 的位；混合开关在 color[i].blend
 enum { GLD_PIPE = 1, GLD_DSS = 2, GLD_VP = 4, GLD_SC = 8, GLD_RES = 16, GLD_VB = 32 };
 extern __thread gl_state *gl_cur;   // 本线程的当前上下文状态（egl.m 在 MakeCurrent 时设；每个线程各绑各的，同 EGL 规范）
 void gl_set_error(GLenum e);      // 只记第一个（规范：多个错误时 glGetError 逐个取，这里只留第一个，够用到普查出现反例为止）
@@ -117,8 +133,11 @@ void gl_surface_wid(uint32_t *color, uint32_t *depth);   // 当前绘制表面�
 typedef struct { __strong id<MTLTexture> col[GL_COLOR_TARGETS], dep, sten; NSUInteger w, h; GLuint fb; uint32_t cid[GL_COLOR_TARGETS], did; int fake_dep; } gl_target;   // fake_dep：dep 是本层挂的假深度（GL 目标没有深度、程序写 gl_FragDepth），深度测试恒过、不写
 int gl_draw_target(gl_target *t);        // 0 = 无目标 / 不完整 / 不支持（已报红）；附件纹理按本次提交登记使用
 void gl_dev_init(void);                  // gl_draw.m：取共用设备、建本层队列与共享事件（一次）
-void *gl_lookup(const char *name);       // gl_core.m：函数表查找（eglGetProcAddress、装载器）
-void *gl_entry(const char *name);        // gl_core.m：交给游戏的入口 = 查表 + 重活（swglb）套 S2Arm 切栈桩；eglGetProcAddress 与装载器（host_adapt.m s2a_gl_entry）都走它
+void *gl_lookup(const char *name);       // gl_core.m：函数表查找（eglGetProcAddress、装载器），只回真实现
+int gl_core_alias(const char *name, char *core, size_t cap);   // gl_core.m：扩展别名（ARB / EXT / OES / KHR）去后缀得核心名，语义不同的除外；是核心名回 1
+void *gl_entry(const char *name);        // gl_core.m：交给游戏的入口 = 查表 + 重活（swglb）套 S2Arm 切栈桩；只给真实现（装载器 host_adapt.m s2a_gl_entry）
+void *gl_stub(const char *name);         // gl_core.m：没实现的核心名的安全空实现（非核心名回空）；调用方找遍真实现之后才要
+void *gl_entry_or_stub(const char *name); // gl_core.m：eglGetProcAddress 交出的 = gl_entry，没有时 gl_stub
 int gl_is_big(const char *name);         // gl_core.m：要跑在宿主栈上的名字
 
 // ---------- 编码（gl_draw.m 实现，各片调用） ----------
@@ -132,11 +151,14 @@ void gl_clear(GLbitfield mask);                           // 按当前清除值�
 void gl_wait(uint64_t v);                                 // 等本层共享事件到 v（glFinish、上屏前取回读）
 struct gl_vao *gl_vao_cur(void);                        // gl_buf.m：当前顶点数组；0 号是 GLES 的缺省顶点数组（不在名字表里）
 void gl_buffer_ref(struct gl_buffer *b);                   // 绑定当前存储进编码器时登记本次提交
+GLuint gl_pack_buffer_name(void); struct gl_buffer *gl_pack_buffer(void);   // gl_buf.m：当前绑的像素打包缓冲（名字 / 对象，没绑 0 / NULL）
+GLuint gl_unpack_buffer_name(void); struct gl_buffer *gl_unpack_buffer(void);   // gl_buf.m：当前绑的像素解包缓冲（名字 / 对象，没绑 0 / NULL）
 int gl_buffer_busy(const struct gl_buffer *b);             // 当前存储仍被未完成的提交引用
 extern id<MTLDevice> gl_dev; extern id<MTLSharedEvent> gl_ev;
 
 // #272 纹理片导出：目标序号、逐笔绑定、指定级附件视图；未知目标回-1，无存储回nil。
 int gl_tex_slot(GLenum target);                          // 2D 0 / 立方体 1 / 2D 数组 2 / 3D 3
+GLenum gl_tex_target(GLuint name);                        // 纹理对象的目标（建出 / 第一次绑定时定）；没有这个名字或还没定 → 0（gl_fb.m 的 glNamedFramebufferTexture 用）
 int gl_tex_sampler_slot(const char *glsl_type);          // 采样器 GLSL 类型 → 同上的目标序号（阴影同非阴影；不认 = -1）
 int gl_tex_prepare(const struct gl_program *p);         // 本笔开渲染编码器前，GPU 组好采样需要的 mip / cube
 void gl_tex_context_drop(gl_state *st);                  // 释放默认纹理；宿主栈，上下文最终释放前调用
@@ -184,3 +206,25 @@ void gl_fb_session_reset(void);
 void gl_wd_release_id(uint32_t id);
 extern _Atomic uint64_t gl_n_frames, gl_n_draws, gl_n_passes, gl_bad_feat, gl_bad_err;
 extern _Atomic uint64_t gl_wait_n, gl_wait_ns;   // 游戏线程等 GPU 的次数与累计纳秒（gl_wait；egl.m 每 300 帧打一行拆账）
+
+// ---------- 即时存档（苹果端缺省开、S2A_SNAP_MODE=0 关，见 runtime/src/snapsw.c；egl.m gl_snap_save / gl_snap_restore 按片调） ----------
+// 格式按 runtime/src/snapfmt.h 的字段号记录（新版 App 读旧快照：缺的字段取缺省、不认的跳过），Metal 贴图 / 缓冲内容跟在各片的段尾后面整块存。
+//   存在冻结之后（游戏线程全停在门里）、本层排空之后；取在新进程起好服务层、游戏线程还没起的时候（gl_snap_thread_bind 在各游戏线程就位时接回当前上下文）
+#include "../../../../runtime/src/snapfmt.h"
+#define GLSF_W(w, id, field) sfw_blob((w), (uint16_t)(id), &(field), (uint32_t)sizeof(field))
+#define GLSF_R(r, id, field) sfr_into((r), (uint16_t)(id), &(field), (uint32_t)sizeof(field))
+// 带布局指纹的结构（或结构数组）整块存的字段：快照里是旧布局时按字段转（snapfmt.h sfr_into_conv；name = 登记指纹的名字，T = 元素类型）
+#define GLSF_RC(r, id, field, name, T) sfr_into_conv((r), (uint16_t)(id), &(field), (uint32_t)sizeof(field), (name), (uint32_t)sizeof(T))
+int gl_buf_snap_save(FILE *f); int gl_buf_snap_restore(FILE *f);
+int gl_tex_snap_save(FILE *f); int gl_tex_snap_restore(FILE *f);
+int gl_tex_snap_one_save(FILE *f, gl_texture *t);   // 一个纹理对象（上下文的默认纹理也用它；t 可为 NULL）
+gl_texture *gl_tex_snap_one_load(FILE *f);
+int gl_prog_snap_save(FILE *f); int gl_prog_snap_restore(FILE *f);
+int gl_fb_snap_save(FILE *f); int gl_fb_snap_restore(FILE *f);
+int gl_draw_snap_save(FILE *f); int gl_draw_snap_restore(FILE *f);
+int gl_snap_drain(void);
+typedef snap_fp_cb gl_fp_cb;   // 按整块存的小结构的布局指纹 + 完整布局（snapfmt.h SNAP_FP_*；快照引擎恢复前逐个比）
+void gl_tex_snap_fps(gl_fp_cb cb); void gl_fb_snap_fps(gl_fp_cb cb);
+void gl_buf_snap_handout(void); uint64_t gl_buf_snap_map(const char *id);   // gl_buf.m：映射着的缓冲指针按身份登记 / 恢复时按身份建存储回新地址                                  // gl_draw.m：提交本层在途命令、等 GPU 与完成回调都结束
+const char *gl_snap_str(const char *id);                  // gl_fb.m：glGetString / glGetStringi 交出的串按身份找回本进程的（"<名>:<es>" / "i:<号>"）
+int nvn_snap_tex_save(FILE *f, void *tex) __attribute__((weak)); void *nvn_snap_tex_load(FILE *f) __attribute__((weak));   // 直连层 nvn_snap.inc：整张贴图连描述存 / 取（取回的已 retain，用 __bridge_transfer 接）；GL 单测只链本层，没有时快照存取判失败

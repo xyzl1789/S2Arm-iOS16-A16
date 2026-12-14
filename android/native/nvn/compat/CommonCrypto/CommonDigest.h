@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "sha256.h"
+#include "../../../../../runtime/src/s2a_sha256.h"
 #define CC_SHA256_DIGEST_LENGTH 32
 typedef uint32_t CC_LONG;
 typedef s2a_sha256 CC_SHA256_CTX;

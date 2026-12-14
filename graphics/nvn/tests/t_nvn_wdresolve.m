@@ -28,7 +28,7 @@
 //   ⑦ 开满屏（屏宽 2346）：源放宽到 2346、x < 1173 红；目标随源放宽到 1564，取源左上 1564x720：(900, 360) = 红（整张缩放时 = 绿）、(1300, 360) = 绿、(1563, 719) = 绿
 // 同尺寸同矩形的普通拷贝（11-02 马里奥和索尼克东京2020：放宽的 1920x1080 画布每帧拷进没放宽的交换链）：源 1920x1080 渲染目标放宽到 2346、x < 1173 红其余绿（第 720 行起蓝），
 //   拷左上 1280x720 到同尺寸普通贴图：⑪ 目的随源放宽到 2346；(900, 360) = 红、(1300, 360) = 绿（源放宽一角 [0, 1564) 原样拷；按各自存储换算成压缩拷贝时 1300 列取源 1588 列外 = 不是绿）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned failures, checks;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -36,10 +36,11 @@ static unsigned failures, checks;
 
 static pool_t *g_pool_t;
 static uint32_t g_levels = 1;   // make_tex 建的级数（⑨ 用两级）
+static uint32_t g_fmt = NVN_FORMAT_RGBA8;   // make_tex 建的格式（⑯ 目标用 BGRA8）
 static size_t g_next;
 static void make_tex(tex_t *t, int w, int h, int samples) {
     memset(t, 0, sizeof *t); t->magic = MAGIC('T', 'E', 'X', 0); t->serial = nvn_new_serial();
-    t->d = (nvn_texdesc){.target = samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .samples = samples,
+    t->d = (nvn_texdesc){.target = samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, .format = g_fmt, .samples = samples,
                          .width = (uint32_t)w, .height = (uint32_t)h, .depth = 1, .levels = g_levels};
     t->pool = g_pool_t; t->off = g_next; t->mem = g_pool_t->mem + g_next; nvn_tex_layout(&t->d, &t->L); g_next += (t->L.size + 65535) & ~(size_t)65535;
     REQUIRE(g_next <= g_pool_t->size); nvn_be_tex_init(t); REQUIRE(tex_mtl(t));
@@ -251,6 +252,84 @@ int main(void) {
         { static tex_t plain; make_tex(&plain, 1024, 576, 1);   // 没当过目标、没被拷进过的普通贴图（④ 的目的现在随源加高了，不能再当对照）
           long y0 = 288, y1 = 576; wd_clear_y(&g_tall_src, &y0, &y1); long z0 = 288, z1 = 576; wd_clear_y(&plain, &z0, &z1);
           VERIFY(y0 == 351 && y1 == 702 && z0 == 288 && z1 == 576, "⑧ 带剪刀清屏的行按加高换算：加高目标 [288, 576) → [%ld, %ld)（期望 [351, 702)）、没加高的 → [%ld, %ld)（期望原样）", y0, y1, z0, z1); }
+        {   // ⑯ 单样本 RGBA8 → 同尺寸单样本 BGRA8 的 Downsample（#751：游戏最后一遍把 1280x720 RGBA8 画面「解析」进上屏用的 BGRA8 贴图；改前报未实现、整步跳过，黑屏有声）
+            //   期望手算：源整张红 (255, 0, 0, 255)；目标按 BGRA 字节序存，小端读一个像素 = B | G << 8 | R << 16 | A << 24 = ffff0000（改前目标没被写，读 0）
+            static tex_t s1, d1; g_fmt = NVN_FORMAT_RGBA8; make_tex(&s1, 1280, 720, 1); g_fmt = NVN_FORMAT_BGRA8; make_tex(&d1, 1280, 720, 1); g_fmt = NVN_FORMAT_RGBA8;
+            REQUIRE(tex_mtl(&s1).pixelFormat == MTLPixelFormatRGBA8Unorm && tex_mtl(&d1).pixelFormat == MTLPixelFormatBGRA8Unorm);   // 前提：就是 #751 日志里的 70 → 80
+            //   上一句是两张贴图的首次使用：初始内容（按池存储填，这里全 0）由后端排进下一次提交。编码线程开着（11-16 1c1c20d0a 起 Mac 缺省开）时它延后到
+            //   编码线程上做，下面 clear_red 用的是测试自己的队列、不在这条时间线上，先清的红会被随后的初始填充盖回 0（读出 00000000，看着像 #751 回归）。
+            //   先空提交一次等它跑完，再从外部写源图；游戏的写入都经后端、排在同一条时间线上，不会这样
+            { nvn_be_sub_begin(); uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull)); }
+            clear_red(tex_mtl(&s1));
+            nvn_be_sub_begin();
+            p_copy_t2t c; memset(&c, 0, sizeof c); c.src = &s1; c.dst = &d1; c.flags = DM_COPY_RESOLVE; c.sr = (NVNcopyRegion){.width = 1280, .height = 720, .depth = 1}; c.dr = c.sr;
+            copy_t2t(&c);
+            uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+            uint32_t a = px_at(tex_mtl(&d1), 0, 0), b = px_at(tex_mtl(&d1), 1279, 719);
+            VERIFY(a == 0xffff0000u && b == 0xffff0000u, "⑯ 单样本 RGBA8 → BGRA8 同尺寸 Downsample：(0, 0) = %08x、(1279, 719) = %08x（期望都是 ffff0000：BGRA 存的红；改前 0，整步跳过）", a, b);
+        }
+        {   // ⑯b 同 ⑯ 的同尺寸转格式 Downsample，但源图的红经后端写（设目标 + 清色两条命令走 nvn_be_exec，同游戏的写入），同一次提交里紧接着 Downsample，
+            //   不加空提交：两张贴图的首次使用（初始内容填充）、清色、Downsample 全在后端一条时间线上，编码线程开 / 关都得是红（#751 的生产路径；⑯ 那次读 0 只因测试用自己的队列清色）。
+            //   期望手算同 ⑯：源整张红 (1, 0, 0, 1)，目标 BGRA 小端读一个像素 = ffff0000
+            static tex_t s2, d2; g_fmt = NVN_FORMAT_RGBA8; make_tex(&s2, 1280, 720, 1); g_fmt = NVN_FORMAT_BGRA8; make_tex(&d2, 1280, 720, 1); g_fmt = NVN_FORMAT_RGBA8;
+            p_set_rt rt; memset(&rt, 0, sizeof rt); rt.n = 1; rt.color[0] = &s2;
+            static uint8_t ops[1024]; size_t on = 0; uint32_t rn = (uint32_t)set_rt_size(&rt); REQUIRE(rn + 3 * sizeof(op_hdr) + sizeof(p_clear_color) <= sizeof ops);
+            { op_hdr h = {OP_SET_RT, (uint32_t)(sizeof h + rn)}; memcpy(ops + on, &h, sizeof h); on += sizeof h; set_rt_put(ops + on, &rt); on += rn; }
+            { const p_clear_color cc = {.index = 0, .mask = 0xf, .rgba = {1, 0, 0, 1}}; op_hdr h = {OP_CLEAR_COLOR, (uint32_t)(sizeof h + sizeof cc)}; memcpy(ops + on, &h, sizeof h); on += sizeof h; memcpy(ops + on, &cc, sizeof cc); on += sizeof cc; }
+            { op_hdr h = {OP_END, sizeof h}; memcpy(ops + on, &h, sizeof h); on += sizeof h; }
+            nvn_be_sub_begin();
+            nvn_be_exec(ops); rp_end();
+            p_copy_t2t c; memset(&c, 0, sizeof c); c.src = &s2; c.dst = &d2; c.flags = DM_COPY_RESOLVE; c.sr = (NVNcopyRegion){.width = 1280, .height = 720, .depth = 1}; c.dr = c.sr;
+            copy_t2t(&c);
+            uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull)); REQUIRE(!mtl_last_commit_error());
+            REQUIRE(tex_mtl(&s2).pixelFormat == MTLPixelFormatRGBA8Unorm && tex_mtl(&d2).pixelFormat == MTLPixelFormatBGRA8Unorm);
+            uint32_t a = px_at(tex_mtl(&d2), 0, 0), b = px_at(tex_mtl(&d2), 1279, 719);
+            VERIFY(a == 0xffff0000u && b == 0xffff0000u, "⑯b 源图经后端清红、同一次提交里同尺寸 RGBA8 → BGRA8 Downsample（编码线程%s）：(0, 0) = %08x、(1279, 719) = %08x（期望都是 ffff0000）", rec_on() ? "开" : "关", a, b);
+        }
+        {   // ⑰ 窄屏加高下（k = 1、ky > 1，如 16:10）：片元采样与加高渲染目标共享存储（g_alias）的另一个未登记序号时，
+            //   按存储加高补登记成渲染目标（widen_glue.inc wd_draw_），不得当成 CPU 供图起 16:9 原比例页并上下清黑（0100A3501946E000 实局黑条成因）
+            static tex_t rt_src, alias_src, dst;
+            make_tex(&rt_src, 1280, 720, 1); make_tex(&dst, 1280, 720, 1);
+            nvn_be_sub_begin(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 2; R.rt.color[0] = &rt_src; R.rt.color[1] = &dst; R.has_rt = 1; wd_widen_rts(); rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(tex_mtl(&rt_src).width == 1280 && tex_mtl(&rt_src).height == 878);
+            REQUIRE(tex_mtl(&dst).width == 1280 && tex_mtl(&dst).height == 878);
+            alias_src = rt_src; alias_src.serial = nvn_new_serial();
+            nvn_be_tex_init(&alias_src); REQUIRE(tex_mtl(&alias_src) == tex_mtl(&rt_src));
+            nvn_be_reg_tex(1, &alias_src, NULL);
+            memset(&S, 0, sizeof S); S.tex[1][0] = 1; S.has_vp = 1; S.vp[0][2] = 1280; S.vp[0][3] = 720; S.chmask.mask = 0xf;
+            memset(&R.rt, 0, sizeof R.rt); R.rt.n = 1; R.rt.color[0] = &dst; R.has_rt = 1;
+            NvShader *fs = [NvShader new]; fs->rf.nb = 1; fs->rf.b = calloc(1, sizeof *fs->rf.b); REQUIRE(fs->rf.b);
+            fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0}; snprintf(fs->key, sizeof fs->key, "t_alias_tall");
+            NvProg *pr = [NvProg new]; pr->sh[1] = fs;
+            uint64_t rereg0 = g_wd_new_by_src[3];
+            wd_draw(pr);
+            VERIFY(g_wd_mode != S2A_WIDEN_PAGE && !g_wd_row_on && g_wd_new_by_src[3] > rereg0,
+                   "⑰ 加高屏采样共享存储的未登记贴图：画法 %d（非原比例页 %d）、上下清黑条 %d（期望 0）、采样补登记 %llu → %llu（改前只比宽、误起原比例页清黑）",
+                   g_wd_mode, S2A_WIDEN_PAGE, g_wd_row_on, (unsigned long long)rereg0, (unsigned long long)g_wd_new_by_src[3]);
+            S.tex[1][0] = 0; nvn_be_reg_tex(1, NULL, NULL); memset(&R.rt, 0, sizeof R.rt); R.has_rt = 0; memset(&S, 0, sizeof S);
+        }
+        {   // ⑱ 窄屏加高下（k = 1、ky > 1）：计算派发按加高后 Y 组数写满存储图像时，须同横向补组一样调 s2a_widen_gpu_wrote（widen_glue.inc wd_dispatch）
+            static tex_t cs_img;
+            make_tex(&cs_img, 800, 450, 1);
+            nvn_be_reg_tex(2, &cs_img, NULL);
+            memset(&S, 0, sizeof S); S.img[5][0] = 2;
+            NvShader *cs = [NvShader new]; cs->rf.nb = 1; cs->rf.b = calloc(1, sizeof *cs->rf.b); REQUIRE(cs->rf.b);
+            cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 0}; snprintf(cs->key, sizeof cs->key, "t_cs_tall");
+            uint32_t gx = 100, gy = 57;
+            nvn_be_sub_begin();
+            wd_dispatch(cs, &gx, &gy, 0);
+            rp_end();
+            uint64_t f0 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f0, 10000000000ull));
+            REQUIRE(gy > 57 && tex_mtl(&cs_img).width == 800 && tex_mtl(&cs_img).height > 450);
+            s2a_widen_targets((uint32_t)cs_img.serial, 0); REQUIRE(s2a_widen_viewport(0, 560, 315, 1.0f));
+            s2a_widen_draw_in in; memset(&in, 0, sizeof in); in.vp_w = 560; in.vp_h = 315; in.target_scale = 1; in.flags = S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES;
+            s2a_widen_draw_out out; memset(&out, 0, sizeof out); s2a_widen_draw(&in, &out);
+            VERIFY((out.flags & S2A_WIDEN_OUT_PAGE_SIDES) == 0,
+                   "⑱ 加高屏计算派发扩 Y 组写满存储图像后：首笔子视口交条带标志 %d（期望 0：已调 gpu_wrote 记两侧确定；改前只看横向 nx / width）",
+                   (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) != 0);
+            S.img[5][0] = 0; nvn_be_reg_tex(2, NULL, NULL); memset(&S, 0, sizeof S);
+        }
         nvn_be_drain();
         printf("%s t_nvn_wdresolve：%u 项，%u 项失败（%s）\n", failures ? "✗" : "✓", checks, failures, g_m3 ? "Metal 3" : "Metal 4");
         return failures != 0;

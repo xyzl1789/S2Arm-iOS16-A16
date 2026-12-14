@@ -6,7 +6,9 @@ using System.Text.Json;
 namespace S2A.Android.Aot
 {
     // Local Android keyboard protocol proposal, not a new public HostApi ABI.
-    // Other applet kinds and unsupported keyboard modes continue to fail closed.
+    // Other applet kinds continue to fail closed. Keyboard modes never do (same as iOS services/S2A.Services/TextInput.cs):
+    // Numeric / ASCII keep their character rules, every other mode (Alphabet, the language sets, ones not listed yet)
+    // opens the full keyboard with no character limit, so a game's name entry is never a dead end.
     internal static class AndroidKeyboard
     {
         internal enum Outcome { Accepted, UserCancelled, HostRevoked }
@@ -23,7 +25,6 @@ namespace S2A.Android.Aot
             string guide, string initial, string submit, int minimum, int maximum, out string text)
         {
             text = null;
-            if (mode > 3 && mode != 5) throw new NotSupportedException("Android keyboard mode is not implemented: " + mode);
             if (minimum < 0 || maximum < minimum || maximum > 1024)
                 throw new ArgumentException("Invalid Android keyboard length bounds");
             using var stream = new MemoryStream();

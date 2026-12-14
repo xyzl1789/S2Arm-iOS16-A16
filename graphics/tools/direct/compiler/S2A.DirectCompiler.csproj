@@ -13,6 +13,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../../widen/shader/SpirvCbufUse.cs" Link="SpirvCbufUse.cs" />
+    <!-- NVN 高级混合公式（与苹果端生成 nvn_advblend_gen.inc 同一份）：安卓片元 SPIR-V 后处理 DirectAdvancedBlend 用它出指令。
+         放在翻译器目录外、只链进本工程：不进翻译器指纹 xfp（S2A.Dsh.csproj DshXfpInput），进直连编译器闭包（DirectClosure.targets） -->
+    <Compile Include="../../../nvn/advblend/S2AAdvancedBlend.cs" Link="AdvancedBlend/S2AAdvancedBlend.cs" />
+    <!-- Switch 2（NVN2）控制段读法：C# 侧共用一份（../nvn2/Nvn2Control.cs），进直连编译器闭包（DirectClosure.targets）。出库链 S2A.Dsh 下一个冷窗口改调它 -->
+    <Compile Include="../nvn2/Nvn2Control.cs" Link="Nvn2/Nvn2Control.cs" />
     <Compile Remove="cli/**" />
     <Compile Remove="tests/**" />
   </ItemGroup>

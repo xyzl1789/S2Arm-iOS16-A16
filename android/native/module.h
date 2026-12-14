@@ -15,6 +15,7 @@ enum { S2A_KEY_K18, S2A_KEY_KTLS, S2A_KEY_KTLR, S2A_KEY_KGATE, S2A_KEY_N };
 struct s2a_module_layout {
     int64_t patch_off, patch2_off;   // patch2_off：双补丁岛的另一个岛（0 = 单岛）；近布局在基址前，FAR 在键页后
     uint64_t image_size, file_image_len, key_page_off, key_page_size, text_end, data_off, patch2_len;
+    uint64_t load_bias;   // LOAD_BIAS：数据段与代码段末页共页时基址前移的字节数（映射从 base − load_bias 起，base + DATA_OFF 落在 16 KB 页边界；不共页为 0）
     unsigned key_idx[S2A_KEY_N];
 };
 
@@ -24,6 +25,9 @@ struct s2a_module {
     size_t map_size;
     size_t patch_size; // 实际 RX 补丁区长度；FAR 前置保留空洞不算补丁。
     size_t patch2_size; // 双补丁岛另一个岛的长度（= PATCH2_LEN；映像文件末尾那段）
+#if defined(__OHOS__)
+    void *platform_owner; // HAP-signed DSO; never munmap a loader-owned range.
+#endif
 };
 
 // Parses a fixups.tsv header. Output without "# TARGET android" is refused:
@@ -43,6 +47,9 @@ int s2a_module_map(const char *dir, const char *name, const uint64_t slot_off[S2
 int s2a_module_map_path(const char *image, const uint64_t slot_off[S2A_KEY_N],
                         struct s2a_module *m, char *err, size_t n);
 void s2a_module_unmap(struct s2a_module *m);
+// 卸了再装同一模块：可写的数据段 / bss 按文件内容复原（代码、补丁区、键页不动），见 module.c
+int s2a_module_reset_writable(const char *what, const char *fixups, size_t fixups_len, const uint8_t *raw, size_t sz,
+                              uint8_t *base, char *err, size_t n);
 
 // The same from bytes already in memory (APK assets: the signed APK is the only copy, nothing
 // is written to storage). what names the source in error messages. The buffers are only read

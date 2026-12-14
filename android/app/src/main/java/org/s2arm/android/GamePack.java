@@ -89,24 +89,35 @@ final class GamePack {
             int nl = text.indexOf('\n', pos);
             int end = nl < 0 ? length : nl;
             if (end > pos) {
-                int t1 = text.indexOf('\t', pos), t2 = t1 < 0 ? -1 : text.indexOf('\t', t1 + 1);
-                int t3 = t2 < 0 ? -1 : text.indexOf('\t', t2 + 1);
-                if (t1 < 0 || t1 >= end || t2 < 0 || t2 >= end || (t3 >= 0 && t3 < end)
-                        || !shaColumn(text, t2 + 1, end) || !sizeColumn(text, t1 + 1, t2))
-                    throw new BadPack("index.tsv line is not path<TAB>bytes<TAB>sha256: " + text.substring(pos, end));
-                String path = text.substring(pos, t1);
-                checkPath(path);
-                if (!seen.add(path)) throw new BadPack("index.tsv lists " + path + " twice");
-                Entry e = new Entry(path, Long.parseLong(text.substring(t1 + 1, t2)), text.substring(t2 + 1, end));
+                Entry e = indexEntry(text, pos, end);
+                if (!seen.add(e.path)) throw new BadPack("index.tsv lists " + e.path + " twice");
+                // game.img（两件套）：第 3 列是资源包号、不是 SHA-256，文件在媒体目录、不复制不哈希；安装事务按头核它（BootContract.checkImage）
                 total += e.size;
+                if (e.path.equals(BootContract.IMAGE)) { pos = end + 1; continue; }
                 entries.add(e);
             }
             pos = end + 1;
         }
-        if (!String.valueOf(entries.size()).equals(m.get("files")) || !String.valueOf(total).equals(m.get("total")))
-            throw new BadPack("manifest.json file count / total does not match index.tsv");
+        // index.tsv 已按 manifest 里的哈希核过，文件清单以它为准；manifest 里的两个汇总数对不上只记日志（不堵门）
+        int files = seen.size();   // 清单里的汇总数算上 game.img 那行
+        if (!String.valueOf(files).equals(m.get("files")) || !String.valueOf(total).equals(m.get("total")))
+            System.err.println("S2Arm: manifest.json file count / total (" + m.get("files") + " / " + m.get("total")
+                + ") differs from index.tsv (" + files + " / " + total + "); index.tsv is authoritative");
         requireLayout(seen);
         return entries;
+    }
+
+    static Entry indexEntry(String row) throws BadPack { return indexEntry(row, 0, row.length()); }
+
+    private static Entry indexEntry(String text, int start, int end) throws BadPack {
+        int t1 = text.indexOf('\t', start), t2 = t1 < 0 ? -1 : text.indexOf('\t', t1 + 1);
+        int t3 = t2 < 0 ? -1 : text.indexOf('\t', t2 + 1);
+        if (t1 < 0 || t1 >= end || t2 < 0 || t2 >= end || (t3 >= 0 && t3 < end)
+                || !shaColumn(text, t2 + 1, end) || !sizeColumn(text, t1 + 1, t2))
+            throw new BadPack("index.tsv line is not path<TAB>bytes<TAB>sha256: " + text.substring(start, end));
+        String path = text.substring(start, t1);
+        checkPath(path);
+        return new Entry(path, Long.parseLong(text.substring(t1 + 1, t2)), text.substring(t2 + 1, end));
     }
 
     private static boolean shaColumn(String text, int from, int to) {
@@ -158,7 +169,10 @@ final class GamePack {
             : new String[] {"exefs/main.npdm", "ctl/control.nacp"};
         for (String need : needs)
             if (!paths.contains(need)) throw new BadPack("package has no " + need);
-        if (paths.stream().noneMatch(p -> p.startsWith("romfs/"))) throw new BadPack("package has no romfs/ files");
+        // RomFS：romfs/ 下的散文件，或一份标准 RomFS 镜像 romfs.std（出包缺省形态；服务层 Application.cs 直接读它），
+        //   或两件套的 game.img（IMG v1，RomFS 段在里面；服务层 RomFsIndex.OpenImg 读 programDir/game.img）
+        if (!paths.contains("romfs.std") && !paths.contains(BootContract.IMAGE) && paths.stream().noneMatch(p -> p.startsWith("romfs/")))
+            throw new BadPack("package has no romfs/ files, romfs.std or game.img");
         for (String p : paths) {
             if (!p.startsWith("modules/") || !p.endsWith(".patched.bin")) continue;
             String base = p.substring(0, p.length() - ".patched.bin".length());
@@ -204,13 +218,18 @@ final class GamePack {
             }
         }
         boolean legacyCandidate = candidate && names == nacp;
-        for (int i = 0; i < count && info.name.isEmpty(); i++)
-            info.name = cString(names, i * 0x300, 0x200, legacyCandidate);
+        // 名字和版本号只用来显示：解不出（不是 UTF-8、带控制字符、压缩格式认不出）不挡导入，名字退回程序号、版本留空，记日志（不堵门）
+        for (int i = 0; i < count && info.name.isEmpty(); i++) {
+            try { info.name = cString(names, i * 0x300, 0x200, legacyCandidate); }
+            catch (BadPack unreadable) { System.err.println("S2Arm: NACP name " + i + " unreadable, skipped: " + unreadable.getMessage()); }
+        }
         long id = 0;
         for (int i = 7; i >= 0; i--) id = (id << 8) | (nacp[0x3038 + i] & 0xff);
         info.titleId = String.format(Locale.ROOT, "%016X", id);
-        info.version = cString(nacp, 0x3060, 0x10, false);
+        try { info.version = cString(nacp, 0x3060, 0x10, false); }
+        catch (BadPack unreadable) { info.version = ""; System.err.println("S2Arm: NACP version unreadable: " + unreadable.getMessage()); }
         if (id == 0) throw new BadPack("ctl/control.nacp has no application id");
+        if (info.name.isEmpty()) info.name = info.titleId;
     }
 
     private static String cString(byte[] b, int off, int max, boolean padded) throws BadPack {

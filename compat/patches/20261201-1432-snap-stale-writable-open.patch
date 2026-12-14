@@ -1,0 +1,139 @@
+diff --git a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+index 2b47291f27ca7a2dd088bff26fe2d3e49f279b21..74130e5c3068e39bf83502f8cd7cffa895406b08 100644
+--- a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
++++ b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+@@ -193,6 +193,25 @@ namespace Ryujinx.HLE.FileSystem
+         {
+             lock (_openPaths) { int n = _openPaths.GetValueOrDefault(key) + delta; if (n > 0) _openPaths[key] = n; else _openPaths.Remove(key); }
+         }
++        // S2Arm 即时存档：重放时开的写模式文件里，游戏恢复后一条请求都没发过的。旧快照的请求日志可能多带一条存档前早关了的打开（关它的那条记在克隆会话名下、连条目一起收掉了），
++        //   号没被别的对象再用过时日志里没有任何东西能认出它。恢复后认得出：真机上开着写模式文件时提交必被拒，游戏自己的流程是写完、关、再提交——
++        //   来提交（或回滚）了还没碰过它，就是多出来的 → 不算开着。之后游戏真再用它，回错误，不许写进换出的旧树悄悄丢掉
++        private readonly HashSet<WritableFile> _replayOpened = new();
++        private void DropStaleReplayOpens()
++        {
++            if (Volatile.Read(ref _openWritable) == 0) return;
++            List<string> dropped = null;
++            lock (_replayOpened)
++            {
++                foreach (WritableFile f in new List<WritableFile>(_replayOpened))
++                {
++                    if (!f.TryMarkStale()) continue;
++                    _replayOpened.Remove(f);
++                    (dropped ??= new List<string>()).Add(f.OpenKey);
++                }
++            }
++            if (dropped != null) Logger.Warning?.Print(LogClass.ServiceFs, $"【黄】即时存档恢复：{dropped.Count} 个写模式文件是旧快照多带的打开（恢复后游戏没用过它），提交 / 回滚时不算开着：{string.Join("；", dropped)}");
++        }
+         // 上次提交（或挂载、回滚）以来游戏对每个文件的最后一次写入：偏移 + 头 64 字节，按游戏的实际调用记（WritableFile）。提交前把这些文件刷到盘再克隆，
+         //   克隆后逐个核对新版本里这段字节就是游戏写的；对不上就不提交（已提交版本不动、报红）。一款游戏（iPhone）写成功的 2 字节存档被提交成了 2 个零字节，
+         //   下次起局读它抛异常中止：提交永远不能把游戏写进去的数据换成别的
+@@ -428,6 +447,7 @@ namespace Ryujinx.HLE.FileSystem
+         // it was, after the swap the commit stands (see the token above)
+         private Result CommitLocked()
+         {
++            DropStaleReplayOpens();
+             if (Volatile.Read(ref _openWritable) > 0)
+             {
+                 Logger.Error?.Print(LogClass.ServiceFs, $"【红】存档提交被拒：还开着 {Volatile.Read(ref _openWritable)} 个写模式文件（{OpenWritableList()}）");
+@@ -792,6 +812,7 @@ namespace Ryujinx.HLE.FileSystem
+         {
+             lock (_lock)
+             {
++                DropStaleReplayOpens();
+                 if (Volatile.Read(ref _openWritable) > 0)
+                 {
+                     Logger.Error?.Print(LogClass.ServiceFs, $"【红】存档回滚被拒：还开着 {Volatile.Read(ref _openWritable)} 个写模式文件（{OpenWritableList()}）");
+@@ -909,7 +930,9 @@ namespace Ryujinx.HLE.FileSystem
+             Interlocked.Increment(ref _openWritable);
+             string key = (S2AHooks.SnapReplaying ? "重放时开：" : "") + path.ToString();
+             NoteOpenWritable(key, 1);
+-            outFile.Reset(new WritableFile(ref file.Ref, this, path.ToString(), key));
++            WritableFile opened = new(ref file.Ref, this, path.ToString(), key);
++            if (S2AHooks.SnapReplaying) lock (_replayOpened) _replayOpened.Add(opened);
++            outFile.Reset(opened);
+ 
+             return Result.Success;
+         }
+@@ -920,6 +943,24 @@ namespace Ryujinx.HLE.FileSystem
+             private S2ASaveTransaction _owner;
+             private readonly S2ASaveTransaction _txn;
+             private readonly string _path, _openKey;
++            // 0 = 还没收到过游戏的请求；1 = 用过；2 = 认定是旧快照多带的（DropStaleReplayOpens）。重放期间的请求不算游戏用过
++            private int _state;
++            public string OpenKey => _openKey;
++            private bool Usable() => S2AHooks.SnapReplaying ? Volatile.Read(ref _state) != 2 : Interlocked.CompareExchange(ref _state, 1, 0) != 2;
++            private static Result Stale() => ResultFs.UnsupportedOperation.Log();
++            public bool TryMarkStale()
++            {
++                if (Interlocked.CompareExchange(ref _state, 2, 0) != 0) return false;
++                NoteClosed();
++                return true;
++            }
++            private void NoteClosed()
++            {
++                S2ASaveTransaction owner = Interlocked.Exchange(ref _owner, null);
++                if (owner == null) return;
++                Interlocked.Decrement(ref owner._openWritable);
++                owner.NoteOpenWritable(_openKey, -1);
++            }
+ 
+             public WritableFile(ref UniqueRef<IFile> file, S2ASaveTransaction owner, string path, string openKey)
+             {
+@@ -930,13 +971,18 @@ namespace Ryujinx.HLE.FileSystem
+                 _openKey = openKey;
+             }
+ 
+-            protected override Result DoRead(out long bytesRead, long offset, Span<byte> destination, in ReadOption option) => _file.Get.Read(out bytesRead, offset, destination, in option);
++            protected override Result DoRead(out long bytesRead, long offset, Span<byte> destination, in ReadOption option)
++            {
++                bytesRead = 0;
++                return Usable() ? _file.Get.Read(out bytesRead, offset, destination, in option) : Stale();
++            }
+             // 游戏缓冲只读一次：source 直接指着客体内存（IFile.Write 不另拷），游戏别的线程可能在这次调用期间改它（回收 / 清零）。
+             //   原先写盘读一次、记录再读一次，两次读到的不一样：真机上记成「游戏写的是 0000」而盘上是 7B7D（"{}"），提交核对两头对不上。
+             //   这里先拷一份，写盘和记录都用这一份；超过 4 MB 的大写入不拷（iPhone 低区内存紧），记录在写盘之前取头部
+             private const int CopyMax = 4 << 20;
+             protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
+             {
++                if (!Usable()) return Stale();
+                 if (source.Length > CopyMax)
+                 {
+                     byte[] head = source[..WriteHead].ToArray();
+@@ -964,26 +1010,27 @@ namespace Ryujinx.HLE.FileSystem
+                     System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+                 }
+             }
+-            protected override Result DoFlush() => _file.Get.Flush();
++            protected override Result DoFlush() => Usable() ? _file.Get.Flush() : Stale();
+             protected override Result DoSetSize(long size)
+             {
++                if (!Usable()) return Stale();
+                 Result result = _file.Get.SetSize(size);
+                 if (result.IsSuccess()) _txn.NoteSetSize(_path, size);
+                 return result;
+             }
+-            protected override Result DoGetSize(out long size) => _file.Get.GetSize(out size);
+-            protected override Result DoOperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => _file.Get.OperateRange(outBuffer, operationId, offset, size, inBuffer);
++            protected override Result DoGetSize(out long size)
++            {
++                size = 0;
++                return Usable() ? _file.Get.GetSize(out size) : Stale();
++            }
++            protected override Result DoOperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => Usable() ? _file.Get.OperateRange(outBuffer, operationId, offset, size, inBuffer) : Stale();
+ 
+             public override void Dispose()
+             {
+                 _file.Destroy();
+ 
+-                if (_owner != null)
+-                {
+-                    Interlocked.Decrement(ref _owner._openWritable);
+-                    _owner.NoteOpenWritable(_openKey, -1);
+-                    _owner = null;
+-                }
++                lock (_txn._replayOpened) _txn._replayOpened.Remove(this);
++                NoteClosed();
+ 
+                 base.Dispose();
+             }

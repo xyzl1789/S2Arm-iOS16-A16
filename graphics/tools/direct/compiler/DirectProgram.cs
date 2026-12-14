@@ -18,13 +18,27 @@ namespace S2A.DirectCompiler
         public readonly byte[] Code, Control, C1;
         public readonly uint ConstantBufferUse;
         public readonly string CodeSource, ControlSource, C1Source;
+        // Switch 2（NVN2）程序：控制段是 NVN2 的（graphics/tools/direct/nvn2/Nvn2Control.cs）。机器码是 Ampere 的，交翻译器的 Ampere 前端（TranslationFlags.Ampere）；
+        //   Code 只留指令区（+0x38，图形阶段含 0x80 字节 SPH v4），c1 常量段等代码区尾巴不进翻译器（同出库链 Dsh.cs Nvn2Job）。CodeSource 仍是请求里整段代码的摘要
+        public readonly bool Ampere;
 
         public DirectStage(string stage, byte[] code, byte[] control, byte[] c1, uint cbUse)
         {
-            Stage = stage; Code = code; Control = control; C1 = c1; ConstantBufferUse = cbUse;
+            Stage = stage; Control = control; C1 = c1; ConstantBufferUse = cbUse;
             CodeSource = "code:sha256:" + Sha256Hex(code);
             ControlSource = "control:sha256:" + Sha256Hex(control);
             C1Source = "c1:sha256:" + Sha256Hex(c1);
+            Ampere = S2A.Direct.Nvn2Control.Is(control);
+            if (Ampere)
+            {
+                if (control.Length < 0xbc)
+                    throw new DirectCompileException("MISSING_FACT", stage + ": NVN2 control segment is shorter than 0xbc");
+                uint instructions = S2A.Direct.Nvn2Control.InstructionBytes(control);
+                if (instructions == 0 || instructions % 8 != 0 || instructions > code.Length || (stage != "cs" && instructions <= 0x80))
+                    throw new DirectCompileException("CONTROL_INVALID", $"{stage}: NVN2 instruction bytes 0x{instructions:x} do not fit the 0x{code.Length:x}-byte code area");
+                code = code.AsSpan(0, (int)instructions).ToArray();
+            }
+            Code = code;
         }
 
         public static string Sha256Hex(byte[] bytes) => Convert.ToHexStringLower(Sha256.HashData(bytes));
@@ -56,9 +70,11 @@ namespace S2A.DirectCompiler
     {
         public readonly GpuGraphicsState State;
         public readonly bool HasUnalignedStorageBuffer;
+        // S2A：颜色目标 0 的 NVN 高级混合（可选键 advancedBlend：位 0–7 模式、8–9 重叠、10 源已预乘；没有 = 0 = 没开，IGpuAccessor.QueryS2AAdvancedBlend）
+        public readonly int AdvancedBlend;
 
-        public DirectGraphicsFacts(GpuGraphicsState state, bool hasUnalignedStorageBuffer)
-        { State = state; HasUnalignedStorageBuffer = hasUnalignedStorageBuffer; }
+        public DirectGraphicsFacts(GpuGraphicsState state, bool hasUnalignedStorageBuffer, int advancedBlend = 0)
+        { State = state; HasUnalignedStorageBuffer = hasUnalignedStorageBuffer; AdvancedBlend = advancedBlend; }
 
         public static readonly string[] Keys =
         [
@@ -67,7 +83,7 @@ namespace S2A.DirectCompiler
             "programPointSizeEnable", "pointSize", "alphaTestCompare", "alphaTestReference",
             "attributeTypes", "hasConstantBufferDrawParameters", "fragmentOutputTypes",
             "dualSourceBlendEnable", "yNegateEnabled", "originUpperLeft", "halvePrimitiveId",
-            "hasUnalignedStorageBuffer",
+            "hasUnalignedStorageBuffer", "advancedBlend",
         ];
 
         public static DirectGraphicsFacts Parse(JsonElement e, string where)
@@ -106,7 +122,8 @@ namespace S2A.DirectCompiler
                 yNegateEnabled: JsonStrict.Bool(e, "yNegateEnabled", where),
                 originUpperLeft: JsonStrict.Bool(e, "originUpperLeft", where),
                 halvePrimitiveId: JsonStrict.Bool(e, "halvePrimitiveId", where));
-            return new DirectGraphicsFacts(state, JsonStrict.Bool(e, "hasUnalignedStorageBuffer", where));
+            int advancedBlend = e.TryGetProperty("advancedBlend", out _) ? JsonStrict.Int(e, "advancedBlend", where, 1, 0x7ff) : 0;   // 只在开时出现：别的程序请求逐字节不变
+            return new DirectGraphicsFacts(state, JsonStrict.Bool(e, "hasUnalignedStorageBuffer", where), advancedBlend);
         }
 
         private static T EnumValue<T>(JsonElement value, string where) where T : struct, Enum
@@ -143,7 +160,8 @@ namespace S2A.DirectCompiler
             if (x < 1 || y < 1 || z < 1 || x > 1024 || y > 1024 || z > 1024 || (long)x * y * z > 1024)
                 throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ".localSize is outside the 1024-invocation contract");
             int local = JsonStrict.Int(e, "localMemoryBytes", where, 0, 1 << 20);
-            int shared = JsonStrict.Int(e, "sharedMemoryBytes", where, 0, profile.Caps.MaximumComputeSharedMemorySize);
+            // 客体口径是 48 KiB；设备的真实上限在翻译后用于 spill，无法 spill 时保留实际值报红。
+            int shared = JsonStrict.Int(e, "sharedMemoryBytes", where, 0, 48 * 1024);
             return new DirectComputeFacts(x, y, z, local, shared, JsonStrict.Bool(e, "hasUnalignedStorageBuffer", where));
         }
     }
@@ -151,7 +169,7 @@ namespace S2A.DirectCompiler
     public sealed class DirectProgram
     {
         public readonly string Kind;
-        public readonly DirectStage[] Stages;   // graphics: vs, fs in that order; compute: cs
+        public readonly DirectStage[] Stages;   // graphics: NVN 槽顺序；compute: cs
         public readonly DirectGraphicsFacts Graphics;
         public readonly DirectComputeFacts Compute;
         public readonly DirectTextureFact[] Textures;
@@ -170,7 +188,7 @@ namespace S2A.DirectCompiler
 
         public DirectStage StageOf(string stage) => Stages.FirstOrDefault(s => s.Stage == stage);
 
-        public static DirectProgram Parse(JsonElement e, string where, DirectProfile profile)
+        public static DirectProgram Parse(JsonElement e, string where, DirectProfile profile, int requestVersion = 1)
         {
             JsonStrict.OnlyKeys(e, where, "kind", "stages", "graphicsState", "computeState", "textures",
                 "samplerArrayLength", "textureArrayLength", "textureBufferLengths", "transformFeedbackEnabled");
@@ -180,15 +198,22 @@ namespace S2A.DirectCompiler
             JsonElement stagesJson = JsonStrict.Array(e, "stages", where);
             if (stagesJson.GetArrayLength() < 1 || stagesJson.GetArrayLength() > 6)
                 throw new DirectCompileException("RESOURCE_LIMIT", where + ".stages must have 1..6 entries");
+            if (requestVersion == 2 && (kind != "graphics" || stagesJson.GetArrayLength() != 5))
+                throw new DirectCompileException("INVALID_JSON", where + ".stages v2 requires five graphics slots");
             var stages = new List<DirectStage>();
             long snapshotBytes = 0;
+            int slotIndex = 0;
             foreach (JsonElement stageJson in stagesJson.EnumerateArray())
             {
-                string sw = where + ".stages[" + stages.Count + "]";
+                int stageSlot = slotIndex++;
+                string sw = where + ".stages[" + stageSlot + "]";
+                if (requestVersion == 2 && stageJson.ValueKind == JsonValueKind.Null) continue;
                 JsonStrict.OnlyKeys(stageJson, sw, "stage", "code", "control", "c1", "constantBufferUse");
                 string stage = JsonStrict.String(stageJson, "stage", sw, 3);
-                if (stage != "vs" && stage != "fs" && stage != "cs")
+                if (stage != "vs" && stage != "fs" && stage != "cs" && !(requestVersion == 2 && stage is "gs" or "tcs" or "tes"))
                     throw new DirectCompileException("UNSUPPORTED_PROGRAM", sw + ".stage " + stage + " is not implemented");
+                if (requestVersion == 2 && stage != new[] { "vs", "fs", "gs", "tcs", "tes" }[stageSlot])
+                    throw new DirectCompileException("INVALID_JSON", sw + ".stage does not match its NVN slot");
                 if (stages.Any(s => s.Stage == stage))
                     throw new DirectCompileException("INVALID_JSON", sw + ".stage duplicates " + stage);
                 byte[] code = JsonStrict.Base64(stageJson, "code", sw, 16 << 20);
@@ -198,6 +223,12 @@ namespace S2A.DirectCompiler
                     throw new DirectCompileException("RESOURCE_LIMIT", sw + ".code must be non-empty, 4-byte aligned and < 16 MiB");
                 if (stage != "cs" && code.Length < 0x50)
                     throw new DirectCompileException("INVALID_JSON", sw + ".code has no 0x50-byte Maxwell header");
+                if (requestVersion == 2)
+                {
+                    int expectedStage = stage switch { "vs" => 1, "tcs" => 2, "tes" => 3, "gs" => 4, "fs" => 5, _ => -1 };
+                    if (((BitConverter.ToUInt32(code, 0) >> 10) & 15) != expectedStage)
+                        throw new DirectCompileException("INVALID_JSON", sw + ".code header does not match stage");
+                }
                 if (control.Length == 0)
                     throw new DirectCompileException("MISSING_FIELD", sw + ".control snapshot is empty");
                 snapshotBytes += code.Length + control.Length + c1.Length;
@@ -217,13 +248,21 @@ namespace S2A.DirectCompiler
             }
             else
             {
-                if (!stages.Any(s => s.IsVertex) || !stages.Any(s => s.IsFragment) || stages.Count != 2)
-                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ": first graphics contract is exactly vs+fs");
-                stages = stages.OrderBy(s => s.IsVertex ? 0 : 1).ToList();
+                // v1 接 VS+FS 或只有 VS。v2 也接几何，以及 VS 与成对细分阶段。
+                bool vsFs = stages.Count == 2 && stages.Any(s => s.IsVertex) && stages.Any(s => s.IsFragment);
+                bool vsOnly = stages.Count == 1 && stages[0].IsVertex;
+                bool vsGsFs = requestVersion == 2 && stages.Count == 3 && stages.Any(s => s.IsVertex) &&
+                              stages.Any(s => s.IsFragment) && stages.Any(s => s.Stage == "gs");
+                bool tess = requestVersion == 2 && stages.Any(s => s.IsVertex) &&
+                            stages.Any(s => s.Stage == "tcs") && stages.Any(s => s.Stage == "tes");
+                if (!vsFs && !vsOnly && !vsGsFs && !tess)
+                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ": graphics requires VS and paired TCS/TES when tessellating");
+                if (requestVersion == 1) stages = stages.OrderBy(s => s.IsVertex ? 0 : 1).ToList();
             }
             bool tf = JsonStrict.Bool(e, "transformFeedbackEnabled", where);
-            if (tf)
-                throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ".transformFeedbackEnabled is not implemented");
+            // 变换反馈：设备启用了 VK_EXT_transform_feedback 才编（各阶段从自己的控制段取布局，见 DirectGpuAccessor）；没启用照旧具名拒绝
+            if (tf && !profile.Caps.SupportsTransformFeedback)
+                throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ".transformFeedbackEnabled needs a device with VK_EXT_transform_feedback enabled");
 
             DirectGraphicsFacts graphics = kind == "graphics"
                 ? DirectGraphicsFacts.Parse(JsonStrict.Object(e, "graphicsState", where), where + ".graphicsState") : null;
@@ -265,8 +304,8 @@ namespace S2A.DirectCompiler
                     bufferLengths[slot] = length;
                 }
             }
-            int samplerLength = JsonStrict.Int(e, "samplerArrayLength", where, 1, 65536);
-            int textureLength = JsonStrict.Int(e, "textureArrayLength", where, 1, 65536);
+            int samplerLength = JsonStrict.Int(e, "samplerArrayLength", where, 1, 1048576);
+            int textureLength = JsonStrict.Int(e, "textureArrayLength", where, 1, 1048576);
             return new DirectProgram(kind, stages.ToArray(), graphics, compute, textures.ToArray(),
                 bufferLengths, samplerLength, textureLength, tf);
         }

@@ -35,6 +35,8 @@ int nvn_be_present_shutdown(void) {
         if (g_present_layer_resident && !g_m3) [g_q4 removeResidencySet:g_present_layer_resident.residencySet];
     }
     g_present_layer_resident = nil;
+    atomic_store_explicit(&g_present_out_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_present_out_h, 0, memory_order_relaxed);
     return 0;
 }
 static int session_wait_backend(void) {
@@ -43,6 +45,7 @@ static int session_wait_backend(void) {
     dispatch_group_t prefetch_done = dispatch_group_create();
     os_unfair_lock_lock(&g_shpre_mu);
     shq_mark(&g_shpre, prefetch_done); shq_mark(&g_shurg, prefetch_done);
+    for (int i = 0; i < PAIRPRE_LANES; i++) if (g_pairpre_q[i]) dispatch_group_async(prefetch_done, g_pairpre_q[i], ^{});   // 登记时先取拉取基础管线的四条道（nvn_be_pair_prefetch）：停时等预热的循环也看 g_shpre_stopping
     os_unfair_lock_unlock(&g_shpre_mu);
     if (dispatch_group_wait(prefetch_done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) return -ETIMEDOUT;
     // A guest submit returns only after publishing its encode records. No
@@ -84,20 +87,33 @@ static void session_resource_release(void *v) {
     CFRelease(v);
 }
 int nvn_be_drain_session(void) { return session_wait_backend(); }
-int nvn_be_shutdown_session(void) {
+// 销毁旧会话时经手的 Metal 对象（查表取出来的贴图、缓冲）有自动释放的引用，调用线程是长活的会话线程、没有自己的池：包一层，旧局的贴图当场放
+static int nvn_be_shutdown_session_body(void);
+int nvn_be_shutdown_session(void) { @autoreleasepool { return nvn_be_shutdown_session_body(); } }
+static int nvn_be_shutdown_session_body(void) {
     int e = session_wait_backend(); if (e) { MLOG("【红】重启：Metal 工作仍持有旧会话 (%d)", e); return e; }
     // Keep completed immutable shader loads in the device cache. This also
     // consumes the old prefetch handoff before its pipeline maps are cleared.
     warm_claim();
+    // 停在跨队列等待上的队列记录（事件地址在旧局游戏内存里、续点指着旧局命令流）随旧局走：留着的话新局 xq_ready 解引用旧事件地址、看门狗到点回放旧命令流
+    while (g_nxq) xq_drop(&g_xq[0]);
+    g_xq_cur = NULL; g_xq_unwind = 0; g_xq_nuc = g_xq_ucover = 0;
     pool_session_reset();   // before the owners below: its pins would keep what they remove resident
     // No callbacks can touch these objects now. Drop descriptors first, then
     // texture/program owners, then no-copy memory-pool buffers.
     for (int i = 0; i < g_ntreg; i++) {
         treg_t *t = &g_treg[i];
-        if (t->view) CFRelease(t->view); if (t->alt) CFRelease(t->alt);
+        if (t->view) CFRelease(t->view);
+        if (t->alt) CFRelease(t->alt);
+        if (t->t3) { res_remove((__bridge id)t->t3); CFRelease(t->t3); }   // t3: a 3D copy of its own (tex3d_prepare, #674), in the residency set
         if (t->ar) CFRelease(t->ar); if (t->im) CFRelease(t->im);
     }
     free(g_treg); g_treg = NULL; g_ntreg = g_tpool_n = 0;
+    // 「贴图序号 → 登记号」随登记表一起清：留着的话指向已释放的旧表（平时新一局序号一路往上不会撞；按快照恢复会把序号拨回快照时的值，撞上旧表项、链表越界写崩）
+    nvn_hm_clear(&g_treg_ser, NULL);
+    // 同理按贴图序号 / 上一局游戏内存建的：未压缩贴图 → 池、即时存档的贴图地址表与待写回表（新一局的池、贴图对象都是新的）
+    pthread_mutex_lock(&g_cpu_tex_mu); nvn_hm_clear(&g_cpu_unc, NULL); pthread_mutex_unlock(&g_cpu_tex_mu);
+    nvn_hm_clear(&g_snap_texaddr, NULL); nvn_hm_clear(&g_snap_ghost_pend, session_resource_release);   // 这些贴图读进来时登记进了常驻集（snap_al_load），只放引用的话常驻集还攥着，每回一次快照留一批
     for (int i = 0; i < g_nsreg; i++) if (g_sview[i]) CFRelease(g_sview[i]);
     free(g_sreg); free(g_sreg_ok); free(g_sview); free(g_srid);
     g_sreg = NULL; g_sreg_ok = NULL; g_sview = NULL; g_srid = NULL; g_nsreg = 0;
@@ -105,15 +121,30 @@ int nvn_be_shutdown_session(void) {
     nvn_hm_clear(&g_vc, vc_set_free);
     nvn_hm_clear(&g_by_serial, session_resource_release);
     nvn_hm_clear(&g_alias, session_resource_release);
-    nvn_hm_clear(&g_ghost, hm_rel);
+    nvn_hm_clear(&g_ghost, session_resource_release);   // 同 g_snap_ghost_pend：只剩这张表持有、进过常驻集的贴图（恢复放回的、已销毁序号的）也要出集
+    alias_pool_clear_locked();
+    for (int i = 0; i < SR_N; i++) rev_clear_locked(i);
     nvn_hm_clear(&g_alias_seen, NULL); nvn_hm_clear(&g_tex_live, NULL);
+    // 与上面几张同键的两张也清：共享存储「最后一次 GPU 写在几号栅栏」（号倒回后旧的大号让活着的渲染目标被判成「之后被覆盖」）、幽灵贴图的淘汰环（旧序号会把新局同序号的幽灵淘汰掉）
+    nvn_hm_clear(&g_alias_wrote, NULL); memset(g_ghost_ring, 0, sizeof g_ghost_ring); g_ghost_next = 0;
     pthread_mutex_lock(&g_gpw_mu);
     nvn_hm_clear(&g_gpw, free); nvn_hm_clear(&g_gpw_ser, free);
+    nvn_hm_clear(&g_gpw_own, free);   // 贴图序号 → GPU 写过的存储范围，同上两张（序号按快照拨回后会撞上旧项，CPU 写入不再重传）
     g_gpw_skips = 0; g_gpw_gen = 1; atomic_store(&g_gpw_nblk, 0);
     pthread_mutex_unlock(&g_gpw_mu);
+    // 「GPU 写过的池」按池对象地址记：新局同地址的池一上来就算写过，未压缩贴图不再按 CPU 内容重传。抬代数让每线程缓存失效
+    pthread_mutex_lock(&g_pool_gpuw_mu); nvn_hm_clear(&g_pool_gpuw, NULL); atomic_fetch_add(&g_pool_gpuw_gen, 1); atomic_store(&g_pool_gpuw_new, 0); pthread_mutex_unlock(&g_pool_gpuw_mu);
     free(g_gone); g_gone = NULL; g_gone_n = g_gone_cap = 0;
     if (g_alias_set) CFSetRemoveAllValues(g_alias_set);
+    for (uint32_t i = 0; i < g_tbuf_views.cap; i++) {
+        tbuf_view_free_entry(nvn_hm_val_at(&g_tbuf_views, i), 0);
+    }
+    nvn_hm_clear(&g_tbuf_views, NULL);
+    nvn_hm_clear(&g_tbuf_view_by_ptr, NULL);
+    if (g_tbuf_view_set) CFSetRemoveAllValues(g_tbuf_view_set);
+    ptba_session_reset();
     nvn_hm_clear(&g_cpu_tex, NULL);
+    ph_session_reset();
     // Atomic texture upgrades use the same serial/alias owners above. Their
     // weak usage registry and queued descriptor ids belong to this session.
     pthread_mutex_lock(&g_atomic_mu); g_atomic_images = nil; pthread_mutex_unlock(&g_atomic_mu);
@@ -123,17 +154,35 @@ int nvn_be_shutdown_session(void) {
     for (id<MTLBuffer> b in g_keep) res_remove(b);
     [g_keep removeAllObjects]; g_dead_pools = nil;
     free(g_pools); g_pools = NULL; g_npool = g_cap = g_pool_res_n = 0;
+    // 大池记录同池表一起清（11-21 D-Q349 等 8 份诊断，0.4.5 起的「-[__NSArrayM insertObject:atIndex:]: object cannot be nil」）：块表 chunk / full 存的是池表下标，
+    //   池表清空、新一局重新登记后，上一局的块表还指着那些下标。新一局查到同一段地址（大池地址每局多半相同）就拿旧下标去读新表：越界或撞上别的条目，
+    //   块加长时把那条的缓冲（空）塞进 old 数组，抛 ObjC 异常闪退。每份都是进程内重开之后的那一局。旧块缓冲在 old 里（强引用），清掉随会话放
+    for (int k = 0; k < g_nbig; k++) { for (id<MTLBuffer> ob in g_big[k].old) res_remove(ob); free(g_big[k].chunk); g_big[k].chunk = NULL; g_big[k].old = nil; }
+    g_nbig = 0;
+    // 原始池表的访问位（gslot：位 → 池表下标）同理：位图里旧局置的位留着，新局首次 gmem_scan 按旧下标取 g_pools[i]（没有边界判断）
+    g_gslot_hi = g_gslot_nfree = 0; if (g_gbits) memset(g_gbits.contents, 0, GSLOT_MAX / 8);
+    // 其余按旧局地址 / 栅栏号记的小表：地址兜底池的键（新局首次提交的 adhoc_drop 会把同键的新池注销）、条件渲染的已提交记录（号倒回后旧的大号一直算「没做完」、读 0）
+    //   与写过报告的地址表、见过的事件地址
+    g_adhoc_nk = 0; g_rc_nsubmitted = 0; free(g_rc_occ); g_rc_occ = NULL; g_rc_ocap = g_rc_on = 0; g_neva = 0;
     free(g_pidx); g_pidx = NULL; g_pidx_cap = g_pidx_ok = 0; g_plast = -1;
-    atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_reg_gen, 1); atomic_fetch_add(&g_ser_gen, 1);
+    for (int s = 0; s < GMEM_RECYCLE; s++) {
+        if (g_gmem_rec[s].buf) { res_remove(g_gmem_rec[s].buf); g_gmem_rec[s].buf = nil; }
+        g_gmem_rec[s].fence = 0; atomic_store(&g_gmem_rec[s].busy, 0);
+    }
+    if (g_gmem_buf && g_gmem_cur_slot < 0) res_remove(g_gmem_buf);
+    g_gmem_buf = nil; g_gmem_cpu = nil; g_gmem_gen = g_gmem_built_rgen = 0; g_gmem_cur_slot = -1; g_gmem_built_on = -1;
+    g_last_end_relaxed = 0; g_game_barrier = 0; main_barrier_reset();
+    atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_add(&g_gmem_pgen, 1); atomic_fetch_add(&g_reg_gen, 1); atomic_fetch_add(&g_ser_gen, 1);
     // Keys for these caches include program/guest buffer identity. Reuse only
     // the compiled shader cache (its keys are content hashes).
     nvn_hm_clear(&g_pso, hm_rel); nvn_hm_clear(&g_cps, hm_rel);
     if (g_mtk_group) dispatch_group_wait(g_mtk_group, DISPATCH_TIME_FOREVER);   // task / mesh pipelines (nvn_geometry.inc mtk_pso): the background builds write the map
-    os_unfair_lock_lock(&g_pso_mtk_lock); nvn_hm_clear(&g_pso_mtk, hm_rel); os_unfair_lock_unlock(&g_pso_mtk_lock);
+    mtk_scratch_reset();
+    os_unfair_lock_lock(&g_pso_mtk_lock); nvn_hm_clear(&g_pso_mtk, hm_rel); atomic_store(&g_pb_mtk, 0); os_unfair_lock_unlock(&g_pso_mtk_lock);   // g_pb_mtk: 网格管线条数（管线额度 ⑦）
     nvn_hm_clear(&g_pso_fail, hm_rel); nvn_hm_clear(&g_pso_retry, hm_rel);
-    nvn_hm_clear(&g_ir, free); nvn_hm_clear(&g_rt_seen, NULL); nvn_hm_clear(&g_rt_seen_mem, NULL); nvn_hm_clear(&g_rt_fresh, NULL);
+    ir_clear(); nvn_hm_clear(&g_rt_seen, NULL); nvn_hm_clear(&g_rt_seen_mem, NULL); nvn_hm_clear(&g_rt_fresh, NULL);
     g_rt_history_frame = 0; g_rt_history_valid = 0;
-    for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].ps = nil; g_pp[i].used = g_pp[i].done = g_pp[i].late = 0; }
+    for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].ps = nil; g_pp[i].used = g_pp[i].done = g_pp[i].stuck = 0; }
     g_geo_program = nil; g_pso_fsfn = nil; g_pso_lmap = NULL;
     g_prog_last = nil; g_prog_last_ptr = NULL; g_prog_last_serial = g_prog_last_gen = 0;
     memset(&g_bind_cache, 0, sizeof g_bind_cache);
@@ -157,6 +206,8 @@ int nvn_be_shutdown_session(void) {
     free(g_post); g_post = NULL; g_npost = g_postcap = 0;
     for (int i = 0; i < 8; i++) { g_bcrt_sh[i] = nil; g_bcrt_buf[i] = nil; g_ms_att[i] = nil; g_ts_att[i] = nil; }
     for (int i = 0; i < 4; i++) { g_fb_src[i] = nil; g_fb_use[i] = nil; g_fb_rid[i] = 0; }
+    dsnap_stale();
+    for (int i = 0; i < DSNAP_CACHE; i++) { g_dsnap_cache[i].snap = nil; g_dsnap_cache[i].use = nil; g_dsnap_cache[i].src = nil; g_dsnap_cache[i].base = nil; }
     g_nbcrt = g_ms_na = g_ts_na = g_fb_n = 0;
     g_vt_valid = 0; memset(g_vt_addr, 0, sizeof g_vt_addr); memset(g_args_dirty, 1, sizeof g_args_dirty);
     g_args_reg_seen = g_args_dirty_seen = 0; g_c0_dim_buf = nil;
@@ -178,6 +229,7 @@ int nvn_be_shutdown_session(void) {
     for (NvArena *a in g_sub_arenas) res_remove(a->buf);
     g_cur_arena = nil; g_sub_arenas = nil; g_arenas = nil;
     size_abi_reset(); g_wd_rs_gpu = 0; g_wd_rs_data = NULL;
+    g_rs = -1; atomic_store(&g_rs_over, 0);   // 内部分辨率的比例：下一局按当时的 S2A_RES_SCALE 重读。只在第一次用时读一次，同一进程里改了设置重启游戏，直连层还按上一局的比例画（iOS 进程内重启会重写环境变量）
     res_remove(g_ubs_buf); g_ubs_buf = nil; g_ubs_off = g_ubs_size = 0;
     pthread_mutex_lock(&g_rb_mu);
     while (g_rb_free) { rec_blk *b = g_rb_free; g_rb_free = b->next; free(b); }
@@ -189,6 +241,7 @@ int nvn_be_shutdown_session(void) {
     memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_gpu, 0, sizeof g_wd_gpu);
     memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 0, sizeof g_wd_had); memset(g_wd_viewm, 0, sizeof g_wd_viewm);
     g_wd = -1; g_wd_sh = g_wd_sh_push = g_wd_nt = g_wd_npr = g_wd_npr_arm = 0;
+    memset(g_wd_t, 0, sizeof g_wd_t); memset(g_wd_s3d, 0, sizeof g_wd_s3d); g_wd_s3d_n = 0;   // 表本身也清（上一行只清了条数）：按贴图序号查，同序号同尺寸直接返回旧局的值、不向新的宽屏核心会话登记
     g_wd_c0 = 0; g_wd_d0 = ~0ull; g_wd_fskey = "-";
     // All prefetch producers are drained. Compiled code stays resident, but
     // widening ids and the first-use recording bit belong to the retired run.
@@ -197,7 +250,7 @@ int nvn_be_shutdown_session(void) {
     os_unfair_lock_unlock(&g_shader_lock);
     NSMutableSet<NSString *> *cached_prefetch = [NSMutableSet set];
     int depth_zero = atomic_load(&g_depth_zero);
-    pthread_mutex_lock(&g_rmu);
+    rmu_lock();
     for (NvShader *sh in shaders.allValues) {
         sh->wsh = 0; sh->s_rec = 0;
         if (sh->size_abi) { sh->ab_buf = nil; sh->ab_gpu = sh->ab_size_sub = 0; }
@@ -210,7 +263,7 @@ int nvn_be_shutdown_session(void) {
         if (st >= 0 && st != 2 && shaders[shader_identity(key, st, 0, depth_zero)] == sh)
             [cached_prefetch addObject:hash];
     }
-    pthread_mutex_unlock(&g_rmu);
+    rmu_unlock();
     os_unfair_lock_lock(&g_shpre_mu);
     // Previously skipped cold keys may now be available. Already cached
     // libraries need no second background load just because a run restarted.
@@ -247,5 +300,5 @@ void nvn_be_begin_session(void) {
     atomic_store(&g_shpre_stopping, 0);
     os_unfair_lock_unlock(&g_shpre_mu);
     atomic_store(&g_link_stop, 0); atomic_store(&g_present_discard, 0);
-    const char *e = getenv("DM_PRESENT_LINK"); g_dm_present_link = e ? atoi(e) : 1;
+    g_dm_present_link = present_link_from_env();   // 同 mtl_init：补帧开着时不起显示链（120 档补丁除外），每局开头不再只按 DM_PRESENT_LINK 缺省 1
 }

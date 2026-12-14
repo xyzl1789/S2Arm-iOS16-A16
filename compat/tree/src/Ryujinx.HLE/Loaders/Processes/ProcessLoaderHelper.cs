@@ -97,7 +97,34 @@ namespace Ryujinx.HLE.Loaders.Processes
         {
             Logger.Info?.Print(LogClass.Application, "Ensuring required savedata exists.");
 
+            // S2Arm（D-6BQ7）：存档属主按本程序访问控制许可的来（S2AHooks.SaveDataOwner）。改的是副本，游戏读到的控制数据不变
+            if (S2AHooks.SaveDataOwner != null && !LibHac.Common.Utilities.IsZeros(applicationControlProperty.ByteSpan))
+            {
+                ulong owner = S2AHooks.SaveDataOwner(applicationControlProperty.Value.SaveDataOwnerId);
+                if (owner != applicationControlProperty.Value.SaveDataOwnerId)
+                {
+                    var owned = new BlitStruct<ApplicationControlProperty>(1);
+                    applicationControlProperty.ByteSpan.CopyTo(owned.ByteSpan);
+                    owned.Value.SaveDataOwnerId = owner;
+                    applicationControlProperty = owned;
+                }
+            }
+
             ref ApplicationControlProperty control = ref applicationControlProperty.Value;
+
+            // S2Arm: 控制数据有标题、却一个存档尺寸都没写（某款 Switch 2 游戏导入后固定段全零：0x3000 起全是 0）也按「没有」补账号存档，
+            //   不然游戏开存档拿到 2002-1002 自己中止、起局黑屏退回（标题等其余字段照用这份，只补存档字段；已出过包的玩家新壳起局即好，不用重出包）
+            if (!LibHac.Common.Utilities.IsZeros(applicationControlProperty.ByteSpan) && control.UserAccountSaveDataSize == 0 && control.DeviceSaveDataSize == 0)
+            {
+                var filled = new BlitStruct<ApplicationControlProperty>(1);
+                applicationControlProperty.ByteSpan.CopyTo(filled.ByteSpan);
+                control = ref filled.Value;
+                control.UserAccountSaveDataSize = 0x08000000;
+                control.UserAccountSaveDataJournalSize = 0x04000000;
+                if (control.SaveDataOwnerId == 0) control.SaveDataOwnerId = applicationId.Value;
+
+                Logger.Warning?.Print(LogClass.Application, $"[S2A 存档] 控制数据没声明任何存档尺寸，按账号存档 128 MB 补（存档归属号 {control.SaveDataOwnerId:x16}）");
+            }
 
             if (LibHac.Common.Utilities.IsZeros(applicationControlProperty.ByteSpan))
             {
@@ -126,6 +153,19 @@ namespace Ryujinx.HLE.Loaders.Processes
             if (resultCode.IsFailure())
             {
                 Logger.Error?.Print(LogClass.Application, $"Error calling EnsureApplicationSaveData. Result code {resultCode.ToStringWithName()}");
+                return resultCode;
+            }
+
+            if (S2AHooks.CreateLocalPlayer == null) return resultCode;
+            foreach (var profile in device.System.AccountManager.GetAllUsers())
+            {
+                if (profile.UserId == device.System.AccountManager.LastOpenedUser.UserId) continue;
+                Uid otherUid = profile.UserId.ToLibHacUid();
+                LibHac.Result otherRes = device.System.LibHacHorizonManager.RyujinxClient.Fs.EnsureApplicationSaveData(out _, applicationId, in control, in otherUid);
+                if (otherRes.IsFailure())
+                {
+                    Logger.Warning?.Print(LogClass.Application, $"Error calling EnsureApplicationSaveData for secondary user {profile.UserId}. Result code {otherRes.ToStringWithName()}");
+                }
             }
 
             return resultCode;

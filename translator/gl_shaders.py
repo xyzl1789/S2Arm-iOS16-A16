@@ -23,14 +23,19 @@
 #   no source at all (GameMaker puts its GLSL together at run time): only the table header, no library; the host translates what it meets at run time (gl_prog.m)
 # Table rows: key <TAB> stage (vert / frag) <TAB> fields, space-separated (a key can have a row per stage):
 #   a:<name>=<slot>:<type>                       a vertex input, [[attribute(slot)]]
-#   u:<name>=<offset>:<type>:<count>:<stride>    a member of the default uniform block (count 0 = not an array); a struct member (not an array of structs) is
-#                                                spread into its members as GL names them, <name>.<member>, offset from the block's start
+#   u:<name>=<offset>:<type>:<count>:<stride>    a member of the default uniform block (count 0 = not an array); a struct member is spread into its
+#                                                members as GL names them, <name>.<member>, offset from the block's start; a one-dimensional sized
+#                                                array of structs is spread per element, <name>[i].<member>, at offset + i × array stride
 #   b:<slot>:<size>                              the default uniform block: its buffer slot and size in bytes
+#   B:<block>=<slot>:<size>                      a named uniform block (uniform Block { … }): its buffer slot and size in bytes
+#   m:<block>:<name>=<offset>:<type>:<count>:<stride>   a member of the named block <block>, spread as u: is; <name> as GL reports it: <block>.<member>
+#                                                when the block has an instance name, <member> when not (old hosts skip m:, they only read reflection queries)
 #   t:<name>=<slot>:<type>[:<count>]             a combined sampler: texture and sampler slot; an array of count (> 1) takes slots slot … slot + count − 1 (ABI 2)
 #   o:<name>=<location>                          a fragment output, [[color(location)]]
 #   D                                            the fragment shader writes gl_FragDepth (Metal needs a depth attachment for it; the GL layer attaches a scratch one when the target has none)
 # <TAB> where it came from
 # Usage: gl_shaders.py <input path>... <out dir> [--ios <dir>]   (input paths: the RomFS, the main NSO, capture folders)
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import argparse
 import concurrent.futures as cf
 import hashlib
@@ -53,8 +58,10 @@ import mbundle
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "graphics/tools"))
 from glsl.normalize import resources as normalize_resources
-from spirv_msl import SLOT_CLASS, metal_cmd
+from spirv_msl import SLOT_CLASS, metal_cmd, metal_run
 from spirv_msl import translate as spirv_to_msl
+sys.path.append(str(Path(__file__).resolve().parents[1] / "graphics/nvn/ios/tools"))
+from ios_metal import IOS16, IOS_FLAGS
 
 GL_LIB_ABI = 3   # = graphics/nvn/gfx/gl/gl_lib.h S2A_GL_LIB_ABI（3：MSL 3.1，审计 #1534 P1-66）：表格式 / 槽位 / 翻译选项改了两边一起加 1（2：采样器数组 t:<名>=<槽>:<类型>:<个数>，11-03 火影羁绊 Scaleform）
 VEC_TYPES = {'float', 'vec2', 'vec3', 'vec4', 'int', 'ivec2', 'ivec3', 'ivec4', 'uint', 'uvec2', 'uvec3', 'uvec4', 'bool', 'mat2', 'mat3', 'mat4'}
@@ -95,14 +102,14 @@ def rel(p, r):   # 表里来源列一律 / 分隔（Windows 出包机上 relpath
 def sources(roots):
     """(source bytes, stage or None, where) for every shader in the input paths"""
     for r in roots:
-        if os.path.isfile(r):
+        if os.path.isfile(r):   # 单个文件（exefs/main）照旧；RomFS 目录或镜像 romfs.std 走下面 romfs_list
             with open(r, 'rb') as f: head = f.read(4)
             if head == b'NSO0':
                 for k, s in enumerate(nso_strings(r)): yield s, None, f'{os.path.basename(r)}#{k}'
             elif stage_of(r) or any_stage(r):
                 yield text_of(open(r, 'rb').read()), stage_of(r), os.path.basename(r)
             continue
-        if not os.path.isdir(r):
+        if not romfs_list.is_dir(r):   # 同 os.path.isdir；RomFS 不落散文件时 romfs/ 不在、旁边有 romfs.std 也算
             raise ValueError(f'输入路径不存在：{r}')
         for d, _, fs in romfs_list.walk(r):
             for fn in sorted(fs):
@@ -110,7 +117,7 @@ def sources(roots):
                 if fn.endswith('.mvgl'):
                     try: a = mvgl.Archive(p)
                     except ValueError:
-                        with open(p, 'rb') as probe:
+                        with romfs_list.open_file(p) as probe:
                             if probe.read(4) == b'AFS2': continue
                         raise
                     for nm in sorted(a.files):
@@ -124,21 +131,43 @@ def sources(roots):
                         st = 'vert' if nm.endswith('_v.shader') else 'frag' if nm.endswith('_f.shader') else None
                         yield text_of(b.read(nm)), st, f'/{rel(p, r)}:{nm}'
                 elif stage_of(fn) or any_stage(fn):
-                    yield text_of(open(p, 'rb').read()), stage_of(fn), '/' + rel(p, r)
+                    yield text_of(romfs_list.read_file(p)), stage_of(fn), '/' + rel(p, r)
 
 # GLSL 改写层（graphics/nvn/gfx/gl/gl_glsl_es.c）：离线链与宿主运行时兜底共用一份 C 实现；这里每个进程编一次它的命令行入口（S2A_GLSL_ES_MAIN），逐支调用
 ES_SRC = Path(__file__).resolve().parents[1] / "graphics/nvn/gfx/gl" / "gl_glsl_es.c"
 _es_lock, _es_bin = threading.Lock(), None
 
 
+def es_name():
+    """改写工具的文件名（按 gl_glsl_es.c 源码哈希）：现编与启动器预编件同名，源码一改就对不上、不会用旧件"""
+    h = hashlib.sha1(ES_SRC.read_bytes()).hexdigest()[:12]
+    return f"glsl_es-{h}" + (".exe" if os.name == "nt" else "")   # Windows：不带 .exe 起不来
+
+
+def es_prebuilt():
+    """启动器随发版预编的改写工具（S2A_PREBUILT_TOOLS/codecs/<es_name>，launchers/windows/bundle_prepare_win.py）：在就用，不现编、不要编译器。
+    #852：Windows 玩家机没有 C 编译器，原先每支都现编失败、离线库只剩表头，OpenGL 款全部落到运行时现编"""
+    tools = os.environ.get("S2A_PREBUILT_TOOLS")
+    p = Path(tools) / "codecs" / es_name() if tools else None
+    return p if p and p.is_file() else None
+
+
 def es_tool():
     global _es_bin
     with _es_lock:
         if _es_bin is None:
+            pre = es_prebuilt()
+            if pre:
+                _es_bin = pre
+                return _es_bin
             d = tempfile.mkdtemp(prefix="glsl-es-")
             atexit.register(shutil.rmtree, d, True)
-            exe = Path(d) / ("glsl_es.exe" if os.name == "nt" else "glsl_es")   # Windows：不带 .exe 起不来
-            run([os.environ.get("CC", "cc"), "-O2", "-DS2A_GLSL_ES_MAIN", ES_SRC, "-o", exe])
+            exe = Path(d) / es_name()
+            cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or "cc"   # 同 nxfmt：Windows 发版机只有 clang
+            try:
+                run([cc, "-O2", "-DS2A_GLSL_ES_MAIN", ES_SRC, "-o", exe])
+            except OSError as e:   # 找不到编译器：说清缺什么（原先只有一句 FileNotFoundError，逐支报红）
+                raise ValueError(f"GLSL 改写工具编不出：没有 C 编译器 {cc}（{e.strerror}），也没有启动器预编件 S2A_PREBUILT_TOOLS/codecs/{es_name()}") from e
             _es_bin = exe
     return _es_bin
 
@@ -154,11 +183,56 @@ def es(args, data):
 def glsl_type(t, refl):
     return refl['types'][t]['name'] if t in refl.get('types', {}) else t
 
+
+def block_members(reflection, block_type, tag, prefix, unsupported):
+    """一个统一块的成员 → <tag><GL 名>=<偏移>:<类型>:<数组长，0 = 非数组>:<数组步长> 字段（默认块 tag = "u:"，命名块 tag = "m:<块名>:"；
+    graphics/nvn/gfx/gl/gl_xlate.c ubo_members 同口径）。prefix：GL 名前缀（命名块有实例名时是「块名.」）。
+    接不上的类型 / 数组：unsupported 是列表就记进去（默认块：整支不进库），是 None 就跳过（命名块的成员只供反射查询，数据在游戏的缓冲里，不因此丢整支）"""
+    fields = []
+    members = [(member, prefix, 0) for member in reflection["types"][block_type]["members"]]
+    while members:
+        member, prefix, base = members.pop(0)
+        name, dimensions = prefix + member["name"], member.get("array", [])
+        # 结构体成员（不是数组的）按 GL 命名展开成「名字.成员」，偏移加上结构体自己的偏移（GameMaker 内置着色器的 uniform LightEnv u_LightEnv）；
+        #   展开的成员排在原位、按声明序（graphics/nvn/gfx/gl/gl_xlate.c 同口径）
+        if member["type"] in reflection.get("types", {}) and not dimensions:
+            members[0:0] = [(sub, name + ".", base + member["offset"]) for sub in reflection["types"][member["type"]]["members"]]
+            continue
+        # 一维、定长的结构体数组逐元素展开成「名字[i].成员」，第 i 个元素偏移 = 数组偏移 + i × 数组步长（gl_xlate.c 同口径）
+        if member["type"] in reflection.get("types", {}) and len(dimensions) == 1 and dimensions[0] and member.get("array_stride"):
+            members[0:0] = [(sub, f"{name}[{i}].", base + member["offset"] + i * member["array_stride"])
+                            for i in range(dimensions[0]) for sub in reflection["types"][member["type"]]["members"]]
+            continue
+        ty = glsl_type(member["type"], reflection)
+        if ty not in VEC_TYPES or len(dimensions) > 1 or any(not n for n in dimensions):
+            if unsupported is not None:
+                unsupported.append(f"普通 uniform {name}：类型 / 数组尚未接入运行时")
+            continue
+        fields.append(
+            f"{tag}{name}={base + member['offset']}:{ty}:{dimensions[0] if dimensions else 0}:{member.get('array_stride', 0)}"
+        )
+    return fields
+
+def _text(data):
+    """子进程输出按 UTF-8 解、解不开的字节换成替代符。不用 text=True：那是按系统代码页解（中文 Windows 是 GBK），工具吐出 UTF-8 或游戏着色器里的
+    日文注释就解不开，Windows 上读输出的线程出错后 stdout / stderr 变成 None，失败时拼原因先抛 TypeError，真原因丢掉（D-TCA9 Windows 0.6.7 出包）"""
+    return (data or b"").decode("utf-8", errors="replace")
+
+
 def run(command):
-    result = subprocess.run([str(arg) for arg in command], capture_output=True, text=True, timeout=120)
+    result = subprocess.run([str(arg) for arg in command], capture_output=True, timeout=120)
+    out, err = _text(result.stdout), _text(result.stderr)
     if result.returncode:
-        raise ValueError((result.stdout + result.stderr).strip())
-    return result.stdout
+        raise ValueError((out + err).strip())
+    return out
+
+
+def gl_msl(spv, tmp, key, function, ios16=False):
+    return spirv_to_msl(
+        str(spv), tmp, tmp, stages=("vert", "frag", "comp"), key=key,
+        entry_name=function, flip_vert_y=False, fixup_clipspace=True,
+        varying_names=True, dual_source=False, texture_1d_as_2d=False, ios16=ios16,
+    )
 
 
 def translate(src, stage, key, tmp):
@@ -193,24 +267,16 @@ def translate(src, stage, key, tmp):
     reflection = json.loads(run(["spirv-cross", spv, "--reflect"]))
     varyings = reflection.get("outputs" if stage == "vert" else "inputs", [])
     if stage in ("vert", "frag"):
+        # 按名配对（gl_xlate.c 同口径）：SPIRV-Cross 把矩阵拆成按列「名字_0 / _1 …」、一维数组拆成「名字_0 / _1 …」、结构体拆成「名字_成员」，
+        #   两个阶段由同一个 GL 名字得出同一串，下面 varying_names 改成 [[user(<拆后的名字>)]] 后照样按名配上（D-RHP9 / D-R5PY 都是矩阵）；
+        #   Metal 收不了的只有矩阵数组 / 结构体数组 / 多维数组（多维与结构体数组 ES 本就编不出）
         for item in varyings:
-            if item.get("array") or item["type"].startswith(("_", "mat")):
-                raise ValueError(f"varying {item['name']}：数组 / 接口块 / 矩阵尚未接入按名链接")
+            dims = item.get("array") or []
+            if len(dims) > 1 or (dims and item["type"].startswith(("_", "mat"))):
+                raise ValueError(f"varying {item['name']}：矩阵数组 / 结构体数组 / 多维数组，Metal 阶段输入输出收不了")
     mapping = normalize_resources(spv, reflection)
     function = f"gl_{key}_{stage[0]}"
-    row = spirv_to_msl(
-        str(spv),
-        tmp,
-        tmp,
-        stages=("vert", "frag", "comp"),
-        key=key,
-        entry_name=function,
-        flip_vert_y=False,
-        fixup_clipspace=True,
-        varying_names=True,
-        dual_source=False,
-        texture_1d_as_2d=False,
-    )
+    row = gl_msl(spv, tmp, key, function)
     if isinstance(row, str):
         raise ValueError(row)
     slots = {}
@@ -250,24 +316,13 @@ def translate(src, stage, key, tmp):
             and reflection["types"][resource["type"]]["name"] == "gl_DefaultUniformBlock"
         ):
             fields.append(f"b:{slot}:{resource['block_size']}")
-            members = [(member, "", 0) for member in reflection["types"][resource["type"]]["members"]]
-            while members:
-                member, prefix, base = members.pop(0)
-                name, dimensions = prefix + member["name"], member.get("array", [])
-                # 结构体成员（不是数组的）按 GL 命名展开成「名字.成员」，偏移加上结构体自己的偏移（GameMaker 内置着色器的 uniform LightEnv u_LightEnv）；
-                #   展开的成员排在原位、按声明序（graphics/nvn/gfx/gl/gl_xlate.c 同口径）
-                if member["type"] in reflection.get("types", {}) and not dimensions:
-                    members[0:0] = [(sub, name + ".", base + member["offset"]) for sub in reflection["types"][member["type"]]["members"]]
-                    continue
-                ty = glsl_type(member["type"], reflection)
-                if ty not in VEC_TYPES or len(dimensions) > 1 or any(not n for n in dimensions):
-                    unsupported.append(f"普通 uniform {name}：类型 / 数组尚未接入运行时")
-                    continue
-                fields.append(
-                    f"u:{name}={base + member['offset']}:{ty}:{dimensions[0] if dimensions else 0}:{member.get('array_stride', 0)}"
-                )
+            fields += block_members(reflection, resource["type"], "u:", "", unsupported)
         elif category == "ubos" and count == 1:   # 命名统一块（GLSL uniform Block { … }）：数据在游戏的缓冲里，绘制时按 glUniformBlockBinding 的绑定点取（FINAL FANTASY VII 的 BlockVertex / BlockFragment）
-            fields.append(f"B:{reflection['types'][resource['type']]['name']}={slot}:{resource['block_size']}")
+            block = reflection["types"][resource["type"]]["name"]
+            fields.append(f"B:{block}={slot}:{resource['block_size']}")
+            # 成员反射（m:）：引擎按 glGetActiveUniformBlockiv / glGetActiveUniformsiv 找块、找成员偏移后才 glUniformBlockBinding + glBindBufferBase
+            #   （#2283 一款塔防游戏 010013E02116C000：查不到块就不绑缓冲，每笔都因绑定点上没缓冲被丢、整局黑屏）。GL 成员名：有实例名报「块名.成员」、没有报「成员」
+            fields += block_members(reflection, resource["type"], f"m:{block}:", f"{block}." if resource.get("instance") else "", None)
         elif category == "textures":   # 采样器数组（Scaleform 的 uniform sampler2D tex[2]）：Metal 占连续 count 个纹理 / 采样器槽
             fields.append(f"t:{resource['name']}={slot}:{resource['type']}" + (f":{count}" if count > 1 else ""))
         else:
@@ -285,8 +340,16 @@ def translate(src, stage, key, tmp):
     )
 
 
+TEMPLATE_LINE = re.compile(rb"^[ \t]*#[ \t]*line[ \t]+(?![0-9])", re.M)
+
+
 def one(task, temp, components):
     index, (src, stage, where) = task
+    # 引擎模板（#852：散 .glsl 里顶点 / 片元同装一个文件、「#line ....」占位，引擎运行时拆开、填行号再交 glShaderSource）：#line 后面不是数字的源码
+    #   任何驱动都不收，游戏交给驱动的一定是改过的文本，按文件原文算的键永远对不上运行时，离线出了也是死条目。同没有 main 的片段（#518）记跳过、不计失败；
+    #   运行时收到的完整源码由宿主首遇现编
+    if TEMPLATE_LINE.search(src):
+        return [], [], 1
     work = Path(temp) / f"source-{index}"
     work.mkdir()
     key, rows, errors = hashlib.sha256(src).hexdigest()[:16], [], []
@@ -307,30 +370,52 @@ def one(task, temp, components):
     if not rows and len(errors) == 2:
         compiled = [e for e in errors if "SPIR-V is not generated" not in e and "ERROR:" not in e]
         if compiled: errors = compiled[:1]
-    return rows, [] if rows else errors
+    # 每个试过的阶段都只卡在 glslang 链接「Missing entry point」：源码里没有 main，不是一支完整着色器，而是引擎运行时拼接用的片段
+    #   （main 里的公共头「#version … precision …」、包含文件；#518 0100BB400B276000 main#0）。离线翻不出也不该翻，记跳过；
+    #   游戏运行时拼成的完整源码由宿主首遇现编（gl_prog.m）。只认这一种原因，别的编译错照旧计失败
+    if not rows and errors and all("Missing entry point" in e for e in errors):
+        return [], [], 1
+    return rows, [] if rows else errors, 0
+
+
+def metal(command, temp):
+    """Metal 编译器：Windows 上按相对 temp 的路径交给编译器（spirv_msl.metal_run：空格会被再拆开、非 ASCII 打不开）"""
+    result = metal_run([str(arg) for arg in command], temp, capture_output=True, timeout=120)
+    out, err = _text(result.stdout), _text(result.stderr)
+    if result.returncode:
+        raise ValueError((out + err).strip())
+    return out
 
 
 def compile_msl(task, temp):
     identity, row, sdk, extra = task
     air = Path(temp) / f"{row['function']}.{sdk}.air"
     try:
-        run(metal_cmd(sdk, "metal", "-c", "-fpreserve-invariance", *extra, row["msl"], "-o", air))
+        msl = row["msl"]
+        if IOS16 and sdk == "iphoneos":
+            # 共用规范化的 SPIR-V，MSL 单独生成。失败只影响 iPhone 这一支。
+            result = gl_msl(row["spv"], str(Path(row["spv"]).parent), row["key"], row["function"], ios16=True)
+            if isinstance(result, str):
+                raise ValueError(result)
+            msl = result[3][0]
+        metal(metal_cmd(sdk, "metal", "-c", "-fpreserve-invariance", *extra, msl, "-o", air), temp)
         return identity, sdk, str(air), None
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, subprocess.SubprocessError, SystemExit) as exc:
         return identity, sdk, None, f"{row['source']} [{sdk}]: {exc}"
 
 
 def library(airs, destination, sdk):
     path = Path(destination) / f"gl_shaders.{sdk}.metallib"
-    run(metal_cmd(sdk, "metallib", *airs, "-o", path))
+    metal(metal_cmd(sdk, "metallib", *airs, "-o", path), destination)
     return path
 
 
 def tool_version(command):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(command, capture_output=True, timeout=120)
+    out, err = _text(result.stdout), _text(result.stderr)
     if result.returncode:
-        raise ValueError((result.stdout + result.stderr).strip())
-    return " ".join((result.stdout + result.stderr).split())
+        raise ValueError((out + err).strip())
+    return " ".join((out + err).split())
 
 
 def table_header():
@@ -338,6 +423,7 @@ def table_header():
         f"# s2arm-gl-lib {GL_LIB_ABI}",
         "# GL shaders: key = sha256(GLSL source before NUL)[:16]; functions gl_<key>_v / gl_<key>_f; "
         "a: vertex inputs, u: default uniform members (offset:type:count:stride), b: block (slot:size), "
+        "B: named block (name=slot:size), m: named block members (block:name=offset:type:count:stride), "
         "t: combined samplers (slot:type[:count]), o: fragment outputs",
         "# "
         + tool_version([os.environ.get("GLSLANG", "glslangValidator"), "--version"])
@@ -397,7 +483,7 @@ def main():
         help="只验证阶段组件，不出运行时 GL 表；允许计算 / UBO / SSBO",
     )
     parser.add_argument(
-        "-j", "--jobs", type=int, default=os.cpu_count() or 1, help="并行翻译与 Metal 编译数量"
+        "-j", "--jobs", type=int, default=cores(), help="并行翻译与 Metal 编译数量"
     )
     args = parser.parse_args()
     if len(args.paths) < 2 or args.jobs < 1:
@@ -422,7 +508,7 @@ def main():
                 (
                     args.ios / subdir,
                     "iphoneos",
-                    ["-mios-version-min=18.0", "-fmetal-math-mode=relaxed"],
+                    IOS_FLAGS,
                 )
             )
         if len({path.resolve() for path, _, _ in destinations}) != len(destinations):
@@ -447,7 +533,8 @@ def main():
                     pool.map(lambda task: one(task, temp, args.components_only), enumerate(items))
                 )
             rows = {}
-            for candidates, errors in translated:
+            skipped = sum(skip for _, _, skip in translated)
+            for candidates, errors, _ in translated:
                 if errors:
                     failed.append("\n".join(errors))
                 for row in candidates:
@@ -459,21 +546,27 @@ def main():
             ]
             with cf.ThreadPoolExecutor(args.jobs) as pool:
                 compiled = list(pool.map(lambda task: compile_msl(task, temp), tasks))
-            bad, airs = set(), {}
+            # 每个目标各记各的编不过（审计 P1-176：原先按着色器身份共用一份，Mac 编不过的支 iOS 编得过也不收）；
+            #   汇总行「失败」= 至少一个目标编不过的支（每支只记一次原话），「成功」= 至少一个目标编成的支
+            bad = {sdk: set() for _, sdk, _ in destinations}
+            airs, reported = {}, set()
             for identity, sdk, air, error in compiled:
                 if error:
-                    if identity not in bad:
+                    if identity not in reported:
                         failed.append(error)
-                    bad.add(identity)
+                    reported.add(identity)
+                    bad[sdk].add(identity)
                 else:
                     airs[identity, sdk] = air
-            rows = {identity: row for identity, row in rows.items() if identity not in bad}
+            mine = {sdk: {identity: row for identity, row in rows.items() if identity not in bad[sdk]} for _, sdk, _ in destinations}
+            rows = {identity: row for identity, row in rows.items() if any(identity in m for m in mine.values())}
             for error in failed:
                 print("[RED] " + error, file=sys.stderr)
             report = {
                 "schema_version": 1,
                 "runtime_table": not args.components_only,
                 "failed": len(failed),
+                "skipped": skipped,
                 "errors": failed,
                 "shaders": [],
             }
@@ -486,28 +579,45 @@ def main():
             (diagnostics / "gl_shaders.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
             )
+            if not rows and not failed and not args.components_only:
+                # 只有跳过的片段：同离线一支没有，只出表头、全部运行时首遇现编
+                write_empty(destinations)
+                print(f"GLSL 汇总：成功 0、失败 0、跳过 {skipped}")
+                return 0
             if not rows:
-                clear_products(destinations)
-                print(f"GLSL 汇总：成功 0、失败 {len(failed)}、跳过 0")
-                return 1
-            table = table_header()
-            table += [
-                f"{key}\t{stage}\t{' '.join(row['fields'])}\t{row['source']}"
-                for (key, stage), row in sorted(rows.items())
-            ]
-            libraries = [
-                (library([airs[identity, sdk] for identity in rows], temp, sdk), destination)
-                for destination, sdk, _ in destinations
-            ]
-            for compiled_lib, destination in libraries:
+                if args.components_only:
+                    clear_products(destinations)
+                    print(f"GLSL 汇总：成功 0、失败 {len(failed)}、跳过 {skipped}")
+                    return 1
+                # 一支都没译成（v0.3.1 拿不准不停；#702 原先整款停）：同离线一支没有，只出表头、全部运行时首遇现编；失败数留在汇总行，direct_lib.py 记降级
+                write_empty(destinations)
+                print(f"【黄】GLSL 离线一支没译成（{len(failed)} 支失败，见上方 [RED]），只出表头、运行时首遇现编", file=sys.stderr)
+                print(f"GLSL 汇总：成功 0、失败 {len(failed)}、跳过 {skipped}")
+                return 0
+            for destination, sdk, extra in destinations:
+                own = mine[sdk]
+                if not own:   # 这个目标一支不剩：只这个目标出表头（另一个目标已编成的库照出）
+                    if args.components_only:
+                        clear_products([(destination, sdk, extra)])
+                    else:
+                        write_empty([(destination, sdk, extra)])
+                    print(f"{sdk}: 0 shaders after dropping the ones this target cannot compile ({len(bad[sdk])}), table header only → {destination}/gl_shaders.tsv")
+                    continue
+                table = table_header()
+                table += [
+                    f"{key}\t{stage}\t{' '.join(row['fields'])}\t{row['source']}"
+                    for (key, stage), row in sorted(own.items())
+                ]
                 write_product(
-                    compiled_lib,
+                    library([airs[identity, sdk] for identity in own], temp, sdk),
                     destination,
                     None if args.components_only else "\n".join(table) + "\n",
                     diagnostics,
                 )
-        print(f"GLSL 汇总：成功 {len(rows)}、失败 {len(failed)}、跳过 0")
-        return 1 if failed else 0
+                print(f"{sdk}: {len(own)} shaders（这个目标编不过 {len(bad[sdk])}）→ {destination}")
+        print(f"GLSL 汇总：成功 {len(rows)}、失败 {len(failed)}、跳过 {skipped}")
+        # 部分译不过：译成的照出库、退 0（v0.3.1 拿不准不停），失败数在汇总行；只校验阶段组件（--components-only）时照旧退 1
+        return 1 if failed and args.components_only else 0
     except (ValueError, OSError, ImportError, subprocess.SubprocessError, SystemExit) as exc:
         if can_clear:
             clear_products(destinations)

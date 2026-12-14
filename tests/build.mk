@@ -5,6 +5,17 @@
 services-build-ios-test:
 	bash tests/services_build_ios_test.sh
 TEST_TARGETS += services-build-ios-test
+# 解码软兜底自动探测（缺省 auto）：S2A_DAV1D（tools/av1hw.sh：VideoToolbox 建得出 AV1 会话 = 有硬解，dav1d / meson / ninja 整条不进）
+#   与 S2A_VPX（tools/vp9hw.sh：建得出 VP9 会话 = 可走系统，libvpx 换全失败空垫片）两个开关的接缝单测
+.PHONY: codec-autodetect-test
+codec-autodetect-test:
+	bash tests/codec_autodetect_test.sh
+TEST_TARGETS += codec-autodetect-test
+# 顶层 CFLAGS 次序（12-12）：override 的路径修正须在 */build.mk 之后，否则 Mac 片段的 -fobjc-arc / -DS2A_MAC_FRONTEND=1 被吃掉
+.PHONY: mac-cflags-order-test
+mac-cflags-order-test:
+	bash tests/mac_cflags_order_test.sh
+TEST_TARGETS += mac-cflags-order-test
 .PHONY: ios-layer-test
 ios-layer-test:
 	bash tests/ios_layer_test.sh
@@ -23,3 +34,23 @@ HOST_SRCS += tests/autoplay/autoplay.c
 HOST_LIBS += $(AP_LIBS)
 IOS_LIBS  += $(AP_LIBS)
 endif
+
+.PHONY: android-texture-fact-lookup-test
+android-texture-fact-lookup-test:
+	bash tests/android_texture_fact_lookup_test.sh
+TEST_TARGETS += android-texture-fact-lookup-test
+
+.PHONY: android-fill-facts-test
+android-fill-facts-test:
+	python3 android/tests/nvk_shader_pool_test.py --fill-facts
+TEST_TARGETS += android-fill-facts-test
+
+.PHONY: android-libpack-shard-map-test
+android-libpack-shard-map-test:
+	python3 android/tests/libpack_shard_map_test.py
+TEST_TARGETS += android-libpack-shard-map-test
+
+.PHONY: android-spirv-binding-index-test
+android-spirv-binding-index-test:
+	python3 android/tests/nvk_shader_pool_test.py --binding-index
+TEST_TARGETS += android-spirv-binding-index-test

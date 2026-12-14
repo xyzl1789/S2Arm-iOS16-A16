@@ -109,6 +109,10 @@ GRAPHICS_SCHEMA = 's2a-graphics-v1'
 CAPTURE_SCHEMA = 's2a-direct-capture-v1'
 LIBRARY_SCHEMA = 's2a-direct-library-v1'
 REQUEST_SCHEMA = 's2a-direct-compile-v1'
+# v2 request: graphics only, program.stages is the five NVN slots [vs, fs, gs, tcs, tes] with null for an
+# unbound slot (DirectShaderCompiler.GraphicsRequestSchemaV2 / DirectProgram.Parse); it adds vs+gs+fs.
+REQUEST_SCHEMA_V2 = 's2a-direct-compile-v2'
+V2_SLOTS = ('vs', 'fs', 'gs', 'tcs', 'tes')
 RESULT_SCHEMA = 's2a-direct-program-v1'
 CONTENT_CONTRACT = 's2a-direct-program-content-v1'
 RUNTIME_COMPILER_ABI = 's2a-direct-compile-v1'
@@ -124,12 +128,9 @@ PCACHE_MAX_PAYLOAD = 64 * 1024 * 1024
 
 MAX_DESCRIPTOR = 1 << 20
 MAX_REQUEST = 256 << 20
-MAX_INDEX = 32 << 20
-# index.tsv 的读取上限默认就是 MAX_INDEX（打包契约，所有游戏同一口径）。文件数十万的超大型 RomFS
-# （塞尔达 王国之泪 304243 个 RomFS 文件 → index.tsv 41,884,008 B）按这个上限永远出不了包，所以留一个
-# 显式开关：S2A_MAX_INDEX_BYTES=<字节数> 只抬高这一处读取上限；不设时行为逐字节不变。
-# 运行时侧没有这个上限（GamePack.java 的 read() 不带 max），这是出包工具的自设限额。
-INDEX_ENV = 'S2A_MAX_INDEX_BYTES'
+# index.tsv 不设读取上限：它就是这款游戏的文件清单，大小由 RomFS 文件数决定（0100F2C0115B6000 304243 个文件 → 41,884,008 B）。
+#   原先默认 32 MiB 上限、要设环境变量才放开：超大型 RomFS 不设变量就永远出不了包，属于自设的拦截；
+#   运行时侧本来就不设上限（GamePack.java 的 read() 不带 max）。11-14 去掉，两边同口径
 MAX_CAPTURE_MANIFEST = 1 << 20
 MAX_LIBRARY_INDEX = 16 << 20
 
@@ -144,10 +145,13 @@ SPIRV_MAGIC = b'\x03\x02\x23\x07'
 # Same stage names as the compiler's serialization; the first product only compiles these.
 GRAPHICS_STAGES = ('vs', 'fs')
 COMPUTE_STAGES = ('cs',)
+# Native geometry (v2 request only): the compiler writes the stages in pipeline order vs, gs, fs.
+GEOMETRY_STAGES = ('vs', 'gs', 'fs')
 
 REQUEST_KEYS = frozenset(('request', 'schema', 'session', 'generation', 'requestId',
                           'directABI', 'translatorClosure', 'runtimeCompilerABI',
-                          'sourceParserVersion', 'kindCheck', 'profile', 'program'))
+                          'sourceParserVersion', 'kindCheck', 'profile', 'program',
+                          'requiresLinkedVaryingInterface'))
 CAPTURE_KEYS = frozenset(('schema', 'directABI', 'translatorClosure', 'sourceParserVersion',
                           'profileHash', 'entries'))
 
@@ -165,12 +169,13 @@ def sha256_bytes(data):
 
 
 def _read_file(path, what, limit, hint=''):
+    """limit=None：整份读，不设上限"""
     try:
         with open(path, 'rb') as stream:
-            data = stream.read(limit + 1)
+            data = stream.read() if limit is None else stream.read(limit + 1)
     except OSError as error:
         _fail(f'{what}: {path}: {error.strerror or error}')
-    if len(data) > limit:
+    if limit is not None and len(data) > limit:
         _fail(f'{what}: {path}: larger than {limit} bytes{hint}')
     return data
 
@@ -560,35 +565,9 @@ def verify_descriptor_files(direct_dir, files, label):
 # Pack index / content identities
 # ---------------------------------------------------------------------------------------
 
-def index_limit():
-    """index.tsv 的读取上限（字节）：默认 MAX_INDEX；S2A_MAX_INDEX_BYTES 显式放开，未设置时与改动前一致。"""
-    raw = os.environ.get(INDEX_ENV, '').strip()
-    if not raw:
-        return MAX_INDEX
-    try:
-        value = int(raw, 0)
-    except ValueError:
-        _fail(f'{INDEX_ENV}={raw!r} is not an integer byte count')
-    if value <= 0:
-        _fail(f'{INDEX_ENV}={raw!r} must be a positive byte count')
-    return value
-
-
 def _index_bytes(path):
-    """index.tsv 的原始字节：三处读取点（read_index / describe_pack / verify_pack）只走这一个入口。
-
-    上限一律取 index_limit()（默认 MAX_INDEX）；超限时的报错必须自解释：当前上限 / 本包需要多少 /
-    用哪个变量放开到多少。默认值不变，未设变量时行为与改动前一致。"""
-    limit = index_limit()
-    try:
-        need = os.path.getsize(path)
-    except OSError:
-        need = 0
-    hint = '' if need <= limit else (
-        f' (index limit {limit} bytes; this index.tsv needs {need} bytes;'
-        f' a RomFS with hundreds of thousands of files can raise this one limit explicitly with'
-        f' {INDEX_ENV}={need} or a larger byte count; unset keeps {MAX_INDEX})')
-    return _read_file(path, 'index.tsv', limit, hint)
+    """index.tsv 的原始字节：三处读取点（read_index / describe_pack / verify_pack）只走这一个入口；不设上限（见文件头 index.tsv 说明）。"""
+    return _read_file(path, 'index.tsv', None)
 
 
 def read_index(path):
@@ -715,8 +694,10 @@ def validate_request(raw, what):
                 'runtimeCompilerABI', 'sourceParserVersion', 'profile', 'program'):
         if key not in doc:
             _fail(f'{what}: missing {key!r}')
-    if _string(doc['schema'], f'{what}.schema') != REQUEST_SCHEMA:
-        _fail(f'{what}.schema is not {REQUEST_SCHEMA}')
+    schema = _string(doc['schema'], f'{what}.schema')
+    if schema not in (REQUEST_SCHEMA, REQUEST_SCHEMA_V2):
+        _fail(f'{what}.schema is not {REQUEST_SCHEMA} or {REQUEST_SCHEMA_V2}')
+    v2 = schema == REQUEST_SCHEMA_V2
     # 可选调试开关：native 过了调试门且 debug.s2a.kind_check=0 时才带 false；缺省表示校验开着。
     if 'kindCheck' in doc and not isinstance(doc['kindCheck'], bool):
         _fail(f'{what}.kindCheck is not a boolean')
@@ -750,15 +731,21 @@ def validate_request(raw, what):
     stages = _array(program.get('stages'), f'{what}.program.stages')
     if not stages:
         _fail(f'{what}.program.stages is empty')
+    if v2 and (kind != 'graphics' or len(stages) != len(V2_SLOTS)):
+        _fail(f'{what}.program.stages: a v2 request is graphics with five NVN slots')
     names = []
     constant_buffer_use = {}
     sources = {}
     for index, stage in enumerate(stages):
         where = f'{what}.program.stages[{index}]'
+        if v2 and stage is None:
+            continue
         stage = _object(stage, where)
         name = _string(stage.get('stage'), f'{where}.stage')
-        if name not in GRAPHICS_STAGES + COMPUTE_STAGES:
-            _fail(f'{where}.stage {name!r} is not one of vs/fs/cs')
+        if name not in GRAPHICS_STAGES + COMPUTE_STAGES + (('gs',) if v2 else ()):
+            _fail(f'{where}.stage {name!r} is not one of vs/fs/cs' + ('/gs' if v2 else ''))
+        if v2 and name != V2_SLOTS[index]:
+            _fail(f'{where}.stage {name!r} does not match its NVN slot {V2_SLOTS[index]!r}')
         if name in names:
             _fail(f'{what}: duplicate stage {name!r}')
         names.append(name)
@@ -779,8 +766,15 @@ def validate_request(raw, what):
         constant_buffer_use[name] = _integer(stage.get('constantBufferUse', 0),
                                              f'{where}.constantBufferUse', 0, 0xFFFFFFFF)
     expected = GRAPHICS_STAGES if kind == 'graphics' else COMPUTE_STAGES
-    if set(names) != set(expected):
-        _fail(f'{what}: program.stages {sorted(names)} is not {list(expected)} for kind={kind}')
+    # 生产编译器支持单顶点（只写深度）程序；请求与结果两端的阶段校验要用同一约定，否则单 VS 请求在这里被误拒。
+    vertex_only = kind == 'graphics' and names == ['vs']
+    if not vertex_only and set(names) != set(expected) and not (v2 and set(names) == set(GEOMETRY_STAGES)):
+        _fail(f'{what}: program.stages {sorted(names)} is not {list(expected)}'
+              + (" or ['vs']" if kind == 'graphics' else '')
+              + (f' or {list(GEOMETRY_STAGES)}' if v2 else '') + f' for kind={kind}')
+    linked = doc.get('requiresLinkedVaryingInterface', False)
+    if not isinstance(linked, bool) or (linked and (kind != 'graphics' or tuple(names) != GRAPHICS_STAGES)):
+        _fail(f'{what}: requiresLinkedVaryingInterface requires a boolean and a VS/FS pair when enabled')
     if REQUEST_ID.fullmatch(request_id) and len(request_id) != 16 * len(names):
         _fail(f'{what}: requestId is not {len(names)} concatenated 8-byte stage keys')
 
@@ -808,8 +802,9 @@ def validate_result(raw, what, request=None, descriptor=None, expected_profile=N
     for key in ('schema', 'transport', 'contentHash', 'content'):
         if key not in doc:
             _fail(f'{what}: missing {key!r}')
-    if _string(doc['schema'], f'{what}.schema') != RESULT_SCHEMA:
-        _fail(f'{what}.schema is not {RESULT_SCHEMA}')
+    schema = _string(doc['schema'], f'{what}.schema')
+    if schema not in (RESULT_SCHEMA, 's2a-direct-program-v2'):
+        _fail(f'{what}.schema is unknown')
     transport = _object(doc['transport'], f'{what}.transport')
     request_id = _string(transport.get('requestId'), f'{what}.transport.requestId', 128)
     if request is not None and request_id != request['_requestId']:
@@ -822,8 +817,9 @@ def validate_result(raw, what, request=None, descriptor=None, expected_profile=N
         _fail(f'{what}.contentHash does not match the embedded content bytes')
 
     content = _object(doc['content'], f'{what}.content')
-    if _string(content.get('contract'), f'{what}.content.contract') != CONTENT_CONTRACT:
-        _fail(f'{what}.content.contract is not {CONTENT_CONTRACT}')
+    contract = CONTENT_CONTRACT if schema == RESULT_SCHEMA else 's2a-direct-program-content-v2'
+    if _string(content.get('contract'), f'{what}.content.contract') != contract:
+        _fail(f'{what}.content.contract does not match schema')
     identity = _object(content.get('identity'), f'{what}.content.identity')
     content_abi = _integer(identity.get('directABI'), f'{what}.content.identity.directABI', 1)
     content_closure = _string(identity.get('translatorClosure'),
@@ -860,11 +856,44 @@ def validate_result(raw, what, request=None, descriptor=None, expected_profile=N
         }
         constant_buffer_use[name] = _integer(stage.get('constantBufferUse', 0),
                                              f'{where}.constantBufferUse', 0, 0xFFFFFFFF)
-    if tuple(names) != expected:
-        _fail(f'{what}: content.stages is {names}, expected {list(expected)} for kind={kind}')
+    if tuple(names) != expected and not (kind == 'graphics' and tuple(names) in (('vs',), GEOMETRY_STAGES)):
+        _fail(f'{what}: content.stages is {names}, expected {list(expected)}'
+              + (f" or ['vs'] or {list(GEOMETRY_STAGES)}" if kind == 'graphics' else '') + f' for kind={kind}')
     support = _object(content.get('supportLayout'), f'{what}.content.supportLayout')
     support_hash = _content_root(support.get('hash'), f'{what}.content.supportLayout.hash')
-    _array(content.get('bindings'), f'{what}.content.bindings')
+    bindings = _array(content.get('bindings'), f'{what}.content.bindings')
+    for index, binding in enumerate(bindings):
+        where = f'{what}.content.bindings[{index}]'
+        binding = _object(binding, where)
+        if 'samp_slot' in binding:
+            if schema == RESULT_SCHEMA or binding.get('kind') != 'texture':
+                _fail(f'{where}: separate sampler source requires v2 texture')
+            _integer(binding['samp_slot'], f'{where}.samp_slot', 0, 127)
+            texword = _integer(binding.get('slot'), f'{where}.slot', 90, 345)
+            if texword % 2 or binding.get('count') != 1:
+                _fail(f'{where}: invalid separate texture slot or array')
+        if 'constSampler' in binding:
+            # #1594：类型 3 句柄——采样器池下标（0..4095，0 是真下标）是着色器里的立即数。贴图字的来源二选一：
+            #   * c2 分离贴图表：槽 90..345 偶数；
+            #   * 游戏 UBO（片 3）：平铺的 uboSlot 0..15 + uboOffset（4 的倍数、0..65535），没有 slot。
+            #   与宿主解析（nvn_vk_program_result.c）同一份合同：v2、单个贴图；与 samp_slot / uboHandle / sampler 对象互斥
+            #   （c2 形态还与 uboSlot 互斥）；计算阶段两种形态都收（c2 形态片 7、游戏 UBO 形态片 10，宿主计算解析同一份合同）。
+            from_ubo = 'uboSlot' in binding
+            if (schema == RESULT_SCHEMA or binding.get('kind') != 'texture'
+                    or 'samp_slot' in binding or 'uboHandle' in binding or 'sampler' in binding
+                    or (from_ubo and 'slot' in binding)):
+                _fail(f'{where}: constant sampler source requires a v2 texture with one texture-word source '
+                      '(slot; or uboSlot without slot) and no samp_slot / uboHandle / sampler')
+            _integer(binding['constSampler'], f'{where}.constSampler', 0, 4095)
+            if from_ubo:
+                _integer(binding['uboSlot'], f'{where}.uboSlot', 0, 15)
+                offset = _integer(binding.get('uboOffset'), f'{where}.uboOffset', 0, 0xFFFF)
+                if offset % 4 or binding.get('count') != 1:
+                    _fail(f'{where}: invalid constant sampler uboOffset or array')
+            else:
+                texword = _integer(binding.get('slot'), f'{where}.slot', 90, 345)
+                if texword % 2 or binding.get('count') != 1:
+                    _fail(f'{where}: invalid constant sampler texture slot or array')
     _array(content.get('dependencies'), f'{what}.content.dependencies')
 
     if descriptor is not None:
@@ -879,6 +908,8 @@ def validate_result(raw, what, request=None, descriptor=None, expected_profile=N
             _fail(f'{what}: content identity does not match the request profile')
         if kind != request['_kind']:
             _fail(f'{what}: content.kind {kind} does not match request kind {request["_kind"]}')
+        if set(names) != set(request['_stages']):
+            _fail(f'{what}: content.stages {names} are not the request stages {request["_stages"]}')
         if support_hash != request['_supportHash']:
             _fail(f'{what}: supportLayout.hash does not match the request profile')
         for name in request['_stages']:
@@ -1245,11 +1276,18 @@ def build(capture_dir, out_dir, descriptor_path, title_id,
     }
 
 
-def describe_pack(pack_root, descriptor_path, identity):
+RAW_LINK = ('romfs.std', 'romfs/', 'aoc/')   # 与 android/tools/make_pack.py RAW_LINK 同一份前缀
+
+
+def describe_pack(pack_root, descriptor_path, identity, byte_check=True):
     """Derive a descriptor from an existing, verified offline library without writing the pack.
 
     identity is the path to 'cli identity' JSON from the compiler build that goes into the APK:
     the descriptor's closure is that build's closure, never a hand-written constant.
+
+    byte_check=False: the caller wrote this pack with make_pack moments ago in the same job (Android
+    one-pass packing); every indexed file is still checked for presence, size and links, but not
+    re-read and re-hashed (that was a third full pass over the multi-GB game resources).
 
     The empty-library case requires a schema decision and fails closed for now.
     """
@@ -1266,9 +1304,23 @@ def describe_pack(pack_root, descriptor_path, identity):
     rows = read_index(index_path); row_map = rows_map(rows)
     if manifest.get('files') != len(rows) or manifest.get('total') != sum(size for _, size, _ in rows):
         _fail('pack manifest file count or byte total mismatch')
+    # 一键出包 --consume（S2A_CONSUME=1）下 make_pack 把要进 game.img 的原始输入软链进包（android/tools/make_pack.py RAW_LINK，
+    #   同一作业刚写、不再重读字节）：只这几类行的最后一级许是软链，上级目录与其余各行（直连库、派生件）照旧一律不许
+    shared_raw = not byte_check and os.environ.get('S2A_CONSUME') == '1'
     for rel, size, digest in rows:
-        _reject_linked_path(pack_root, rel, 'pack indexed file')
+        if shared_raw and rel.startswith(RAW_LINK):
+            _reject_linked_path(pack_root, os.path.dirname(rel), 'pack indexed file')
+        else:
+            _reject_linked_path(pack_root, rel, 'pack indexed file')
         path = os.path.join(pack_root, rel)
+        if not byte_check:
+            try:
+                length = os.path.getsize(path)
+            except OSError as error:
+                _fail(f'pack indexed file {rel}: {error.strerror or error}')
+            if length != size:
+                _fail(f'pack indexed file {rel}: size does not match index')
+            continue
         try:
             h = hashlib.sha256(); length = 0
             with open(path, 'rb') as stream:
@@ -1666,6 +1718,9 @@ def main(argv=None):
     describe_parser.add_argument('--descriptor', required=True)
     describe_parser.add_argument('--identity', required=True,
                                  help="compiler identity JSON ('cli identity' of the build packed into the APK)")
+    describe_parser.add_argument('--no-byte-check', action='store_true',
+                                 help='the pack was just written by make_pack in this job: check presence and sizes, '
+                                      'do not re-hash every file (Android one-pass packing)')
 
     verify_parser = commands.add_parser('verify', help='check a library or a packed revision')
     verify_target = verify_parser.add_mutually_exclusive_group(required=True)
@@ -1691,7 +1746,7 @@ def main(argv=None):
                   f"({result['profileHash']}, gameContentRoot {result['gameContentRoot'][:19]}...)")
             return 0
         if args.command == 'describe':
-            result = describe_pack(args.pack, args.descriptor, args.identity)
+            result = describe_pack(args.pack, args.descriptor, args.identity, byte_check=not args.no_byte_check)
             print(f"descriptor: {result['descriptor']} ({result['files']} offline files)")
             return 0
         if args.pack:

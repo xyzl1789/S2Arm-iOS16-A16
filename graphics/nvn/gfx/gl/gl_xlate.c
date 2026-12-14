@@ -8,7 +8,7 @@
 //     再按 (命名空间, 编号) 序分 Metal 槽：缓冲 → buffer(n)、图像 → texture(n)、采样器 → sampler(n)、组合采样器取 texture / sampler 两个游标的较大者、两个一起前进，数组占连续槽（spirv_msl.py）
 //   · SPIRV-Cross（App 里已有的那一份，graphics/third_party/spirv_cross）：MSL 2.3、按 Binding 装饰取槽、入口改名 gl_<键>_v / gl_<键>_f、顶点着色器 z 从 [−w, w] 映到 [0, w]（fixup_clipspace）、不翻 y
 //   · 只登记入口函数真带的资源；varying 按名字配对（[[user(locnN)]] → [[user(<变量名>)]]，GL 按名字链接、两个阶段各自翻）；fast::min / max / clamp 换成 precise::
-//   · 库表字段（gl_shaders.py 文件头）：a: 顶点输入、o: 片元输出、D 写 gl_FragDepth、b: / u: 默认 uniform 块与成员、B: 命名统一块、t: 组合采样器；接不上的（varying 数组 / 结构 / 矩阵，
+//   · 库表字段（gl_shaders.py 文件头）：a: 顶点输入、o: 片元输出、D 写 gl_FragDepth、b: / u: 默认 uniform 块与成员、B: 命名统一块、t: 组合采样器；接不上的（varying 矩阵数组 / 结构体数组 / 多维数组，
 //     其它资源种类、成员类型）整支判失败，原因写进 err
 // 单独成库 libglx（graphics/nvn/Makefile：本文件 + glslang 静态库，只链进宿主与 iOS App，graphics/build.mk）：
 //   · 不进 graphics/metal：那里的源码进通用着色器翻译键（graphics/tools/shbake/xc_key.sh 编全部 gal_*.m），加在那里全部款的通用着色器阶段冷翻；
@@ -25,7 +25,7 @@
 #include <string.h>
 #include "gl_glsl_es.c"   // 改写层（离线链同一份源码，见文件头）
 
-#define S2A_GL_XLATE_REV 2   // 翻译规则改了加 1：运行时缓存（<DM_MSL_FALLBACK>/gl/*.row）按口径串作废重翻（2：MSL 3.1，审计 #1534 P1-66）
+#define S2A_GL_XLATE_REV 5   // 翻译规则改了加 1：运行时缓存（<DM_MSL_FALLBACK>/gl/*.row）按口径串作废重翻（2：MSL 3.1，审计 #1534 P1-66；3：文件作用域多余分号剥掉，D-RWJY；4：命名统一块成员 m:，#2283；5：varying 矩阵 / 一维数组 / 结构体按名配对，D-RHP9 / D-R5PY）
 #define XSTR(x) STR(x)
 #define STR(x) #x
 
@@ -173,20 +173,28 @@ static int has_word(const char *s, const char *w) {
 static const char *const VEC_TYPES[] = {"float", "vec2", "vec3", "vec4", "int", "ivec2", "ivec3", "ivec4", "uint", "uvec2", "uvec3", "uvec4", "bool", "mat2", "mat3", "mat4"};
 static int vec_type(const char *t) { for (size_t i = 0; i < sizeof VEC_TYPES / sizeof *VEC_TYPES; i++) if (!strcmp(VEC_TYPES[i], t)) return 1; return 0; }
 
-// 默认 uniform 块成员 → u: 字段；结构体成员（不是数组的）按 GL 命名展开成「名字.成员」、偏移加上结构体自己的偏移（GameMaker 内置着色器的 uniform LightEnv u_LightEnv），
-//   展开的成员排在原位、按声明序（gl_shaders.py 同口径）；接不上的类型 / 数组记进 bad
-static void ubo_members(spvc_compiler c, spvc_type_id st_id, const char *prefix, unsigned base, sb *field, sb *bad) {
+// 统一块成员 → <tag><GL 名>=<偏移>:<类型>:<数组长>:<步长> 字段（默认块 tag「u:」，命名块「m:<块名>:」；gl_shaders.py block_members 同口径）；
+//   结构体成员按 GL 命名展开成「名字.成员」、偏移加上结构体自己的偏移（GameMaker 内置着色器的 uniform LightEnv u_LightEnv），
+//   一维定长的结构体数组逐元素展开成「名字[i].成员」，
+//   展开的成员排在原位、按声明序；接不上的类型 / 数组记进 bad（bad 为 NULL = 跳过：命名块成员只供反射查询，不因此丢整支）
+static void ubo_members(spvc_compiler c, spvc_type_id st_id, const char *tag, const char *prefix, unsigned base, sb *field, sb *bad) {
     spvc_type bt = spvc_compiler_get_type_handle(c, st_id); spvc_type_id st_base = spvc_type_get_base_type_id(bt); char tn[64], name[256];
     for (unsigned m = 0; m < spvc_type_get_num_member_types(bt); m++) {
         spvc_type_id mt = spvc_type_get_member_type(bt, m); spvc_type mh = spvc_compiler_get_type_handle(c, mt);
         unsigned off = 0, stride = 0, nd = spvc_type_get_num_array_dimensions(mh), d0 = nd ? spvc_type_get_array_dimension(mh, 0) : 0;
         snprintf(name, sizeof name, "%s%s", prefix, spvc_compiler_get_member_name(c, st_base, m));
         spvc_compiler_type_struct_member_offset(c, bt, m, &off);
-        if (spvc_type_get_basetype(mh) == SPVC_BASETYPE_STRUCT && !nd) { char sub[260]; snprintf(sub, sizeof sub, "%s.", name); ubo_members(c, mt, sub, base + off, field, bad); continue; }
+        if (spvc_type_get_basetype(mh) == SPVC_BASETYPE_STRUCT && !nd) { char sub[260]; snprintf(sub, sizeof sub, "%s.", name); ubo_members(c, mt, tag, sub, base + off, field, bad); continue; }
+        // 一维、定长的结构体数组按 GL 命名逐元素展开成「名字[i].成员」，第 i 个元素的偏移 = 结构体数组偏移 + i × 数组步长（D-FTA8：uniform Light Lights[N]）
+        if (spvc_type_get_basetype(mh) == SPVC_BASETYPE_STRUCT && nd == 1 && d0 && spvc_compiler_has_decoration(c, mt, SpvDecorationArrayStride)) {
+            unsigned as = spvc_compiler_get_decoration(c, mt, SpvDecorationArrayStride);
+            for (unsigned i = 0; i < d0; i++) { char sub[260]; snprintf(sub, sizeof sub, "%s[%u].", name, i); ubo_members(c, mt, tag, sub, base + off + i * as, field, bad); }
+            continue;
+        }
         type_name(c, mt, tn, sizeof tn);
-        if (!vec_type(tn) || nd > 1 || (nd && !d0)) { sb_fmt(bad, "%s普通 uniform %s：类型 / 数组尚未接入运行时", bad->n ? "; " : "", name); continue; }
+        if (!vec_type(tn) || nd > 1 || (nd && !d0)) { if (bad) sb_fmt(bad, "%s普通 uniform %s：类型 / 数组尚未接入运行时", bad->n ? "; " : "", name); continue; }
         if (nd && spvc_compiler_has_decoration(c, mt, SpvDecorationArrayStride)) stride = spvc_compiler_get_decoration(c, mt, SpvDecorationArrayStride);
-        sb_fmt(field, " u:%s=%u:%s:%u:%u", name, base + off, tn, nd ? d0 : 0, stride);
+        sb_fmt(field, " %s%s=%u:%s:%u:%u", tag, name, base + off, tn, nd ? d0 : 0, stride);
     }
 }
 static int spv_to_msl(const uint32_t *w, size_t nw, int frag, const char *key, const char *glsl, char **msl_out, char **fields_out, char *err, size_t errn) {
@@ -197,14 +205,17 @@ static int spv_to_msl(const uint32_t *w, size_t nw, int frag, const char *key, c
     CK(spvc_context_parse_spirv(ctx, w, nw, &ir));
     CK(spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &c));
     CK(spvc_compiler_create_shader_resources(c, &rs));
-    // 顶点输出 / 片元输入按名字配对：数组、结构、矩阵还没接（gl_shaders.py 同句）
+    // 顶点输出 / 片元输入按名字配对（gl_shaders.py 同口径）：SPIRV-Cross 把矩阵拆成按列「名字_0 / _1 …」、一维数组拆成「名字_0 / _1 …」、结构体拆成「名字_成员」，
+    //   两个阶段由同一个 GL 名字得出同一串，下面 msl_post 改成 [[user(<拆后的名字>)]] 后照样按名配上（D-RHP9 var_tng_vew_mtx、D-R5PY VS_OUT_tbn 都是矩阵）。
+    //   ES 编不出多维数组、结构体数组、带数组 / 矩阵成员的结构体（glslang 先拒）；剩下 Metal 收不了的只有矩阵数组（SPIRV-Cross「arrays-of-matrices」），这里点名拒
     const spvc_reflected_resource *in, *outp; size_t nin, nout;
     CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_STAGE_INPUT, &in, &nin));
     CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_STAGE_OUTPUT, &outp, &nout));
     { const spvc_reflected_resource *vy = frag ? in : outp; size_t nv = frag ? nin : nout;
       for (size_t i = 0; i < nv; i++) {
           spvc_type t = spvc_compiler_get_type_handle(c, vy[i].type_id); char tn[64]; type_name(c, vy[i].type_id, tn, sizeof tn);
-          if (spvc_type_get_num_array_dimensions(t) || spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT || !strncmp(tn, "mat", 3)) { snprintf(err, errn, "varying %s：数组 / 接口块 / 矩阵尚未接入按名链接", vy[i].name); goto out; }
+          unsigned nd = spvc_type_get_num_array_dimensions(t);
+          if (nd > 1 || (nd && (!strncmp(tn, "mat", 3) || spvc_type_get_basetype(t) == SPVC_BASETYPE_STRUCT))) { snprintf(err, errn, "varying %s：矩阵数组 / 结构体数组 / 多维数组，Metal 阶段输入输出收不了", vy[i].name); goto out; }
       } }
     { const spvc_reflected_resource *pc; size_t npc; CK(spvc_resources_get_resource_list_for_type(rs, SPVC_RESOURCE_TYPE_PUSH_CONSTANT, &pc, &npc)); if (npc) { snprintf(err, errn, "push constant 块：GL 运行时没有此接线"); goto out; } }
     // 命名空间 + (binding, 名字) 重排，再按序分 Metal 槽（normalize.py + spirv_msl.py）
@@ -245,8 +256,15 @@ static int spv_to_msl(const uint32_t *w, size_t nw, int frag, const char *key, c
             const char *bn = spvc_compiler_get_name(c, r->r->base_type_id);
             if (bn && !strcmp(bn, "gl_DefaultUniformBlock")) {
                 sb_fmt(&r->field, "b:%d:%zu", r->slot, size);
-                ubo_members(c, r->r->base_type_id, "", 0, &r->field, &r->bad);
-            } else if (r->count == 1) sb_fmt(&r->field, "B:%s=%d:%zu", bn && *bn ? bn : r->r->name, r->slot, size);
+                ubo_members(c, r->r->base_type_id, "u:", "", 0, &r->field, &r->bad);
+            } else if (r->count == 1) {
+                // 命名统一块 B: + 成员反射 m:（gl_shaders.py 同句）。块名 = 类型名；实例名 = 变量自己的名字（spvc 资源的 name 是块名，
+                //   变量名要 spvc_compiler_get_name(变量 id)，没写实例名时是空串）：有实例名 GL 成员名报「块名.成员」、没有报「成员」
+                const char *blk = bn && *bn ? bn : r->r->name, *inst = spvc_compiler_get_name(c, r->r->id); char tag[80], pre[72];
+                snprintf(tag, sizeof tag, "m:%s:", blk); snprintf(pre, sizeof pre, "%s.", blk);
+                sb_fmt(&r->field, "B:%s=%d:%zu", blk, r->slot, size);
+                ubo_members(c, r->r->base_type_id, tag, inst && *inst ? pre : "", 0, &r->field, NULL);
+            }
             else sb_fmt(&r->bad, "ubos %s：GL 库表口径 1 没有此接线", r->r->name);
         } else if (!strcmp(cat, "textures")) {
             type_name(c, r->r->type_id, tn, sizeof tn);
@@ -291,8 +309,29 @@ int s2a_gl_xlate(const char *src, size_t n, int frag, const char *key, char **ms
     char *fixed = s2a_glsl_es_prefix(src, n, &pn); if (!fixed) { snprintf(err, errcap, "out of memory"); return 1; }
     if (!(pre = glsl_preprocess(fixed, st, err, errcap))) goto out;
     if (!(glsl = s2a_glsl_es_rewrite(pre, strlen(pre), stc, &rn, err, errcap))) { if (!err[0]) snprintf(err, errcap, "out of memory"); goto out; }
-    if (!(w = glsl_spirv(glsl, st, &nw, err, errcap))) goto out;
+    if (!(w = glsl_spirv(glsl, st, &nw, err, errcap))) {
+        // D-TTP7 / #852（11-23，Darkest Dungeon）：ES 不许 int 隐式转 float（「uniform highp float - const int」：wrong operand types … no acceptable
+        //   conversion），NVIDIA 驱动放过。只在因此编不过时，版本行后加 GL_EXT_shader_implicit_conversions（ES 3.10 起、glslang 支持；放开的就是
+        //   桌面 GLSL 那套隐式转换）重编一次：本来编得过的着色器文本一字不变，运行时缓存与出包表不受影响
+        if (!strstr(err, "no acceptable conversion")) goto out;
+        const char *nl = strchr(glsl, '\n'); if (!nl || strncmp(glsl, "#version", 8)) goto out;
+        static const char ext[] = "#extension GL_EXT_shader_implicit_conversions : enable\n";
+        size_t hl = (size_t)(nl + 1 - glsl), gl = strlen(glsl); char *g2 = malloc(gl + sizeof ext);
+        if (!g2) goto out;
+        memcpy(g2, glsl, hl); memcpy(g2 + hl, ext, sizeof ext - 1); memcpy(g2 + hl + sizeof ext - 1, glsl + hl, gl - hl + 1);
+        char e2[1]; w = glsl_spirv(g2, st, &nw, e2, 0);
+        if (!w) { free(g2); goto out; }   // 加了扩展还不行：报原来的错
+        free(glsl); glsl = g2; err[0] = 0;
+    }
     rc = spv_to_msl(w, nw, frag, key, glsl, msl, fields, err, errcap);
 out:
+    // #749 / D-45J6：报错说的是版本（「要写 es」「#version: …」）= 改写层没认出这种版本行。把原文第一条 #version 行带进报错
+    //   （只这一行、至多 80 字节、不可打印的换成 ?），下一份诊断包就能对症。版本错可能出在预处理，也可能出在出 SPIR-V 时（桌面 1xx 版本行原样留到那一步）
+    if (rc && (strstr(err, "'es' profile") || strstr(err, "#version"))) {
+        const char *v = NULL; for (size_t i = 0; i + 8 <= n; i++) if (!memcmp(src + i, "#version", 8)) { v = src + i; break; }
+        char line[81]; size_t k = 0; for (; v && k < 80 && v + k < src + n && v[k] != '\n'; k++) line[k] = v[k] >= 0x20 && v[k] < 0x7f ? v[k] : '?'; line[k] = 0;
+        size_t el = strlen(err); while (el && (err[el - 1] == '\n' || err[el - 1] == ' ')) err[--el] = 0;
+        snprintf(err + el, errcap > el ? errcap - el : 0, "（原文版本行「%s」）", v ? line : "没有 #version");
+    }
     free(fixed); free(pre); free(glsl); free(w); return rc;
 }

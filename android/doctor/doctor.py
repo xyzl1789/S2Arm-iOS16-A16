@@ -86,7 +86,6 @@ def requirements(repo):
     ssl = read('android/openssl/build.sh')
     codecs = read('android/codecs/build.sh')
     build = read('android/docker/build.sh')
-    gate = read('android/gate.sh')
     toolchain = read('android/tools/ndk_toolchain.sh')
     hostbuild = read('android/host/build.sh')
     hostenv = read('android/host/hostenv.sh')
@@ -101,7 +100,7 @@ def requirements(repo):
         'agp': one(settings, r"id 'com.android.application' version '([\d.]+)'"),
         'dotnet': sdk, 'cs_sdk': assignment(cs, 'sdk_version'),
         'openssl': assignment(ssl, 'version'),
-        'api': one(app, r'^\s*minSdk (\d+)\s*$'),
+        'api': one(app, r'^\s*arguments "-DANDROID_PLATFORM=android-(\d+)"'),   # 原生编译目标（钉死，不跟 minSdk 走）
         'image': one(build, r'^image=\$\{S2ARM_ANDROID_IMAGE:-([^}]+)\}$'),
         'target': one(cs, r'publish "\$cs_dir/probe/[^\"]+" -c Release -r ([\w-]+)'),
         'base_image': one(docker, r'^FROM (\S+)$'),
@@ -235,11 +234,12 @@ def requirements(repo):
             raise ValueError('unsupported backend-compare layout: missing ' + needle)
     # 出包后端自动选（package.py，owner 定）：Docker 只留给 Linux 主机。Darwin arm64
     # 一律 host、Darwin 非 arm64 明确报红「未验证」（复审第 6 条，不放行半通状态）、
-    # Linux 必须 docker 健康——形状变了这里要跟着改。
+    # Linux 有 docker 命令就走 docker（daemon 不预检：负载高时 docker info 回得慢会把好的 Docker 判坏，真不可用由 docker 那步报真原因）
+    # ——形状变了这里要跟着改。
     pkg = read('pack/targets/android/package.py')
     if (not re.search(r"if system == 'Darwin':.*?machine != 'arm64'.*?未验证.*?return 'host'", pkg, re.S)
-            or not re.search(r"if system == 'Linux':.*?return 'docker'", pkg, re.S)
-            or "'info'" not in pkg or 'raise ValueError' not in pkg):
+            or not re.search(r"if system == 'Linux':.*?shutil\.which\('docker'.*?return 'docker'", pkg, re.S)
+            or 'raise ValueError' not in pkg):
         raise ValueError('unsupported package backend selection')
     if ('$out' not in cs
             or cache_path(cs, 'DOTNET_ROOT', {'sdk_version': want['cs_sdk']})
@@ -260,19 +260,17 @@ def requirements(repo):
         raise ValueError('unsupported NuGet pin table')
     if 'nuget_verify.py' not in cs or 'contentHash' not in verify:
         raise ValueError('unsupported NuGet verify wiring')
-    if 'tools/jdk17.sh' in gate:
-        if (len(re.findall(r'(?<![\w])JAVAC\s*=', gate)) != 1
-                or not re.fullmatch(r'\$\(bash (?:"\$android_dir"|android)/tools/jdk17\.sh \|\| true\)',
-                                    one(gate, r'^JAVAC=([^\n]+)$'))):
-            raise ValueError('unsupported gate JDK helper invocation')
-        if re.search(r'case\s+"\$jv"', gate):
-            raise ValueError('ambiguous gate JDK version sources')
-        jdk = read('android/tools/jdk17.sh')
-        gate_jdk = one(jdk, r"grep -q ' (\d+)\\\.'")
-    else:
-        gate_jdk = one(gate, r'case \"\$jv\" in \*\" (\d+)\.')
-    if gate_jdk != want['jdk']:
-        raise ValueError('gate JDK differs from Dockerfile')
+    # Host build, prepare and APK gate use this shared environment and helper.
+    if (len(re.findall(r'(?<![\w])JAVAC\s*=', hostenv)) != 1
+            or not re.fullmatch(r'\$\(bash "\$hostenv_android_dir/tools/jdk17\.sh" \|\| true\)',
+                                one(hostenv, r'^JAVAC=([^\n]+)$'))):
+        raise ValueError('unsupported hostenv JDK helper invocation')
+    if re.search(r'case\s+"\$jv"', hostenv):
+        raise ValueError('ambiguous hostenv JDK version sources')
+    jdk = read('android/tools/jdk17.sh')
+    host_jdk = one(jdk, r"grep -q ' (\d+)\\\.'")
+    if host_jdk != want['jdk']:
+        raise ValueError('host JDK differs from Dockerfile')
     for name in ('opus', 'vpx'):
         pin = read(f'services/{name}/build.sh')
         ver, sha = one(pin, r'^VER=([\d.]+); SHA=([0-9a-f]{64})$')
@@ -290,12 +288,14 @@ def requirements(repo):
     if (len(re.findall(r'(?<![\w])cache_root\s*=', codecs)) != 1
             or 'cache_root=${S2A_BUILD_CACHE:-$HOME/.cache/s2arm-build}' not in codecs):
         raise ValueError('unsupported codecs cache root')
+    # vpx 的配方键另带 S2Arm 的 libvpx 补丁（services/vpx/patches，Nvdec VP9 作业接口）。
+    extra = {'vpx': ' "$repo_dir/services/vpx/patches/0001-s2a-vp9-nvdec-hook.patch"'}
     for name in ('opus', 'vpx'):
         recipe = read(f'android/codecs/{name}-build.sh')
         if (len(re.findall(r'(?<![\w-])(?:target|key)\s*=', recipe)) != 2
                 or one(recipe, r'^\s*target=\$cache_root/codecs/(\S+)$') != f'{name}-${name}_ver-$key'
                 or one(recipe, r'^\s*key=\$\(([^\n]+)\)$')
-                != f'codec_recipe_key {name} "${name}_sha" "$repo_dir/android/codecs/{name}-build.sh"'):
+                != f'codec_recipe_key {name} "${name}_sha" "$repo_dir/android/codecs/{name}-build.sh"{extra.get(name, "")}'):
             raise ValueError('unsupported codec cache layout: ' + name)
         want[name + '_cache'] = f'codecs/{name}-{want[name]["version"]}-'
     want['sources'] = files

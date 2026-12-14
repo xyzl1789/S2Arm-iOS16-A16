@@ -18,7 +18,7 @@
 //     老接口 newBinaryArchiveWithDescriptor: 不能直接当 MTLBinaryArchive 用。
 //   - -platform_version macos 15.0 / 18.0 目标 → applegpu-nt 段错误（退出 139）；27.0 才成功。
 //   - 工具链里没有 .mtlp-json 管线脚本 / metal-pipelines 入口：metal-tt -h 只有 air→metallib 的翻译选项，
-//     bin 目录里没有 pipeline 类工具（metal-package 是 air 打包，不是管线脚本）。
+//     bin 目录里没有 pipeline 类工具（metal-package 是 AIR 打包，不是管线脚本）。
 //   所以本单测走退一步对照：运行时 addRenderPipelineFunctionsWithDescriptor + serializeToURL 生成归档，
 //   再载入按描述命中 —— 证明「老接口按描述命中」这条机制本身成立。
 // 复现离线那条的命令：

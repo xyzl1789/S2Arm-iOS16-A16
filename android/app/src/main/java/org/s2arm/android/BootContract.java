@@ -28,11 +28,22 @@ import java.util.regex.Pattern;
 final class BootContract {
     static final String REWRITE_ABI = "android-sp-safe-v1";
 
-    static final class BadGame extends Exception {
+    static class BadGame extends Exception {
         private static final long serialVersionUID = 1L;
 
         BadGame(String message) {
             super(message);
+        }
+    }
+
+    /** game.img 不在了（玩家在文件管理器里挪走 / 删了 媒体目录那份）：起局做不到，但库页照常列出这款并说怎么放回（content / control 用来读名字和封面）。 */
+    static final class ImageMissing extends BadGame {
+        private static final long serialVersionUID = 1L;
+        final File content; final String control;
+
+        ImageMissing(String message, File content, String control) {
+            super(message);   // 仍是 BadGame：起局、安装等调用方照旧当「打不开」处理，只有库页另认它
+            this.content = content; this.control = control;
         }
     }
 
@@ -81,15 +92,19 @@ final class BootContract {
         final String titleId, contentRoot, revisionDir, artifact, artifactSha256;
         final String rewriteAbi, runtimeVersion, backend;
         final String npdm, control, romfs, modulesDir;
+        /** 原地来源：游戏文件所在的共享存储根目录（玩家选定、登记在私有版本目录的 in-place.json 里）；null = 文件在私有版本目录里。 */
+        final String inPlaceRoot;
         final long packageFiles, packageBytes;
         final List<Module> modules;
         final Apk apk;
         final Graphics graphics;   // null = 没有 org.s2arm.graphics.v1，本局只能 generic
+        /** 出包版本（12-03）：artifact 的 packed_by_version / packed_by_build（出包时 make_pack 记的）；null = 这份包出的时候还不记 */
+        String packedByVersion, packedByBuild;
         boolean mapped;
 
         Game(String titleId, String contentRoot, String revisionDir, String artifact, String artifactSha256,
              String rewriteAbi, String runtimeVersion, String backend, String npdm, String control,
-             String romfs, String modulesDir, long packageFiles, long packageBytes,
+             String romfs, String modulesDir, String inPlaceRoot, long packageFiles, long packageBytes,
              List<Module> modules, Apk apk, Graphics graphics) {
             this.titleId = titleId;
             this.contentRoot = contentRoot;
@@ -103,11 +118,18 @@ final class BootContract {
             this.control = control;
             this.romfs = romfs;
             this.modulesDir = modulesDir;
+            this.inPlaceRoot = inPlaceRoot;
             this.packageFiles = packageFiles;
             this.packageBytes = packageBytes;
             this.modules = modules;
             this.apk = apk;
             this.graphics = graphics;
+        }
+
+        /** 内容文件（romfs / exefs / 模块 …）所在目录：原地来源是登记的根目录，否则是私有版本目录。
+         *  元数据（manifest / index / artifact / 指纹表）总在私有版本目录 gameRoot/revisionDir。 */
+        File contentDir(File gameRoot) {
+            return inPlaceRoot != null ? new File(inPlaceRoot) : new File(gameRoot, revisionDir);
         }
 
         boolean hasApkModules() {
@@ -132,6 +154,12 @@ final class BootContract {
     private static final Pattern FEATURE_NAME = Pattern.compile("[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+");
     static final String GRAPHICS_FEATURE = "org.s2arm.graphics.v1";
     static final String GRAPHICS_MANIFEST = "shaders/vulkan/direct/graphics.v1.json";
+    /** 私有版本目录里的原地登记：{"version":1,"root":"<共享存储上的绝对路径>"}。只有 App 自己写（私有目录），
+     *  在就表示内容文件不在本目录、在 root 下原地读；起局只认 root 之下的文件（canonical 不出根）。 */
+    static final String IN_PLACE = "in-place.json";
+    /** 两件套布局（TwoFileImport）的游戏资源：版本目录里一个链接，指向媒体目录 games/&lt;程序号&gt;/game.img（IMG v1，pack/img.py）。
+     *  index.tsv 里那行是「game.img\t字节数\t资源包号」（同 pack/img.py convert），不是 SHA-256：几 GB 不整份哈希，同 iOS 认领口径只核头。 */
+    static final String IMAGE = "game.img";
     private static final int MAX_GRAPHICS_DESCRIPTOR = 1 << 20;
 
     /** Maps the validated module list; the app passes its exact images to NativeBridge.checkModulePaths. */
@@ -202,14 +230,19 @@ final class BootContract {
     }
 
     /** The activation pointer, parsed but not yet followed. The installer can read it without a revision. */
+    static final String OBJECT_STORE_EXTENSION = "org.s2arm.android.objects.v1";
+
     static final class Current {
         final String titleId, contentRoot, revisionDir, artifact, artifactSha256;
-        Current(String titleId, String contentRoot, String revisionDir, String artifact, String artifactSha256) {
+        final boolean managedObjects;
+        Current(String titleId, String contentRoot, String revisionDir, String artifact, String artifactSha256,
+                boolean managedObjects) {
             this.titleId = titleId;
             this.contentRoot = contentRoot;
             this.revisionDir = revisionDir;
             this.artifact = artifact;
             this.artifactSha256 = artifactSha256;
+            this.managedObjects = managedObjects;
         }
     }
 
@@ -242,7 +275,9 @@ final class BootContract {
         if (!artifactRel.endsWith(".json")) throw new BadGame("current.json artifact is not a .json file");
         String artifactSha = string(current, "artifactSha256", "current.json");
         if (!HEX64.matcher(artifactSha).matches()) throw new BadGame("current.json artifactSha256 is not 64 lowercase hex");
-        return new Current(titleId, contentRoot, revisionDir, artifactRel, artifactSha);
+        boolean managed = current.containsKey("extensions")
+            && object(current, "extensions", "current.json").containsKey(OBJECT_STORE_EXTENSION);
+        return new Current(titleId, contentRoot, revisionDir, artifactRel, artifactSha, managed);
     }
 
     /** Validates one revision without reading current.json. Used by the installer before the atomic rename. */
@@ -299,6 +334,9 @@ final class BootContract {
         if (packageBytes < 1) throw new BadGame("artifact package.bytes is not positive");
         requireFile(revision, "manifest.json", "package manifest");
         requireFile(revision, "index.tsv", "package index");
+        String inPlaceRoot = inPlaceRoot(revision, root.getParentFile());
+        // 内容文件的根：原地来源是登记的共享存储目录，否则就是版本目录本身
+        File content = inPlaceRoot == null ? revision : new File(inPlaceRoot);
 
         Apk apk = null;
         if (art.containsKey("apk")) {
@@ -321,10 +359,13 @@ final class BootContract {
         String npdm = path(art, "npdm", artifactRel);
         String control = path(art, "control", artifactRel);
         String romfs = path(art, "romfs", artifactRel);
-        requireFile(revision, npdm, "npdm");
-        requireFile(revision, control, "control");
-        requireDirectory(revision, romfs, "romfs");
-        if (art.containsKey("systemData")) requireDirectory(revision, path(art, "systemData", artifactRel), "systemData");
+        requireFile(content, npdm, "npdm");
+        requireFile(content, control, "control");
+        // 镜像形态（make_pack.romfs_image）：artifact 写 romfs.std，是文件；否则是 romfs/ 目录
+        if (romfs.equals("romfs.std")) requireFile(content, romfs, "romfs");
+        else if (romfs.equals(IMAGE)) requireImage(revision, content, control);   // 两件套：RomFS 在 game.img 里，服务层按 programDir/game.img 读（RomFsIndex.OpenImg）
+        else requireDirectory(content, romfs, "romfs");
+        if (art.containsKey("systemData")) requireDirectory(content, path(art, "systemData", artifactRel), "systemData");
 
         List<Object> modules = array(art, "modules", artifactRel);
         if (modules.isEmpty()) throw new BadGame("artifact has no modules");
@@ -362,11 +403,11 @@ final class BootContract {
             if (source.equals("apk-asset")) {
                 if (apk == null) throw new BadGame(where + ".source is apk-asset but artifact has no apk object");
             } else {
-                requireFile(revision, image, where + ".image");
-                File fixupFile = requireFile(revision, fixups, where + ".fixups");
-                requireFile(revision, gates, where + ".gates");
-                if (!widen.isEmpty()) requireFile(revision, widen, where + ".widen");
-                Map<String, String> h = fixupHeaders(readText(fixupFile), where + ".fixups");
+                requireFile(content, image, where + ".image");
+                File fixupFile = requireFile(content, fixups, where + ".fixups");
+                requireFile(content, gates, where + ".gates");
+                if (!widen.isEmpty()) requireFile(content, widen, where + ".widen");
+                Map<String, String> h = fixupHeaders(fixupFile, where + ".fixups");   // 只读开头的 # 头，不整份读（大包 fixups.tsv 几十 MB）
                 if (!"android".equals(h.get("TARGET")))
                     throw new BadGame(where + ".fixups has no '# TARGET android'");
                 String declaredAbi = h.get("REWRITE_ABI");
@@ -377,17 +418,18 @@ final class BootContract {
             }
             out.add(new Module(name, source, image, fixups, gates, widen, buildId));
         }
-        checkModuleOrder(out, artifactRel);
+        orderModules(out, artifactRel);
 
         Graphics graphics = null;
         Map<String, Object> extensions = art.containsKey("extensions")
             ? object(art, "extensions", artifactRel) : null;
         Map<String, Object> graphicsExtension = extensions != null && extensions.containsKey(GRAPHICS_FEATURE)
             ? object(extensions, GRAPHICS_FEATURE, artifactRel + ".extensions") : null;
-        if (graphicsRequired != (graphicsExtension != null))
-            throw new BadGame(graphicsRequired
-                ? "artifact requires " + GRAPHICS_FEATURE + " but has no matching extension"
-                : "artifact has " + GRAPHICS_FEATURE + " extension without requiredFeatures entry");
+        if (graphicsRequired && graphicsExtension == null)
+            throw new BadGame("artifact requires " + GRAPHICS_FEATURE + " but has no matching extension");
+        // 扩展在、只是 requiredFeatures 没登记：扩展本身照常核对、照常用，只记日志（不堵门）
+        if (!graphicsRequired && graphicsExtension != null)
+            System.err.println("S2Arm: " + artifactRel + " has the " + GRAPHICS_FEATURE + " extension without a requiredFeatures entry; using it");
         if (graphicsExtension != null) {
             String where = artifactRel + ".extensions." + GRAPHICS_FEATURE;
             Set<String> expected = new HashSet<>();
@@ -406,7 +448,7 @@ final class BootContract {
             long bytes = number(graphicsExtension, "bytes", where);
             if (bytes < 1 || bytes > MAX_GRAPHICS_DESCRIPTOR)
                 throw new BadGame(where + ".bytes is outside 1.." + MAX_GRAPHICS_DESCRIPTOR);
-            File descriptor = requireFile(revision, manifest, "graphics manifest");
+            File descriptor = requireFile(content, manifest, "graphics manifest");
             if (descriptor.length() != bytes)
                 throw new BadGame(where + ".bytes " + bytes + " != file length " + descriptor.length());
             if (!sha256(descriptor).equals(hash))
@@ -414,9 +456,50 @@ final class BootContract {
             graphics = new Graphics(manifest, hash, bytes, read(descriptor, MAX_GRAPHICS_DESCRIPTOR));
         }
 
-        return new Game(titleId, contentRoot, revisionDir, artifactRel, artifactSha,
+        Game game = new Game(titleId, contentRoot, revisionDir, artifactRel, artifactSha,
             rewriteAbi, runtimeVersion, backend, npdm, control, romfs,
-            new File(revision, "modules").getPath(), packageFiles, packageBytes, out, apk, graphics);
+            new File(content, "modules").getPath(), inPlaceRoot, packageFiles, packageBytes, out, apk, graphics);
+        game.packedByVersion = optionalString(art, "packed_by_version");   // 只进起局日志，不参与校验：不是字符串当没记
+        game.packedByBuild = optionalString(art, "packed_by_build");
+        return game;
+    }
+
+    /**
+     * 版本目录的原地登记（in-place.json），没有返回 null。登记的根必须是绝对、规范（canonical 等于自身：路径上没有符号链接、
+     * 没有 . / ..）、不含控制字符 / 引号 / 反斜杠的目录，且不在本 App 的游戏库（gamesDir）里：内容文件只按这个根解析，
+     * under() 的 canonical 检查保证读不出根。根不在或读不到时具名报错（玩家挪走 / 删了文件夹、没开「所有文件访问」）。
+     */
+    static String inPlaceRoot(File revision, File gamesDir) throws BadGame, IOException {
+        File marker = new File(revision, IN_PLACE);
+        if (!java.nio.file.Files.exists(marker.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!java.nio.file.Files.isRegularFile(marker.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            throw new BadGame(IN_PLACE + " is not a regular file");
+        Map<String, Object> doc = json(marker, IN_PLACE);
+        if (number(doc, "version", IN_PLACE) != 1) throw new BadGame(IN_PLACE + " version is not 1");
+        String root = string(doc, "root", IN_PLACE);
+        checkInPlaceRoot(root, gamesDir);
+        File dir = new File(root);
+        if (!dir.isDirectory())
+            throw new BadGame("in-place game folder is missing or unreadable: " + root);
+        if (!dir.getCanonicalPath().equals(root))
+            throw new BadGame("in-place game folder is no longer its registered path (moved or replaced by a link): " + root);
+        return root;
+    }
+
+    /** 登记前 / 起局时都过的同一条路径规则（只看字面 + 不在游戏库里；目录在不在由调用方核）。 */
+    static void checkInPlaceRoot(String root, File gamesDir) throws BadGame, IOException {
+        if (root.length() < 2 || root.charAt(0) != '/' || root.endsWith("/"))
+            throw new BadGame("in-place root is not an absolute directory path: " + root);
+        for (int i = 0; i < root.length(); i++) {
+            char c = root.charAt(i);
+            if (c < 0x20 || c == '"' || c == '\\') throw new BadGame("in-place root contains an unsupported character: " + root);
+        }
+        checkRelative(root.substring(1), "in-place root");
+        if (gamesDir != null) {
+            File games = gamesDir.getCanonicalFile();
+            if (isUnder(new File(root), games) || isUnder(games, new File(root)))
+                throw new BadGame("in-place root overlaps the private game library: " + root);
+        }
     }
 
     // Horizon 装载序（tools/module_order.py / runtime/src/loader.c s2a_module_order_ok 同一份规则）：
@@ -447,15 +530,21 @@ final class BootContract {
         return 0;
     }
 
-    private static void checkModuleOrder(List<Module> modules, String artifactRel) throws BadGame {
-        if (!"main".equals(modules.get(0).name))
-            throw new BadGame(artifactRel + ".modules[0] is not main (Horizon load order is main, subsdk0..N, sdk)");
-        for (int i = 1; i < modules.size(); i++) {
-            String prev = modules.get(i - 1).name, cur = modules.get(i).name;
-            if (moduleOrderCompare(prev, cur) > 0)
-                throw new BadGame(artifactRel + ".modules is not in Horizon load order (main, subsdk0..N, sdk): "
-                    + prev + " precedes " + cur);
-        }
+    // 顺序不对（旧字母序包 main → sdk → subsdk* 等）不拒收：按 Horizon 装载序排好再交给原生装载器（它照这个列表装、
+    //   s2a_module_order_ok 只是复核），记日志（不堵门）。没有 main 才是物理上起不来
+    private static void orderModules(List<Module> modules, String artifactRel) throws BadGame {
+        boolean hasMain = false;
+        for (Module m : modules) if ("main".equals(m.name)) hasMain = true;
+        if (!hasMain) throw new BadGame(artifactRel + ".modules has no main module");
+        List<Module> sorted = new ArrayList<>(modules);
+        sorted.sort((x, y) -> moduleOrderCompare(x.name, y.name));
+        boolean same = true;
+        for (int i = 0; i < sorted.size(); i++) if (sorted.get(i) != modules.get(i)) same = false;
+        if (same) return;
+        StringBuilder was = new StringBuilder();
+        for (Module m : modules) was.append(was.length() == 0 ? "" : ",").append(m.name);
+        System.err.println("S2Arm: " + artifactRel + ".modules reordered to Horizon load order (was " + was + ")");
+        modules.clear(); modules.addAll(sorted);
     }
 
     private static Map<String, Object> json(File file, String what) throws BadGame, IOException {
@@ -496,16 +585,38 @@ final class BootContract {
 
     static Map<String, String> fixupHeaders(String text, String what) throws BadGame {
         Map<String, String> out = new LinkedHashMap<>();
-        for (String line : text.split("\n")) {
-            if (!line.startsWith("# ")) break;             // header ends at the first table row
-            int tab = line.indexOf('\t');
-            if (tab < 0) continue;
-            String key = line.substring(2, tab).trim();
-            String value = line.substring(tab + 1).trim();
-            if (out.containsKey(key)) throw new BadGame(what + " declares # " + key + " twice");
-            out.put(key, value);
+        for (String line : text.split("\n"))
+            if (!fixupHeaderLine(out, line, what)) break;
+        return out;
+    }
+
+    /**
+     * 同上，逐行读文件、读到头结束（第一行表行）就停：头只有开头几行，表本身可以很大（12-04 走查 P5：原先整份读进内存、上限 1 MiB，
+     * 超了导入报「文件坏了」、装上的游戏也列不进库）。
+     */
+    static Map<String, String> fixupHeaders(File file, String what) throws IOException, BadGame {
+        Map<String, String> out = new LinkedHashMap<>();
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            for (String line; (line = in.readLine()) != null; )
+                if (!fixupHeaderLine(out, line, what)) break;
         }
         return out;
+    }
+
+    /** 改写器按兜底点 / 远跳逐条写的「# 键\t列…」表行（runtime/rewriter/rewriter.c trap_rows / FAR）：键可重复，不进表头查重 */
+    private static final java.util.Set<String> REPEATED_ROWS = java.util.Set.of("TRAP", "FAR");
+
+    /** 一行头 → out；不是头（header ends at the first table row）返回 false */
+    private static boolean fixupHeaderLine(Map<String, String> out, String line, String what) throws BadGame {
+        if (!line.startsWith("# ")) return false;
+        int tab = line.indexOf('\t');
+        if (tab < 0) return true;
+        String key = line.substring(2, tab).trim();
+        if (REPEATED_ROWS.contains(key)) return true;   // 表行，不是单值表头：同 android/native/module.c 跳过，由 runtime/src/loader.c 读
+        String value = line.substring(tab + 1).trim();
+        if (out.containsKey(key)) throw new BadGame(what + " declares # " + key + " twice");
+        out.put(key, value);
+        return true;
     }
 
     private static void checkRelative(String path, String what) throws BadGame {
@@ -620,6 +731,49 @@ final class BootContract {
         return f;
     }
 
+    // game.img 不走 under()：它是指向共享存储媒体目录的链接，按设计在版本目录之外。版本目录只有本 App 写得进，链接由安装事务建；
+    //   身份靠头里的资源包号对 index.tsv 那行（内容根已把这行算进去），长度对整个文件长
+    private static void requireImage(File revision, File content, String control) throws BadGame, IOException {
+        File img = new File(content, IMAGE);
+        if (!img.isFile()) throw new ImageMissing("game.img is missing (its .img was moved or deleted): " + img, content, control);
+        String[] row;
+        try (InputStream index = new FileInputStream(new File(revision, "index.tsv"))) { row = imageRow(index); }
+        if (row == null) throw new BadGame("artifact romfs is game.img but index.tsv has no game.img row");
+        checkImage(img, Long.parseLong(row[0]), row[1]);
+    }
+
+    /** index.tsv 里 game.img 那行 → {字节数, 资源包号}；没有这行返回 null。逐行读、读到就停（pack/img.py convert 把它写在第一行）。 */
+    static String[] imageRow(InputStream index) throws IOException {
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(index, StandardCharsets.UTF_8), 1 << 16)) {
+            for (String line; (line = in.readLine()) != null; ) {
+                if (!line.startsWith(IMAGE + "\t")) continue;
+                String[] col = line.split("\t", -1);
+                return col.length == 3 && col[1].matches("[0-9]{1,18}") ? new String[] {col[1], col[2]} : null;
+            }
+        }
+        return null;
+    }
+
+    /** IMG v1 头（pack/img.py）：0 魔数 S2AIMG01、32 起 64 字节资源包号（ASCII，0 填充）、128 整个文件长。 */
+    static void checkImage(File img, long size, String packId) throws BadGame, IOException {
+        if (!img.isFile()) throw new BadGame("game.img is missing (its .img was moved or deleted): " + img);
+        byte[] h = new byte[136];
+        try (InputStream in = new FileInputStream(img)) {
+            for (int got = 0, n; got < h.length; got += n)
+                if ((n = in.read(h, got, h.length - got)) <= 0) throw new BadGame("game.img is shorter than its header");
+        }
+        if (!new String(h, 0, 8, StandardCharsets.US_ASCII).equals("S2AIMG01")) throw new BadGame("game.img is not an S2Arm IMG");
+        long total = 0;
+        for (int i = 7; i >= 0; i--) total = (total << 8) | (h[128 + i] & 0xff);
+        if (total != img.length() || total != size)
+            throw new BadGame("game.img is " + img.length() + " bytes, header says " + total + ", index.tsv says " + size);
+        int n = 0;
+        while (n < 64 && h[32 + n] != 0) n++;
+        String pid = new String(h, 32, n, StandardCharsets.US_ASCII);
+        if (!pid.equals(packId))
+            throw new BadGame("game.img resource id " + pid + " is not the package's " + packId + " (the .img holds a different version of the game's resources)");
+    }
+
     private static void requireDirectory(File root, String relative, String what) throws BadGame, IOException {
         File f = under(root, relative, what);
         if (!f.isDirectory()) throw new BadGame(what + " is missing: " + relative);
@@ -629,6 +783,11 @@ final class BootContract {
         String value = string(map, key, what);
         checkRelative(value, what + "." + key);
         return value;
+    }
+
+    private static String optionalString(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        return value instanceof String && !((String) value).isEmpty() ? (String) value : null;
     }
 
     private static String string(Map<String, Object> map, String key, String what) throws BadGame {
@@ -667,10 +826,6 @@ final class BootContract {
             }
         }
         return out.toByteArray();
-    }
-
-    private static String readText(File file) throws IOException {
-        return new String(read(file, 1 << 20), StandardCharsets.UTF_8);
     }
 
     private static String sha256(File file) throws IOException {

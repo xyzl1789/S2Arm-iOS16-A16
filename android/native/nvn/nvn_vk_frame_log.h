@@ -15,12 +15,14 @@
 // 同域）。fence 字段 = 距上一条 present 之间累计的等待次数与等待时长（µs），present
 // 时刻原子快照并清零——仍在飞的等待记进下一帧。
 //
-// 存储与转储：每帧一条 24B 记录进定长环形缓冲（32768 帧 × 24B = 768 KB 静态，
-// 60fps 约 9.1 分钟；写满覆盖最旧的、丢弃数可见）；会话收尾同时写应用内部私有文件与 logcat 分片。文件按进程号命名，
-// 使用 Context 注入的 filesDir；debuggable 包可经 run-as 只读取回。direct 在 adapter shutdown 转储，generic 在
-// AndroidGameRuntime.Cleanup 的 StopGpu 后转储。宿主解析：android/direct_framelog.py。
+// 存储与转储：每帧一条 40B 记录进定长环形缓冲（131072 帧 × 40B = 5 MiB 静态，
+// 60fps 约 36.4 分钟；写满覆盖最旧的、丢弃数可见）。会话收尾写私有文件和 logcat 分片。
+// 帧环装满时，logcat 自己的环形缓冲会截断前部的分片。全量记录只从应用私有文件取回。
+// 文件在 Context 注入的 filesDir 中按进程号命名，debuggable 包可经 run-as 只读取回。
+// direct 在 adapter shutdown 转储，generic 在 AndroidGameRuntime.Cleanup 的 StopGpu 后转储。
+// 宿主解析：android/direct_framelog.py。
 //
-// 开销：每帧一次 clock_gettime + 一条 24B 写；每次 fence 等待多两次 clock_gettime +
+// 开销：每帧一次 clock_gettime + 一条 40B 写；每次 fence 等待多两次 clock_gettime +
 // 短临界区更新；开关默认关，关态每帧/每等只读一次已缓存标志（fence 点先判标志，不再计时）。
 #pragma once
 #include <stdatomic.h>
@@ -31,18 +33,24 @@
 extern "C" {
 #endif
 
-#define S2A_FL_CAP 32768u   /* 保留最近 32768 帧 */
+#define S2A_FL_CAP 131072u   /* 保留最近 131072 帧 */
 
-// v3 记录 = 24B：u64 ts，u32 fence_wait_us/fence_n/acquire_us/present_us。
-// acquire/present 的 UINT32_MAX 表示未采集或饱和，不得解释为零。
+// v5 记录 = 40B：u64 ts，u32 fence_wait_us/fence_n/acquire_us/present_us/gpu_us/gpu_seq/
+// disp_us/disp_seq。acquire/present 的 UINT32_MAX 表示未采集或饱和，不得解释为零；
+// gpu_us/gpu_seq 与 disp_us/disp_seq 的 UINT32_MAX 表示无新结算/确认（不写 0，
+// 对齐 iOS gpu_us / disp_us 空口径）。
 struct s2a_fl_rec {
     uint64_t ts;            /* 成功 present 返回点的 CLOCK_BOOTTIME 微秒戳 */
     uint32_t fence_wait_us; /* 距上一条 present 之间 fence 等待总时长（µs，封顶 UINT32_MAX） */
     uint32_t fence_n;       /* 同期 fence 等待次数（封顶 UINT32_MAX） */
     uint32_t acquire_us;     /* 本帧 AcquireNextImage CPU 墙钟 us */
     uint32_t present_us;     /* 本帧 QueuePresent CPU 墙钟 us */
+    uint32_t gpu_us;         /* 最新结算帧 GPU 忙时 us（旧层：TOP→BOTTOM；新回放层：本帧各段时间戳跨度之和，要 nvk_diag 的 GPUTIME 位；同一结算帧只报一次） */
+    uint32_t gpu_seq;        /* 该读数对应的结算帧序号（旧层：gpu_read_frame 的 frame_seq；新回放层：第几次上屏段完成，见 nvn_vk_frame_log_gpu_frame_end） */
+    uint32_t disp_us;        /* 最新确认上屏间隔 us（actualPresentTime 相邻帧差，同一对只报一次） */
+    uint32_t disp_seq;       /* 该间隔所属的较新帧号（nvn_vk_dt_last_gap 的 frame） */
 };
-#define S2A_FL_REC_BYTES 24u
+#define S2A_FL_REC_BYTES 40u
 
 struct s2a_frame_log {
     struct s2a_fl_rec rec[S2A_FL_CAP]; /* 环形：最近 kept 个成功 present 的记录 */
@@ -51,6 +59,7 @@ struct s2a_frame_log {
     uint32_t w;                 /* 下一次写入的槽位（独立游标，不依赖 seq % CAP） */
     uint32_t kept;              /* 环内现存帧数 ≤ S2A_FL_CAP */
     _Atomic int snapshot_lock;
+    int sealed;                 /* snapshot_lock 保护。封存后 present / fence 不再写环 */
     _Atomic uint64_t fence_ns_acc;  /* 距上一条 present 累计的 fence 等待 ns */
     _Atomic uint64_t fence_n_acc;   /* 距上一条 present 累计的 fence 等待次数 */
 };
@@ -78,9 +87,9 @@ uint32_t s2a_fl_fence_us(const struct s2a_frame_log *fl, uint64_t i);
 uint32_t s2a_fl_fence_n(const struct s2a_frame_log *fl, uint64_t i);
 
 // 转储回调：emit 收到不含换行的完整单行。分片格式（与 direct device caps[i/n] 同例）：
-//   direct frame-log meta: v=3 clock=<名> unit=us endian=le rec=24 cap=<CAP> recorded=<kept>
-//                            presents=<seq> dropped=<dropped> first=<first> bytes=<kept*24> chunks=<n>
-//   direct frame-log[<i>/<n>]:<base64，载荷 = kept 条 24B LE 记录，最旧→最新>
+//   direct frame-log meta: v=5 clock=<名> unit=us endian=le rec=40 cap=<CAP> recorded=<kept>
+//                            presents=<seq> dropped=<dropped> first=<first> bytes=<kept*40> chunks=<n>
+//   direct frame-log[<i>/<n>]:<base64，载荷 = kept 条 40B LE 记录，最旧→最新>
 //   direct frame-log end: frames=<kept> dropped=<dropped> sha256=<载荷小写 hex>
 void s2a_fl_dump(const struct s2a_frame_log *fl, void (*emit)(void *ctx, const char *line), void *ctx);
 
@@ -91,7 +100,14 @@ void s2a_fl_dump(const struct s2a_frame_log *fl, void (*emit)(void *ctx, const c
 int nvn_vk_frame_log_on(void);
 void nvn_vk_frame_log_present(void);
 void nvn_vk_frame_log_dump(void);
+// 前端仍可能有在途调用的保留停局路径：封存当时的环，只转储一次，不复位到可写态。
+void nvn_vk_frame_log_dump_retained(void);
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns);
+// 新回放层的 GPU 读数（backend_vulkan.c 弱引用调；nvk_diag 的 GPUTIME 位 开着才有段时间戳）：
+//   每段完成报一次该段 GPU 时间戳跨度 ns；上屏段完成时结一帧（帧号 = 第几次上屏段完成），
+//   之后的 present 记录把它写进 gpu_us / gpu_seq（同一帧只报一次）。线程：后端工作线程。
+void nvn_vk_frame_log_gpu_segment(uint64_t gpu_ns);
+void nvn_vk_frame_log_gpu_frame_end(void);
 
 // 托管层入口（generic AndroidWindow.Present / AndroidGameRuntime.Cleanup 经
 // DllImport("s2a_native") 直调）：与 direct 同一个环形缓冲、同一份转储格式。

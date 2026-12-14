@@ -10,5 +10,5 @@ repo=$(cd "$android/.." && pwd)
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror \
   -I"$android/native" -I"$repo/runtime/include" -I"$repo/graphics/nvn/gfx/nvn/include" \
   "$here/direct_identity_host.c" "$android/native/direct/input_identity.c" \
-  "$android/native/direct/texture_facts.c" "$android/native/direct/sha256.c" \
+  "$android/native/direct/texture_facts.c" "$android/../runtime/src/s2a_sha256.c" \
   "$android/native/direct/json.c" -lm -o "$1"

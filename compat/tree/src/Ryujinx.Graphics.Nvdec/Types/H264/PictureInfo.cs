@@ -75,6 +75,17 @@ namespace Ryujinx.Graphics.Nvdec.Types.H264
             return (int)((long)packed << (64 - (lsb + length)) >> (64 - length));
         }
 
+        // S2Arm: nvdec_dpb_entry_s 第 12–13 位 state（bit0 顶场 / bit1 底场用作参考），非 0 即参考帧（短期或长期）
+        private uint DpbReferenceCount()
+        {
+            uint count = 0;
+            for (int i = 0; i < RefFrames.Length; i++)
+            {
+                if (((RefFrames[i].Flags >> 12) & 3) != 0) count++;
+            }
+            return count;
+        }
+
         public H264PictureInfo Convert()
         {
             return new H264PictureInfo()
@@ -86,6 +97,7 @@ namespace Ryujinx.Graphics.Nvdec.Types.H264
                 FieldPicFlag = FieldPicFlag,
                 BottomFieldFlag = BottomFieldFlag,
                 NumRefFrames = 0,
+                DpbRefFrames = DpbReferenceCount(),
                 MbAdaptiveFrameFieldFlag = MbAdaptiveFrameFieldFlag,
                 ConstrainedIntraPredFlag = ConstrainedIntraPredFlag,
                 WeightedPredFlag = WeightedPredFlag,

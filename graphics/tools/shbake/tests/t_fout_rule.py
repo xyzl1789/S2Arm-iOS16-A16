@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：S2A.ShBake、libdsx.dylib 和 SPIR-V 目录（两套「按整数位写」判定的对拍），手动跑
+# 门禁由 tests/shbake_fout_rule_test.sh 跑（自备 S2A.ShBake、libdsx 与仓库内 SPIR-V 考卷）；单跑仍可手给三样参数
 # 片元「按整数位写」两套判定的对拍（10-25 维护者：通用模式 5d 的 FoutStatic 与直连 fout-pso 的 FsUint / FsTyped 共用一条规则，用对拍代替重烘读数）：
-#   python3 t_fout_rule.py <S2A.ShBake> <libdsx.dylib> <SPIR-V 目录或 .spv …>
+#   python3 t_fout_rule.py <S2A.ShBake> <libdsx.dylib 或 linux/libdsx.so> <SPIR-V 目录或 .spv …>
 #   甲：SPIR-V 层 FoutStatic.IntWrittenTargets（S2A.ShBake fout-int-mask-list）——存进颜色输出 Location n 的值来自 int→float 的 OpBitcast → 位 n。
 #   乙：同一支经 libdsx nxgal_dmsh_xc（直连口径的 SPIRV-Cross）翻成 MSL，按直连 Dsh.FsUint 的写法逐个颜色输出看：out.<成员>(.分量) = as_type<float…>(…) → 该成员 [[color(n)]] 的位 n。
 #   同一条规则在两层的写法，但乙只认「直接赋值」：SPIRV-Cross 把同一个位转换用到多处时先存进临时变量（float _19 = as_type<float>(…); out.m.x = _19;），
@@ -44,7 +44,7 @@ same = nz = fail = 0; miss, extra, bad = [], [], []
 for f in frags:
     b = open(f, 'rb').read(); out = ctypes.c_void_p(); err = ctypes.create_string_buffer(512)
     if xc(b, len(b), 0, ctypes.byref(out), err, 512): fail += 1; bad.append((f, err.value.decode()[:80])); continue
-    src = ctypes.cast(out, ctypes.c_char_p).value.decode(); fr(out)
+    src = ctypes.cast(out.value, ctypes.c_char_p).value.decode(); fr(out)
     a, c = spv_mask.get(f, -1), msl_mask(src)
     if a == c: same += 1; nz += a != 0
     elif c & ~a: extra.append((f, f'甲 {a:#x}', f'乙 {c:#x}'))

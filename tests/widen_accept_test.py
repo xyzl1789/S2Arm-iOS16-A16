@@ -4,6 +4,7 @@
 世界 = 平滑随机纹理（模板匹配要两方向都有信息）。好图 = 同一缩放下取更宽的一段（视野变宽、不拉伸）；
 16:9 对照 = 世界中间 16:9 一段。反例按 10-26 / 10-27 真机现象构造：整幅横拉 1.222（银河2）、扩展带横向插值（巫师3 W3WV）、
 两侧黑边、上下黑带占高 89%。
+真截图正反对照 11-30 移除：原图都不在了（0/8 张，一直绿着没跑，今天截不出旧版的出错画面）——这份单测只有合成图的射程，真机画面没有覆盖。
 """
 
 import subprocess
@@ -139,32 +140,6 @@ class WidenAcceptTest(unittest.TestCase):
         rc, out = self.run_tool("good", reference=False)
         self.assertEqual(rc, 2, out)
         self.assertIn("\t未验\t", out)
-
-
-class RealScreens(unittest.TestCase):
-    """真截图正反对照（人工看过，10-29）：马车8 轮胎页两侧旧帧 → 不过；马车8 赛道 / MARK、八方2 读档 / MARK 正常 → 不许报接缝。
-    本机没有截图就跳过并写明跑了几张（射程）"""
-    RUN = Path.home() / ".s2arm/run/s2arm"
-    CASES = [("wire-c/mk8tires/r2/shots/tires.png", True), ("lists_jobs/ab_pair/mk8d_1028b/19_5_9/on/shots/tires.png", True),
-             ("sched/jobs/mk8d_1029061459_1/out_1029061459/shots/tires.png", True),
-             ("wire-c/mk8tires/r2/shots/scene_race.png", False), ("sched/jobs/mk8d_1029061459_1/out_1029061459/shots/scene_race.png", False),
-             ("lists_jobs/ab_pair/mk8d_1028b/19_5_9/on/ap_mark.png", False), ("lists_jobs/ab_pair/o2_1028b/19_5_9/on/shots/loaded.png", False),
-             ("lists_jobs/ab_pair/o2_1028b/19_5_9/on/ap_mark.png", False)]
-
-    def test_real_screens(self):
-        have = [(p, bad) for p, bad in self.CASES if (self.RUN / p).is_file()]
-        print(f"\n  真截图 {len(have)}/{len(self.CASES)} 张在本机（缺的跳过）")
-        if not have:
-            self.skipTest(f"本机没有真截图，真图正反对照 0/{len(self.CASES)} 未跑")
-        sys.path.insert(0, str(ROOT / "tools"))
-        import widen_accept as wa
-        wa.np, wa.Image = np, Image   # 量具在 main() 里才导入 NumPy / Pillow
-        for p, bad in have:
-            with self.subTest(p):
-                seam = wa.measure_side_seam(Image.open(self.RUN / p).convert("RGB"))
-                worst = max(v for k, v in seam.items() if not k.endswith("_col") and v is not None)
-                print(f"  {p}：接缝行 左 {seam['left']} / 右 {seam['right']}")
-                self.assertEqual(worst >= wa.SEAM_ROWS_MAX, bad, seam)
 
 
 class SideHole(unittest.TestCase):

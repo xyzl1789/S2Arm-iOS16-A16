@@ -4,6 +4,6 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../../../.." && pwd); OUT=$ROOT/build/ryucmp
 mkdir -p "$OUT"
 clang -O2 -dynamiclib -o "$OUT/libcmp.dylib" "$HERE/cmp_native.c" "$ROOT/graphics/track/track.c"
-timeout 900 dotnet build "$HERE/RyuCmp.csproj" -c Release -o "$OUT/bin" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 2; }
+env S2A_DOTNET_TIMEOUT_S=900 dotnet build "$HERE/RyuCmp.csproj" -c Release -o "$OUT/bin" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 2; }
 cp "$OUT/libcmp.dylib" "$OUT/bin/"
 cd "$OUT/bin" && timeout 600 dotnet RyuCmp.dll "${1:-1}" "${2:-2000}"

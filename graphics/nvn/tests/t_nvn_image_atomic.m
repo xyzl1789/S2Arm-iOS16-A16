@@ -2,7 +2,7 @@
 // No hand-authored MSL/reflection or substituted production/host symbols.
 // Eight lanes: distinct xyz CAS success/failure, one winner, CAS-loop count,
 // same-dispatch and next-dispatch ordinary reads; CPU expectations are independent.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include <limits.h>
 
 static unsigned checks, failures;
@@ -97,8 +97,9 @@ static void run_case(int buffer,int sign,int native_buffer,int variant) {
     S.cprog=&q; args_dirty_all(); dispatch(&dp);
     uint64_t fence=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence,10000000000ull)); REQUIRE(!mtl_last_commit_error());
     id<MTLTexture> after=tex_mtl(&input),out_image=tex_mtl(&output);
-    CHECK(tex_atomic_usage(after)==(buffer?native_buffer:1),"%s input atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(after),(unsigned long)after.usage);
-    CHECK(!tex_atomic_usage(out_image),"%s ordinary output atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(out_image),(unsigned long)out_image.usage);
+    // R32 整数可写缓冲贴图建时就带原子用途（nvn_mtl.m tex_mtl_ 缓冲贴图：没有压缩可丢；重建后不必再升级），三维的照旧只在真用原子时才加
+    CHECK(tex_atomic_usage(after)==1,"%s input atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(after),(unsigned long)after.usage);
+    CHECK(tex_atomic_usage(out_image)==buffer,"%s ordinary output atomic_declared=%d (expected %d: buffer textures carry it from creation) usage_getter=%#lx",label.UTF8String,tex_atomic_usage(out_image),buffer,(unsigned long)out_image.usage);
     if(buffer) {
         CHECK(after.buffer==before.buffer && after.bufferOffset==before.bufferOffset,
             "%s upgrade preserves backing buffer and offset",label.UTF8String);
@@ -151,6 +152,25 @@ static void run_case(int buffer,int sign,int native_buffer,int variant) {
         CHECK(b[4*i]==(uint32_t)initial && b[4*i+1]==(uint32_t)(initial+20) && b[32+i]==(uint32_t)(initial+20),
             "%s second dispatch lane%u CAS success/failure and ordinary observer",label.UTF8String,i);
     }
+    if(buffer) {
+        // 缓冲贴图被重建（序号淘汰 / 对象收尾后按描述再解析）：11-26 Mac 霍格沃茨之遗 ser 5947（R32Uint 245760 元素，原生 texture_buffer 原子）每次重建都
+        //   「升级成可写 + 原子」一次、300 秒 61 次（D-67FG / D-XJNP 一局 3–5 万次）。期望（不跑被测实现）：重建的贴图建时就带够用途，派发不再升级
+        // #2293: buffer-texture views are shared by (pool, memory, descriptor) (g_tbuf_views), so dropping the serial alone hands the same view back; drop the shared view too,
+        //   so the texture really is made again and its creation usages are what is checked
+        serial_del(input.serial); mtl_vc_drop(input.serial); tbuf_drop_range((uintptr_t)input.mem, (uintptr_t)input.mem + 1); uint64_t u0=g_pfv_upgrades;
+        id<MTLTexture> rebuilt=tex_mtl(&input); REQUIRE(rebuilt);
+        nvn_be_sub_begin(); S.cprog=&p; args_dirty_all(); dispatch(&dp); S.cprog=&q; args_dirty_all(); dispatch(&dp);
+        fence=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence,10000000000ull)); REQUIRE(!mtl_last_commit_error());
+        CHECK(rebuilt!=second && g_pfv_upgrades==u0 && tex_mtl(&input)==rebuilt,
+            "%s rebuilt buffer texture (serial dropped): upgrades expected %llu->%llu, actual ->%llu; storage kept=%d",label.UTF8String,
+            (unsigned long long)u0,(unsigned long long)u0,(unsigned long long)g_pfv_upgrades,tex_mtl(&input)==rebuilt);
+        read_image(tex_mtl(&output),b);
+        for(unsigned i=0;i<8;i++) {
+            int32_t initial=sign?-100-(int)i:100+(int)i;
+            CHECK(b[4*i]==(uint32_t)initial && b[4*i+1]==(uint32_t)(initial+20) && b[32+i]==(uint32_t)(initial+20),
+                "%s rebuilt dispatch lane%u CAS success/failure and ordinary observer",label.UTF8String,i);
+        }
+    }
 }
 static void unbound_buffer(int sign) {
     NSString *label=sign?@"unbound-int-buffer":@"unbound-uint-buffer";
@@ -168,12 +188,13 @@ static void unbound_buffer(int sign) {
     CHECK(sink.textureType==MTLTextureTypeTextureBuffer && sink.pixelFormat==(sign?MTLPixelFormatR32Sint:MTLPixelFormatR32Uint) && tex_atomic_usage(sink),
         "%s dummy has buffer type/R32 class, atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(sink),(unsigned long)sink.usage);
     id<MTLTexture> out_image=tex_mtl(&output);
-    CHECK(!tex_atomic_usage(out_image),"%s ordinary output atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(out_image),(unsigned long)out_image.usage);
+    CHECK(tex_atomic_usage(out_image)==1,"%s R32 buffer output carries atomic usage from creation, atomic_declared=%d usage_getter=%#lx",label.UTF8String,tex_atomic_usage(out_image),(unsigned long)out_image.usage);
 }
 
 // 过期字节只按真写记（审计 #743 P1-1 ②，nvn_mtl.m gpw_mark）：CPU_NO_ACCESS 池存储整块填 0x11223344，输入是 IMAGE 旗标的 4×4×4 R32UI。
 // 只跑 observer（输入 readonly，反射 rw = 0）：之后同一存储另建 RGBA8 3D 贴图（新 Metal 贴图、取初始内容）读回 64 个字全是图案；
-// 跑 uint3d（输入 coherent，有 imageStore 与原子写）：同样另建，64 个字全是 0（被 GPU 写过的字节不当初始内容）。期望按图案手写
+// 跑 uint3d（输入 coherent，有 imageStore 与原子写）：同样另建，64 个字 = 输入贴图被 GPU 写完后的内容（#2227：上传前落回也做 CPU_NO_ACCESS 池，
+//   GPU 写过的字节先落回游戏内存、不再过期，新贴图拿到的是 GPU 真写的内容，不是 0；期望按 Metal 独立读回的输入贴图逐字比，不经被测的取初始内容）。只读那路期望按图案手写
 static void stale_case(void) {
     NvShader *w=shader(@"uint3d"),*o=shader(@"uint-observe"); prog_t p,q; program(&p,w); program(&q,o);
     uint8_t *memory=NULL; REQUIRE(!posix_memalign((void **)&memory,65536,1<<20));
@@ -188,11 +209,12 @@ static void stale_case(void) {
         nvn_be_reg_tex(1,&input,NULL); nvn_be_reg_tex(2,&output,NULL); S.img[5][0]=1; S.img[5][1]=2; args_dirty_all();
         p_dispatch dp={.x=1,.y=1,.z=1}; S.cprog=writer?&p:&q; dispatch(&dp);
         uint64_t fence=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence,10000000000ull)); REQUIRE(!mtl_last_commit_error());
+        uint32_t want[64]; read_image(tex_mtl(&input),want);
         nvn_be_sub_begin(); make_texture(&probe,pool,in_off,0,0,0,2);
         fence=nvn_be_sub_commit(); REQUIRE(nvn_be_wait(fence,10000000000ull)); REQUIRE(!mtl_last_commit_error());
-        uint32_t got[64]; read_image(tex_mtl(&probe),got); unsigned zero=0,pattern=0;
-        for(unsigned i=0;i<64;i++) { zero+=got[i]==0; pattern+=got[i]==0x11223344u; }
-        if(writer) CHECK(zero==64,"stale: image-stored input's bytes not taken as a new texture's initial content: zero words %u of 64 (pattern %u)",zero,pattern);
+        uint32_t got[64]; read_image(tex_mtl(&probe),got); unsigned zero=0,pattern=0,same=0,written=0;
+        for(unsigned i=0;i<64;i++) { zero+=got[i]==0; pattern+=got[i]==0x11223344u; same+=got[i]==want[i]; written+=want[i]!=0x11223344u; }
+        if(writer) CHECK(same==64 && written>0,"stale: image-stored input's GPU content landed and taken as a new texture's initial content: words equal to the writer's GPU content %u of 64 (GPU-written words %u, zero %u, pattern %u)",same,written,zero,pattern);
         else CHECK(pattern==64,"stale: input only read by a readonly image is not marked: pattern words %u of 64 (zero %u)",pattern,zero);
     }
 }
@@ -231,7 +253,7 @@ int main(int argc,char **argv) {
             run_case(1,0,native_buffer,0);
         }
         nvn_be_drain();
-        printf("%s t_nvn_image_atomic: %u checks %u failures; %s, no gameplay proof\n",failures?"FAIL":"PASS",checks,failures,argv[2]);
+        printf("%s t_nvn_image_atomic: %u checks %u failures; %s, no gameplay proof\n",failures?"✗":"✓",checks,failures,argv[2]);
         return failures!=0;
     }
 }

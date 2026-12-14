@@ -8,9 +8,16 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
-idevice = { git = "https://github.com/jkcoxson/idevice", rev = "5171e34e3a236842af1160a84d955d037ddca3af", default-features = false, features = ["house_arrest", "installation_proxy", "usbmuxd", "ring", "core_device", "core_device_proxy", "rsd", "tunnel_tcp_stack", "dvt"] }   # launch 用 core_device + core_device_proxy + rsd + 用户态隧道；dvt：钉的提交里 core_device 引用了它却没声明依赖
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "5171e34e3a236842af1160a84d955d037ddca3af", default-features = false, features = ["house_arrest", "installation_proxy", "usbmuxd", "ring", "core_device", "core_device_proxy", "rsd", "tunnel_tcp_stack", "dvt", "pair"] }   # launch 用 core_device + core_device_proxy + rsd + 用户态隧道；dvt：钉的提交里 core_device 引用了它却没声明依赖
+uuid = { version = "1", features = ["v4"] }   # 配对时的主机编号（idevice 已依赖同一版本）
 plist = "1"   # launch 的环境变量字典（idevice 已依赖同一版本）
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "fs"] }   # idevice 的 AFC 用 block_in_place（要多线程运行时）
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "fs", "net", "sync", "io-std"] }   # io-std：put 的「-」从标准输入读（推送端边拼边喂）；idevice 的 AFC 用 block_in_place（要多线程运行时）；net：自己建连设备服务的套接字（放大发送缓冲）；sync：put-tar 预读的打开许可
 
 [profile.release]
 strip = true
+
+# proc-macro（serde_derive、tokio-macros 等编译期加载的动态库）不 strip：macOS 27.2 起系统加载器拒绝被 strip 过的这类库
+#   （dlopen 报 mis-aligned LINKEDIT string pool → rustc「can't find crate for `serde_derive`」），整个工具编不出来、启动器打包失败。
+#   只影响编译期，最终可执行文件照样 strip
+[profile.release.build-override]
+strip = false

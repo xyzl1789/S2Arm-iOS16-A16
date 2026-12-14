@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 门禁手动：要传参数：--library 编好的安卓解码库，手动跑
+# 门禁间接：android/codecs/tests/run.py 编好真垫片后以 --library 调用（入口 tests/avc_codec_test.sh）
 """Execute the real shim and pinned decoder against independent per-AU hashes."""
 import argparse
 import ctypes as C
@@ -188,6 +188,27 @@ def negative_tests(lib, directory):
             d=diag();assert lib.s2a_avc_destroy(handle,C.byref(d))==0
     assert lib.s2a_avc_test_live_allocations()==0
     print('PASS ABI/oversize, wrong-token, interleaved contexts, live=0',flush=True)
+    # cabac_zero_word 尾巴（7.4.1 / 7.3.2.10：0x0000 经防竞争写成 00 00 03，NAL 以 0x03 结尾）是合法码流，解码结果与不带尾巴逐平面相同。
+    #   游戏片头（01007E3006DDA000 的 IDR 切片以 000003000003000003 结尾）曾被预检当成 BITSTREAM 拒掉，整段视频粉屏。
+    def planes_of(au_list):
+        h=create(lib,m['width'],m['height']); out=[]
+        try:
+            for i,au in enumerate(au_list):
+                rc,d=decode(lib,h,au,sps,pps,40+i); assert rc==0,('cabac-zero-word',i,describe(d))
+                view=Planes(1,C.sizeof(Planes)); vd=diag(); assert lib.s2a_avc_planes(h,40+i,C.byref(view),C.byref(vd))==0
+                out.append([b''.join(C.string_at(pl.data+y*pl.stride,pl.width) for y in range(pl.height)) for pl in view.plane])
+        finally:
+            d=diag(); assert lib.s2a_avc_destroy(h,C.byref(d))==0
+        return out
+    def zero_tail(au,words):
+        res=bytearray()
+        for _,nal in nals(au):
+            res+=b'\0\0\0\1'+nal+((b'\0\0\3'*words) if (nal[0]&31) in (1,5) else b'')
+        return bytes(res)
+    assert all(zero_tail(f,3).endswith(b'\0\0\3') for f in frames[:2])
+    assert planes_of([zero_tail(f,3) for f in frames[:2]])==planes_of(frames[:2])
+    assert lib.s2a_avc_test_live_allocations()==0
+    print('PASS cabac-zero-word tail (IDR + P, 3 words) decodes identical planes',flush=True)
 
 def reconstructed_tests(lib,directory):
     for path in sorted(directory.glob('*.json')):

@@ -4,10 +4,11 @@ sed_edit() { sed -i.s2a-bak "$1" "$2" && rm -f "$2.s2a-bak"; }
 # 门禁闭包：--table pack/stage_inputs/direct.tsv pack/stage_direct.sh graphics/metal/gal_prog.m
 # 门禁闭包：--table pack/stage_inputs/extract.tsv pack/stage_extract.sh
 # 门禁闭包：--table pack/stage_inputs/direct_seed.tsv pack/stage_direct_seed.sh
+# 门禁闭包：--table pack/stage_inputs/direct_cpso.tsv pack/stage_direct_cpso.sh
 # 门禁覆盖：pack/stage_*.sh pack/stage_keyfiles.sh pack/stage_inputs/* tools/stage_inputs.py graphics/tools/direct/* graphics/tools/shbake/*.py graphics/nvn/* graphics/metal/gal_*
 # 阶段源码键单测（pack/stage_keyfiles.sh + pack/stage_inputs/*.tsv + tools/stage_inputs.py；维护者 10-26 20:3x 直连库 / 抽取键收窄）：bash tests/stage_keys_test.sh
 # 期望按规则手写：
-#   ① 本仓库：直连库 / 抽取 / 管线种子表（审计 #1534 P1-54）三个阶段从起点扫出的依赖闭包里每个文件都在各自声明表里归了类（入 / 外），表里每个文件都在 HEAD
+#   ① 本仓库：直连库 / 抽取 / 管线种子表（审计 #1534 P1-54）/ 计算管线归档四个阶段从起点扫出的依赖闭包里每个文件都在各自声明表里归了类（入 / 外），表里每个文件都在 HEAD
 #   ② 临时克隆里提交改动：宿主运行时代码（graphics/nvn/gfx/nvn/nvn_mtl.m，不在表里）改一行 → 两个键都不变（旧算法整树对象号会变：反证）；
 #      「外」文件（tools/clonedir.py）改一行 → 键不变；「入」文件改一行（se_want.py → 直连库键变、nxsh_extract.py → 抽取键变）；
 #      gal_prog.m 里 gal_spv_hash 改一处取值（摘要偏移 d → d + 8）→ 直连库键变（gal_prog.m 整份进键：直连出库经 libnxgal 调它的共享内存溢出改写）
@@ -23,16 +24,21 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 # 入口取自头部「门禁闭包」行（门禁路由 tools/gate_route.py 按同一份算闭包选本单测，两处不各写一份）
 ENT_direct=$(sed -n 's#^\# 门禁闭包：--table pack/stage_inputs/direct.tsv ##p' "$0"); ENT_extract=$(sed -n 's#^\# 门禁闭包：--table pack/stage_inputs/extract.tsv ##p' "$0")
 ENT_direct_seed=$(sed -n 's#^\# 门禁闭包：--table pack/stage_inputs/direct_seed.tsv ##p' "$0")
-[ -n "$ENT_direct" ] && [ -n "$ENT_extract" ] && [ -n "$ENT_direct_seed" ] || { echo "不通 头部「门禁闭包」行读不到入口"; exit 1; }
+ENT_direct_cpso=$(sed -n 's#^\# 门禁闭包：--table pack/stage_inputs/direct_cpso.tsv ##p' "$0")
+[ -n "$ENT_direct" ] && [ -n "$ENT_extract" ] && [ -n "$ENT_direct_seed" ] && [ -n "$ENT_direct_cpso" ] || { echo "不通 头部「门禁闭包」行读不到入口"; exit 1; }
 miss() {   # miss <仓库> <阶段> → 闭包里有、声明表里没有的文件（一行一个）
   local r=$1 st=$2 e; e=ENT_$st
   # shellcheck disable=SC2086
   # 起点 = 头部入口 + 表里「入」的文件：手写进表的输入（S2A.Dsh 的 *.cs 等，静态扫描从入口走不到）自己的依赖也要归类（审计 #1565 P1-115：SpvCross.cs 调 nxgal_dmsh_xc_tess，gal_tessxc.m（11-08 起 graphics/dsx/gal_tessxc.c）漏登记）
-  comm -23 <(cd "$r" && python3 tools/stage_inputs.py --table "pack/stage_inputs/$st.tsv" ${!e} $(awk -F'\t' '$1 == "入" { print $2 }' "$r/pack/stage_inputs/$st.tsv") | sort) <(awk -F'\t' '!/^#/ && NF >= 2 { print $2 }' "$r/pack/stage_inputs/$st.tsv" | sort)
+  LC_ALL=C comm -23 <(cd "$r" && python3 tools/stage_inputs.py --table "pack/stage_inputs/$st.tsv" ${!e} $(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$r/pack/stage_inputs/$st.tsv") | LC_ALL=C sort) <(awk -F'\t' '!/^#/ && NF >= 2 { print $2 }' "$r/pack/stage_inputs/$st.tsv" | LC_ALL=C sort)
 }
 key() { bash -c 'source "$1/pack/stage_keyfiles.sh"; stage_files_key "$2" "$1"' _ "$1" "$2"; }
+# keyl <locale> <仓库> <阶段>：指定 locale 算键。locale 只挂在内层 bash 上，不写成 $(LC_ALL=… key …)——
+#   11-26 Mac 门禁机：Homebrew bash 5.3.15 起点 C locale 时，子 shell 里给函数 / 内建临时设 UTF-8 locale 会段错误（rc=139），
+#   原写法崩了也照样拿到已打印的键、退出码被吞
+keyl() { LC_ALL=$1 bash -c 'source "$1/pack/stage_keyfiles.sh"; stage_files_key "$2" "$1"' _ "$2" "$3"; }
 # ①
-for st in direct extract direct_seed; do
+for st in direct extract direct_seed direct_cpso; do
   m=$(miss "$H" $st); k=$(key "$H" $st 2> $T/err)
   ck "① ${st}：闭包都在声明表里（漏 $(grep -c . <<< "$m") 个：$(tr '\n' ' ' <<< "$m" | cut -c1-120)）、键算得出（${k}）" '[ -z "$m" ] && [ ${#k} = 16 ]'
 done
@@ -75,7 +81,7 @@ done
 cp "$H/pack/stage_keyfiles.sh" "$T/locale/pack/"
 git -C "$T/locale" add .
 git -C "$T/locale" -c user.name=test -c user.email=test@example.invalid commit -qm fixture
-fixture_key=$(LC_ALL=C key "$T/locale" shader_pack)
+fixture_key=$(keyl C "$T/locale" shader_pack)
 REAL_AWK=$(command -v awk); export REAL_AWK
 cat > "$T/awk-bin/awk" <<'AWK'
 #!/bin/sh
@@ -87,9 +93,9 @@ AWK
 chmod +x "$T/awk-bin/awk"
 export LOCALE_TRACE="$T/awk-locale.log"
 for st in shader_pack direct_lib extract; do
-  kc=$(LC_ALL=C key "$T/locale" "$st")
-  ku=$(LC_ALL=en_US.UTF-8 key "$T/locale" "$st")
-  ck "④ ${st}：C / UTF-8 阶段键逐字一致" '[ ${#kc} = 16 ] && [ "$kc" = "$ku" ]'
+  kc=$(keyl C "$T/locale" "$st"); kcr=$?
+  ku=$(keyl en_US.UTF-8 "$T/locale" "$st"); kur=$?
+  ck "④ ${st}：C / UTF-8 阶段键逐字一致、都退 0（rc=${kcr}/${kur}）" '[ $kcr = 0 ] && [ $kur = 0 ] && [ ${#kc} = 16 ] && [ "$kc" = "$ku" ]'
   : > "$LOCALE_TRACE"
   observed=$(PATH="$T/awk-bin:$PATH" LC_ALL=en_US.UTF-8 bash -c 'source "$1/pack/stage_keyfiles.sh"; stage_files_key "$2" "$1"; printf "%s\n" "$LC_ALL"' _ "$T/locale" "$st")
   ck "④ ${st}：中文筛选局部使用 C（真实 awk），调用者仍为 UTF-8" '[ "$(cat "$LOCALE_TRACE")" = C ] && [ "$(head -1 <<< "$observed")" = "$fixture_key" ] && [ "$(tail -1 <<< "$observed")" = en_US.UTF-8 ]'
@@ -97,7 +103,36 @@ done
 printf 'changed\n' >> "$T/locale/outside.txt"
 git -C "$T/locale" -c user.name=test -c user.email=test@example.invalid commit -qam outside
 for st in shader_pack direct_lib extract; do
-  kc=$(LC_ALL=C key "$T/locale" "$st"); ku=$(LC_ALL=en_US.UTF-8 key "$T/locale" "$st")
-  ck "④ ${st}：外部文件变化后两种 locale 均保持原键" '[ "$kc" = "$ku" ] && [ "$kc" = "$fixture_key" ]'
+  kc=$(keyl C "$T/locale" "$st"); kcr=$?; ku=$(keyl en_US.UTF-8 "$T/locale" "$st"); kur=$?
+  ck "④ ${st}：外部文件变化后两种 locale 均保持原键、都退 0（rc=${kcr}/${kur}）" '[ $kcr = 0 ] && [ $kur = 0 ] && [ "$kc" = "$ku" ] && [ "$kc" = "$fixture_key" ]'
+done
+mkdir -p "$T/hash-bin" "$T/shasum-bin" "$T/sha256sum-bin"
+for cmd in awk cut env git grep; do ln -s "$(type -P "$cmd")" "$T/hash-bin/$cmd"; done
+export SHA_TEST_PYTHON=$(type -P python3)
+cat > "$T/shasum-bin/shasum" <<'SHA'
+#!/bin/sh
+case ${0##*/} in
+  shasum) [ "$#" -eq 2 ] && [ "$1" = -a ] && [ "$2" = 256 ] || exit 1 ;;
+  sha256sum) [ "$#" -eq 0 ] || exit 1 ;;
+esac
+exec "$SHA_TEST_PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), " -")'
+SHA
+chmod +x "$T/shasum-bin/shasum"
+cp "$T/shasum-bin/shasum" "$T/sha256sum-bin/sha256sum"
+printf 'input.txt\t7d3f9b6284c6f36e\t%040d\n' 0 > "$T/locale/pack/stage_inputs/equiv.tsv"
+# SHA-256("0000000000000000000000000000000000000000 input.txt\n") 的前 16 位。
+expected=11feee59ca22c42c
+for tool in shasum sha256sum none; do
+  output="$T/$tool.key"
+  PATH="$T/$tool-bin:$T/hash-bin" "$BASH" -c '
+    source "$1/pack/stage_keyfiles.sh"
+    k=$(stage_files_key shader_pack "$1") && printf "%s" "$k" > "$2"
+  ' _ "$T/locale" "$output" > "$T/hash.out" 2> "$T/hash.err"
+  rc=$?; actual=; [ ! -f "$output" ] || actual=$(<"$output")
+  if [ "$tool" = none ]; then
+    ck "⑥ 无 SHA-256 工具：失败且不写键（rc=${rc}，键长度=${#actual}）" '[ "$rc" -ne 0 ] && [ ! -e "$output" ] && [ ! -s "$T/hash.out" ] && grep -q SHA-256 "$T/hash.err"'
+  else
+    ck "⑥ 仅有 ${tool}：键保持为 ${expected}（rc=${rc}，实际=${actual}）" '[ "$rc" -eq 0 ] && [ "$actual" = "$expected" ]'
+  fi
 done
 [ $bad = 0 ] && echo "stage_keys 单测全过" || { echo "stage_keys 单测有不通"; exit 1; }

@@ -28,9 +28,10 @@ struct s2a_loader_source; // 私有只读APK来源，布局由shared loader.h定
 // services.graphics 必须为 NULL、graphics_mode=0：native 在 Prepare/commit 后构造局部 v2 请求。
 #define S2A_ANDROID_RUNTIME_ABI_V2 2u
 #define S2A_ANDROID_RUNTIME_REQUEST_V2_SIZE 160u
+#define S2A_ANDROID_GRAPHICS_DESCRIPTOR_MAX_BYTES (1u << 20)   // descriptor 上限；runtime.c 断言它等于 direct/json.h 的 S2A_JSON_MAX_BYTES
 struct s2a_android_graphics_descriptor {
     const uint8_t *json;   // 已验证的 graphics.v1.json 原文；native 自己解析并复制
-    uint64_t bytes;        // 必须 > 0 且 <= 1 MiB
+    uint64_t bytes;        // 必须 > 0 且 <= S2A_ANDROID_GRAPHICS_DESCRIPTOR_MAX_BYTES
 };
 struct s2a_android_runtime_request_v2 {
     uint32_t size, version;
@@ -100,6 +101,10 @@ int s2a_android_runtime_request_stop(uint64_t session_id);
 // 同线程managed attach→fault self-probe→final tracking gate，任一失败禁止进入guest。
 uint64_t s2a_android_runtime_session(void);
 int s2a_android_runtime_enter_guest_thread(void);
+// 只由主 guest 在上面的逐线程准入成功之后、进 SDK 之前调一次：共用会话本代 STARTING→RUNNING（#961）。
+// 停止先被接受或会话已失败 / 终局：不发布，走既有 HostApi 停机并返回非 0，调用方不得进 SDK。
+// 其余没对上（状态不是本代 STARTING，但没人要求停、也没失败）：报红记下实际状态，返回 0 照常进 SDK。
+int s2a_android_runtime_publish_running(void);
 // shared lifecycle调用实际CsApi.Shutdown之后的结果核验；不是停止请求或guest停车证明。
 int s2a_android_runtime_shutdown_result(void);
 #ifdef __cplusplus

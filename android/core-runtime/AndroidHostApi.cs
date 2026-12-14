@@ -152,10 +152,11 @@ namespace S2A.Android.Aot
             fixed (byte* p = bytes) _api->Stop->Request(_api->Host, reason, p);
         }
 
-        // Only the guest's ordinary service thread waits; no UI/render thread.
+        // Only an ordinary worker thread waits (AndroidTextInput's waiter); no UI/render/guest service thread.
         // Storage is reused across timeouts. The native broker owns cancellation
         // on Activity replacement and terminal stop, and retains RANGE answers.
-        internal string ExchangeUi(string request)
+        // cancelled: polled at every wait timeout; true withdraws the request and answers null.
+        internal string ExchangeUi(string request, Func<bool> cancelled = null)
         {
             if ((_api->Capabilities & 16) == 0 || _api->Ui == 0)
                 throw new NotSupportedException("Android host UI producer is unavailable");
@@ -178,7 +179,11 @@ namespace S2A.Android.Aot
                     {
                         nuint length = 0;
                         int result = ui->Wait(_api->Host, id, 500, data, (nuint)output.Length, &length);
-                        if (result == -6) continue; // S2A_HOST_E_TIMEOUT, still pending.
+                        if (result == -6) // S2A_HOST_E_TIMEOUT, still pending.
+                        {
+                            if (cancelled != null && cancelled()) return null;
+                            continue;
+                        }
                         if (result == -4) return null; // Broker unavailable/stop revokes this admitted wait.
                         if (result != 0 || length >= (nuint)output.Length || data[length] != 0)
                             throw new InvalidDataException("Android host UI response is invalid: " + result);

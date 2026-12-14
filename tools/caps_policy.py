@@ -74,14 +74,16 @@ def ab_row(repo, pid, bid):   # 本款本构建号的同局 A/B 结论行（同�
     return m[-1] if m else None
 
 
-def sources(root):
+def sources(root, cpatch=None):
+    """cpatch：社区补丁装载器表；缺省 = 产物根的 cpatch.tsv（苹果改写阶段写在那里）。安卓的表由出包时的改写（android/tools/make_pack.py）出，
+    不在产物根，出完后用 --cpatch 交同一张表重判"""
     def has(n): return os.path.exists(os.path.join(root, n))
     fs = os.listdir(root) if os.path.isdir(root) else []
-    cp = rows(os.path.join(root, 'cpatch.tsv'))
+    cp = rows(cpatch or os.path.join(root, 'cpatch.tsv'))
     def nonempty(n):
         with open(os.path.join(root, n), encoding='utf-8', errors='replace') as f:
             return any(l.strip() and not l.startswith('#') for l in f)
-    # 第三层不靠逐款表、每款都有（10-29 画面线：八方2 / 马车8 第二层 0 个点也满屏、多档过），逐款表只是增强
+    # 第三层不靠逐款表、每款都有（10-29 画面线：八方2 / 0100152000022000 第二层 0 个点也满屏、多档过），逐款表只是增强
     w = ['第三层通用满屏'] + [n for n in sorted(fs) if n.startswith('widen_enable.') and n.endswith('.tsv')] + (['widen_verified.tsv'] if has('widen_verified.tsv') else []) \
         + [n for n in sorted(fs) if n.startswith('widen_full.') and n.endswith('.tsv')]
     if any(r.get('编号', '').startswith('widescreen:') for r in cp): w.append('社区宽屏补丁')
@@ -96,14 +98,15 @@ def sources(root):
 def engine_l1(root):
     """引擎通用第一层（10-29 60 帧泛化）：graphics/nvn/games/profile_guess.engine 对 Unity / UE4 主程序推导 present_interval_derived=display
     （引擎自己的 targetFrameRate / t.MaxFPS 管限帧，交换间隔放开后逻辑按真实时间推进）。直连宿主按 game_tsv.h s2a_present_decide 放开出图间隔，
-    逻辑速度红（L3 need_l3 / 名单_60帧 红 / 强信号表）才关。产物根没有 exefs + romfs、或推导失败 → False（不算来源，不报错）"""
+    逻辑速度红（L3 need_l3 / 名单_60帧 红 / 强信号表）才关。产物根没有 exefs + romfs → False；推导失败 → False 并在错误输出打【红】行（不算来源、不中断）"""
     ex, rf = os.path.join(root, 'exefs'), os.path.join(root, 'romfs')
     if not (os.path.isdir(ex) and os.path.exists(rf)): return False
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'graphics', 'nvn', 'games')); import profile_guess
         F = profile_guess.facts_of(ex, rf); profile_guess.guess(F)
         return (profile_guess.engine(F).get('present_interval_derived') or ('',))[0] == 'display'
-    except Exception:
+    except Exception as e:   # 审计 P1-138：推导出错照旧不算来源、不中断出包（60 帧还有名单 / 补丁等来源），但必须响亮报出来，不能静默当「不是 Unity / UE」
+        print(f'【红】caps_policy 引擎推导出错（{root}），本次不把引擎通用算作 60 帧来源：{type(e).__name__}: {e}', file=sys.stderr)
         return False
 
 
@@ -321,7 +324,7 @@ def native60(repo, pid, bid):   # 能力覆盖表 L1交换间隔 = L2引擎限�
                for r in rows(os.path.join(repo, 'docs/名单_60帧能力覆盖.tsv')))
 
 
-FPS60_MIN = 57.0   # 60 帧开着的持续平均帧率下限（10-29 维护者：塞尔达 32 帧 / 怪猎崛起 52.5 帧 / 巫师3 38 帧——开了达不到，退回原帧率）
+FPS60_MIN = 57.0   # 60 帧开着的持续平均帧率下限（10-29 维护者：一款第一方动作冒险游戏 32 帧 / 怪猎崛起 52.5 帧 / 巫师3 38 帧——开了达不到，退回原帧率）
 W30_MAX = 3.7      # 30 帧能耗线（同 score_cells.W_MAX）：自适应款主要稳在 30 档时按它判（10-29 维护者「按实际稳住的档用对应能耗线」）
 W60_MAX = 4.8      # 60 帧能耗线（维护者 10-26，与 tools/score_cells.py W_MAX60 同值，tests/caps_policy_test 核一致；不 import 它：改写阶段键不想带 score_cells 全文）
 
@@ -388,9 +391,46 @@ def widen_measured(repo, root, pid, bid, target='apple'):
     return None
 
 
-def decide(repo, root, all_caps=False, target='apple'):
-    """target ∈ IMPL 的键（apple / android）：强信号失效键、验证账内容哈希、已实测行全部按该平台口径查（F7：苹果验过的行不放行安卓包）"""
-    pid, bid = ident(root); src = sources(root)
+# 只用社区补丁（11-13 维护者：「补丁方案已经彻底覆盖咱们通用满屏和60帧解锁的功能……撤掉咱们的60帧和通用满屏这一层，用开关实现……
+#   玩家拿到的就是干净的补丁方案或者原生游戏方案」）：fps60 只在有社区帧率补丁时开（60 帧开关此后只是「开关帧率补丁」），其余款原帧率；
+#   widen（我方满屏层）一律关——社区宽屏补丁走自己的开关（runtime/src/cpatch.c、widen.c ws_yield），不看这一键。
+#   S2A_CAPS_OWN=1 回到旧口径（我方帧率表 / 全引擎放开 / 我方满屏各来源照旧算），只给内部对照用
+def patch_only(): return os.environ.get('S2A_CAPS_OWN') != '1'
+# 社区帧率补丁缺省开要本款本构建号的逻辑速度同局 A/B 绿（11-23 维护者，起因 #2120：01007EF00011E000 带帧率补丁 2 倍速）——补丁版本精确命中只说明字节对得上，
+#   不说明游戏逻辑按真实时间推进。没测过 / 判红的照样进包，缺省原帧率，玩家手动开。只认 11-13 只用社区补丁之后的结论：之前的同局 A/B 切的是我方
+#   60 帧层（放开出图间隔），不是补丁（01007EF00011E000 11-07 那条绿就是这样，不能拿来放开补丁）
+PATCH_AB_SINCE = '2026-11-13'
+def patch_ab_green(repo, pid, bid):   # 本款本构建号的同局 A/B 结论是「绿」且日期 ≥ PATCH_AB_SINCE → 那一行；否则 None
+    return patch_ab(repo, pid, bid, '绿')
+def patch_ab(repo, pid, bid, want):   # 本款本构建号最新一条同局 A/B 结论是 want（绿 / 红）且日期 ≥ PATCH_AB_SINCE → 那一行；否则 None
+    a = ab_row(repo, pid, bid) if pid and bid else None
+    return a if a and a.get('结论') == want and (a.get('日期') or '') >= PATCH_AB_SINCE else None
+
+
+def decide(repo, root, all_caps=False, target='apple', cpatch=None):
+    """target ∈ IMPL 的键（apple / android）：强信号失效键、验证账内容哈希、已实测行全部按该平台口径查（F7：苹果验过的行不放行安卓包）；cpatch 见 sources"""
+    pid, bid = ident(root); src = sources(root, cpatch)
+    if patch_only():
+        fps = '社区帧率补丁' in src['fps60']
+        # 满屏两者合成一套（维护者 11-15「批了，两者合成一套」，取代 11-13 撤我方通用满屏的满屏那一半）：有社区满屏补丁的款补丁在宿主压过本键（runtime/src/caps.c）；
+        #   没有补丁、但本包在宽屏已验证名单（产物根 widen_verified.tsv，graphics/widen/tables/verified.tsv 按程序号 + main 构建号）→ 我方通用满屏缺省开；
+        #   登记过强信号（判过坏）照旧关；其余 16:9。玩家在设置里手动开 / 关照旧生效
+        wv = 'widen_verified.tsv' in src['widen']
+        sw = None
+        if wv and pid and bid:
+            sw = strong(repo, pid, bid, signal_hashes(repo_reader(repo), target))[0]['widen']
+        widen = (1, '缺省开：本包在宽屏已验证名单（没有社区满屏补丁时用我方通用满屏，维护者 11-15 两者合成一套）') if wv and not sw else \
+            (0, sw) if sw else \
+            (0, '我方通用满屏关：有社区满屏补丁，宿主按补丁画幅铺满（补丁优先，runtime/src/widen.c ws_yield）') if '社区宽屏补丁' in src['widen'] else \
+            (0, '16:9：没有社区满屏补丁、也不在宽屏已验证名单（维护者 11-15 两者合成一套：验过的才开我方通用满屏）')
+        ab = patch_ab_green(repo, pid, bid) if fps else None
+        # 判红（11-24 #2201 维护者）：原因带「逻辑速度同局 A/B 红」，宿主据此在档位梯子压回时不给「再试 60 帧」（runtime/src/caps.c s2a_caps_fps_fast）
+        red = patch_ab(repo, pid, bid, '红') if fps and not ab else None
+        return {'fps60': (1, f'默认开：来源 社区帧率补丁，逻辑速度同局 A/B 绿（ρ {ab.get("ρ")}、q {ab.get("q")}，{ab.get("日期")}）') if ab else
+                         (0, f'原帧率：有社区帧率补丁、本构建号逻辑速度同局 A/B 红：开 60 帧游戏会加速（ρ {red.get("ρ")}、q {red.get("q")}，{red.get("日期")}；补丁照样进包，玩家可手动开）') if red else
+                         (0, '原帧率：有社区帧率补丁、本构建号没有逻辑速度同局 A/B 绿（补丁照样进包，玩家可手动开）') if fps else
+                         (0, '原帧率：没有社区帧率补丁（只用社区补丁，维护者 11-13 撤掉我方 60 帧）'),
+                'widen': widen, 'fps60_display': 0}
     if pid and bid and native60(repo, pid, bid): src['fps60'].append('游戏原生 60 帧')
     st, stale = ({'fps60': None, 'widen': None}, {'fps60': [], 'widen': []}) if all_caps or not (pid and bid) else strong(repo, pid, bid, signal_hashes(repo_reader(repo), target))
     for cap in ('fps60', 'widen'):   # 过时的强信号：本包实现下实测过（验证账同程序号 + 构建号 + 能力 + 本包内容哈希、结论过、没冲突）才放开（10-30 维护者定 (B)）
@@ -427,6 +467,10 @@ if __name__ == '__main__':
     if '--target' in a:
         i = a.index('--target'); target = a[i + 1] if i + 1 < len(a) else ''; del a[i:i + 2]
         if target not in IMPL: print(__doc__.strip().splitlines()[0]); sys.exit(2)
+    cpatch = None   # --cpatch <表>：decide 用这张社区补丁表代替产物根的 cpatch.tsv（安卓出包时改写才出表，见 sources）
+    if '--cpatch' in a:
+        i = a.index('--cpatch'); cpatch = a[i + 1] if i + 1 < len(a) else ''; del a[i:i + 2]
+        if not os.path.isfile(cpatch): print(f'【红】--cpatch 给的社区补丁表不在：{cpatch}', file=sys.stderr); sys.exit(2)
     if len(a) in (1, 2) and a[0] == 'signal-hash':   # 登记强信号时填的「内容哈希」：打一行 widen=<哈希> fps60=<哈希>；第 2 个参数 = 仓库（缺省本仓库）
         print(' '.join(f'{k}={v}' for k, v in signal_hashes(repo_reader(a[1] if len(a) == 2 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), target).items()))
     elif a == ['signal-files']:   # 强信号失效键覆盖的实现文件（冒号分隔、仓库相对路径、按 target 平台）：本模块读它们只按去注释的判定文本算哈希，pack/stage_caps.sh 交给 S2A_DEPS_KEYED、不再按原始字节整份进键
@@ -441,7 +485,7 @@ if __name__ == '__main__':
         # --both：一个进程里先发布口径、再 --all-caps 口径各打一行（引擎推导只做一次，pack/stage_caps.sh 一次出两份清单）
         clean = lambda s: ' '.join(str(s).replace('\t', ' ').split())
         for all_caps in ((False, True) if '--both' in a else ('--all-caps' in a,)):
-            d = decide(a[1], a[2], all_caps, target)
+            d = decide(a[1], a[2], all_caps, target, cpatch)
             print('\t'.join([str(d['fps60'][0]), clean(d['fps60'][1]), str(d['widen'][0]), clean(d['widen'][1]), str(d['fps60_display'])]))
     else:
         print(__doc__.strip().splitlines()[0]); sys.exit(2)

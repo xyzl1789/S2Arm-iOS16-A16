@@ -54,11 +54,15 @@ def decl(mode):
     if not os.path.exists(DECL): return []
     return [l.split('\t') for l in subprocess.run([sys.executable, DECL, mode, root], capture_output=True, text=True).stdout.splitlines() if l]
 ROUTE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gate_route.py')
+# 过渡的无钩子路径（gate_route.py 的 NOHOOK；11-20 起为空，android/ 由新钩子 android/gate.sh 接线）：列在那里的单测暂无钩子接线，不报
+nohook = tuple(subprocess.run([sys.executable, ROUTE, 'nohook'], cwd=root, capture_output=True, text=True).stdout.split()) if os.path.exists(ROUTE) else ()
+tests = [t for t in tests if not t.startswith(nohook)] if nohook else tests
 routed = subprocess.run([sys.executable, ROUTE, 'hooks'], cwd=root, capture_output=True, text=True)
 if routed.returncode:
     sys.exit('【红】test_wired：门禁钩子发现失败：' + routed.stderr.strip())
 hooks = [h for h in routed.stdout.splitlines() if h in files]
 entry = sorted({p for p in ('graphics/gate.sh', 'runtime/gate.sh', 'tools/gate.sh') if p in files} | set(hooks)) + sorted(p for p in files if re.fullmatch(r'tests/[^/]+_test\.sh', p))
+entry += sorted(p for p in files if nohook and p.startswith(nohook) and is_entry(p))   # 无钩子路径里的脚本调到的别处单测（android/test.sh → runtime/tests/support/…）同属那条流水线，过渡期一并不报
 
 # make 跟进（11-01 审计 P1-39）：节点 'make:<主 Makefile>\0<目标通配>'，只读配方文本、不执行 make
 def mk_glob(t):   # 目标里的 make / shell 变量当通配
@@ -274,12 +278,14 @@ def substituted(text):
 def discover_files(argv, variables, here):
     start, pat, i, pos = None, 'test*.py', 0, []
     while i < len(argv):
+        # 命令到重定向 / 控制符为止（11-14：「discover -s 目录 -v > 日志 2>&1 &」原先把「>」当位置参数、改写成模式，launchers/macos 的 gui_jobs 单测被判没接线）
+        if re.fullmatch(r'\d*[<>]{1,2}(&\d+|&-)?|&{1,2}|\|{1,2}|;', argv[i]):
+            break
         a = path_word(argv[i], variables, here)
         if a in ('-s', '--start-directory', '-p', '--pattern', '-t', '--top-level-directory'):
             v = path_word(argv[i + 1], variables, here) if i + 1 < len(argv) else None
-            if v is None:
-                if a in ('-s', '--start-directory', '-t', '--top-level-directory'): return set()
-            elif a in ('-s', '--start-directory'): start = v
+            if v is None: return set()
+            if a in ('-s', '--start-directory'): start = v
             elif a in ('-p', '--pattern'): pat = v
             i += 2; continue
         if a is None: return set()
@@ -311,7 +317,8 @@ def references(p):
         except SyntaxError as error:
             parse_errors[p] = f'第 {error.lineno} 行：{error.msg}'
             return found
-        for node in ast.walk(tree):
+        nodes = list(ast.walk(tree))   # 整棵树只遍历一次，下面几类登记共用（原先每类各 ast.walk 一遍，全仓 4 遍约占扫描一半时间）
+        for node in nodes:
             if isinstance(node, ast.Import): names = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module] if node.module else [a.name for a in node.names]
@@ -327,14 +334,14 @@ def references(p):
         #   subprocess.* 调用的第一个参数是列表、首项是 sys.executable / 'python3' / 'bash' 时，列表里字符串常量拼出的 .py / .sh 路径按脚本目录或仓库根解析，
         #   列表项是本文件赋值过的名字（SWAP = os.path.join(H, 'x.py')）也跟进一层；只认这种调用，不认字符串提及
         assigns = {}
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name): assigns[node.targets[0].id] = node.value
         #   表达式里嵌的名字同样跟进（11-01：tests/metal_prof_test.py 的 gen = ROOT / 'tests' / ... ; subprocess.run([sys.executable, str(gen), …])）；按源码顺序深度优先取常量，ROOT / 'a' / 'b.py' 拼回 a/b.py
         def consts(n, depth=0):
             if isinstance(n, ast.Constant): return [n.value] if isinstance(n.value, str) else []
             if isinstance(n, ast.Name): return consts(assigns[n.id], depth + 1) if n.id in assigns and depth < 2 else []
             return [c for ch in ast.iter_child_nodes(n) for c in consts(ch, depth)]
-        for node in ast.walk(tree):
+        for node in nodes:
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ('run', 'call', 'check_call', 'check_output', 'Popen')
                     and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess' and node.args and isinstance(node.args[0], ast.List) and node.args[0].elts): continue
             head = node.args[0].elts[0]
@@ -346,7 +353,7 @@ def references(p):
                     if c in files: found.add(c); break
         # Python 编跑 C# 单测工程（11-01 审计 P1-64：安卓 audio-lifetime-tests/run.py 的 here / 'AudioLifetime.csproj'、codecs managed_test.py 的 here/'managed/Avc.Tests.csproj'）：
         #   字符串常量以 .csproj 结尾、按脚本目录或仓库根解析正是那个工程才算；只认工程文件，不认 .py / .sh 的字符串提及
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith('.csproj'):
                 for c in (os.path.normpath(os.path.join(here, node.value)), os.path.normpath(node.value)):
                     if c in csp: found.add(c)
@@ -355,7 +362,16 @@ def references(p):
     return shell_references(p, text, False, '')
 
 
-def shell_references(p, text, make, cwd):   # make=True：text 是 make 配方（cwd 是 make 的工作目录，配方里的 $(MAKE) 从这里起）
+_sh_refs = {}
+
+
+def shell_references(p, text, make, cwd):   # 同一段文本（make 配方被多个目标点到）只解析一次；结果只取决于这四个参数
+    k = (p, text, make, cwd)
+    if k not in _sh_refs: _sh_refs[k] = _shell_references(p, text, make, cwd)
+    return set(_sh_refs[k])
+
+
+def _shell_references(p, text, make, cwd):   # make=True：text 是 make 配方（cwd 是 make 的工作目录，配方里的 $(MAKE) 从这里起）
     found = set()
     here = os.path.dirname(p)
     # 只展开仓库现有的静态路径写法；未知变量不按 basename 猜测试。
@@ -411,7 +427,15 @@ def shell_references(p, text, make, cwd):   # make=True：text 是 make 配方�
         # directly; it is not a textual mention or a skipped test.
         if command and command[0] == 's2a_gate_step': command = command[1:]
         if command and command[0] in wrappers: command = command[1 + wrappers[command[0]]:]
-        if command and command[0] == 'timeout' and len(command) > 2 and re.fullmatch(r'[0-9.]+[smhd]?|"?\$\{?[A-Za-z_]\w*\}?"?', command[1]): command = command[2:]   # 秒数也可以是变量（runtime/gate.sh：timeout "$GT" make …）
+        if command and command[0] == 'timeout':   # 秒数也可以是变量（runtime/gate.sh：timeout -k 15 "$GT" make …）；先跳过 timeout 自己的选项（-k / -s 带一个参数、--x=y 与单独开关不带）
+            rest = command[1:]
+            while rest and rest[0].startswith('-'):
+                rest = rest[2:] if rest[0] in ('-k', '-s', '--kill-after', '--signal') else rest[1:]
+            if len(rest) > 1 and re.fullmatch(r'[0-9.]+[smhd]?|"?\$\{?[A-Za-z_]\w*\}?"?', rest[0]): command = rest[1:]
+        # 无进展看门狗包装（tools/nostall.py <秒> [--watch …] -- <命令…>、bash tools/idle_timeout.sh <无进展秒> <硬上限秒> <盯的文件>… -- <命令…>，
+        #   钩子判挂死的标准写法）：被测命令在 -- 之后（11-25 dsh 改用 idle_timeout 后 t_dsh.sh 调的 t_push / t_uvx 被判没接线）
+        if len(command) > 2 and os.path.basename(path_word(command[1], variables, here) or '') in ('nostall.py', 'idle_timeout.sh') and '--' in command[2:]:
+            command = command[command.index('--', 2) + 1:]
         if command and command[0] == 'env':
             command = command[1:]
             while command and re.match(r'^[A-Za-z_]\w*=', command[0]): command.pop(0)
@@ -488,17 +512,30 @@ def shell_references(p, text, make, cwd):   # make=True：text 是 make 配方�
     return found
 
 wired, seen, todo = set(entry) & set(tests), set(entry), list(entry)   # 门禁入口自己就在跑（11-01：tests/visual/gate.sh 是钩子，分母改按 tests 目录后被当成没人调）
-while todo:
-    for t in references(todo.pop()):
-        if t in tests: wired.add(t)
-        if t not in seen: seen.add(t); todo.append(t)
+# 间接调用（单测文件头「门禁间接：<调用方> <说明>」，tools/gate_decl.py indirect）：调用方按通配或在进程内拼路径调它，静态引用追不到。
+#   只有调用方本身被门禁调到（在已追到的闭包里）才算接线，并接着追它自己引用的脚本；调用方不存在 / 没写说明 = 声明不对，报红。
+indirect = decl('indirect'); indirect_bad = []
+for row in indirect:
+    f, caller, why = (row + ['', ''])[:3]
+    if not why.strip(): indirect_bad.append(f'文件头「门禁间接」 {f} 没写说明')
+    elif caller not in files: indirect_bad.append(f'文件头「门禁间接」 {f} 的调用方 {caller} 不是仓库里的文件')
+changed = True
+while todo or changed:
+    while todo:
+        for t in references(todo.pop()):
+            if t in tests: wired.add(t)
+            if t not in seen: seen.add(t); todo.append(t)
+    changed = False
+    for row in indirect:
+        f, caller, why = (row + ['', ''])[:3]
+        if why.strip() and caller in seen and f in tests and f not in wired:
+            wired.add(f); changed = True
+            if f not in seen: seen.add(f); todo.append(f)
 
-ok, bad = {}, [f'{p}：解析失败（{why}）' for p, why in sorted(parse_errors.items())]
-stale = []
-# 白名单 = 各单测文件头「门禁手动：<原因>」（tools/gate_decl.py manual；原 tests/test_wired_ok.tsv 中央表已拆回各文件，10-30 维护者批）；S2A_WIRED_OK：换一份白名单文件（单测反证用）
-okp = os.environ.get('S2A_WIRED_OK')
-okl = open(okp, encoding='utf-8').read().splitlines() if okp and os.path.exists(okp) else ['\t'.join(r) for r in decl('manual')]
-if okl:
+def verdict(okl, okp):
+    """按一份白名单出结论：(文本行, 退出码)。同一次扫描可按多份白名单出结论（S2A_WIRED_EMPTY_OUT），不必整仓重扫"""
+    ok, bad = {}, [f'{p}：解析失败（{why}）' for p, why in sorted(parse_errors.items())] + indirect_bad
+    stale = []
     for n, l in enumerate(okl, 1):
         lab = f'白名单第 {n} 行' if okp else '文件头「门禁手动」'
         if not l.strip() or l.startswith('#'): continue
@@ -507,9 +544,43 @@ if okl:
         elif p not in tests: stale.append(f'{lab} {p} 不是现存的单测（改名 / 删了就删这一行）')   # 同上只提示：写错路径时那支本身照报没接线
         elif p in wired: stale.append(f'{lab} {p} 已经有门禁脚本调它了，可以删掉这一行')   # 只提示不算红（10-29 列车线：白名单 merge=union 后两支并行删相邻行会把删掉的行合回来，过期行不掩盖任何没接线的单测）
         else: ok[p] = why   # 不合格的行不豁免
-miss = [t for t in tests if t not in wired and t not in ok]
-for t in miss: bad.append(f'{t} 没有门禁脚本调它（graphics/gate.sh 等登记一行；跑不了的在它文件头写「门禁手动：<原因>」）')
-for b in bad: print('  ✗ ' + b)
-for b in stale: print('  · 提示：' + b)
-print(f'期望 0 处没接线 / 白名单不对 → 真结果 {len(bad)} 处（扫 {len(tests)} 支单测：门禁调到 {len(wired)}、白名单 {len(ok)}、没接线 {len(miss)}）')
-sys.exit(1 if bad else 0)
+    miss = [t for t in tests if t not in wired and t not in ok]
+    bad += negctl_bad; stale += negctl_stale
+    for t in miss: bad.append(f'{t} 没有门禁脚本调它（graphics/gate.sh 等登记一行；跑不了的在它文件头写「门禁手动：<原因>」）')
+    out = ['  ✗ ' + b for b in bad] + ['  · 提示：' + b for b in stale]
+    out.append(f'期望 0 处没接线 / 白名单不对 → 真结果 {len(bad)} 处（扫 {len(tests)} 支单测：门禁调到 {len(wired)}、白名单 {len(ok)}、没接线 {len(miss)}）')
+    return out, (1 if bad else 0)
+
+
+# 负对照标记（11-23 维护者：反证输出混进门禁红步摘要，误导两轮定位）：单测入口里做负对照 / 变异（文中提到 负对照 / negative control / mutant）的，
+#   反证那次的输出要包在「【负对照开始】」「【负对照结束】」之间（tools/gate.sh red_view、gate2 red_reason 据此剔除，按设计红出的行不进摘要与签名）。
+#   存量在 tools/negctl_unmarked.tsv（11-23 生成，只减不增：改到哪支顺手加标记、删这一行）；新单测不在表里又没标记 → 红
+#   输出口径（12-12 商定）：包装脚本自己打的负对照总结行，抓到预期失败（负对照该红、红了）打「负对照·预期：<原句>」，不带【红】；
+#   只有真失败（负对照没红在预期处 / 正控红）才打【红】，且打在段外。夹具二进制自己 CHECK 打的 FAIL / RED 行不逐个改，靠段标记剔除
+#   （android/tests/vk/run.sh neg_relabel 把段内这类行改写成同一前缀）。守望签名、门禁红摘要都不读段内行
+NEGCTL = re.compile(r'负对照|negative control|mutant', re.I)
+negctl_base = {l.split('\t', 1)[0] for l in open(os.path.join(root, 'tools/negctl_unmarked.tsv'), encoding='utf-8') if l.strip() and not l.startswith('#')} \
+    if os.path.exists(os.path.join(root, 'tools/negctl_unmarked.tsv')) else set()
+negctl_bad, negctl_stale, negctl_unmarked = [], [], []
+NEGCTL_FILE = re.compile(r'(^|/)(t_[^/]+|[^/]+_test)\.(sh|py)$')   # 所有单测脚本（含顶层 tests/*_test.sh 自动入口、android/tools/*_test.sh 这类不在 tests 目录的）
+for t in sorted(set(t for t in tests if t.endswith(('.sh', '.py'))) | {p for p in files if NEGCTL_FILE.search(p) and p not in PAYLOAD}):
+    try: txt = open(os.path.join(root, t), encoding='utf-8', errors='replace').read()
+    except OSError: continue
+    if NEGCTL.search(txt) and '【负对照开始】' not in txt:
+        negctl_unmarked.append(t)
+        if t not in negctl_base: negctl_bad.append(f'{t} 做了负对照但反证输出没包进「【负对照开始】」「【负对照结束】」（门禁红步摘要靠它剔除按设计红出的行）')
+negctl_stale = [f'tools/negctl_unmarked.tsv 里的 {t} 已加标记 / 已不在，可以删掉这一行' for t in sorted(negctl_base - set(negctl_unmarked))]
+if os.environ.get('S2A_NEGCTL_LIST'):   # 生成存量表用：只打没标记的单测、不出结论
+    print('\n'.join(negctl_unmarked)); sys.exit(0)
+
+# 白名单 = 各单测文件头「门禁手动：<原因>」（tools/gate_decl.py manual；原 tests/test_wired_ok.tsv 中央表已拆回各文件，10-30 维护者批）；S2A_WIRED_OK：换一份白名单文件（单测反证用）
+okp = os.environ.get('S2A_WIRED_OK')
+okl = open(okp, encoding='utf-8').read().splitlines() if okp and os.path.exists(okp) else ['\t'.join(r) for r in decl('manual')]
+# S2A_WIRED_EMPTY_OUT=<文件>：同一次扫描再按空白名单出一份结论写进该文件（末行「退出码 N」）——单测反证空白名单时不必整仓再扫一遍（11-16 门禁提速）
+eo = os.environ.get('S2A_WIRED_EMPTY_OUT')
+if eo:
+    lines, rc = verdict([], 'empty')
+    open(eo, 'w', encoding='utf-8').write('\n'.join(lines + [f'退出码 {rc}']) + '\n')
+lines, rc = verdict(okl, okp)
+print('\n'.join(lines))
+sys.exit(rc)

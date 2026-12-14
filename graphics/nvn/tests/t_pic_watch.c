@@ -28,6 +28,10 @@ int main(void) {
     run(s, 60, why, sizeof why); n++;
     const char *want = "画面异常：最近 8 秒里 8 秒丢了游戏的绘制（缺功能丢弃 8、出错丢弃 0，同期画了 7200）";
     int ok = !strcmp(why, want); printf("%s 原因行：期望「%s」→ 真结果「%s」\n", ok ? "✓" : "✗", want, why); bad += !ok;
+    // 计数清零（新局）：上秒累计 5000、本秒 3 → 增量 3（不是下溢的 1.8e19）；不变 → 0；涨 → 差值
+    { int o = pw_delta(3, 5000) == 3 && pw_delta(7, 7) == 0 && pw_delta(12, 7) == 5; n++;
+      printf("%s 计数清零：pw_delta(3, 5000) = %llu（期望 3）、(7, 7) = %llu（0）、(12, 7) = %llu（5）\n", o ? "✓" : "✗",
+             (unsigned long long)pw_delta(3, 5000), (unsigned long long)pw_delta(7, 7), (unsigned long long)pw_delta(12, 7)); bad += !o; }
     printf("%s t_pic_watch：%d 例，%d 处不符\n", bad ? "✗" : "✓", n, bad);
     return bad != 0;
 }

@@ -1,0 +1,51 @@
+; SPDX-License-Identifier: Apache-2.0
+; Copyright 2026 S2Arm contributors
+; Full-screen triangle. Both entry returns export z=-0.5 and w=1; a called function also returns.
+               OpCapability Shader
+       %glsl = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %vertex %position
+               OpDecorate %vertex BuiltIn VertexIndex
+               OpDecorate %per_vertex Block
+               OpMemberDecorate %per_vertex 0 BuiltIn Position
+               OpMemberDecorate %per_vertex 0 Invariant
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+        %int = OpTypeInt 32 1
+      %float = OpTypeFloat 32
+       %vec4 = OpTypeVector %float 4
+ %per_vertex = OpTypeStruct %vec4
+  %input_int = OpTypePointer Input %int
+ %output_pos = OpTypePointer Output %per_vertex
+%output_vec4 = OpTypePointer Output %vec4
+     %voidfn = OpTypeFunction %void
+       %zero = OpConstant %int 0
+        %one = OpConstant %int 1
+     %fminus = OpConstant %float -1
+     %fthree = OpConstant %float 3
+         %fz = OpConstant %float -0.5
+         %fw = OpConstant %float 1
+     %vertex = OpVariable %input_int Input
+   %position = OpVariable %output_pos Output
+     %helper = OpFunction %void None %voidfn
+         %hb = OpLabel
+               OpReturn
+               OpFunctionEnd
+       %main = OpFunction %void None %voidfn
+         %bb = OpLabel
+       %call = OpFunctionCall %void %helper
+          %i = OpLoad %int %vertex
+      %first = OpIEqual %bool %i %zero
+     %second = OpIEqual %bool %i %one
+          %x = OpSelect %float %second %fthree %fminus
+          %y = OpSelect %float %first %fthree %fminus
+          %p = OpCompositeConstruct %vec4 %x %y %fz %fw
+         %pv = OpAccessChain %output_vec4 %position %zero
+               OpStore %pv %p
+               OpSelectionMerge %merge None
+               OpBranchConditional %first %early %merge
+      %early = OpLabel
+               OpReturn
+      %merge = OpLabel
+               OpReturn
+               OpFunctionEnd

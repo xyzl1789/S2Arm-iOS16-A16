@@ -1,12 +1,15 @@
 // NVN2（Switch 2）宿主侧：平台判别、nvnDeviceGetInteger 的 NVN2 答复、着色器键（nvn2.h）
 // 设备值表与驱动常量的读法移植自 参考实现（MIT）hle_nvn.c g_devinfo2 / loader.c dm_sdk_nvn2_item（c4b0618c、163a9905）
+#include <dlfcn.h>
 #include "nvn2.h"
+#include "nvn_hdr_policy.h"   // HDR 上屏策略（评审稿 v3 §2.2 / §4 PR3a）：hdr_snapshot + choose_mode + 层 tick / peak 纯函数 + nvn2_hdr_* 入口
 #include "../../host/dm.h"
 #include "../tex/nvn_deswizzle.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <strings.h>
+#include <time.h>   // PR5 vi 门控：peak 步进持稳计时的单调钟（hdr_now_ms——host_adapt.m 同款）
 
 __attribute__((weak)) int s2a_platform_ounce(void) { return 0; }   // 原生层 svc_mem.c 有强定义；单测没有原生层
 // host_adapt.m：游戏 sdk 里 NVN2 驱动 nvnDeviceGetInteger 跳表中直接返回立即数的那一项（API / GPU 代码版本随 SDK 走）；0 = 不是常量项或没认出跳表
@@ -15,8 +18,7 @@ __attribute__((weak)) int dm_nvn2_driver_item(unsigned item, int *out) { (void)i
 int nvn2_on(void) { return s2a_platform_ounce() != 0; }   // 不缓存：装载器重定位期（s2a_nv_entry）也问，原生层 NPDM 那时已读（svc_mem.c layout_prepare）
 
 int nvn2_key(const void *control, const void *code, uint8_t out[8]) {
-    uint8_t ctl[NVN2_KEY_CTL]; memcpy(ctl, control, NVN2_KEY_CTL);
-    memset(ctl + 0x20, 0, 8); memset(ctl + 0x30, 0, 4);
+    uint8_t ctl[NVN2_KEY_CTL]; nvn2_key_ctl(ctl, control);
     uint32_t n = nvn2_code_len(control);
     uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX hc; CC_SHA256_Init(&hc);
     CC_SHA256_Update(&hc, ctl, NVN2_KEY_CTL);
@@ -202,18 +204,9 @@ static const struct { const char *n; const char *why; } g_ns2_red[] = {
     {"NvRmHost1xOpen", W_NVRM},
     {"NvRmHostModuleCheck", W_NVRM},
     {"_ZN2nn5album28InitializeMovieMakerInternalEONS_2sf13SharedPointerINS_6grcsrv11IMovieMakerEEEm", W_REC},
-    {"_ZN2nn6camera3sdk19CreateCameraContextEPNS_5gsdrv18UniqueNativeHandleE", W_CAM},
-    {"_ZN2nn6camera3sdk20DestroyCameraContextEv", W_CAM},
-    {"_ZN2nn6camera3sdk22CreateOutputBufferPoolEPNS_3gsv15UserImageHandleERKNS2_25CameraUserImagePreferenceEjNS2_16UserMemoryHandleE", W_CAM},
-    {"_ZN2nn6camera3sdk22CreateOutputBufferPoolEPNS_3gsv15UserImageHandleERKNS2_7imgdesc4impl4user5ounce25CameraUserImagePreferenceEjNS2_16UserMemoryHandleE", W_CAM},
-    {"_ZN2nn6camera3sdk23CalculateImageArraySizeEPNS_3gsv10MemorySizeES4_RKNS2_25CameraUserImagePreferenceEj", W_CAM},
-    {"_ZN2nn6camera3sdk23CalculateImageArraySizeEPNS_3gsv10MemorySizeES4_RKNS2_7imgdesc4impl4user5ounce25CameraUserImagePreferenceEj", W_CAM},
-    {"_ZN2nn6camera3sdk23DestroyOutputBufferPoolENS_3gsv15UserImageHandleE", W_CAM},
-    {"_ZN2nn6camera3sdk27CreateAliasOutputBufferPoolENS_3gsv15UserImageHandleEj", W_CAM},
-    {"_ZN2nn6camera3sdk28DestroyAliasOutputBufferPoolENS_3gsv15UserImageHandleE", W_CAM},
-    {"_ZN2nn4chat10InitializeEv", W_CHAT},
-    {"_ZN2nn4chat30InitializeWithoutVirtualCameraEv", W_CHAT},
+    // nn::chat::gsv（GameChat 画面合成）与 detail 内部入口：游戏直接导入就点名（nn::chat 公开接口由下面 chat_entry 整组接管）
     {"_ZN2nn4chat3gsv10InitializeEv", W_CHAT},
+    {"_ZN2nn4chat35CreateAlternativeScreenSharingLayerEPPNS_2vi5LayerEPNS1_7DisplayEPKNS1_21LayerCreationSettingsE", W_CHAT},   // 出参 vi::Layer*：回空图层游戏会接着用，要真聊天才有意义
     {"_ZN2nn4chat3gsv16DestroyImagePoolEPNS1_13ImagePoolTypeE", W_CHAT},
     {"_ZN2nn4chat3gsv29CalculateRequiredBufferMemoryEPmS2_RKNS1_15ImagePreferenceEm", W_CHAT},
     {"_ZN2nn4chat6detail21InitializeUserServiceEv", W_CHAT},
@@ -233,6 +226,147 @@ static const struct { const char *n; const char *why; } g_ns2_red[] = {
     {"_ZN2nn3gsv4shim21CalculateRequirementsEPmS2_RKNS1_30InterModuleUserImagePreferenceEj", W_GSV},
     {"_ZN2nn3gsv4shim6detail33InitializeInterModuleImageContextEv", W_GSV},
 };
+// ---------- nn::chat（GameChat）「没在聊」实现：公开接口整组接管 ----------
+// 为什么整组：sdk 的 nn::chat::Initialize 经 detail::InitializeUserService 建 chat:u 服务对象存进 sdk 全局（g_UserService），
+//   之后每个公开接口都「锁 → 取全局对象 → 读虚表发命令」；InitializeUserService 末尾还要 nn::chat::gsv::Initialize + 5 次 OpenVirtualDisplay（GPU 服务，直连档没有，失败即 Abort），
+//   这些是 sdk 内部互调、不经导入表，宿主接不住——所以 Initialize 只能在 main 导入层接管、不建对象，那么 main 导入的其余公开接口也必须全在这一层接管，
+//   漏一个就是读空对象的虚表（11-09 #299 塞尔达无双封印战记：Initialize 后第一个 chat 接口 SIGSEGV 地址 0；审计 P1-145 只接 Initialize 不够）。
+// 语义 = 真机「没有 GameChat 会话」：没在聊、没有房间、事件永不触发、设置照收。收发格式取自 Splatoon Raiders（0400380020056000）sdk 的 nn::chat 客户端代理反汇编
+//   （公开接口 → IUserService / 用户对象代理虚表 → 命令号 → 共用代理模板的消息布局）：RoomInfo 固定 0xF0 字节（GetChattingUid 读其 +0x18 的 Uid），
+//   取模式类出参 1 字节，缩放倍率 f32。返回类型 void / nn::Result / bool / 计数都按 w0 = 0 读（成功 / false / 0）
+static uint64_t chat_ret0(void) { return 0; }
+typedef struct { uint64_t lo, hi; } chat_uid;
+static chat_uid chat_uid0(void) { chat_uid u = {0, 0}; return u; }                                     // GetChattingUid：Uid 全 0 = 没在聊
+static uint64_t chat_room0(void *room) { if (room) memset(room, 0, 0xF0); return 0; }                 // GetRoomInfo(ForTest)：没有房间
+static uint64_t chat_mode0(void *mode) { if (mode) *(uint8_t *)mode = 0; return 0; }                  // GetLocalCameraImageProcessingMode(_Deprecated)：没有摄像头
+static float chat_zoom1(void) { return 1.0f; }                                                         // GetLocalCameraZoomMagnification：不缩放
+static uint64_t chat_read0(uint64_t *got, void *buf, uint64_t size, const void *nsa) { (void)buf; (void)size; (void)nsa; if (got) *got = 0; return 0; }   // ReadAudioStream：没有音频流
+static uint64_t chat_sync0(void *sync) { if (sync) memset(sync, 0, 16); return 0; }                   // RequestNext*CameraImage：同步句柄全 0（视为已达到），没有图像
+// Attach*ChangedEvent(SystemEvent*)：挂一个永不触发的宿主事件（游戏照常 Wait / TryWait / 多重等待）。事件工具在 nvn2_codec.c（依赖宿主 guest_sym / s2a_event_*），
+//   由那里的构造函数登记（同 g_vi_vsync：nvn2.c 不对它有链接依赖）；没登记的（图形单测、安卓单库）这一族不接管
+static uint64_t (*g_sev_attach)(void *sev, int autoclear);
+void nvn2_sev_attach_register(uint64_t (*f)(void *, int)) { g_sev_attach = f; }
+static void chat_attach(void *sev) { if (sev && g_sev_attach) g_sev_attach(sev, 0); }
+// 摄像头视频存储（#116）：nvn2_codec.c 构造函数登记它的实现（那边有原生图像池）；没登记（安卓、不链 codec 的单测）照「没在聊」回 0
+static void *g_chat_video[4];   // 0 Calculate / 1 Initialize / 2 Finalize / 3 Get*ImageHandle
+void nvn2_chat_video_register(void *size, void *init, void *fini, void *handle) { g_chat_video[0] = size; g_chat_video[1] = init; g_chat_video[2] = fini; g_chat_video[3] = handle; }
+static void *chat_entry(const char *name) {
+    static const char P[] = "_ZN2nn4chat";
+    if (strncmp(name, P, sizeof P - 1)) return NULL;
+    const char *n = name + sizeof P - 1;
+    static const struct { const char *n; void *f; } t[] = {
+        {"14GetChattingUidEv", (void *)chat_uid0},
+        {"11GetRoomInfoEPNS0_8RoomInfoE", (void *)chat_room0},
+        {"18GetRoomInfoForTestEPNS0_8RoomInfoE", (void *)chat_room0},
+        {"33GetLocalCameraImageProcessingModeEPNS0_25CameraImageProcessingModeE", (void *)chat_mode0},
+        {"54GetLocalCameraImageProcessingMode_Deprecated_OAAA51548EPNS0_25CameraImageProcessingModeE", (void *)chat_mode0},
+        {"31GetLocalCameraZoomMagnificationEv", (void *)chat_zoom1},
+        {"15ReadAudioStreamEPmPvmRKNS_7account23NetworkServiceAccountIdE", (void *)chat_read0},
+        {"27RequestNextLocalCameraImageEPNS_2gs16NativeSyncHandleEPNS0_20LocalCameraVideoTypeEiS2_", (void *)chat_sync0},
+        {"28RequestNextRemoteCameraImageEPNS_2gs16NativeSyncHandleEPNS0_21RemoteCameraVideoTypeEiS2_RKNS_7account23NetworkServiceAccountIdE", (void *)chat_sync0},
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(n, t[i].n)) return t[i].f;
+    // 摄像头视频存储：真建原生图像（游戏开机就建、按序号取句柄建纹理；没人聊天时从不写入，#116），见 nvn2_codec.c nvn2_chat_video_*
+    { static const struct { const char *n; int k; } cv[] = {
+        {"35CalculateLocalCameraVideoBufferSizeEiii", 0}, {"36CalculateRemoteCameraVideoBufferSizeEiii", 0},
+        {"33InitializeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeEiiiPvm", 1}, {"34InitializeRemoteCameraVideoStorageEPNS0_21RemoteCameraVideoTypeEiiiPvm", 1},
+        {"31FinalizeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeE", 2}, {"32FinalizeRemoteCameraVideoStorageEPNS0_21RemoteCameraVideoTypeE", 2},
+        {"25GetLocalCameraImageHandleEPKNS0_20LocalCameraVideoTypeEi", 3}, {"26GetRemoteCameraImageHandleEPKNS0_21RemoteCameraVideoTypeEi", 3} };
+      for (unsigned i = 0; i < sizeof cv / sizeof *cv; i++) if (!strcmp(n, cv[i].n)) return g_chat_video[cv[i].k] ? g_chat_video[cv[i].k] : (void *)chat_ret0; }
+    // 8 个 Attach*ChangedEvent（参数都是 nn::os::SystemEvent*）
+    if (strstr(n, "AttachTo") && strstr(n, "EventEPNS_2os11SystemEventE")) return g_sev_attach ? (void *)chat_attach : NULL;
+    // 语义不明、要真聊天才有意义的：屏幕共享替代图层（出参 vi::Layer*，回空图层游戏会接着用）——不在这里接管，交给下面红桩表点名
+    if (!strncmp(n, "35CreateAlternativeScreenSharingLayer", 37)) return NULL;
+    // 内部实现与全局变量：不是游戏该导入的
+    { const char *q = n; while (*q >= '0' && *q <= '9') q++; if (!strncmp(n, "6detail", 7) || !strncmp(n, "3gsv", 4) || !strncmp(q, "g_", 2)) return NULL; }
+    // 其余公开接口：初始化 / 结束、设置 / 动作、查询计数与尺寸、视频存储——都按「没有会话」回 0（无出参，或出参由调用方预置）
+    static const char *const ret0[] = {
+        "10InitializeEv", "8FinalizeEv", "30InitializeWithoutVirtualCameraEv", "28FinalizeWithoutVirtualCameraEv", "10IsChattingEv",
+        "20SetScreenSharingModeENS0_17ScreenSharingModeE", "28SetScreenSharingDisallowListEPKNS_7account23NetworkServiceAccountIdEi", "30ClearScreenSharingDisallowListEv",
+        "22GetRealtimeAudioLevelsEPNS0_10AudioLevelEiPKNS_7account23NetworkServiceAccountIdEi", "42CalculateRequiredAudioStreamWorkBufferSizeEi",
+        "27CreateAudioStreamWorkBufferEPvmi", "28DestroyAudioStreamWorkBufferEv", "32GetAudioStreamCapacityFrameCountEv",
+        "25StartAudioStreamRecordingERKNS_7account23NetworkServiceAccountIdE", "24StopAudioStreamRecordingERKNS_7account23NetworkServiceAccountIdE",
+        "28GetAudioStreamFreeFrameCountERKNS_7account23NetworkServiceAccountIdE", "30GetAudioStreamFilledFrameCountERKNS_7account23NetworkServiceAccountIdE",
+        "31SetLocalCameraZoomMagnificationEf", "13SetSharingKeyERKNS0_10SharingKeyE", "15ClearSharingKeyEv", "13ShowChatStartERKNS_7account3UidE",
+        "22ShowCameraSharingGuideEv", "28ShowLocalCameraConfigurationENS0_25CameraImageProcessingModeE", "36ShowLocalCameraConfigurationVersion0ENS0_25CameraImageProcessingModeE",
+        "46BeginFullScreenWithLocalCameraAvailableSectionEbb", "46BeginFullScreenWithLocalCameraAvailableSectionEb", "44EndFullScreenWithLocalCameraAvailableSectionEv",
+        "25StartLocalCameraStreamingEv", "24StopLocalCameraStreamingEv", 
+        
+        "26StartRemoteCameraStreamingERKNS_7account23NetworkServiceAccountIdE", "33StartRemoteCameraStreamingForTestERKNS_7account23NetworkServiceAccountIdE",
+        "25StopRemoteCameraStreamingERKNS_7account23NetworkServiceAccountIdE", "32StopRemoteCameraStreamingForTestERKNS_7account23NetworkServiceAccountIdE",
+         
+        "39SetAlternativeScreenSharingLayerEnabledEb", "23InitializeVirtualCameraEPNS0_17VirtualCameraTypeE", "21FinalizeVirtualCameraEPNS0_17VirtualCameraTypeE",
+        "34GetVirtualCameraNativeWindowHandleEPKNS0_17VirtualCameraTypeE", "19EnableVirtualCameraEPNS0_17VirtualCameraTypeE",
+        "20DisableVirtualCameraEPNS0_17VirtualCameraTypeE", "43SetVirtualCameraContainPhotographedContentsEPNS0_17VirtualCameraTypeEb",
+        "44GetCameraImageProcessingModeForVirtualCameraEv",
+    };
+    for (unsigned i = 0; i < sizeof ret0 / sizeof *ret0; i++) if (!strcmp(n, ret0[i])) return (void *)chat_ret0;
+    // 认不得的 nn::chat 名字（更新的 sdk 新加的接口）：大声报出来，照原路径（会读空服务对象）——补进上表
+    LOG("【红】直连：Switch 2 游戏导入 nn::chat 接口 %s，宿主「没在聊」实现表里没有：照原路径会读空服务对象，补进 nvn2.c chat_entry", name);
+    return NULL;
+}
+// ---------- nn::camera::sdk「服务不可用」实现 ----------
+// 查询 / 创建类：返回「不可用」结果（尺寸 0、句柄无效）；Destroy 类：空操作。真实返回类型无公开文档（void 或 nn::Result），一律回 0
+static uint64_t cam_calc_size(void *out_size, void *out_align, const void *pref, uint32_t count) {
+    (void)pref; (void)count;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::CalculateImageArraySize：宿主没有摄像头，输出参数写 0");
+    if (out_size) memset(out_size, 0, 8);
+    if (out_align) memset(out_align, 0, 8);
+    return 0;
+}
+static uint64_t cam_create_pool(void *out_handle, const void *pref, uint32_t count, void *mem_handle) {
+    (void)pref; (void)count; (void)mem_handle;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::CreateOutputBufferPool：宿主没有摄像头，输出参数写 0（无效句柄）");
+    if (out_handle) memset(out_handle, 0, 2);
+    return 0;
+}
+static uint64_t cam_destroy_pool(uint16_t handle) {
+    (void)handle;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::DestroyOutputBufferPool：宿主没有摄像头，空操作");
+    return 0;
+}
+// CreateAliasOutputBufferPool(nn::gsv::UserImageHandle, unsigned)：两个参数都按值（修饰名里没有出参），同 DestroyOutputBufferPool。
+//   原先第一参当出参地址写 2 字节，客人按值传句柄 1 就往地址 1 写、信号 11（审计 P1-145）。不写任何内存，回 0（返回值按句柄读即无效句柄 0）
+static uint64_t cam_create_alias(uint16_t source, uint32_t count) {
+    (void)source; (void)count;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::CreateAliasOutputBufferPool：宿主没有摄像头，空操作、回 0");
+    return 0;
+}
+static uint64_t cam_destroy_alias(uint16_t handle) {
+    (void)handle;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::DestroyAliasOutputBufferPool：宿主没有摄像头，空操作");
+    return 0;
+}
+// CreateCameraContext(UniqueNativeHandle*)：输出参数是 32 位会话句柄（同 nxnative hle_sf.c：SDK 22.2.0 sdk+0x2c42c0 只写 4 字节）。游戏之后经它发 HIPC：
+//   原先写 0 → 游戏对句柄 0 SendSyncRequest、会话不在会话表 → sdk 中止（诊断 #0148a6，0400C3F00006E000 在 iPad 上 5 局 Break 都在这一步后）。
+//   现在向服务层要一个「没插摄像头的主机」会话（services/S2A.Services/CameraNoDevice.cs S2A_CameraSessionOpen）；服务层没链（原生单测）时照旧写 0
+static uint64_t cam_create_ctx(uint32_t *out_handle) {
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // 安卓：服务层 NativeAOT 与本文件静态并入同一个 libs2arm_android.so，链接带 --exclude-libs,ALL，导出不进动态表，
+    //   dlsym(RTLD_DEFAULT) 恒为 NULL（core-link 审计因此判红、安卓构建失败）。改链接期弱引用（同 hle_nvn.c S2A_NvMapFromGuest）：
+    //   出包的单库里由归档解析；不带服务层的链接里为空，照旧写 0
+    extern uint32_t S2A_CameraSessionOpen(void) __attribute__((weak));
+    uint32_t (*open)(void) = S2A_CameraSessionOpen;
+#else
+    uint32_t (*open)(void) = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "S2A_CameraSessionOpen");
+#endif
+    uint32_t h = open ? open() : 0;
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::CreateCameraContext：宿主没有摄像头，给「没插摄像头」会话 %#x（0 = 服务层没起）", h);
+    if (out_handle) *out_handle = h;
+    return 0;
+}
+static uint64_t cam_destroy_ctx(void) {
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("nn::camera::sdk::DestroyCameraContext：宿主没有摄像头，空操作");
+    return 0;
+}
+
 void *s2a_nv_entry(const char *name) {
     if (!name || !nvn2_on()) return NULL;
     static const struct { const char *n; void *f; } t[] = {
@@ -259,6 +393,17 @@ void *s2a_nv_entry(const char *name) {
         {"_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", (void *)nv_stpl_window},
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (!strcmp(name, t[i].n)) return t[i].f;
+    // nn::chat 公开接口整组「没在聊」实现（见 chat_entry）；nn::camera::sdk「服务不可用」
+    { void *c = chat_entry(name); if (c) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("nn::chat：宿主没有 GameChat，游戏导入的公开接口整组按「没在聊」接管（首个 %s）", name); return c; } }
+    if (!strcmp(name, "_ZN2nn6camera3sdk23CalculateImageArraySizeEPNS_3gsv10MemorySizeES4_RKNS2_25CameraUserImagePreferenceEj")) return (void *)cam_calc_size;
+    if (!strcmp(name, "_ZN2nn6camera3sdk23CalculateImageArraySizeEPNS_3gsv10MemorySizeES4_RKNS2_7imgdesc4impl4user5ounce25CameraUserImagePreferenceEj")) return (void *)cam_calc_size;
+    if (!strcmp(name, "_ZN2nn6camera3sdk22CreateOutputBufferPoolEPNS_3gsv15UserImageHandleERKNS2_25CameraUserImagePreferenceEjNS2_16UserMemoryHandleE")) return (void *)cam_create_pool;
+    if (!strcmp(name, "_ZN2nn6camera3sdk22CreateOutputBufferPoolEPNS_3gsv15UserImageHandleERKNS2_7imgdesc4impl4user5ounce25CameraUserImagePreferenceEjNS2_16UserMemoryHandleE")) return (void *)cam_create_pool;
+    if (!strcmp(name, "_ZN2nn6camera3sdk23DestroyOutputBufferPoolENS_3gsv15UserImageHandleE")) return (void *)cam_destroy_pool;
+    if (!strcmp(name, "_ZN2nn6camera3sdk27CreateAliasOutputBufferPoolENS_3gsv15UserImageHandleEj")) return (void *)cam_create_alias;
+    if (!strcmp(name, "_ZN2nn6camera3sdk28DestroyAliasOutputBufferPoolENS_3gsv15UserImageHandleE")) return (void *)cam_destroy_alias;
+    if (!strcmp(name, "_ZN2nn6camera3sdk19CreateCameraContextEPNS_5gsdrv18UniqueNativeHandleE")) return (void *)cam_create_ctx;
+    if (!strcmp(name, "_ZN2nn6camera3sdk20DestroyCameraContextEv")) return (void *)cam_destroy_ctx;
     for (unsigned i = 0; i < sizeof g_ns2_red / sizeof *g_ns2_red; i++) if (!strcmp(name, g_ns2_red[i].n)) return nvn2_red(name, g_ns2_red[i].why);
     // streamplay 其余走服务层（stpl:u）、gsv 其余（IsInitialized / GetUserSession…）无会话时 sdk 如实回空：照原路径
     if (!strncmp(name, "_ZN2nv", 6)) LOG("【红】直连：Switch 2 游戏导入 %s，宿主没接管：照原路径进 sdk（会启动游戏自带的 NVN2 驱动）", name);
@@ -289,14 +434,74 @@ static uint32_t vi_create_layer_cs(void **out, void *disp, const int32_t *cs) { 
 static uint32_t vi_special_layer(void **out, void *disp, const void *cs) { (void)disp; (void)cs; if (out) *out = NULL; LOG("【红】vi::Create{Sharing,Recording,MovieMaker}Layer：宿主不串流、不录屏，没有这种图层，回失败"); return 0x2a2; }
 static uint32_t vi_native_window(void **out, void *layer) { (void)layer; *out = &g_vi_native; return 0; }
 static uint32_t vi_ok_vrr(void *disp, unsigned on) { (void)disp; static _Atomic int n; if (!atomic_exchange(&n, 1)) LOG("vi::SetDisplayVrrCapability %u：宿主固定刷新率，不开 VRR", on & 0xff); return 0; }
-static uint32_t vi_ok_cap(void *disp, unsigned on) { (void)disp; (void)on; return 0; }   // HDR / 120 Hz 能力：只是「允许」，宿主出 SDR 60 Hz，查询照实报
-static uint32_t vi_ok_hdr(void *layer, unsigned lo, unsigned hi) { (void)layer; (void)lo; (void)hi; return 0; }
+// PR1 探针（HDR 全链路评审稿 v2）：游戏经 nn::vi Set* 交来的 HDR 元数据「接收即存储」——原先五个入口直接丢弃，M0 跑局判读（评审稿 G0）无从知道游戏设了什么。
+//   只存不改答：PR1 期所有查询回答照旧，游戏可见行为零变化；PR5 起 QueryDisplayHdrStatus / QueryDisplayHdrPaperWhite 两查询改按
+//   L2 快照 + 层状态回答（vi_hdr_status / vi_paper_white——hdr-m0b-exp 实验局强制值的正式化），Set* 照旧只存（查询回答不随 Set* 走，随策略走）。
+//   变化才打一行（幂等）：同一值反复设不再打；变化本身照 nvn_mtl.m mtl_sub_counter 的 2 的幂次节流——第 1、2、4、8…次变化各打一行，防逐帧抖动刷屏。
+//   三个 Clear*（gamut / tonemap / bezier）共用 vi_layer_clear：层级元数据整组回缺省。真机各 Clear* 只清自己那项，宿主整组清只是多丢一点观察样本，不改任何游戏可见行为；
+//   SetDisplayHdrCapability 是显示级、没有对应 Clear*，不随层清空。读数接口 nvn2_vi_hdr_probe 在 vi_layer_clear 后面（照 hle_nvn.c dm_vi_layer_crop 的 accessor 先例）。
+static pthread_mutex_t g_hdr_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    unsigned cap;                // SetDisplay{Hdr,HdrPrivate,120HzRefreshRate}Capability 三名共用：显示级能力开关
+    unsigned lo, hi;             // SetLayerNextHdr{Extended,Standard}ContentLuminanceRangeMetadata：亮度范围（u16 两档共用一对）
+    int gamut, tonemap;          // SetLayerNextHdrContentGamutMetadata / …ToSdrToneMappingMetadata：sdk 枚举原值
+    float bezier[3];             // SetLayerNextHdrAdjustableBezierMetadata：三系数
+    unsigned long long chg[6];   // 各组变化计数（2 的幂次才打日志）：0 cap、1 亮度范围、2 色域、3 tonemap、4 bezier、5 Clear
+} g_hdr;
+static int hdr_chg_log(unsigned long long *n) { return ++*n && (*n & (*n - 1)) == 0; }   // 变化计到 2 的幂次才打（mtl_sub_counter 先例）；首次变化 = 1 必打
+static uint32_t vi_ok_cap(void *disp, unsigned on) {
+    (void)disp;
+    on &= 0xff;   // bool 参数：寄存器只有低 8 位有定义，高位垃圾不能算成「变了」
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.cap != on; if (ch) g_hdr.cap = on;
+    int first = ch && hdr_chg_log(&g_hdr.chg[0]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::SetDisplay{Hdr,HdrPrivate,120HzRefreshRate}Capability on=%u：HDR 探针记下（只是「允许」，宿主出 SDR 60 Hz，查询回答不变）", on);
+    return 0;
+}
+static uint32_t vi_ok_hdr(void *layer, unsigned lo, unsigned hi) {
+    (void)layer;
+    lo &= 0xffff; hi &= 0xffff;   // u16 亮度：只取原宽度，高位垃圾不能算成「变了」、也不进日志
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.lo != lo || g_hdr.hi != hi; if (ch) { g_hdr.lo = lo; g_hdr.hi = hi; }
+    int first = ch && hdr_chg_log(&g_hdr.chg[1]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::SetLayerNextHdr{Extended,Standard}ContentLuminanceRangeMetadata lo=%u hi=%u：HDR 探针记下（查询回答不变）", lo, hi);
+    return 0;
+}
 // 火纹 Fortune's Weave（11-03，main 导入，不接管就进 sdk 要 nn::gs 而中止）：HDR 状态 / 纸白 / 显示最大缓冲 / VRR / 扩展交换间隔 / HDR 色域元数据。
-//   宿主出 SDR、固定刷新率；BufferMaxResolution 是 u32 档位（0 = 720p、1 = 1080p、2 = 1440p、3 = 4K）：回 0 时火纹按 720p 出图（DLSS 输入 640x360），
+//   BufferMaxResolution 是 u32 档位（0 = 720p、1 = 1080p、2 = 1440p、3 = 4K）：回 0 时火纹按 720p 出图（DLSS 输入 640x360），
 //   照 Switch 2：主机模式 4K、掌机模式屏幕 1080p。事实取自 参考实现（MIT）dm/gfx/hle_vi.c（0a759de7），代码自写
 int dm_opmode(void);
-static uint32_t vi_hdr_status(uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) { (void)disp; if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return 0; }
-static uint32_t vi_paper_white(uint16_t *nits, const void *disp) { (void)disp; if (nits) *nits = 203; return 0; }   // BT.2408 参考白；HDR 关着时游戏不读
+// PR5 vi 门控（评审稿 v3 §2.3 判定次序 / §2.5 S2A_HDR_PEAK / §4 PR5）：HDR 状态查询改按 L2 快照 + 层状态回答——同源答案入口
+//   nvn2_hdr_answer（本文件存储侧单点，出图 PR4 读同一份），hdr-m0b-exp 实验局强制值（on=1/fmt=1/peak=potentialEDR×100）的正式化，日志口径区分。
+//   src_hdr 恒 1：游戏查询显示 HDR 能力本身就是 HDR 意图（m0b 时序——查询在重建 RGB10A2 窗之前，当下窗口格式当不了门，否则首查询永答 on=0 永困 SDR）；
+//   on=1 的门控次序「先持 PQ 层再答、不等 headroom 爬坡」在 hdr_choose_mode 第 4 条（Bananza 首查询即定窗口，nxnative 冷管线存档不重问）；
+//   fmt 恒 1（fmt>1 是 SDK 错误 0x272——Bananza sdk 0x55be0c 反汇编实证 on=(fmt==1)；on=0 时 0 照现状）；
+//   peak = 纸白 × 当前 headroom，hdr_vi_peak_nits 步进（40 步/十倍频量化 10 nit、带内 ±2 步保持、出带候选持稳 1s、地板 1.25×纸白、
+//   顶帽 10000、无前端 1000——绝不答 0）；S2A_HDR_PEAK 固定值（诊断）盖步进算法（nvn2_hdr_peak_override）；off ⇒ 恒 on=0（不变量，无视快照与层状态）。
+static unsigned long long hdr_now_ms(void) {   // 单调钟（host_adapt.m 同款；peak 步进持稳计时的事件源——层簿记的合成时钟归 tick 调用方）
+    struct timespec ts; if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+}
+static uint32_t vi_hdr_status(uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
+    (void)disp;
+    hdr_decision d = nvn2_hdr_answer(1, hdr_now_ms());
+    if (on) *on = d.vi_on ? 1 : 0;
+    if (fmt) *fmt = (uint32_t)d.vi_fmt;
+    if (peak) *peak = (uint16_t)d.vi_peak;
+    static _Atomic int last_on, last_peak;   // 答案变化才计数（初值 0 = 现状 off 回答——off 缺省下反复查询不打行，字节级零新增输出）
+    static _Atomic unsigned long long chg;
+    if (d.vi_on != atomic_load(&last_on) || d.vi_peak != atomic_load(&last_peak)) {
+        atomic_store(&last_on, d.vi_on); atomic_store(&last_peak, d.vi_peak);
+        unsigned long long n = atomic_fetch_add(&chg, 1) + 1;
+        if ((n & (n - 1)) == 0) LOG("vi::QueryDisplayHdrStatus → on=%d fmt=%d peak=%d：PR5 vi 门控（L2 快照 + 层状态真实回答，与 hdr-m0b-exp 实验局强制值的日志口径区分；peak=纸白×headroom 步进，绝不答 0）", d.vi_on, d.vi_fmt, d.vi_peak);   // 2 的幂次才打（hdr_chg_log / mtl_sub_counter 先例，防 peak 步进逐帧刷屏）
+    }
+    return 0;
+}
+// 纸白：HDR 开（S2A_HDR auto / on）答 100（v3 PQ 相对模型锚 EDR=nits/100，§1.4 判读③）；HDR 关（缺省）答 203，与 0.5.8 一样
+//   （203 是 BT.2408 参考白、游戏缺省声明值）。关着时游戏照 SDR 输出，答案只应回现状；HDR 开时游戏侧后果未实测（T15 专项）
+static uint32_t vi_paper_white(uint16_t *nits, const void *disp) { (void)disp; if (nits) *nits = nvn2_hdr_switch() == HDR_OFF ? 203 : 100; return 0; }
 static uint32_t vi_max_res(uint32_t *res, const void *disp) { (void)disp; if (res) *res = dm_opmode() == 1 ? 3 : 1; return 0; }
 static uint32_t vi_vrr_supported(uint8_t *on, const void *disp) { (void)disp; if (on) *on = 0; return 0; }
 // 当前刷新率：RefreshRate 是 u32 赫兹（sdk 只认 60 / 120，火纹 sdk+0x5dd5a4），带 bool 的 SDK 21 起版本另出「VRR 在用」：宿主 60、没有 VRR
@@ -306,17 +511,100 @@ static uint32_t vi_refresh2(uint32_t *hz, uint8_t *vrr, const void *disp) { (voi
 static uint32_t vi_avail_refresh(int *n, void *out, int max, void *disp) { (void)out; (void)max; (void)disp; if (n) *n = 0; LOG("【红】vi::QueryDisplayAvailableRefreshRates：表项后 13 个字含义未核，宿主不编，回失败"); return 0x2a2; }
 static uint32_t vi_ext_swap(void *layer, int a, int b) { (void)layer; static _Atomic int n; if (!atomic_exchange(&n, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d：宿主没有 VRR，NVN 的交换间隔照旧", a, b); return 0; }
 static uint32_t vi_ext_swap_clear(void *layer) { (void)layer; return 0; }
-static uint32_t vi_hdr_gamut(void *layer, int g) { (void)layer; (void)g; return 0; }
-static uint32_t vi_hdr_bezier(void *layer, float a, float b, float c) { (void)layer; (void)a; (void)b; (void)c; return 0; }
+static uint32_t vi_hdr_gamut(void *layer, int g) {
+    (void)layer;
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.gamut != g; if (ch) g_hdr.gamut = g;
+    int first = ch && hdr_chg_log(&g_hdr.chg[2]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::SetLayerNextHdrContentGamutMetadata gamut=%d：HDR 探针记下（查询回答不变）", g);
+    return 0;
+}
+static uint32_t vi_hdr_bezier(void *layer, float a, float b, float c) {
+    (void)layer;
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.bezier[0] != a || g_hdr.bezier[1] != b || g_hdr.bezier[2] != c;
+    if (ch) { g_hdr.bezier[0] = a; g_hdr.bezier[1] = b; g_hdr.bezier[2] = c; }
+    int first = ch && hdr_chg_log(&g_hdr.chg[4]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::SetLayerNextHdrAdjustableBezierMetadata a=%g b=%g c=%g：HDR 探针记下（查询回答不变）", a, b, c);
+    return 0;
+}
 // 金刚 / raiders（11-04，main 导入，不接管就进 sdk 要 nn::gs：金刚开局跳空地址崩在 main+0x203704）：
 //   HDR → SDR 色调映射元数据（宿主出 SDR，无处可用，回成功）；显示 vsync 事件（宿主线程按 60 Hz 触发，自动清除）。
 //   事实取自 参考实现（MIT）dm/gfx/hle_vi.c、dm/host/hle_sdk16.c h_vi_VsyncEvent（777a5f6c），代码自写
-static uint32_t vi_hdr_tonemap(void *layer, int m) { (void)layer; (void)m; return 0; }
-static uint32_t vi_layer_clear(void *layer) { (void)layer; return 0; }
+static uint32_t vi_hdr_tonemap(void *layer, int m) {
+    (void)layer;
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.tonemap != m; if (ch) g_hdr.tonemap = m;
+    int first = ch && hdr_chg_log(&g_hdr.chg[3]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::SetLayerNextHdrToSdrToneMappingMetadata tonemap=%d：HDR 探针记下（查询回答不变）", m);
+    return 0;
+}
+static uint32_t vi_layer_clear(void *layer) {
+    (void)layer;
+    pthread_mutex_lock(&g_hdr_mu);
+    int ch = g_hdr.lo || g_hdr.hi || g_hdr.gamut || g_hdr.tonemap || g_hdr.bezier[0] || g_hdr.bezier[1] || g_hdr.bezier[2];
+    if (ch) { g_hdr.lo = g_hdr.hi = 0; g_hdr.gamut = g_hdr.tonemap = 0; g_hdr.bezier[0] = g_hdr.bezier[1] = g_hdr.bezier[2] = 0; }
+    int first = ch && hdr_chg_log(&g_hdr.chg[5]);
+    pthread_mutex_unlock(&g_hdr_mu);
+    if (first) LOG("vi::ClearLayerNextHdr{ContentGamut,ToneMapping,Bezier}Metadata：HDR 探针层级元数据整组回缺省（查询回答不变）");
+    return 0;
+}
+// PR1 探针读数：宿主 / 单测取游戏 Set* 交来的当前值（整份拷出，空指针跳项）。只读不触发日志；层级三组之上还有显示级 cap（不随 Clear）
+void nvn2_vi_hdr_probe(unsigned *cap, unsigned *lo, unsigned *hi, int *gamut, int *tonemap, float bez[3]) {
+    pthread_mutex_lock(&g_hdr_mu);
+    if (cap) *cap = g_hdr.cap; if (lo) *lo = g_hdr.lo; if (hi) *hi = g_hdr.hi;
+    if (gamut) *gamut = g_hdr.gamut; if (tonemap) *tonemap = g_hdr.tonemap;
+    if (bez) { bez[0] = g_hdr.bezier[0]; bez[1] = g_hdr.bezier[1]; bez[2] = g_hdr.bezier[2]; }
+    pthread_mutex_unlock(&g_hdr_mu);
+}
 // 图层的帧号：Unreal 按它定节奏（参考实现 记八方旅人 0）；宿主的帧号 = 游戏已上屏的帧数（hle_nvn.c；单测不链它，弱定义回 0）。帧历史宿主不留：0 项
 __attribute__((weak)) uint64_t dm_nvn_frame_count(void) { return 0; }
-static uint32_t vi_frame_no(uint64_t *out, const void *layer) { (void)layer; if (out) *out = dm_nvn_frame_count(); return 0; }
-static int vi_frame_hist(void *out, int n, const void *layer) { (void)out; (void)layer; static _Atomic int s; if (!atomic_exchange(&s, 1)) LOG("vi::ListFrameHistory（要 %d 项）：宿主不留帧历史，回 0 项", n); return 0; }
+// 已上屏帧数：nvn2.c 里的弱定义会遮蔽 hle_nvn.c 的强定义（同文件内直接调用绑定到弱定义 → 恒 0，Unreal 的帧号/翻转判定全成 0），
+//   所以由宿主构造函数经这个指针登记真值（同 nvn2_vi_vsync_register 的做法）。图形单测不登记 → 回落弱定义 0。
+static uint64_t (*g_host_frames)(void);
+void nvn2_vi_frames_register(uint64_t (*f)(void)) { g_host_frames = f; }
+static uint64_t host_frames(void) { return g_host_frames ? g_host_frames() : dm_nvn_frame_count(); }
+static uint32_t vi_frame_no(uint64_t *out, const void *layer) {
+    (void)layer; uint64_t f = host_frames();
+    static _Atomic int s1; if (!atomic_exchange(&s1, 1)) LOG("vi::GetLatestFrameNumber：宿主帧号 = %llu（已上屏帧数）", (unsigned long long)f);
+    if (out) *out = f; return 0;
+}
+// 图层帧历史（Unreal 5.6 靠它判「上屏帧被合成器翻到哪一帧」）：Viewport Thread 取最新的**已显示**帧当自己的 flip，
+//   帧尾同步（FFrameEndSync）等它。宿主的直连出图把帧交给 Metal/Mac 合成；Metal 可能报这帧「没真正显示」（presentedTime 0，记为 dropped），
+//   但 Switch 的合成器是交一帧按序显示一帧，对游戏来说**交出去的帧就是已显示**。所以这里按「已交出即已显示（status 2）」回答，
+//   帧号＝已上屏帧数 dm_nvn_frame_count（hle_nvn.c 的 g_frame），ticks 用同一帧号（单调、非 0；queue/present tick 相等＝立即显示）。
+//   FrameInfo 布局取自本 SDK（sdk+0x5d4120 的填充循环，SDK 21.4.2）：0x28 字节/项、最多 8 项、最新在前；
+//   +0x00 状态（2 = 已显示，1 = 排队未显示）、+0x08 帧号、+0x10/+0x18/+0x20 三个 tick。
+//   原先回 0 项（「宿主不留帧历史」）：Unreal 5.6 的 Viewport Thread 永远拿不到新 flip → FFrameEndSync 永远等不到 →
+//   几分钟后 RenderingThread.cpp 的 `GameThread timed out waiting for ...` 中止（#2402 轨道双子星卡第一帧）。
+static int vi_frame_hist(void *out, int n, const void *layer) {
+    (void)layer;
+    // count = 0 是「问历史最多几项」：SDK 在这里回容量 8（sdk+0x5d4100：cbz w2 → mov w0,#8）。
+    //   原先这里对 n<=0 也回 0 → 游戏问「有几帧历史」得到 0 → 认为没有帧历史、不再要条目 → 翻转确认永远不到（#2402）。
+    if (n <= 0) return 8;
+    if (!out) return 0;
+    uint64_t latest = host_frames();
+    if (!latest) return 0;                       // 还没有帧上屏：空历史（与真机开局一致）
+    int maxn = n < 8 ? n : 8;
+    int k = 0;
+    for (int i = 0; i < maxn; i++) {
+        uint64_t no = latest - (uint64_t)i;
+        if (!no) break;
+        uint8_t *e = (uint8_t *)out + (size_t)k * 0x28;
+        *(uint64_t *)(e + 0x00) = 2;             // 已显示（含被 Mac 丢掉的帧：交出去就算显示，见上）
+        *(uint64_t *)(e + 0x08) = no;            // 帧号
+        *(uint64_t *)(e + 0x10) = no;            // queue tick
+        *(uint64_t *)(e + 0x18) = no;            // present tick
+        *(uint64_t *)(e + 0x20) = no;            // present tick（同 SDK：填两遍）
+        k++;
+    }
+    static _Atomic int s;
+    if (!atomic_exchange(&s, 1)) LOG("vi::ListFrameHistory（要 %d 项）：回 %d 项，最新帧 %llu、状态 2（已显示）", n, k, (unsigned long long)latest);
+    return k;
+}
 // 图层用户数据（SDK 22，随下一帧交给系统合成器）：宿主合成不读它
 static uint32_t vi_user_data(void *layer, uint64_t v) { (void)layer; (void)v; return 0; }
 // 图层的 vi2 内部图层：sdk 回 图层 + 8（vi2::LayerType）；宿主图层没有 vi2 对象——回空，谁拿去用谁当场空指针
@@ -398,8 +686,218 @@ void *nvn2_vi_entry(const char *name) {
     return NULL;
 }
 
+// ---------- HDR 上屏策略（评审稿 v3 §2.2 / §2.3 / §4 PR3a）：屏幕能力快照存储 + 层 tick / peak 状态 + S2A_HDR 三态 + 同源答案入口 ----------
+//   纯策略在 nvn_hdr_policy.h（hdr_snapshot + choose_mode + hdr_layer_tick_* + hdr_vi_peak_nits 纯函数；合成快照 + 合成时钟全分支单测在 t_nvn2 V4 段），
+//   这里只做存取与接线（同 PR1 g_hdr 探针存储的口径）：host_adapt.m（iOS 挂层块）/ front_mac.m（screen_edr_note）查屏经
+//   nvn2_hdr_snapshot_publish 发布环境读数，层 tick 状态机与 peak 步进的状态也收在本文件的同一把锁后（nxnative dm_hdr_layer_tick /
+//   vi_screen_peak 的散布式全局态收进策略层单点——评审稿 §2.7，不引其形态）；vi 门控（PR5）与出图（PR4）经 nvn2_hdr_answer 只读
+//   同一份——事件档读策略、出图热路径只读已算好的结果。缺省全 0 = 「无 HDR」：不发布（单测 / 安卓 / 无头局）——现状行为分毫不差
+static pthread_mutex_t g_hdr_snap_mu = PTHREAD_MUTEX_INITIALIZER;
+static hdr_snapshot g_hdr_snap;
+static hdr_peak_state g_hdr_peak;
+// PR3b vi 答问簿记（nxnative g_vi_hdr_answered / g_vi_told_peak 收编进策略层存储，§2.7）：vi 答过 HDR 的 latch——答过永不清（切 SDR 后游戏保持 HDR 窗期间
+//   present 照解码，nxnative 口径；RGB10A2 窗只在它 =1 后才当 PQ 码值）；已告知 peak = 最近一次 on=1 答案的 peak（mode 1/4 的源峰取小另一半）。
+//   全原子：出图热路径（nvn2_hdr_present）无锁读，vi 门控（PR5）答案时写
+static _Atomic int g_hdr_vi_answered;
+static _Atomic int g_hdr_told_peak;
+
+void nvn2_hdr_snapshot_publish(const hdr_snapshot *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    hdr_snapshot kept = g_hdr_snap;   // 发布 = 环境读数刷新（potential_edr / current_headroom / s1_ready / paper_white）：层状态机簿记
+    kept.potential_edr = s->potential_edr;   // （can_settled / layer_pq / sdr_run / 滞回时间戳）归 hdr_layer_tick_* 所有，发布不回卷——
+    kept.current_headroom = s->current_headroom;   // 换屏 / 拨 HDR 开关后的重探不把层状态打回 SDR（PR4 排空语义的前提）
+    kept.s1_ready = s->s1_ready;
+    kept.paper_white = s->paper_white;
+    g_hdr_snap = kept;
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+}
+void nvn2_hdr_snapshot_probe(hdr_snapshot *out) {
+    if (!out) return;
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    *out = g_hdr_snap;
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+}
+int nvn2_hdr_switch(void) {   // S2A_HDR 三态（§2.5）：不设 / off / 看不懂 = off 缺省（缺省关，字节级回现状）。逐次读环境：
+    const char *v = getenv("S2A_HDR");   // PR4 起开关名 S2A_ 前缀（项目开关惯例——维护者 PR #1640 意见，覆盖 v3 文档口径的 S2ARM_HDR）；dm_opmode 读 S2A_DOCKED 同款；事件档频率（发布 / tick / 答案入口），热路径（dm.h g_flag 那类）不这么读
+    if (v) {
+        if (!strcmp(v, "off")) return HDR_OFF;
+        if (!strcmp(v, "auto")) return HDR_AUTO;
+        if (!strcmp(v, "on")) return HDR_ON;
+        static _Atomic int said;
+        if (*v && !atomic_exchange(&said, 1)) LOG("【红】S2A_HDR=%s 看不懂（要 off / auto / on），按 off（缺省关，字节级回现状）", v);   // 不静默吞玩家的拼写错误
+    }
+    return HDR_OFF;
+}
+// PR-B（#625 第二阶段）终稿口径（PR #2162 评审 04:33:24/48）：出图层与层状态机的开关视角——S4 开而玩家 S2A_HDR 未设 / 显式 off
+//   （nvn2_hdr_switch 里同一个解析值）⇒ 层按 auto 进 / 持 PQ（S4 只让出图层持 PQ、对 SDR 窗口做扩张——原生 HDR 游戏此时
+//   看到 SDR 屏、输出 SDR、再被 mode 2 上扩）；玩家设了 auto / on ⇒ 原样带过（以玩家为准，S4 不覆盖）。
+//   vi 答询侧（nvn2_hdr_answer / vi_paper_white）不读本函数——照玩家开关回答，off 恒不答 on=1（hdr_choose_mode 的
+//   off 分支原样，nvn_hdr_policy.h:123–142——维护者读码推定的依据）。事件档频率（tick / 答询旁的层侧调用），PQ 层帧内
+//   一次静态整型读 + getenv（S4 缓存后只读环境未设的那一路）——同 nvn2_hdr_switch 的读环境口径。
+int nvn2_hdr_layer_sw(void) {
+    int sw = nvn2_hdr_switch();
+    return sw == HDR_OFF && nvn2_hdr_sdr_map() ? HDR_AUTO : sw;
+}
+void nvn2_hdr_tick(int sw, int raw_can, unsigned long long now_ms) {   // 层 tick——can 滞回 + 进层（事件档，PR4 接线）
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    hdr_layer_tick_can(&g_hdr_snap, sw, raw_can, now_ms);
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+}
+void nvn2_hdr_tick_frame(int sw, int frame_is_pq) {   // 层 tick——排空喂入（每帧，PR4 接线）
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    hdr_layer_tick_frame(&g_hdr_snap, sw, frame_is_pq);
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+}
+void nvn2_hdr_preattach(int raw_can, unsigned long long now_ms) {   // PR4 开机预挂的存储侧（§4 PR4 ③：识别 Switch 2 游戏即进层，赶在首查询前——Bananza 首查询即定窗口，nxnative dm_hdr_boot 形态）。
+    pthread_mutex_lock(&g_hdr_snap_mu);   // 开机无翻屏史，滞回防的是运行中拖窗沿两屏边缘的 flap——这里 can 直接按持稳记，后续 tick 无缝衔接；
+    if (raw_can && g_hdr_snap.s1_ready && !g_hdr_snap.layer_pq && nvn2_hdr_layer_sw() != HDR_OFF) {   // SDR 屏 / s1_ready 未过 / 已在层内 / 层视角 off 各自让位（PR-B 终稿：开关判层视角——S4 开而玩家 off 也进层，S4 只让出图层持 PQ；玩家 off 且 S4 关 ⇒ 层恒 S0）
+        g_hdr_snap.last_can_raw = raw_can;
+        g_hdr_snap.can_chg_ms = now_ms;
+        g_hdr_snap.can_settled = raw_can;
+        g_hdr_snap.layer_pq = 1;
+        g_hdr_snap.sdr_run = 0;
+        LOG("直连：HDR 层开机预挂（Switch 2 游戏识别即进层，赶在首查询前；can=%d s1_ready=%d）", raw_can, g_hdr_snap.s1_ready);
+    }
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+}
+// S2A_HDR_PEAK（评审稿 v3 §2.5；PR4 起开关名按项目惯例 S2A_ 前缀——维护者 PR #1640 意见）：auto（缺省）/ 固定 nit 值（诊断用）——照 nxnative DM_HDR_PEAK 形态。
+//   固定值盖过步进算法的答案（只改答案、不动步进记忆——摘掉开关后算法从自己的记忆继续），经 nvn2_hdr_answer 生效（vi 回答与已告知 peak 同源，present 一致）；
+//   非法值（不是 auto、不是完整的数、<1 或 >顶帽 10000）一律当 unset 处理并打一次红日志（不静默吞拼写错误）；绝不答 0（0 也算非法——答案恒 ≥ 地板量化值）。
+//   逐次读环境：答案入口是事件档频率（vi 查询极稀——开机首查询 + 变化后；非 present 热路径），nvn2_hdr_sdr_gamma 那类「读一次缓存」是给逐帧路径的口径
+static int nvn2_hdr_peak_override(void) {
+    const char *e = getenv("S2A_HDR_PEAK");
+    if (!e || !*e || !strcmp(e, "auto")) return 0;   // 缺省 / auto：无覆盖，走步进算法
+    char *end = NULL; double x = strtod(e, &end);
+    if (end == e || *end || !isfinite(x) || x < 1.0 || x > (double)HDR_PEAK_CAP_NITS) {
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) LOG("【红】S2A_HDR_PEAK=%s 看不懂（要 auto 或 1..10000 的固定 nit 值），按 auto（步进算法）", e);
+        return 0;
+    }
+    return (int)(x + 0.5);
+}
+hdr_decision nvn2_hdr_answer(int src_hdr, unsigned long long now_ms) {   // 同源答案入口：三态开关 + 已发布快照 + 存储的 peak 状态进 choose_mode
+    hdr_snapshot s; hdr_peak_state pk;
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    s = g_hdr_snap; pk = g_hdr_peak;
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+    hdr_decision d = hdr_choose_mode(nvn2_hdr_switch(), src_hdr, &s, &pk, now_ms);
+    {   int pkov = nvn2_hdr_peak_override();   // S2A_HDR_PEAK 固定值（诊断）：vi on=1 时盖过步进算法的 peak 答案（步进记忆不动）
+        if (d.vi_on && pkov > 0) d.vi_peak = pkov; }
+    pthread_mutex_lock(&g_hdr_snap_mu);
+    g_hdr_peak = pk;
+    pthread_mutex_unlock(&g_hdr_snap_mu);
+    if (d.vi_on) {   // PR3b：vi 答过 latch + 已告知 peak（答过永不清——游戏保持 HDR 窗期间 present 照解码）
+        atomic_store(&g_hdr_vi_answered, 1);
+        atomic_store(&g_hdr_told_peak, d.vi_peak);
+    }
+    return d;
+}
+// PR3b：SDR gamma 口径（§2.4 Q13 待验证——G1 真机对比后定稿，参数留可调）：S2A_HDR_SDR_GAMMA 不设 = 纯幂 2.2（缺省）；
+//   0 = 分段 sRGB 曲线（会抬暗部：码 16 = 2.2 的 2.3 倍光）；0 < 值 ≤ 16 = 纯幂曲线；看不懂打一次红行按缺省（不静默吞拼写错误）。
+//   出图热路径不逐帧读环境（nvn_hdr_policy.h 头注的口径）：一次缓存（present_options 同款幂等静态）
+static double nvn2_hdr_sdr_gamma(void) {
+    static double g = 2.2; static int initialized;
+    if (!initialized) {
+        const char *e = getenv("S2A_HDR_SDR_GAMMA");
+        if (e && *e) {
+            char *end = NULL; double v = strtod(e, &end);
+            if (end == e || *end || !(v >= 0.0 && v <= 16.0)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("【红】S2A_HDR_SDR_GAMMA=%s 看不懂（要 0 = 分段 sRGB 或 0 < 值 ≤ 16 = 纯幂曲线），按缺省 2.2", e); }
+            else g = v;
+        }
+        initialized = 1;
+    }
+    return g;
+}
+// ---------- PR-B（#625 第二阶段）：S4「SDR 转 HDR」开关解析族（设计稿 §3.1；产品名照维护者 2026-11-21 已定口径「SDR 转 HDR」——末帧扩张）----------
+//   按款总开关 + 两个诊断/调校位，全部一次缓存静态（出图热路径不逐帧读环境——nvn_hdr_policy.h 头注口径，nvn2_hdr_sdr_gamma 同款）；
+//   vi 侧不接（S4 不经 vi、不改任何回答——终稿口径下层载体由 nvn2_hdr_layer_sw 补，终稿不联动 S2A_HDR）。开关关 ⇒ nvn2_hdr_present 传 0,0
+//   ⇒ fill 门不过 ⇒ p[2]=p[3]=0 ⇒ 纯 mode 2——off 缺省字节级回现状（off 不变量结构性成立）。
+int nvn2_hdr_sdr_map(void) {   // S2A_HDR_SDR_MAP：1/0（照 S2A_FPS60 的启动翻译形态）；未设/空串 = 0（缺省关，字节级回现状）；看不懂打一次红行按 0（nvn2_hdr_switch 红行先例，不静默吞拼写错误）
+    static int on; static int initialized;
+    if (!initialized) {
+        const char *v = getenv("S2A_HDR_SDR_MAP");
+        if (v && *v) {
+            if (!strcmp(v, "1")) on = 1;
+            else if (strcmp(v, "0")) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("【红】S2A_HDR_SDR_MAP=%s 看不懂（要 1 / 0），按 0（缺省关，字节级回现状）", v); }
+        }
+        initialized = 1;
+    }
+    return on;
+}
+double nvn2_hdr_sdr_map_nits(void) {   // S2A_HDR_SDR_MAP_NITS（sdr nits，SDR 参考白校准位、非按款开关）：缺省 100（BT.2446-1 §4.2 设计点），域 [80,1000]（纸白基准 80/100/203 业界并存）；域外/垃圾值红行一次按缺省（nvn2_hdr_sdr_gamma 形态）
+    static double nits = 100.0; static int initialized;
+    if (!initialized) {
+        const char *e = getenv("S2A_HDR_SDR_MAP_NITS");
+        if (e && *e) {
+            char *end = NULL; double v = strtod(e, &end);
+            if (end == e || *end || !(v >= 80.0 && v <= 1000.0)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("【红】S2A_HDR_SDR_MAP_NITS=%s 看不懂（要 80..1000 的 SDR 参考白 nit 值），按缺省 100", e); }
+            else nits = v;
+        }
+        initialized = 1;
+    }
+    return nits;
+}
+double nvn2_hdr_sdr_map_target_nits(void) {   // S2A_HDR_SDR_MAP_TARGET_NITS（target nits）：缺省 400（业界甜点下沿，设计稿 §2.3），域 [100,10000]（gamescope --hdr-itm-target-nits 顶帽形态，与 HDR_PEAK_CAP_NITS 同值）；域外/垃圾值红行一次按缺省
+    static double target = 400.0; static int initialized;
+    if (!initialized) {
+        const char *e = getenv("S2A_HDR_SDR_MAP_TARGET_NITS");
+        if (e && *e) {
+            char *end = NULL; double v = strtod(e, &end);
+            if (end == e || *end || !(v >= 100.0 && v <= 10000.0)) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("【红】S2A_HDR_SDR_MAP_TARGET_NITS=%s 看不懂（要 100..10000 的 target nit 值），按缺省 400", e); }
+            else target = v;
+        }
+        initialized = 1;
+    }
+    return target;
+}
+int nvn2_hdr_present(float p[8], int src_pf, int dst_pt) {   // PR3b 出图热路径：读已算好的结果（快路径 = 一次宽松原子读；非 PQ 目标上只有「vi 答过 ∧ HDR10 源」出 mode 1，其余恒平凡直通——与 hdr_present_mode 同判）
+    if (!p) return hdr_present_mode(src_pf, dst_pt, 0);
+    int answered = atomic_load_explicit(&g_hdr_vi_answered, memory_order_relaxed);
+    if (dst_pt != HDR_PT_PQ10 && !(answered && src_pf == HDR_PF_HDR10)) {   // 快路径（off 缺省 / 未答过 / 已答过的排空帧 = 非 PQ 目标上除 mode 1 本体外全部路径）：一次原子读，连锁都不进
+        for (int i = 0; i < 8; i++) p[i] = 0.0f;
+        return HDR_PV_TRIVIAL;
+    }
+    int told = atomic_load_explicit(&g_hdr_told_peak, memory_order_relaxed);
+    unsigned declared = 0;
+    pthread_mutex_lock(&g_hdr_mu); declared = g_hdr.hi; pthread_mutex_unlock(&g_hdr_mu);   // PR1 存储的声明范围 hi（同一把锁）
+    double headroom = 0;
+    pthread_mutex_lock(&g_hdr_snap_mu); headroom = g_hdr_snap.current_headroom; pthread_mutex_unlock(&g_hdr_snap_mu);   // mode 4 的 target = 纸白 × 当前净空
+    // PR-B（#625 第二阶段）：S4 开关关 ⇒ 双参 0,0（关的语义收口在调用侧——设计稿 §2.4 填充落点）⇒ fill 门不过 ⇒ p[2]=p[3]=0 纯 mode 2
+    //   （off 不变量；缺省局走上面的快路径，这里只多一次静态整型读）。直连与 gal 两路都经本入口取参（gal_present.m present_hdr_uv 经 dlsym），接线对两条路径同时生效
+    double sdr_map = 0.0, sdr_target = 0.0;
+    if (nvn2_hdr_sdr_map()) { sdr_map = nvn2_hdr_sdr_map_nits(); sdr_target = nvn2_hdr_sdr_map_target_nits(); }
+    int pv = hdr_present_fill(p, src_pf, dst_pt, answered, headroom, (int)declared, told, nvn2_hdr_sdr_gamma(), sdr_map, sdr_target);
+    if (sdr_map > 0.0 && pv == HDR_PV_TO_PQ && p[2] > 0.0f && p[3] > 0.0f) {   // 首次 engage 打一行（探针口径设计稿 §3.5；数值 %.0f/%.0f/%.1f 现打；不打「直连：」前缀——本入口两路共用，前缀对 gal 局误导）
+        static _Atomic int said_engage;   // atomic_exchange 一次性先例（nvn2_hdr_switch 红行同款）；每帧先宽松读、engage 后不再有原子交换（present 热路径零新增每帧成本）
+        if (!atomic_load_explicit(&said_engage, memory_order_relaxed) && !atomic_exchange(&said_engage, 1))
+            LOG("SDR 转 HDR 生效（mode 2 上扩：BT.2446A 逆映射 sdr=%.0f nit、target=%.0f nit（逐帧随净空）、gamma=%.1f；S2A_HDR_SDR_MAP=1——末帧扩张非场景级，docs/画面设置.md）", sdr_map, (double)p[3], nvn2_hdr_sdr_gamma());
+    }
+    return pv;
+}
+
+// PR3d：AA/FX/FI 旁路判定的存储侧（评审稿 v3 §2.5 / §3 A3 / §4 PR3d）：出图热路径（nvn_mtl.m present 族）经它读已算好的
+//   结果——非 10 位窗零开销直返（连原子读都不进：缺省 SDR 局每帧只多两次整型比较），10 位窗一次宽松原子读 latch
+//   （nvn2_hdr_present 同款口径）；vi 答过 ∧ HDR10 才读 S2A_HDR 三态（getenv——只发生在 HDR 管线已接手的局，PQ 态
+//   慢路径本身就有锁，无缺省路径新增成本）。off 恒不旁路（缺省字节级回现状）；SDR 窗口（8 位 / 未答过的 10 位窗 /
+//   float）照常走 AA/FX/FSR/补帧——层在 PQ 态的排空帧先缩放后 mode 2 转换（§2.5 先例）。
+int nvn2_hdr_bypass_upscale(int src_pf) {
+    if (src_pf != HDR_PF_HDR10) return 0;
+    if (!atomic_load_explicit(&g_hdr_vi_answered, memory_order_relaxed)) return 0;
+    return hdr_bypass_upscale(nvn2_hdr_switch(), src_pf, 1);
+}
+
 void nvn2_device_init(void) {
     if (!nvn2_on()) return;
     nvn_gob_switch2 = getenv("DM_NVN_GOB_X1") ? 0 : 1;   // DM_NVN_GOB_X1=1 (diagnostic): the Tegra X1's order, to compare against on a Switch 2 game
     LOG("[nvn] Switch 2 进程：NVN2 设备（贴图按 Switch 2 的 GOB 内次序解交错，着色器按 NVN2 控制段取键）");
 }
+// 即时存档：图形系统启动记账（nv::InitializeGraphics 的池、游戏分配器）存取；指针都是游戏地址
+int nvn2_snap_gs_save(FILE *f) { int in = atomic_load(&g_nv_pool.inited); uint64_t m = (uint64_t)(uintptr_t)g_nv_pool.mem, s = g_nv_pool.size;
+    return fwrite(&in, 4, 1, f) != 1 || fwrite(&m, 8, 1, f) != 1 || fwrite(&s, 8, 1, f) != 1 || fwrite(&g_nv_alloc, sizeof g_nv_alloc, 1, f) != 1 || fwrite(&g_nv_devtools_alloc, sizeof g_nv_devtools_alloc, 1, f) != 1 ? -1 : 0; }
+int nvn2_snap_gs_restore(FILE *f) { int in; uint64_t m, s;
+    if (fread(&in, 4, 1, f) != 1 || fread(&m, 8, 1, f) != 1 || fread(&s, 8, 1, f) != 1 || fread(&g_nv_alloc, sizeof g_nv_alloc, 1, f) != 1 || fread(&g_nv_devtools_alloc, sizeof g_nv_devtools_alloc, 1, f) != 1) return -1;
+    g_nv_pool.mem = (void *)(uintptr_t)m; g_nv_pool.size = (size_t)s; atomic_store(&g_nv_pool.inited, in); return in; }
+
+#include "../../../../runtime/src/snapfmt.h"
+void nvn2_snap_fps(snap_fp_cb cb) { cb("nvn2.alloc", SNAP_FP_OF(g_nv_alloc)); cb("nvn2.pool", SNAP_FP_OF(g_nv_pool)); }

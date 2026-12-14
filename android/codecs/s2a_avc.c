@@ -133,7 +133,8 @@ static int rbsp(s2a_avc *h, const uint8_t *p, uint32_t n, bits *b) {
     for(uint32_t i=0;i<n;i++) {
         uint8_t v=p[i];
         if (zeros>=2 && v==3) {
-            if (i+1==n || p[i+1]>3) return S2A_AVC_BITSTREAM;
+            /* 7.4.1: a NAL whose RBSP ends in cabac_zero_word carries a final 0x03; only a following byte >3 is invalid. */
+            if (i+1<n && p[i+1]>3) return S2A_AVC_BITSTREAM;
             zeros=0; continue;
         }
         h->rbsp[out++]=v;

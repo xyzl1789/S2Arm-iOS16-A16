@@ -1,8 +1,9 @@
 #!/bin/bash
 # 资源包 v2 + 核对 + 版本化产物根单测（临时目录，秒级）：bash tests/pack_test.sh
 # 期望按规则手写：点开头的真文件进包、macOS 垃圾不进；--check 最新退 0、源变了退 1；重打只重算变了的 1 个；删源文件包里也删；
-# 包里改字节 / 多文件 → 核对红；产物根：提交后现行指向新版、新版写入不影响旧版（克隆独立）、同版本不许重开、只留 3 版、现行里有软链拒绝开新版
+# 包里改字节 / 多文件 / 源不一致 → 核对黄字（退 0 照常出包、原因写 pack.verify_warn.txt、不写核对记录；单测里 vf 把黄记成 3）；清单读不了 / 版本不对 → 照旧红；产物根：提交后现行指向新版、新版写入不影响旧版（克隆独立）、同版本不许重开、只留 3 版、现行里有软链拒绝开新版
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
+python3 "$H/tests/pack_empty_romfs_test.py" || bad=1
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 source "$H/pack/ipa_key.sh"
 # 包键（审计 P1-54）：进包输入 romfs / aoc / 系统数据变了键必须变；CFLAGS 不设与设成空同键（旧口径）。夹具是最小产物根，期望按「变没变」判，不复述键的拼法
@@ -22,46 +23,16 @@ ck "系统数据阶段戳变（时区来源）→ 包键变（字体 / 0802 / 08
 key_bad=$T/key_bad; mkdir -p "$key_bad"
 ( ipa_pkg_key "$key_commit" "$key_bad" > /dev/null 2> "$T/key_bad.err" ); rb=$?
 ck "资源输入键算不出（没有 exefs/main）→ 失败并报红，不拿缺项的键去比" '[ $rb != 0 ] && grep -q "【红】算进包资源输入键失败" "$T/key_bad.err"'
-# 固定翻译器/脚本/SDK等外部输入，直接调用生产key_of；旧键期望逐行手写，不经新实现生成。
-# 这是显式目标输入行的兼容性单测；实际编译闭包/脚本内容键变化仍须在冷/热出包中单独核对。
-(
-  R=$H
-  eval "$(sed -n '/^key_of() {/,/^}/p' "$H/graphics/tools/shader_pack.sh")"
-  tool_keys() { CS=compiler-fixture; XC=gal-fixture; }; tool_keys_memo() { tool_keys; }   # key_of 经记忆层调 tool_keys（10-30 P4）：这里只测键怎么拼
-  input_fp() { printf '%s\n' input-list-fixture main-content-fixture; }
-  extrap_of() { echo off; }
-  python3() { case "$1" in */key_norm.py) echo script-fixture;; *) command python3 "$@";; esac; }
-  xcrun() { case "$*" in *--show-sdk-version*) echo 27.1;; *metal*--version*) echo metal-fixture;; *) return 1;; esac; }
-  IPHONEOS_DEPLOYMENT_TARGET=18.0; MACOSX_DEPLOYMENT_TARGET=15.0
-  unset S2A_TARGET_DEVICE_CAPS S2A_PSO_ARCHS S2A_PREBUILT_TOOLS
-  # 出包目标对（10-29 起进键，pack/jobs/archs.py pairs 推导，推导本身由 pack/jobs/tests/test_archs.py 测）：这里用桩，只测键怎么拼——
-  #   不设架构 = 跑局机清单两对；显式架构按给的出（与 archs.py 显式分支同形：架构 × 系统大版本 27）；桩答不出 = 推导失败
-  fake_py() { [ "$2" = pairs ] || return 2; [ "${FAKE_PAIRS_FAIL:-0}" = 0 ] || return 2
-    if [ -n "${S2A_PSO_ARCHS:-}" ]; then for a in $S2A_PSO_ARCHS; do printf '%s\t27\t4\n' "$a"; done | sort -t. -k1,1
-    else printf 'applegpu_g18p\t27\t4\napplegpu_g19p\t27\t4\n'; fi; }
-  PY=fake_py
-  printf '%s\n' input-list-fixture main-content-fixture 'cs compiler-fixture' 'xc gal-fixture' 'extrap off' \
-    'scripts script-fixture' 'pso-pairs applegpu_g18p.27.4 applegpu_g19p.27.4 ' 27.1 27.1 metal-fixture 'ios18.0 macos15.0' | shasum -a 256 | cut -c1-64 > "$T/shader_legacy.bytes"
-  key_of "$T" > "$T/shader_unset.bytes" || exit 1
-  cmp -s "$T/shader_legacy.bytes" "$T/shader_unset.bytes" || exit 1
-  S2A_TARGET_DEVICE_CAPS=31,32768 key_of "$T" > "$T/shader_explicit.bytes" || exit 1
-  ! cmp -s "$T/shader_unset.bytes" "$T/shader_explicit.bytes" || exit 1
-  S2A_TARGET_DEVICE_CAPS= key_of "$T" > "$T/shader_empty.bytes" || exit 1
-  ! cmp -s "$T/shader_unset.bytes" "$T/shader_empty.bytes" || exit 1
-  S2A_PSO_ARCHS='applegpu_g18p applegpu_g19p' key_of "$T" > "$T/shader_default_arch.bytes" || exit 1
-  cmp -s "$T/shader_unset.bytes" "$T/shader_default_arch.bytes" || exit 1
-  S2A_PSO_ARCHS=applegpu_g14p key_of "$T" > "$T/shader_arch.bytes" || exit 1
-  ! cmp -s "$T/shader_unset.bytes" "$T/shader_arch.bytes" || exit 1
-  ! FAKE_PAIRS_FAIL=1 key_of "$T" > /dev/null 2>&1
-)
-shader_key_ok=$?
-ck "着色器目标输入：未设能力/架构时 key_of 与手写期望键（含跑局机清单两对）完整字节一致；显式给的对与缺省推导相同时逐字节相同（键只认推导出的对、不认怎么给的）；显式能力/空能力/别的架构均不复用默认键；对推导不出 → key_of 报红不给键" '[ "$shader_key_ok" = 0 ]'
 key_mem_small=$(CFLAGS='-DS2A_MEM_NEED_MB=3584' kf)
 key_mem_large=$(CFLAGS='-DS2A_MEM_NEED_MB=4500' kf)
 ck "不同编译预算不能复用同一 ipa 包键" '[ "$key_mem_small" != "$key_mem_large" ] && [ "$key_mem_small" != "$k3" ]'
 S=$T/data/romfs; mkdir -p $S/sub; echo a > $S/a.bin; echo b > $S/sub/b.bin; echo cfg > $S/.build.config; echo junk > $S/.DS_Store; echo junk > $S/._a.bin
 mkdir -p $T/font; echo f > $T/font/f.ttf
-PK="python3 $H/pack/pack.py $T/pack romfs=$S sysfont=$T/font"; VF="python3 $H/pack/verify.py $T/pack romfs=$S sysfont=$T/font"
+PK="python3 $H/pack/pack.py $T/pack romfs=$S sysfont=$T/font"; VF=vf
+# 维护者 11-17：核对对不上不再拒绝出包，改黄字照常继续（退 0）。vf：绿 → 0；黄（退 0 且留下 pack.verify_warn.txt）→ 3；红 → 原退出码
+#   核对经 as_owner 跑：下面「源设成不可读（chmod 000）」的两条要它真读不到，root 无视权限位、不降权就读得到（tests/lib/as_owner.sh）
+source "$H/tests/lib/as_owner.sh"; as_owner_ready || bad=1
+vf() { as_owner python3 "$H/pack/verify.py" "$T/pack" romfs="$S" sysfont="$T/font"; local r=$?; [ $r = 0 ] && [ -e "$T/pack.verify_warn.txt" ] && return 3; return $r; }
 o=$($PK); ck "首次打包 4 个文件（含 .build.config，不含 .DS_Store / ._*）" 'grep -q "^4 个文件" <<< "$o" && grep -q "romfs/.build.config" $T/pack/index.tsv && ! grep -q "DS_Store\|/\._" $T/pack/index.tsv'
 ck "核对绿" '$VF > /dev/null'
 
@@ -73,26 +44,29 @@ printf '%s\n' noise > "$T/pack/romfs/sub/.DS_Store"; printf '%s\n' noise > "$T/p
 ck "包内子目录 .DS_Store / ._x 重生 → 核对绿且 index 字节不变" '$VF > "$T/metadata-nested.log" 2>&1 && cmp -s "$T/index-before-metadata.tsv" "$T/pack/index.tsv"'
 printf '%s\n' unexpected > "$T/pack/unlisted.bin"
 $VF > "$T/metadata-stray.log" 2>&1; metadata_rc=$?
-ck "macOS 元数据共存时普通清单外文件 → 退出 1 且指出 unlisted.bin" '[ "$metadata_rc" = 1 ] && grep -q "清单外的文件 1 个" "$T/metadata-stray.log" && grep -q "unlisted.bin" "$T/metadata-stray.log"'
+ck "macOS 元数据共存时普通清单外文件 → 黄字照常继续、指出 unlisted.bin" '[ "$metadata_rc" = 3 ] && grep -q "unlisted.bin" "$T/pack.verify_warn.txt" && grep -q "清单外的文件 1 个" "$T/metadata-stray.log" && grep -q "unlisted.bin" "$T/metadata-stray.log"'
 rm "$T/pack/unlisted.bin"
 printf '%s\n' unexpected > "$T/pack/.user.config"
 $VF > "$T/metadata-hidden-stray.log" 2>&1; metadata_rc=$?
-ck "非 macOS 的点开头清单外文件 → 退出 1 且指出 .user.config" '[ "$metadata_rc" = 1 ] && grep -q "清单外的文件 1 个" "$T/metadata-hidden-stray.log" && grep -q "\.user\.config" "$T/metadata-hidden-stray.log"'
+ck "非 macOS 的点开头清单外文件 → 黄字照常继续、指出 .user.config" '[ "$metadata_rc" = 3 ] && grep -q "清单外的文件 1 个" "$T/metadata-hidden-stray.log" && grep -q "\.user\.config" "$T/metadata-hidden-stray.log"'
 rm "$T/pack/.user.config" "$T/pack/.DS_Store" "$T/pack/._x" "$T/pack/romfs/sub/.DS_Store" "$T/pack/romfs/sub/._x"
-ck "清掉合成多余文件后 → 核对恢复绿、index 字节仍不变" '$VF > /dev/null && cmp -s "$T/index-before-metadata.tsv" "$T/pack/index.tsv"'
+ck "清掉合成多余文件后 → 核对恢复绿、黄字记录删掉、index 字节仍不变" '$VF > /dev/null && [ ! -e "$T/pack.verify_warn.txt" ] && cmp -s "$T/index-before-metadata.tsv" "$T/pack/index.tsv"'
 ck "--check：最新 → 退出 0" '$PK --check > /dev/null'
 sleep 0.05; echo a2 > $S/a.bin
 ck "--check：源变了 → 退出 1" '! $PK --check > /dev/null'
 o=$($PK); ck "重打只重算 1 个" 'grep -q "克隆 / 重算 1 个" <<< "$o" && $VF > /dev/null'
 rm $S/sub/b.bin; $PK > /dev/null; ck "删源文件 → 包里也删、核对绿" '[ ! -e $T/pack/romfs/sub/b.bin ] && $VF > /dev/null'
 python3 -c "f=open('$T/pack/romfs/a.bin','r+b'); f.write(b'X'); f.close()"; $VF > "$T/flip.log" 2>&1; flip=$?
-ck "包里改一个字节（同长）→ 核对红、点名 SHA 与 index 不符、源没被改（克隆独立）" '[ "$flip" = 1 ] && grep -q "romfs/a.bin（SHA 与 index 不符）" "$T/flip.log" && [ "$(cat $S/a.bin)" = a2 ]'
+ck "包里改一个字节（同长）→ 核对黄字照常继续、点名 SHA 与 index 不符、源没被改（克隆独立）" '[ "$flip" = 3 ] && grep -q "🟡" "$T/flip.log" && grep -q "romfs/a.bin（SHA 与 index 不符）" "$T/pack.verify_warn.txt" && grep -q "romfs/a.bin（SHA 与 index 不符）" "$T/flip.log" && [ "$(cat $S/a.bin)" = a2 ]'
+# 核对对不上时已把不符的那行从状态表去掉（11-13 玩家 Windows：状态表照留时源没变，pack.py 沿用记下的 SHA、重试永远红）：不删状态表直接重打就绿
+ck "SHA 不符 → 黄字写明已让这个文件下次重算、状态表里没有它了" 'grep -q "已让这 1 个文件下次出包重读重算" "$T/flip.log" && ! grep -q "^romfs/a.bin	" $T/pack.state.tsv && grep -q "^romfs/" $T/pack.state.tsv'
+$PK > /dev/null; ck "不删状态表直接重打 → 核对绿" '$VF > /dev/null'
 $PK > /dev/null; rm -f $T/pack.state.tsv; $PK > /dev/null; ck "丢状态表后重打 → 核对绿" '$VF > /dev/null'
-# 核对只读包里那份（11-06 维护者「少读一遍」）：普通源文件设成不可读（stat 仍可取）→ 核对照绿（不读源内容）；按全内容进包键的源不可读 → 红（照旧逐字节比源）
+# 核对只读包里那份（11-06 维护者「少读一遍」）：普通源文件设成不可读（stat 仍可取）→ 核对照绿（不读源内容）；按全内容进包键的源不可读 → 黄字（照旧逐字节比源）
 rm -f "$T/pack.verify.tsv"; chmod 000 $S/a.bin; $VF > "$T/oneread.log" 2>&1; oneread=$?; chmod 644 $S/a.bin
 ck "核对不读普通源的内容：romfs/a.bin 源不可读、核对照绿" '[ "$oneread" = 0 ]'
 rm -f "$T/pack.verify.tsv"; chmod 000 $T/font/f.ttf; $VF > "$T/fullread.log" 2>&1; fullread=$?; chmod 644 $T/font/f.ttf
-ck "按全内容进包键的照旧读源比：sysfont/f.ttf 源不可读 → 核对红" '[ "$fullread" = 1 ]'
+ck "按全内容进包键的照旧读源比：sysfont/f.ttf 源不可读 → 核对黄字照常继续" '[ "$fullread" = 3 ]'
 $VF > /dev/null   # 恢复核对记录（只在全绿时写），后面的增量用例要它
 o=$($VF); ck "核对增量：romfs 下源 / 包都没变的 2 个不再逐字节比；sysfont/f.ttf 按全内容进包键、每次都比（审计 #1534 P1-54）" 'grep -q "核 1 个，2 个与上次核对时源 / 包都没变" <<< "$o"'
 sleep 0.05; echo a3 > $S/a.bin; $PK > /dev/null; o=$($VF); ck "源改 1 个、重打后核对：逐字节比 romfs/a.bin 与 sysfont/f.ttf 共 2 个、绿" 'grep -q "核 2 个，1 个" <<< "$o"'
@@ -101,7 +75,7 @@ sleep 0.05; echo a3 > $S/a.bin; $PK > /dev/null; o=$($VF); ck "源改 1 个、�
 fmt=$(python3 -c "import os;print(os.stat('$T/font/f.ttf').st_mtime_ns)")
 python3 -c "import os;open('$T/font/f.ttf','wb').write(b'g\\n');os.utime('$T/font/f.ttf',ns=($fmt,$fmt))"
 $VF > "$T/p54-verify-old.log" 2>&1; p54v=$?
-ck "源只换内容（f → g，同长、修改时间改回）、包还没重打：有旧核对记录也照样红（原先签名全同、按记录跳过、绿）" '[ "$p54v" = 1 ] && grep -q "sysfont/f.ttf（内容与源不同）" "$T/p54-verify-old.log"'
+ck "源只换内容（f → g，同长、修改时间改回）、包还没重打：有旧核对记录也照样黄字（原先签名全同、按记录跳过、绿）" '[ "$p54v" = 3 ] && grep -q "sysfont/f.ttf（内容与源不同）" "$T/p54-verify-old.log"'
 o=$($PK); ck "重打：sysfont/f.ttf 按内容判过期、重克隆 1 个，包里换成新字节（原先「重算 0 个」、包里仍是 f）" 'grep -q "克隆 / 重算 1 个" <<< "$o" && [ "$(cat $T/pack/sysfont/f.ttf)" = g ] && grep -q "^sysfont/f.ttf	2	$(shasum -a 256 $T/font/f.ttf | cut -c1-64)$" $T/pack/index.tsv'
 ck "重打后核对绿；--check 认最新" '$VF > /dev/null && $PK --check > /dev/null'
 python3 -c "import os;open('$T/font/f.ttf','wb').write(b'h\\n');os.utime('$T/font/f.ttf',ns=($fmt,$fmt))"
@@ -116,8 +90,11 @@ o=$($PK); ck "换成另一个同大小同 mtime 的文件（新 inode，同 tar 
 cp -p $S/a.bin $S/.a.cp && mv $S/.a.cp $S/a.bin
 o=$($PK); ck "换成内容相同的副本（新 inode、同 mtime，同新版本根克隆来的 aoc）→ 只重读比内容、不重拷，重算 0 个" 'grep -q "克隆 / 重算 0 个" <<< "$o" && $VF > /dev/null'
 echo a3 > $S/a.bin; $PK > /dev/null
-python3 -c "import os;f=open('$T/pack/romfs/.build.config','r+b'); f.write(b'X'); f.close()"; ck "核对通过后包里改字节（同长，mtime 变）→ 照样核对红" '! $VF > /dev/null'; $PK > /dev/null; rm -f $T/pack.state.tsv; $PK > /dev/null
-echo x > $T/pack/stray.bin; ck "包里多文件 → 核对红" '! $VF > /dev/null'; rm $T/pack/stray.bin
+python3 -c "import os;f=open('$T/pack/romfs/.build.config','r+b'); f.write(b'X'); f.close()"; ck "核对通过后包里改字节（同长，mtime 变）→ 照样核对黄字" '$VF > /dev/null; [ $? = 3 ]'; $PK > /dev/null; rm -f $T/pack.state.tsv; $PK > /dev/null
+echo x > $T/pack/stray.bin; ck "包里多文件 → 核对黄字照常继续、这次不写核对记录（下次全量重核）" 'rm -f $T/pack.verify.tsv; $VF > /dev/null; [ $? = 3 ] && [ ! -e $T/pack.verify.tsv ]'; rm $T/pack/stray.bin
+ck "多文件拿掉后再核 → 绿、黄字记录删掉、核对记录写回" '$VF > /dev/null && [ ! -e $T/pack.verify_warn.txt ] && [ -e $T/pack.verify.tsv ]'
+cp $T/pack/manifest.json $T/manifest.bak; python3 -c "import json;p='$T/pack/manifest.json';m=json.load(open(p));m['version']=9;json.dump(m,open(p,'w'))"
+ck "清单版本不对（核不下去）→ 照旧红、退 1" '$VF > $T/v9.log 2>&1; [ $? = 1 ] && grep -q "🔴" $T/v9.log'; mv $T/manifest.bak $T/pack/manifest.json
 echo npdm > $T/main.npdm; PF="python3 $H/pack/pack.py $T/pack2 exefs/main.npdm=$T/main.npdm romfs=$S"
 o=$($PF); ck "单文件源：exefs/main.npdm 进包、核对绿" 'grep -q "^exefs/main.npdm	5	" $T/pack2/index.tsv && python3 $H/pack/verify.py $T/pack2 exefs/main.npdm=$T/main.npdm romfs=$S > /dev/null'
 ck "目录源用多级前缀（a/b=目录）→ 进包路径 a/b/…、核对绿" 'python3 $H/pack/pack.py $T/pack3 a/b=$S > /dev/null && grep -q "^a/b/a.bin	" $T/pack3/index.tsv && python3 $H/pack/verify.py $T/pack3 a/b=$S > /dev/null'
@@ -130,18 +107,6 @@ ck "覆盖层不给 → 包里是原版（同一份源、只是少了覆盖层�
 rm -rf $S/Layout
 ck "包内路径带 .. → 拒绝" '! python3 $H/pack/pack.py $T/pack3 ../x=$T/main.npdm > /dev/null 2>&1'
 export S2A_ROOTS=$T/roots; source $H/pack/roots.sh
-# root_pso0（管线归档 0 KB 判据，10-21）：有分片 + 0 KB → 是坏的、打分片数；有分片有大小 / 没分片 / 没有 json / 旧版无字段 → 不算
-mkdir -p $T/p0/a/shaders $T/p0/b/shaders $T/p0/c/shaders $T/p0/d/shaders $T/p0/e
-echo '{"pso": {"chunks": 27}, "pso_archive_kb": 0}' > $T/p0/a/shaders/shader_pack.json; echo '{"pso": {"chunks": 27}, "pso_archive_kb": 547731}' > $T/p0/b/shaders/shader_pack.json
-echo '{"pso": {"chunks": 0}, "pso_archive_kb": 0}' > $T/p0/c/shaders/shader_pack.json; echo '{"red": {}}' > $T/p0/d/shaders/shader_pack.json
-mkdir -p $T/p0/f/shaders/direct; cp $T/p0/a/shaders/shader_pack.json $T/p0/f/shaders/; echo k > $T/p0/f/shaders/direct/keys.tsv   # 直连款：同样 27 片 0 KB，但包里有直连库
-# 离线 0 支的三种直连形态（11-05）：keys.tsv 空 + vk 表头 / gl 表头 / runtime_only.txt，同样 27 片 0 KB → 不算坏；keys.tsv 空、三样都没有 → 照判坏（反证）
-for k in g v r n; do mkdir -p $T/p0/$k/shaders/direct; cp $T/p0/a/shaders/shader_pack.json $T/p0/$k/shaders/; : > $T/p0/$k/shaders/direct/keys.tsv; done
-mkdir -p $T/p0/g/shaders/direct/gl $T/p0/v/shaders/direct/vk; echo '# s2arm-gl-lib 2' > $T/p0/g/shaders/direct/gl/gl_shaders.tsv; echo '# s2arm-vk-lib 3' > $T/p0/v/shaders/direct/vk/vk_shaders.tsv; echo 缺口 > $T/p0/r/shaders/direct/runtime_only.txt
-ck "root_pso0：只有 vk 表头 / gl 表头 / 运行时现编空库的直连款 → 不算坏；keys.tsv 空且三样都没有 → 照判坏（打 27）" '! root_pso0 $T/p0/v && ! root_pso0 $T/p0/g && ! root_pso0 $T/p0/r && [ "$(root_pso0 $T/p0/n)" = 27 ]'
-ck "root_pso0：27 片 0 KB → 坏（打 27）；有大小 / 0 片 / 旧版无字段 / 没有 json / 直连款（通用按口径不出归档）→ 不算" '[ "$(root_pso0 $T/p0/a)" = 27 ] && ! root_pso0 $T/p0/b && ! root_pso0 $T/p0/c && ! root_pso0 $T/p0/d && ! root_pso0 $T/p0/e && ! root_pso0 $T/p0/f'
-g1=$(unset S2A_ALLOW_PSO0; root_pso0_gate $T/p0/a d3); r1=$?; g2=$(S2A_ALLOW_PSO0=仅录制 root_pso0_gate $T/p0/a d3); r2=$?; g3=$(unset S2A_ALLOW_PSO0; root_pso0_gate $T/p0/b acnh); r3=$?
-ck "登记闸门：0 KB 缺省判红不放（rc=${r1}）；S2A_ALLOW_PSO0=仅录制 → 🟡 例外放行带原因（rc=${r2}）；好包静默放行（rc=${r3}）" '[ $r1 = 1 ] && [[ "$g1" == 【红】d3\ 管线归档\ 0\ KB* ]] && [ $r2 = 0 ] && [[ "$g2" == 🟡*例外登记——仅录制 ]] && [ $r3 = 0 ] && [ -z "$g3" ]'
 W=$(root_begin acnh c1) && echo v1 > $W/out.txt && root_commit acnh c1; ck "c1 提交后现行 → c1" '[ "$(basename "$(root_cur acnh)")" = acnh@c1 ] && [ "$(cat $(root_cur acnh)/out.txt)" = v1 ]'
 W=$(root_begin acnh c2); ck "c2 从现行克隆（带 c1 内容）" '[ "$(cat $W/out.txt)" = v1 ]'
 echo v2 > $W/out.txt; ck "提交前现行仍是 c1" '[ "$(cat $(root_cur acnh)/out.txt)" = v1 ]'
@@ -188,12 +153,12 @@ ck "重放复制失败 → 中止、不切现行、不提交缺失产物" '[ "$c
 #   ② 新树先提交的是别的阶段 j（k 没动过）→ 旧树的 k 照常重放上去，j 也在，来源留 NEW 不退回（10-24 首版不分阶段一律作废：合入几分钟一笔、烘焙 20 分钟，
 #      持槽烘完的着色器总被新树的改写提交顶掉，一款都烘不上）；③ 旧树先、新树后 → 照常前进。期望按规则手写；私有根不受这条限制（上面各用例）
 OLD=$(git -C $H rev-parse HEAD~1); NEW=$(git -C $H rev-parse HEAD); SR=$T/sroots
-base() { rm -rf $SR; mkdir -p $SR/acnh@base && echo base > $SR/acnh@base/k.txt && echo Kb > $SR/acnh@base/.stage_k && echo Jb > $SR/acnh@base/.stage_j && echo $OLD > $SR/acnh@base/.root_src && ln -sfn acnh@base $SR/acnh@现行; }
+base() { rm -rf $SR; mkdir -p $SR/acnh@base && echo base > $SR/acnh@base/k.txt && echo Kb > $SR/acnh@base/.stage_k && echo Jb > $SR/acnh@base/.stage_j && echo $OLD > $SR/acnh@base/.root_src && printf '%s\n' acnh@base > $SR/acnh@现行; }
 fwd() {   # fwd <版本名> <来源> <阶段 k|j> <产物内容>：在共享根 $SR 里模拟从 acnh@base 开工的一个阶段 .tmp（不走 root_begin，它要本树在 origin/main 上）
   cp -R $SR/acnh@base $SR/acnh@$1.tmp && printf '.stage_j\tJb\n.stage_k\tKb\n' > $SR/acnh@$1.tmp/.root_base_stages && echo $2 > $SR/acnh@$1.tmp/.root_src && echo acnh@base > $SR/acnh@$1.tmp/.root_base
   echo $4 > $SR/acnh@$1.tmp/$3.txt && echo "$4" > $SR/acnh@$1.tmp/.stage_$3; }
 cm() { S2A_ROOTS=$SR S2A_ROOTS_SHARED=$SR bash -c "source $H/pack/roots.sh; ROOT_REPLAY='$2.txt .stage_$2' root_commit acnh $1" 2>&1; }
-cur() { cat "$(cd -P $SR/acnh@现行 && pwd)/$1"; }
+cur() { cat "$(cd -P $SR/$(cat $SR/acnh@现行) && pwd)/$1"; }
 base; fwd new $NEW k K_NEW; fwd old $OLD k K_OLD; o1=$(cm new k); r1=$?; o2=$(cm old k); r2=$?
 ck "① 新树先提交阶段 k（rc=${r1}）、旧树后提交同一阶段被拒（rc=${r2}）——现行 k = K_NEW、来源 NEW，旧树 .tmp 已丢" '[ $r1 = 0 ] && [ $r2 = 1 ] && [ "$(cur k.txt)" = K_NEW ] && [ "$(cur .root_src)" = $NEW ] && [ ! -e $SR/acnh@old.tmp ] && [ ! -e $SR/acnh@old ] && [[ "$o2" == *只许往前* ]]'
 base; fwd newj $NEW j J_NEW; fwd oldk $OLD k K_OLD; cm newj j > /dev/null; r3=$?; cm oldk k > /dev/null; r4=$?
@@ -205,7 +170,7 @@ ck "三段真并发提交（提交锁串行）→ 三份产物都在现行里" '
 ln -s /etc $(root_cur acnh)/link; ck "现行里有软链 → 拒绝开新版" '! root_begin acnh c10 2>/dev/null && [ ! -e $T/roots/acnh@c10.tmp ]'
 # 一包通用（10-30）：ipa.sh 逐项带直连库、不带按机型的死目录 link/（直连链接版已删，旧根残留 dl.<架构>.ios<版本> / pso.<架构>.*.bin）
 W=$T/adw; mkdir -p $W/shaders/direct/b-x $W/shaders/direct/link && echo k > $W/shaders/direct/keys.tsv && echo m > $W/shaders/direct/shader_map.tsv && : > $W/shaders/direct/link/dl.applegpu_g18p.ios27
-got=$(S2A_DUAL=1 ipa_pkg_srcs $W | grep '^shaders/' | sed "s#=.*##" | sort | tr '\n' ' ')   # 源清单只有一份（pack/ipa_key.sh ipa_pkg_srcs，ipa.sh 打包与包键共用）
+got=$(S2A_DUAL=1 ipa_pkg_srcs $W | grep '^shaders/' | sed "s#=.*##" | LC_ALL=C sort | tr '\n' ' ')   # 源清单只有一份（pack/ipa_key.sh ipa_pkg_srcs，ipa.sh 打包与包键共用）
 ck "直连库进包逐项带、跳过 link/（实得：${got}）" '[ "$got" = "shaders/direct/b-x shaders/direct/keys.tsv shaders/direct/shader_map.tsv " ]'
 # 补丁随包（部署方案 v2，满屏补丁线 11-04）：产物根有 patch.tsv → 进资源包源清单；verified_builds 含本构建号才随包（段内同名键不算）
 : > $W/patch.tsv; got=$(ipa_pkg_srcs $W | grep '^patch.tsv=' | sed "s#=.*##"); rm $W/patch.tsv

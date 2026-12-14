@@ -6,6 +6,11 @@
 ② 只有弱引用、全仓无定义 → 链过（macOS 自动 -U），运行时为空指针 rc=0
 ③ 强引用全仓无定义 → 链接红，报错点名该符号（不猜、不静默）
 ④ 测试自带同名强替身 → 不补链，替身生效
+目标文件缓存（同一进程内复用，12-03）：
+⑤ 同一源文件链两次 → 第二次命中，结果照旧
+⑥ .c 不变、只改它包含的头文件（返回值 3 → 7）→ 不命中旧件，重链后退出码 7（改头文件的变异不会拿到旧目标文件）
+⑦ 同一路径改源文件内容（返回值 5 → 6）→ 退出码 6
+⑧ S2A_HOST_LINK_NOCACHE=1 → 不计命中
 """
 import contextlib
 import io
@@ -56,6 +61,39 @@ class HostLinkTest(unittest.TestCase):
             print('④', r.returncode, log.strip())
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn('自动补链', log)
+
+
+    def test_object_cache(self):
+        with tempfile.TemporaryDirectory(prefix='host-link-cache-test-') as td:
+            hdr = Path(td) / 'val.h'
+            hdr.write_text('#define VAL 3\n')
+            code = '#include "val.h"\nint main(void) { return VAL; }\n'
+            hits0 = host_link._OBJ_STATS['hit']
+            r, _, exe = self.build(td, 'hdr', code)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 3)
+            r, _, exe = self.build(td, 'hdr', code)
+            print('⑤ 命中', host_link._OBJ_STATS['hit'] - hits0)
+            self.assertEqual(host_link._OBJ_STATS['hit'] - hits0, 1)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 3)
+            hdr.write_text('#define VAL 7\n')
+            hits1 = host_link._OBJ_STATS['hit']
+            r, _, exe = self.build(td, 'hdr', code)
+            print('⑥ 改头文件后退出码', subprocess.run([str(exe)]).returncode)
+            self.assertEqual(host_link._OBJ_STATS['hit'] - hits1, 0)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 7)
+            r, _, exe = self.build(td, 'src', 'int main(void) { return 5; }\n')
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 5)
+            r, _, exe = self.build(td, 'src', 'int main(void) { return 6; }\n')
+            print('⑦ 改源文件后退出码', subprocess.run([str(exe)]).returncode)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 6)
+            os.environ['S2A_HOST_LINK_NOCACHE'] = '1'
+            try:
+                hits2 = host_link._OBJ_STATS['hit']
+                self.build(td, 'src', 'int main(void) { return 6; }\n')
+                self.assertEqual(host_link._OBJ_STATS['hit'] - hits2, 0)
+            finally:
+                del os.environ['S2A_HOST_LINK_NOCACHE']
 
 
 if __name__ == '__main__':

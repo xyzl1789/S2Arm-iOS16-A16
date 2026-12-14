@@ -3,10 +3,100 @@
 // 32 位没有 scaled 等价物：nvn_vk_format 仍给整数存储格式（映射描述存储事实），
 // 顶点路径一律走 CPU 解码（nvn_vattr_must_cpu_decode），不让 Float 输入拿到整数位模式。
 #include "nvn_vk_format.h"
+#include "nvn_vattr_i2f.h"
 #include "nvn_fmt_info.h"
 #include "include/nvn.h"
 #include <stdio.h>
 #include <string.h>
+
+// #398：设备缺 D24 深度附件时的换格式（参照 Mac 后端「D24 换 D32」）。进程内同时只有一台 Vulkan 设备
+// （vk_device.c 建设备时按格式能力设一次）；默认 0 = 照原样映射。
+static uint32_t g_depth_subst;
+
+uint32_t nvn_vk_depth_subst_pick(VkFormatFeatureFlags d24s8, VkFormatFeatureFlags d32s8,
+                                 VkFormatFeatureFlags x8d24, VkFormatFeatureFlags d32) {
+    const VkFormatFeatureFlags att = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    uint32_t m = 0;
+    if (!(d24s8 & att) && (d32s8 & att)) m |= NVN_VK_DEPTH_SUBST_D24S8;
+    if (!(x8d24 & att) && (d32 & att)) m |= NVN_VK_DEPTH_SUBST_X8D24;
+    return m;
+}
+void nvn_vk_format_set_depth_subst(uint32_t mask) { g_depth_subst = mask; }
+uint32_t nvn_vk_format_depth_subst(void) { return g_depth_subst; }
+int nvn_vk_format_substituted(uint32_t f) {
+    return (f == NVN_FORMAT_DEPTH24_STENCIL8 && (g_depth_subst & NVN_VK_DEPTH_SUBST_D24S8)) ||
+           (f == NVN_FORMAT_DEPTH24 && (g_depth_subst & NVN_VK_DEPTH_SUBST_X8D24));
+}
+
+// 换成 D32 存储后的深度面字节换算，口径与原 D24 深度面拷贝一致（每纹素 4 字节，低 24 位是 UNORM 深度）。
+void nvn_vk_depth24_to_f32(void *texels, size_t n) {
+    uint8_t *p = texels;
+    for (size_t i = 0; i < n; i++, p += 4) {
+        uint32_t v; memcpy(&v, p, 4);
+        float f = (float)((double)(v & 0xffffffu) / 16777215.0);
+        memcpy(p, &f, 4);
+    }
+}
+void nvn_vk_depth_f32_to_24(void *texels, size_t n) {
+    uint8_t *p = texels;
+    for (size_t i = 0; i < n; i++, p += 4) {
+        float f; memcpy(&f, p, 4);
+        double d = f != f ? 0.0 : f < 0.0f ? 0.0 : f > 1.0f ? 1.0 : (double)f;   // NaN 按 0
+        uint32_t v = (uint32_t)(d * 16777215.0 + 0.5);
+        memcpy(p, &v, 4);
+    }
+}
+
+// #975：16 位打包格式（见 nvn_vk_format.h）。精确格式按 NVN 低位起的位段逐个对上 Vulkan 的位段：
+//   RGBA4  r0-3 g4-7 b8-11 a12-15       = A4B4G4R4（VK_EXT_4444_formats）；退回 B4G4R4A4（必备）：r 落在它的 A、g 落在 R、b 落在 G、a 落在 B
+//   RGB5A1 r0-4 g5-9 b10-14 a15 / RGB5  = A1B5G5R5（VK_KHR_maintenance5）；退回 A1R5G5B5（必备），r/b 对调
+//   RGB565 r0-4 g5-10 b11-15            = B5G6R5；退回 R5G6B5（必备），r/b 对调
+//   BGR565 b0-4 g5-10 r11-15            = R5G6B5（必备），无需退回
+//   BGR5A1 b0-4 g5-9 r10-14 a15 / BGR5  = A1R5G5B5（必备），无需退回
+//   A1BGR5 a0 b1-5 g6-10 r11-15         = R5G5B5A1；退回 B5G5R5A1，r/b 对调
+// map 是退回格式下 NVN 分量 r,g,b,a 各落在 Vulkan 的第几个分量。RGB5 / BGR5 的 bit15 是填充位，
+// a 读 1 由视图（nvn_fmt_alpha_reads_one）钉。
+static const struct { uint32_t nvn; VkFormat exact, fallback; uint8_t map[4]; } k_p16[NVN_VK_P16_N] = {
+    { NVN_FORMAT_RGBA4,  VK_FORMAT_A4B4G4R4_UNORM_PACK16_EXT, VK_FORMAT_B4G4R4A4_UNORM_PACK16, {3, 0, 1, 2} },
+    { NVN_FORMAT_RGB5,   VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, VK_FORMAT_A1R5G5B5_UNORM_PACK16, {2, 1, 0, 3} },
+    { NVN_FORMAT_RGB5A1, VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, VK_FORMAT_A1R5G5B5_UNORM_PACK16, {2, 1, 0, 3} },
+    { NVN_FORMAT_RGB565, VK_FORMAT_B5G6R5_UNORM_PACK16,       VK_FORMAT_R5G6B5_UNORM_PACK16,   {2, 1, 0, 3} },
+    { NVN_FORMAT_BGR565, VK_FORMAT_R5G6B5_UNORM_PACK16,       VK_FORMAT_UNDEFINED,             {0, 1, 2, 3} },
+    { NVN_FORMAT_BGR5,   VK_FORMAT_A1R5G5B5_UNORM_PACK16,     VK_FORMAT_UNDEFINED,             {0, 1, 2, 3} },
+    { NVN_FORMAT_BGR5A1, VK_FORMAT_A1R5G5B5_UNORM_PACK16,     VK_FORMAT_UNDEFINED,             {0, 1, 2, 3} },
+    { NVN_FORMAT_A1BGR5, VK_FORMAT_R5G5B5A1_UNORM_PACK16,     VK_FORMAT_B5G5R5A1_UNORM_PACK16, {2, 1, 0, 3} },
+};
+static uint32_t g_p16_fallback;   // 第 i 位 = k_p16[i] 走退回格式；同 g_depth_subst，建设备时设一次
+
+int nvn_vk_p16_entry(int i, uint32_t *nvn_format, VkFormat *exact, VkFormat *fallback) {
+    if (i < 0 || i >= NVN_VK_P16_N) return 0;
+    if (nvn_format) *nvn_format = k_p16[i].nvn;
+    if (exact) *exact = k_p16[i].exact;
+    if (fallback) *fallback = k_p16[i].fallback;
+    return 1;
+}
+uint32_t nvn_vk_p16_fallback_pick(const VkFormatFeatureFlags exact[NVN_VK_P16_N], const VkFormatFeatureFlags fallback[NVN_VK_P16_N]) {
+    const VkFormatFeatureFlags s = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    uint32_t m = 0;
+    for (int i = 0; i < NVN_VK_P16_N; i++)
+        if (k_p16[i].fallback != VK_FORMAT_UNDEFINED && !(exact[i] & s) && (fallback[i] & s)) m |= 1u << i;
+    return m;
+}
+void nvn_vk_format_set_p16_fallback(uint32_t mask) {   // 没有退回格式的项不收（位置 1 也照走精确格式）
+    for (int i = 0; i < NVN_VK_P16_N; i++) if (k_p16[i].fallback == VK_FORMAT_UNDEFINED) mask &= ~(1u << i);
+    g_p16_fallback = mask & ((1u << NVN_VK_P16_N) - 1u);
+}
+uint32_t nvn_vk_format_p16_fallback(void) { return g_p16_fallback; }
+static int p16_index(uint32_t f) {
+    for (int i = 0; i < NVN_VK_P16_N; i++) if (k_p16[i].nvn == f) return i;
+    return -1;
+}
+int nvn_vk_format_chanmap(uint32_t f, uint8_t map[4]) {
+    int i = p16_index(f);
+    int remap = i >= 0 && ((g_p16_fallback >> i) & 1u);
+    for (int c = 0; c < 4; c++) map[c] = remap ? k_p16[i].map[c] : (uint8_t)c;
+    return remap;
+}
 
 VkFormat nvn_vk_tex_format(uint32_t f) {
     nvn_fmt_info info;
@@ -68,15 +158,21 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBA32I: return VK_FORMAT_R32G32B32A32_SINT;
     case NVN_FORMAT_STENCIL8: return VK_FORMAT_S8_UINT;
     case NVN_FORMAT_DEPTH16: return VK_FORMAT_D16_UNORM;
-    case NVN_FORMAT_DEPTH24: return VK_FORMAT_X8_D24_UNORM_PACK32;
+    // #398：设备没有 D24 深度附件（三星 Xclipse 只有 D16S8 / D32S8）时换 D32，见 nvn_vk_format_set_depth_subst。
+    case NVN_FORMAT_DEPTH24:
+        return (g_depth_subst & NVN_VK_DEPTH_SUBST_X8D24) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_X8_D24_UNORM_PACK32;
     case NVN_FORMAT_DEPTH32F: return VK_FORMAT_D32_SFLOAT;
-    case NVN_FORMAT_DEPTH24_STENCIL8: return VK_FORMAT_D24_UNORM_S8_UINT;
+    case NVN_FORMAT_DEPTH24_STENCIL8:
+        return (g_depth_subst & NVN_VK_DEPTH_SUBST_D24S8) ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
     case NVN_FORMAT_DEPTH32F_STENCIL8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
     case NVN_FORMAT_RGBA8_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
-    case NVN_FORMAT_RGBA4: return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
-    case NVN_FORMAT_RGB5: return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
-    case NVN_FORMAT_RGB5A1: return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
-    case NVN_FORMAT_RGB565: return VK_FORMAT_R5G6B5_UNORM_PACK16;
+    // #975：16 位打包格式按位段对上（表与退回规则见 k_p16）。BGR5 / RGB5 没有无 alpha 的 Vulkan 形式，
+    // 按多一位 alpha 的形式收，a 由视图钉成 1。
+    case NVN_FORMAT_RGBA4: case NVN_FORMAT_RGB5: case NVN_FORMAT_RGB5A1: case NVN_FORMAT_RGB565:
+    case NVN_FORMAT_BGR565: case NVN_FORMAT_BGR5: case NVN_FORMAT_BGR5A1: case NVN_FORMAT_A1BGR5: {
+        int i = p16_index(f);
+        return ((g_p16_fallback >> i) & 1u) ? k_p16[i].fallback : k_p16[i].exact;
+    }
     case NVN_FORMAT_RGB10A2: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case NVN_FORMAT_RGB10A2UI: return VK_FORMAT_A2B10G10R10_UINT_PACK32;
     // NVN 把 10/10/10/2 的 SNORM/SINT 也列进了枚举（顶点法线/切线常用）；位序按“从低位往上
@@ -98,8 +194,7 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBX32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
     case NVN_FORMAT_RGBX32UI: return VK_FORMAT_R32G32B32A32_UINT;
     case NVN_FORMAT_RGBX32I: return VK_FORMAT_R32G32B32A32_SINT;
-    // BGR 族：NVN 按“低位往上 r,g,b,a”命名，与 Vulkan 的 BGR 打包顺序一一对应。
-    case NVN_FORMAT_BGR565: return VK_FORMAT_B5G6R5_UNORM_PACK16;
+    // BGR 族：NVN 按“低位往上 r,g,b,a”命名，与 Vulkan 的 BGR 打包顺序一一对应（16 位打包的 BGR 见上面 k_p16）。
     case NVN_FORMAT_BGRX8: return VK_FORMAT_B8G8R8A8_UNORM;
     case NVN_FORMAT_BGRA8: return VK_FORMAT_B8G8R8A8_UNORM;
     case NVN_FORMAT_BGRX8_SRGB: return VK_FORMAT_B8G8R8A8_SRGB;
@@ -149,12 +244,12 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGBA_ASTC_10x10_SRGB: return VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x10_SRGB: return VK_FORMAT_ASTC_12x10_SRGB_BLOCK;
     case NVN_FORMAT_RGBA_ASTC_12x12_SRGB: return VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。
-    // Vulkan 的 USCALED/SSCALED 正是这一换算，且编译事实（nvk_attribute_type）把这类输入
-    // 声明为 Float，所以 8 / 16 位与 10:10:10:2 一律走 USCALED/SSCALED。32 位没有
-    // USCALED/SSCALED 等价物：这里仍映射整数存储格式（存储事实如此），但顶点路径不再消费
-    // 这个映射——nvn_vattr_must_cpu_decode 把这 8 项钉成必须 CPU 解码，整数→float 转换后
-    // 经 R32G32B32A32_SFLOAT 合成 binding 进 shader。贴图路径由 expand 指到同宽 float 格式。
+    // UI2F / I2F：整数存储、顶点取样时转换成 float（Metal vconv_i2f 同义，200 → 200.0）。Vulkan USCALED/SSCALED 语义相同
+    // （同为不归一化整数→float），但驱动实现不可信：#2945 作者真机（22081212C，Adreno 730）上 RGBA16_SSCALED 取数出错，
+    // Iggy 矢量字形整字消失，改走 CPU 解码后完整；vivo Adreno 830 上同格式取数正确（顶点着色器写回对拍，±32 / 200 原样）。
+    // 设备报支持也不能信，所以这里的映射只作存储事实兜底，顶点路径不消费它：nvn_vattr_must_cpu_decode 把 0x51–0x68
+    // 全部 UI2F/I2F 钉成必须 CPU 解码（与 Metal vconv_i2f 同范围），转成 float 后经 R32G32B32A32_SFLOAT 合成 binding 进 shader。
+    // 贴图路径由 expand 指到同宽 float 格式。RGB10A2_UI2F/I2F 不在此列（Metal vconv_i2f 同样不含；没有取数出错的读数）。
     case NVN_FORMAT_R8_UI2F: return VK_FORMAT_R8_USCALED;
     case NVN_FORMAT_R8_I2F: return VK_FORMAT_R8_SSCALED;
     case NVN_FORMAT_R16_UI2F: return VK_FORMAT_R16_USCALED;
@@ -183,11 +278,7 @@ VkFormat nvn_vk_format(uint32_t f) {
     case NVN_FORMAT_RGB10A2_I2F: return VK_FORMAT_A2B10G10R10_SSCALED_PACK32;
     // RGBX：同位宽 RGBA（X 字节读作第 4 分量，Metal 经 swizzle 把 alpha 固定成 1；顶点属性在上游
     // nvn_vattr_fmt_canon 已归一成 RGB，这里的映射主要给纹理 / 视图路径兜底）。
-    // BGR 家族（BGRA8 是 Switch 顶点颜色的常见格式）。BGR5 没有无 alpha 的 Vulkan 形式，
-    // 与既有 RGB5→R5G5B5A1 同样按多一位 alpha 的形式收（中立表 kind 判定一致）。
-    case NVN_FORMAT_BGR5: return VK_FORMAT_B5G5R5A1_UNORM_PACK16;
-    case NVN_FORMAT_BGR5A1: return VK_FORMAT_B5G5R5A1_UNORM_PACK16;
-    case NVN_FORMAT_A1BGR5: return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+    // BGR 家族（BGRA8 是 Switch 顶点颜色的常见格式）；16 位打包的 BGR5 / BGR5A1 / A1BGR5 见上面 k_p16。
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -229,6 +320,9 @@ int nvn_vk_format_is_depth(VkFormat f) {
             return 1;
         default: return 0;
     }
+}
+int nvn_vk_format_has_depth(VkFormat f) {
+    return nvn_vk_format_is_depth(f) && f != VK_FORMAT_S8_UINT;
 }
 uint64_t nvn_vk_format_compressed_image_bytes(uint32_t nvn_format, uint32_t w, uint32_t h) {
     nvn_fmt_info info;
@@ -293,6 +387,66 @@ int nvn_vk_format_texview_ok(VkFormat base, uint32_t tex_nvn_format, uint32_t vi
         return 0;
     }
     return nvn_vk_format_override_ok(base, view_nvn_format, out, why, why_size);
+}
+
+static int bc_decoded_same_family_bc(uint32_t tex_nvn, uint32_t view_nvn, int *view_is_srgb) {
+    *view_is_srgb = 0;
+    switch (tex_nvn) {
+    case NVN_FORMAT_RGB_DXT1:
+    case NVN_FORMAT_RGB_DXT1_SRGB:
+        if (view_nvn == NVN_FORMAT_RGB_DXT1) return 1;
+        if (view_nvn == NVN_FORMAT_RGB_DXT1_SRGB) { *view_is_srgb = 1; return 1; }
+        return 0;
+    case NVN_FORMAT_RGBA_DXT1:
+    case NVN_FORMAT_RGBA_DXT1_SRGB:
+        if (view_nvn == NVN_FORMAT_RGBA_DXT1 || view_nvn == NVN_FORMAT_RGB_DXT1) return 1;
+        if (view_nvn == NVN_FORMAT_RGBA_DXT1_SRGB || view_nvn == NVN_FORMAT_RGB_DXT1_SRGB) { *view_is_srgb = 1; return 1; }
+        return 0;
+    case NVN_FORMAT_RGBA_DXT3:
+    case NVN_FORMAT_RGBA_DXT3_SRGB:
+        if (view_nvn == NVN_FORMAT_RGBA_DXT3) return 1;
+        if (view_nvn == NVN_FORMAT_RGBA_DXT3_SRGB) { *view_is_srgb = 1; return 1; }
+        return 0;
+    case NVN_FORMAT_RGBA_DXT5:
+    case NVN_FORMAT_RGBA_DXT5_SRGB:
+        if (view_nvn == NVN_FORMAT_RGBA_DXT5) return 1;
+        if (view_nvn == NVN_FORMAT_RGBA_DXT5_SRGB) { *view_is_srgb = 1; return 1; }
+        return 0;
+    case NVN_FORMAT_BPTC_UNORM:
+    case NVN_FORMAT_BPTC_UNORM_SRGB:
+        if (view_nvn == NVN_FORMAT_BPTC_UNORM) return 1;
+        if (view_nvn == NVN_FORMAT_BPTC_UNORM_SRGB) { *view_is_srgb = 1; return 1; }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+int nvn_vk_bc_decoded_view_ok(VkFormat storage_fmt, uint32_t tex_nvn_format, uint32_t view_nvn_format,
+                              VkFormat *out, char *why, size_t why_size) {
+    const int astc = storage_fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || storage_fmt == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+    if (view_nvn_format >= NVN_FORMAT_RGB_DXT1 && view_nvn_format <= NVN_FORMAT_BPTC_UFLOAT) {
+        int view_srgb = 0;
+        if (!bc_decoded_same_family_bc(tex_nvn_format, view_nvn_format, &view_srgb)) {
+            if (why && why_size) snprintf(why, why_size,
+                "BC 解码贴图 0x%x 不支持跨族/改符号视图格式 0x%x", tex_nvn_format, view_nvn_format);
+            return -1;
+        }
+        if (astc) {
+            if (out) *out = view_srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+            return 0;
+        }
+        if (storage_fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+            if (out) *out = view_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            return 0;
+        }
+        if (why && why_size) snprintf(why, why_size,
+            "BC 解码贴图存储格式 %d 不支持 BC 视图 0x%x", (int)storage_fmt, view_nvn_format);
+        return -1;
+    }
+    // 非压缩视图的纹素对应原始 BC 压缩块，不能按解码后的纹素字节数解释。
+    if (why && why_size) snprintf(why, why_size, "BC 解码贴图的不同格式视图未实现");
+    return -1;
 }
 
 // sRGB → 线性：规范分段公式在 8 位输入上逐值预计算（与固定功能顶点获取同一数学定义；
@@ -361,18 +515,10 @@ static void vattr_i2f32(const uint8_t *src, float *out, int n, int is_signed) {
     }
 }
 
-// 顶点取数语义无原生 VkFormat 等价物、必须走 CPU 解码的 NVN 格式（不取决于设备能力）：
-// 32 位 UI2F/I2F——Vulkan 无 32 位 USCALED/SSCALED；按 *_UINT/*_SINT 绑定会让声明为
-// Float 的着色器输入拿到整数位模式（静默读错值）。返回 1 = 顶点路径必须解码。
+// 顶点路径必须走 CPU 解码的 NVN 格式（区间判定见 nvn_vattr_i2f.h）。
+// 返回 1 = 顶点路径必须解码（回放层 cpu_decode_streams 据此合成 RGBA32F 流；它按弱链接取这个导出符号）。
 int nvn_vattr_must_cpu_decode(uint32_t nvn_format) {
-    switch (nvn_format) {
-    case NVN_FORMAT_R32_UI2F: case NVN_FORMAT_R32_I2F:
-    case NVN_FORMAT_RG32_UI2F: case NVN_FORMAT_RG32_I2F:
-    case NVN_FORMAT_RGB32_UI2F: case NVN_FORMAT_RGB32_I2F:
-    case NVN_FORMAT_RGBA32_UI2F: case NVN_FORMAT_RGBA32_I2F:
-        return 1;
-    default: return 0;
-    }
+    return nvn_vattr_is_i2f(nvn_format);
 }
 
 int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) {
@@ -380,6 +526,22 @@ int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) 
     uint32_t p;
     out[0] = out[1] = out[2] = 0.0f;
     out[3] = 1.0f;
+    // 8/16 位 UI2F/I2F（0x51–0x68 的前两档）：整数不归一化转 float，与 Metal vconv_i2f 同义
+    // （200 → 200.0）；32 位档走下面既有的 vattr_i2f32 分支。块内布局与 Metal vconv_i2f 同式：
+    // 每对 (无符号,有符号)、按 R/RG/RGB/RGBA × 8/16/32 排，索引 i 的分量数 i/3+1、位宽 8<<(i%3)。
+    if (nvn_format >= NVN_FORMAT_R8_UI2F && nvn_format <= NVN_FORMAT_RGBA32_I2F) {
+        const int idx = ((int)nvn_format - (int)NVN_FORMAT_R8_UI2F) >> 1;
+        const int bits = 8 << (idx % 3);
+        if (bits < 32) {
+            const int sgn = ((int)nvn_format - (int)NVN_FORMAT_R8_UI2F) & 1;
+            const int n = idx / 3 + 1;
+            for (int i = 0; i < n; i++) {
+                if (bits == 8) out[i] = sgn ? (float)(int8_t)src[i] : (float)src[i];
+                else { uint16_t h; memcpy(&h, src + 2 * i, 2); out[i] = sgn ? (float)(int16_t)h : (float)h; }
+            }
+            return n * bits / 8;
+        }
+    }
     switch (nvn_format) {
     // 8 位 sRGB：RGB 分量过 EOTF，alpha 恒为线性 unorm；RGBX/BGRX 的 X 是填充位取 1.0。
     case NVN_FORMAT_RGBX8_SRGB:
@@ -396,48 +558,48 @@ int nvn_vattr_cpu_decode(uint32_t nvn_format, const uint8_t *src, float out[4]) 
         out[0] = vattr_srgb_lut[src[2]]; out[1] = vattr_srgb_lut[src[1]]; out[2] = vattr_srgb_lut[src[0]];
         out[3] = src[3] * (1.0f / 255.0f);
         return 4;
-    // 16 位打包：Vulkan PACK16 与 NVN 同位序——首名分量在最高位。
-    // RGB5/BGR5 的 bit0 是填充位不是 alpha（NVN 无该分量），alpha 取缺省 1.0。
+    // 16 位打包（#975）：NVN 从最低位起命名——首名分量在最低位（与贴图映射 k_p16 同一口径）。
+    // RGB5/BGR5 的 bit15 是填充位不是 alpha（NVN 无该分量），alpha 取缺省 1.0。
     case NVN_FORMAT_RGBA4:
         memcpy(&v, src, 2);
-        out[0] = ((v >> 12) & 0xf) / 15.0f; out[1] = ((v >> 8) & 0xf) / 15.0f;
-        out[2] = ((v >> 4) & 0xf) / 15.0f; out[3] = (v & 0xf) / 15.0f;
+        out[0] = (v & 0xf) / 15.0f; out[1] = ((v >> 4) & 0xf) / 15.0f;
+        out[2] = ((v >> 8) & 0xf) / 15.0f; out[3] = ((v >> 12) & 0xf) / 15.0f;
         return 2;
     case NVN_FORMAT_RGB5:
         memcpy(&v, src, 2);
-        out[0] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 6) & 0x1f) / 31.0f;
-        out[2] = ((v >> 1) & 0x1f) / 31.0f;
+        out[0] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x1f) / 31.0f;
+        out[2] = ((v >> 10) & 0x1f) / 31.0f;
         return 2;
     case NVN_FORMAT_RGB5A1:
         memcpy(&v, src, 2);
-        out[0] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 6) & 0x1f) / 31.0f;
-        out[2] = ((v >> 1) & 0x1f) / 31.0f; out[3] = (float)(v & 1);
+        out[0] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x1f) / 31.0f;
+        out[2] = ((v >> 10) & 0x1f) / 31.0f; out[3] = (float)((v >> 15) & 1);
         return 2;
     case NVN_FORMAT_RGB565:
         memcpy(&v, src, 2);
-        out[0] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x3f) / 63.0f;
-        out[2] = (v & 0x1f) / 31.0f;
+        out[0] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x3f) / 63.0f;
+        out[2] = ((v >> 11) & 0x1f) / 31.0f;
         return 2;
     case NVN_FORMAT_BGR565:
         memcpy(&v, src, 2);
-        out[2] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x3f) / 63.0f;
-        out[0] = (v & 0x1f) / 31.0f;
+        out[2] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x3f) / 63.0f;
+        out[0] = ((v >> 11) & 0x1f) / 31.0f;
         return 2;
     case NVN_FORMAT_BGR5:
         memcpy(&v, src, 2);
-        out[2] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 6) & 0x1f) / 31.0f;
-        out[0] = ((v >> 1) & 0x1f) / 31.0f;
+        out[2] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x1f) / 31.0f;
+        out[0] = ((v >> 10) & 0x1f) / 31.0f;
         return 2;
     case NVN_FORMAT_BGR5A1:
         memcpy(&v, src, 2);
-        out[2] = ((v >> 11) & 0x1f) / 31.0f; out[1] = ((v >> 6) & 0x1f) / 31.0f;
-        out[0] = ((v >> 1) & 0x1f) / 31.0f; out[3] = (float)(v & 1);
+        out[2] = (v & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x1f) / 31.0f;
+        out[0] = ((v >> 10) & 0x1f) / 31.0f; out[3] = (float)((v >> 15) & 1);
         return 2;
     case NVN_FORMAT_A1BGR5:
         memcpy(&v, src, 2);
-        out[3] = (float)((v >> 15) & 1);
-        out[0] = ((v >> 10) & 0x1f) / 31.0f; out[1] = ((v >> 5) & 0x1f) / 31.0f;
-        out[2] = (v & 0x1f) / 31.0f;
+        out[3] = (float)(v & 1);
+        out[2] = ((v >> 1) & 0x1f) / 31.0f; out[1] = ((v >> 6) & 0x1f) / 31.0f;
+        out[0] = ((v >> 11) & 0x1f) / 31.0f;
         return 2;
     // 32 位 UI2F/I2F：无 Vulkan scaled 等价物，顶点路径一律 CPU 解码（must_cpu_decode
     // 保证走得到这里）；缺失分量沿用缺省 (0,0,0,1)。

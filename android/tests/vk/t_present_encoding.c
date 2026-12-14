@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+// 原创灰阶经生产呈现路径读回交换链；期望为输入编码字节，UNORM 是负对照。
+#define vkCreateImage fixture_CreateImage
+#define vkDestroyImage fixture_DestroyImage
+#define main unused_fixture_main
+#define nvn_plat_flag fixture_plat_flag
+#define vkGetSwapchainImagesKHR fixture_GetSwapchainImagesKHR
+#define vkQueuePresentKHR fixture_QueuePresentKHR
+#include "t_backend_vk.c"
+#undef main
+#undef nvn_plat_flag
+#undef vkCreateImage
+#undef vkDestroyImage
+#undef vkGetSwapchainImagesKHR
+#undef vkQueuePresentKHR
+
+static VkExtent2D probe_extent;
+static VkFormat probe_format;
+static VkImage probe_images[64];
+static unsigned probe_active, probe_value, probe_bars, probe_cases, probe_pattern, probe_flip, probe_alpha255;
+static VkImage encoded_image;
+static unsigned encoded_created, encoded_destroyed;
+static int force_two_pass;
+
+int nvn_plat_flag(const char *name, int fallback) {
+    if (force_two_pass && !strcmp(name, "nvk_wsi_single_pass")) return 0;
+    return fixture_plat_flag(name, fallback);
+}
+
+// 旁观真实驱动对象的寿命，不替换其分配或释放。
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *im) {
+    VkResult r = fixture_CreateImage(d, ci, a, im);
+    if (r == VK_SUCCESS && ci->extent.width == 320 && ci->extent.height == 180 &&
+        (ci->format == VK_FORMAT_R8G8B8A8_SRGB || ci->format == VK_FORMAT_B8G8R8A8_SRGB)) {
+        CHECK(!encoded_image, "previous encoding target must be released");
+        encoded_image = *im; encoded_created++;
+    }
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice d, VkImage im, const VkAllocationCallbacks *a) {
+    if (im && im == encoded_image) { encoded_image = VK_NULL_HANDLE; encoded_destroyed++; }
+    fixture_DestroyImage(d, im, a);
+}
+static uint64_t probe_bad, probe_pixels;
+// 只从真实驱动公布的格式中选择，分别验证 RGBA / BGRA 交换链，绝不伪造能力。
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice dev, VkSurfaceKHR surface, uint32_t *n, VkSurfaceFormatKHR *out) {
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR real = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)dlsym(RTLD_NEXT,"vkGetPhysicalDeviceSurfaceFormatsKHR");
+    VkSurfaceFormatKHR available[64]; uint32_t count=64;
+    VkResult r=real(dev,surface,&count,available);if(r!=VK_SUCCESS)return r;
+    VkFormat want=getenv("S2A_TEST_PRESENT_BGRA")?VK_FORMAT_B8G8R8A8_UNORM:VK_FORMAT_R8G8B8A8_UNORM;
+    for(uint32_t i=0;i<count;i++) if(available[i].format==want && available[i].colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        if(out && !*n)return VK_INCOMPLETE;
+        if(out)*out=available[i];
+        *n=1;return VK_SUCCESS;
+    }
+    CHECK(0,"真实表面不支持待测格式 %d",(int)want);return VK_ERROR_FORMAT_NOT_SUPPORTED;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
+    PFN_vkCreateSwapchainKHR real = (PFN_vkCreateSwapchainKHR)vkGetDeviceProcAddr(dev,"vkCreateSwapchainKHR");
+    VkSurfaceCapabilitiesKHR caps;
+    CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_dev.physical,ci->surface,&caps)==VK_SUCCESS && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),"probe surface must support readback");
+    VkSwapchainCreateInfoKHR copy=*ci; copy.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    probe_extent=ci->imageExtent; probe_format=ci->imageFormat;
+    return real(dev,&copy,a,out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice d,VkSwapchainKHR s,uint32_t *n,VkImage *im) {
+    VkResult r=fixture_GetSwapchainImagesKHR(d,s,n,im);
+    if(r==VK_SUCCESS && im && *n<=64) memcpy(probe_images,im,*n*sizeof *im);
+    return r;
+}
+static void probe_readback(VkQueue q, VkImage image) {
+    VkDevice d=g_dev.device;
+    VkDeviceSize bytes=(VkDeviceSize)probe_extent.width*probe_extent.height*4;
+    VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=bytes,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer b; CHECK(vkCreateBuffer(d,&bi,NULL,&b)==VK_SUCCESS,"probe buffer");
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(d,b,&req);
+    uint32_t mt=s2a_vk_memory_type(&g_dev,req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,0);
+    VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=mt};
+    VkDeviceMemory mem; CHECK(vkAllocateMemory(d,&ai,NULL,&mem)==VK_SUCCESS,"probe memory");
+    CHECK(vkBindBufferMemory(d,b,mem,0)==VK_SUCCESS,"probe binding");
+    VkCommandPoolCreateInfo pci={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=g_dev.queue_family};
+    VkCommandPool pool; CHECK(vkCreateCommandPool(d,&pci,NULL,&pool)==VK_SUCCESS,"probe pool");
+    VkCommandBufferAllocateInfo cai={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+    VkCommandBuffer cb; CHECK(vkAllocateCommandBuffers(d,&cai,&cb)==VK_SUCCESS,"probe cmd");
+    VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS,"probe begin");
+    VkImageMemoryBarrier bar={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&bar);
+    VkBufferImageCopy region={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={probe_extent.width,probe_extent.height,1}};
+    vkCmdCopyImageToBuffer(cb,image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b,1,&region);
+    bar.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT; bar.dstAccessMask=0;bar.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;bar.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,NULL,0,NULL,1,&bar);
+    CHECK(vkEndCommandBuffer(cb)==VK_SUCCESS,"probe end");
+    VkFenceCreateInfo fi={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};VkFence f;
+    CHECK(vkCreateFence(d,&fi,NULL,&f)==VK_SUCCESS,"probe fence");
+    VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};
+    CHECK(vkQueueSubmit(q,1,&si,f)==VK_SUCCESS,"probe submit");
+    CHECK(vkWaitForFences(d,1,&f,VK_TRUE,5000000000ull)==VK_SUCCESS,"probe wait");
+    uint8_t *data=NULL; CHECK(vkMapMemory(d,mem,0,bytes,0,(void **)&data)==VK_SUCCESS,"probe map");
+    uint64_t bad=0; unsigned first=0, fx=0, fy=0;
+    for(uint32_t y=0;y<probe_extent.height;y++) for(uint32_t x=0;x<probe_extent.width;x++) {
+        int inside=!probe_bars || (x>=40 && x<280 && y>=20 && y<160);
+        unsigned want=inside?probe_value:0, alpha=inside?(probe_alpha255?255:128):255;
+        const uint8_t *p=data+4*((size_t)y*probe_extent.width+x);
+        unsigned rgb[3] = {want,want,want};
+        if (probe_pattern) {
+            // 两条水平色带，最近点放大 5 倍；CPU 期望独立于呈现实现。
+            unsigned top = probe_flip ? y >= 90 : y < 90;
+            rgb[0] = top ? 200 : 16; rgb[1] = top ? 64 : 128; rgb[2] = top ? 16 : 200;
+            if (probe_format == VK_FORMAT_B8G8R8A8_UNORM) { unsigned tmp=rgb[0];rgb[0]=rgb[2];rgb[2]=tmp; }
+        }
+        int mismatch=abs((int)p[0]-(int)rgb[0])>1 || abs((int)p[1]-(int)rgb[1])>1 || abs((int)p[2]-(int)rgb[2])>1 || p[3]!=alpha;
+        if(mismatch && !bad) { first=p[0]; fx=x; fy=y; }
+        bad+=mismatch;probe_pixels++;
+    }
+    probe_cases++;probe_bad+=bad;
+    printf("PRESENT_PIXELS case=%u format=%d expected=%u firstBad=%u at=%u,%u bad=%llu bars=%u\n",probe_cases,(int)probe_format,probe_value,first,fx,fy,(unsigned long long)bad,probe_bars);
+    vkUnmapMemory(d,mem);vkDestroyFence(d,f,NULL);vkDestroyCommandPool(d,pool,NULL);vkDestroyBuffer(d,b,NULL);vkFreeMemory(d,mem,NULL);
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue q,const VkPresentInfoKHR *pi) {
+    if(probe_active) probe_readback(q,probe_images[pi->pImageIndices[0]]);
+    return fixture_QueuePresentKHR(q,pi);
+}
+// #3035 闲时省电「画面静止」的上屏画面签名（backend_vulkan_idle_sig.inc）：走生产呈现路径录、读回、散列。
+//   期望只用相等关系，不复述散列：同内容同签名（换一张贴图也同）、改 2×2 一小块签名就变；不要签名时一个都不交。
+static int sig_want; static uint64_t sig_got[16]; static int sig_ok[16]; static unsigned sig_n;
+int s2a_idle_sig_wanted(void) { return sig_want; }
+void s2a_idle_note_sig(uint64_t v, int ok) { if (sig_n < 16) { sig_got[sig_n] = v; sig_ok[sig_n] = ok; } sig_n++; }
+static void sig_present(nvn_gpu_surface sf, const uint8_t *px, uint64_t *ticket) {
+    nvn_gpu_err e = {0};
+    nvn_gpu_tex t = make_tex(64, 36, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd(); nvn_gpu_tex_upload(c, t, 0, 0, NULL, px, 64 * 4, 64 * 36 * 4);
+    CHECK(OK(nvn_gpu_cmd_commit(c, *ticket, on_done, NULL, &e)), "sig upload %s", e.why);
+    nvn_gpu_drawable dr = {0}; CHECK(OK(nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dr, &e)), "sig acquire %s", e.why);
+    nvn_gpu_present_desc pd = {0}; pd.src = v;
+    CHECK(OK(nvn_gpu_present(sf, &dr, &pd, *ticket, on_shown, NULL, &e)), "sig present %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait((*ticket)++, S2A_TEST_FENCE_NS, &e)), "sig wait %s", e.why);
+    // 完成线程按入队顺序处理段：上屏之后再交一段并等到它，上屏段的栅栏一定已被等到（签名可读）
+    c = begin_cmd(); CHECK(OK(nvn_gpu_cmd_commit(c, *ticket, on_done, NULL, &e)), "sig fence commit %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait((*ticket)++, S2A_TEST_FENCE_NS, &e)), "sig fence wait %s", e.why);
+    nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+}
+static void idle_sig_case(nvn_gpu_surface sf, uint64_t *ticket) {
+    static uint8_t a[64 * 36 * 4], b[64 * 36 * 4], c2[64 * 36 * 4];
+    for (unsigned y = 0; y < 36; y++) for (unsigned x = 0; x < 64; x++) {
+        uint8_t *p = a + 4 * (y * 64 + x); p[0] = (uint8_t)(x * 4); p[1] = (uint8_t)(y * 7); p[2] = 90; p[3] = 255;
+    }
+    memcpy(b, a, sizeof a); memcpy(c2, a, sizeof a);
+    for (unsigned y = 20; y < 22; y++) for (unsigned x = 30; x < 32; x++) b[4 * (y * 64 + x) + 2] = 250;    // 中间 2×2
+    for (unsigned y = 34; y < 36; y++) for (unsigned x = 62; x < 64; x++) c2[4 * (y * 64 + x) + 1] = 0;    // 右下角 2×2
+    (*ticket)++;   // 上一段（post rebuild）用当前 ticket 提交并上屏后没有自增：从下一个号起，提交号必须严格递增
+    sig_n = 0; sig_want = 1;
+    sig_present(sf, a, ticket); sig_present(sf, a, ticket); sig_present(sf, b, ticket);
+    sig_present(sf, a, ticket); sig_present(sf, c2, ticket);
+    sig_want = 0;
+    sig_present(sf, a, ticket);   // 不要签名的一帧：开头把上面最后一帧的签名收走，自己不录
+    sig_present(sf, b, ticket);
+    CHECK(sig_n == 5, "签名：要了 5 帧交 5 个，不要的 2 帧一个不交，实交 %u", sig_n);
+    int all_ok = 1; for (unsigned i = 0; i < 5 && i < sig_n; i++) all_ok &= sig_ok[i];
+    CHECK(all_ok, "签名：RGBA8 源都签得了");
+    CHECK(sig_got[0] == sig_got[1], "签名：同一画面两帧相同");
+    CHECK(sig_got[2] != sig_got[0], "签名：中间改 2×2 后变了");
+    CHECK(sig_got[3] == sig_got[0], "签名：换一张同内容的贴图回到原签名");
+    CHECK(sig_got[4] != sig_got[0] && sig_got[4] != sig_got[2], "签名：右下角改 2×2 也变、且和中间那次不同");
+    printf("IDLE_SIG reports=%u same=%d mid_diff=%d back=%d corner_diff=%d\n", sig_n, sig_got[0] == sig_got[1], sig_got[2] != sig_got[0],
+           sig_got[3] == sig_got[0], sig_got[4] != sig_got[0]);
+}
+int main(void) {
+    const char *single_pass = getenv("S2A_TEST_PRESENT_SINGLE_PASS");
+    force_two_pass = single_pass && !strcmp(single_pass, "0");
+    char why[256]={0};if(s2a_vk_device_create(&g_dev,why,sizeof why)) {fprintf(stderr,"device %s\n",why);return 2;}
+    memset(&g_desc,0,sizeof g_desc);g_desc.host_device=&g_dev;g_desc.app_label="original-present-grayscale";
+    if(!open_backend())return 2;
+    nvn_gpu_err e={0};nvn_gpu_surface sf=NULL;CHECK(OK(nvn_gpu_surface_attach((void *)1,&sf,&e)),"attach %s",e.why);
+    if(!sf)return 2;
+    const uint32_t formats[]={NVN_FORMAT_RGBA8_SRGB,NVN_FORMAT_RGBA8,NVN_FORMAT_BGRA8_SRGB,NVN_FORMAT_BGRA8};
+    const unsigned values[]={0,16,64,128,200,255}; uint64_t ticket=1;
+    for(unsigned fmt=0;fmt<4;fmt++) for(unsigned filter=0;filter<2;filter++) for(unsigned val=0;val<6;val++) {
+        nvn_gpu_tex t=make_tex(64,36,formats[fmt],NVN_GPU_TEX_SAMPLED|NVN_GPU_TEX_CPU_UPLOAD);
+        nvn_gpu_view v=make_view(t);uint8_t pixels[64*36*4];
+        for(unsigned p=0;p<64*36;p++){pixels[p*4]=pixels[p*4+1]=pixels[p*4+2]=values[val];pixels[p*4+3]=128;}
+        nvn_gpu_cmd c=begin_cmd();nvn_gpu_tex_upload(c,t,0,0,NULL,pixels,64*4,sizeof pixels);
+        CHECK(OK(nvn_gpu_cmd_commit(c,ticket,on_done,NULL,&e)),"upload %s",e.why);
+        nvn_gpu_drawable dr={0};CHECK(OK(nvn_gpu_drawable_acquire(sf,1000000000ull,NULL,&dr,&e)),"acquire %s",e.why);
+        nvn_gpu_present_desc pd={0};pd.src=v;pd.filter=filter;pd.flip_y=filter;
+        probe_bars=filter; if(probe_bars){pd.crop[0]=4;pd.crop[1]=2;pd.crop[2]=48;pd.crop[3]=24;pd.dst[0]=40;pd.dst[1]=20;pd.dst[2]=240;pd.dst[3]=140;}
+        probe_value=values[val];probe_active=1;
+        CHECK(OK(nvn_gpu_present(sf,&dr,&pd,ticket,on_shown,NULL,&e)),"present %s",e.why);probe_active=0;
+        CHECK(OK(nvn_gpu_fence_wait(ticket++,S2A_TEST_FENCE_NS,&e)),"wait %s",e.why);
+        nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
+    }
+    // 灰阶本身无法检验通道顺序与 Y 翻转；用不对称彩色条带逐像素核对。
+    for (unsigned fmt=0;fmt<4;fmt++) for (unsigned flip=0;flip<2;flip++) {
+        nvn_gpu_tex t=make_tex(64,36,formats[fmt],NVN_GPU_TEX_SAMPLED|NVN_GPU_TEX_CPU_UPLOAD);
+        nvn_gpu_view v=make_view(t); uint8_t pixels[64*36*4];
+        for (unsigned y=0;y<36;y++) for (unsigned x=0;x<64;x++) {
+            uint8_t *p=pixels+4*(y*64+x); unsigned top=y<18;
+            p[0]=top?200:16;p[1]=top?64:128;p[2]=top?16:200;p[3]=128;
+            if (fmt>=2) { uint8_t tmp=p[0];p[0]=p[2];p[2]=tmp; }
+        }
+        nvn_gpu_cmd c=begin_cmd();nvn_gpu_tex_upload(c,t,0,0,NULL,pixels,64*4,sizeof pixels);
+        CHECK(OK(nvn_gpu_cmd_commit(c,ticket,on_done,NULL,&e)),"pattern upload");
+        nvn_gpu_drawable dr={0};CHECK(OK(nvn_gpu_drawable_acquire(sf,1000000000ull,NULL,&dr,&e)),"pattern acquire");
+        nvn_gpu_present_desc pd={0};pd.src=v;pd.flip_y=flip;
+        probe_pattern=probe_active=1;probe_flip=flip;probe_bars=0;
+        CHECK(OK(nvn_gpu_present(sf,&dr,&pd,ticket,on_shown,NULL,&e)),"pattern present");probe_active=probe_pattern=0;
+        CHECK(OK(nvn_gpu_fence_wait(ticket++,S2A_TEST_FENCE_NS,&e)),"pattern wait");
+        nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
+    }
+    // 默认单遍直写交换链。强制二遍时，前面的 sRGB 源已共用同一张编码图。
+    const unsigned before_easu = force_two_pass ? 1u : 0u;
+    CHECK(encoded_created == before_easu && encoded_destroyed == 0,
+          "encoding target before EASU: expected %u/0, got %u/%u", before_easu, encoded_created, encoded_destroyed);
+    // EASU 上屏放大（开关打开）：sRGB 源 + 非线性 UNORM 交换链，非整数倍缩放必须走片元 EASU。
+    // 平坦灰阶要穿过「硬件解码 → EASU → 写编码字节」整条链回到源字节（±1）；矩形外仍是黑边。
+    // alpha 由 EASU 固定写 1.0（交换链是不透明合成），这是与 blit 唯一的有意差别。
+    {
+        const unsigned val = 64;
+        g_upscale_flag = 1;
+        nvn_gpu_tex t = make_tex(64, 36, NVN_FORMAT_RGBA8_SRGB, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
+        nvn_gpu_view v = make_view(t); uint8_t pixels[64*36*4];
+        for (unsigned p = 0; p < 64*36; p++) { pixels[p*4]=pixels[p*4+1]=pixels[p*4+2]=(uint8_t)val; pixels[p*4+3]=128; }
+        nvn_gpu_cmd c = begin_cmd(); nvn_gpu_tex_upload(c, t, 0, 0, NULL, pixels, 64*4, sizeof pixels);
+        CHECK(OK(nvn_gpu_cmd_commit(c, ticket, on_done, NULL, &e)), "upscale upload %s", e.why);
+        nvn_gpu_drawable dr = {0};
+        CHECK(OK(nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dr, &e)), "upscale acquire %s", e.why);
+        nvn_gpu_present_desc pd = {0}; pd.src = v; pd.filter = 1;
+        pd.crop[0]=4; pd.crop[1]=2; pd.crop[2]=48; pd.crop[3]=24;   // 48x24 → 240x140：3.75 / 5.83 倍，非整数
+        pd.dst[0]=40; pd.dst[1]=20; pd.dst[2]=240; pd.dst[3]=140;
+        probe_bars=1; probe_value=val; probe_alpha255=1; probe_pattern=0; probe_active=1;
+        uint64_t hits0 = s2a_vk_easu_hits();
+        CHECK(OK(nvn_gpu_present(sf, &dr, &pd, ticket, on_shown, NULL, &e)), "upscale present %s", e.why);
+        probe_active=0;
+        uint64_t dh = s2a_vk_easu_hits() - hits0;
+        CHECK(dh == 1, "upscale: EASU 应被选中，实际 %llu（回落 blit 说明适用条件不满足）", (unsigned long long)dh);
+        printf("PRESENT_UPSCALE SRGB→UNORM：EASU 次数 %llu\n", (unsigned long long)dh);
+        CHECK(OK(nvn_gpu_fence_wait(ticket++, S2A_TEST_FENCE_NS, &e)), "upscale wait %s", e.why);
+        g_upscale_flag = -1; probe_bars=0; probe_alpha255=0;
+        nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+    }
+    // EASU 与单遍合成均在着色器内完成 sRGB 编码并直写交换链，不再额外分配 s->encoded；
+    // 仅在 force_two_pass=1（强制二遍）时由 blit 路径创建并在重建/收尾释放中间图。
+    CHECK(!!encoded_image == (force_two_pass != 0) && encoded_created == before_easu && encoded_destroyed == 0,
+          "encoding target after EASU: expected %u/0, got %u/%u", before_easu, encoded_created, encoded_destroyed);
+    CHECK(OK(nvn_gpu_surface_rebuild(sf,&e)),"rebuild encoding target %s",e.why);
+    CHECK(!encoded_image && encoded_destroyed == before_easu,
+          "rebuild releases encoding target: expected %u, got %u", before_easu, encoded_destroyed);
+    nvn_gpu_tex t=make_tex(64,36,NVN_FORMAT_RGBA8_SRGB,NVN_GPU_TEX_SAMPLED|NVN_GPU_TEX_CPU_UPLOAD);
+    nvn_gpu_view v=make_view(t); uint8_t px[64*36*4];memset(px,128,sizeof px);
+    nvn_gpu_cmd c=begin_cmd();nvn_gpu_tex_upload(c,t,0,0,NULL,px,64*4,sizeof px);
+    CHECK(OK(nvn_gpu_cmd_commit(c,ticket,on_done,NULL,&e)),"post rebuild upload");
+    nvn_gpu_drawable dr={0};CHECK(OK(nvn_gpu_drawable_acquire(sf,1000000000ull,NULL,&dr,&e)),"post rebuild acquire");
+    nvn_gpu_present_desc pd={0};pd.src=v;probe_bars=0;probe_value=128;probe_active=1;
+    CHECK(OK(nvn_gpu_present(sf,&dr,&pd,ticket,on_shown,NULL,&e)),"post rebuild present");probe_active=0;
+    const unsigned total_encoded = force_two_pass ? 2u : 0u;
+    CHECK(encoded_created == total_encoded && encoded_destroyed == before_easu && !!encoded_image == (force_two_pass != 0),
+          "encoding target after rebuild: expected %u/%u, got %u/%u", total_encoded, before_easu, encoded_created, encoded_destroyed);
+    nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
+    idle_sig_case(sf, &ticket);
+    // 不 detach：close 持 g_mu，仍须收掉带中间图的面，不能递归拿锁。
+    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close grayscale session");
+    CHECK(!encoded_image && encoded_created == total_encoded && encoded_destroyed == total_encoded,
+          "encoding target after close: expected %u/%u, got %u/%u",
+          total_encoded, total_encoded, encoded_created, encoded_destroyed);
+    printf("PRESENT_TARGETS single_pass=%s before_easu=%u created=%u destroyed=%u\n",
+           force_two_pass ? "0" : "default", before_easu, encoded_created, encoded_destroyed);
+    CHECK(open_backend(),"reopen lifecycle session");
+    c71_present();
+    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close %s",e.why);s2a_vk_device_destroy(&g_dev,1);
+    printf("PRESENT_RESULT cases=%u pixels=%llu bad=%llu API_failures=%d\n",probe_cases,(unsigned long long)probe_pixels,(unsigned long long)probe_bad,g_fail);
+    return g_fail||probe_bad?1:0;
+}

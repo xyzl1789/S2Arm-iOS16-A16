@@ -45,7 +45,7 @@ namespace S2A.DirectCompiler
             Capabilities capabilities = Map(caps);
             SupportLayout layout = SupportLayout.Compile();
 
-            byte[] body = WriteBody(translatorClosure, layout, capabilities);
+            byte[] body = WriteBody(translatorClosure, layout, capabilities, caps.TessellationShader);
             string hash = "sha256-" + Convert.ToHexStringLower(Sha256.HashData(body));
             byte[] profile = InsertHash(body, hash);
 
@@ -75,6 +75,18 @@ namespace S2A.DirectCompiler
             if (maxTextures == 0 || maxUniforms == 0)
                 throw new DirectCompileException("UNSUPPORTED_PROFILE",
                     "device limits cannot hold the direct descriptor layout (sampled images/uniform buffers)");
+            // 池数组的非一致索引：生成器一旦开就同时声明采样 + 存储两种能力（Instructions.MarkNonUniform），
+            // 所以要求设备真的启用了描述符索引、且 runtime / partiallyBound / 采样非一致 / 存储非一致四位都为真；
+            // 缺一位保持 false（现状），由编译器照旧具名拒绝。
+            bool nonUniformIndexing = c.DescriptorIndexingEnabled && c.DescriptorIndexingRuntimeArray &&
+                                      c.DescriptorIndexingPartiallyBound && c.DescriptorIndexingSampledNonUniform &&
+                                      c.DescriptorIndexingStorageNonUniform;
+
+            // Missing legacy facts map to unknown (0), never to invented hardware limits.
+            uint vertexOutput = c.MaxVertexOutputComponents ?? 0;
+            uint fragmentInput = c.MaxFragmentInputComponents ?? 0;
+            if (vertexOutput > int.MaxValue || fragmentInput > int.MaxValue)
+                throw new DirectCompileException("UNSUPPORTED_PROFILE", "varying component limits exceed translator integer range");
 
             return new Capabilities(
                 api: TargetApi.Vulkan,
@@ -104,12 +116,13 @@ namespace S2A.DirectCompiler
                 // 只有 native 真的 enable 了该扩展才算 enabled。
                 supportsFragmentShaderInterlock: c.HasExtension("VK_EXT_fragment_shader_interlock"),
                 supportsFragmentShaderOrderingIntel: false,
-                supportsGeometryShader: false,
+                supportsGeometryShader: c.GeometryShader,
                 supportsGeometryShaderPassthrough: false,
                 // #1456：capprobe 能力位随 caps 透传——首版执行层 GS 仍关，位只记录
                 // 设备事实；启用 GS 时由它决定是否安全。
                 supportsGeometryShaderOcclusionQuery: c.GeometryShaderOcclusionQuery,
-                supportsTransformFeedback: false,
+                // 变换反馈：设备真启用了 VK_EXT_transform_feedback 与 transformFeedback 特性才报支持（安卓后端按它录 Begin / End、绑捕获缓冲）
+                supportsTransformFeedback: c.TransformFeedback && c.HasExtension("VK_EXT_transform_feedback"),
                 supportsImageLoadFormatted: c.ShaderStorageImageReadWithoutFormat,
                 supportsLayerVertexTessellation: false,
                 supportsMismatchingViewFormat: true,
@@ -120,7 +133,7 @@ namespace S2A.DirectCompiler
                 supportsShaderBallot: false,
                 supportsShaderBarrierDivergence: c.VendorId != IntelVendorId,
                 supportsShaderFloat64: false,
-                supportsShaderNonUniformIndexing: false,
+                supportsShaderNonUniformIndexing: nonUniformIndexing,
                 supportsTextureGatherOffsets: c.ShaderImageGatherExtended,
                 supportsTextureShadowLod: false,
                 supportsVertexStoreAndAtomics: c.VertexPipelineStoresAndAtomics,
@@ -146,15 +159,18 @@ namespace S2A.DirectCompiler
                 storageBufferOffsetAlignment: (int)Math.Min(c.MinStorageBufferOffsetAlignment, 65536u),
                 textureBufferOffsetAlignment: (int)Math.Min(c.MinTexelBufferOffsetAlignment, 65536u),
                 gatherBiasPrecision: 0,
-                maximumGpuMemory: c.DeviceLocalBytes,
+                // Retain the v1 field. Heap capacity is a runtime budget input, not a
+                // translation capability. Raw heap bytes still belong to device caps.
+                maximumGpuMemory: 0,
                 s2aVertexPull: false,
+                // Device facts are global; linked policy belongs to an individual request.
                 requiresLinkedVaryingInterface: false,
-                maximumVertexOutputComponents: 0,
-                maximumFragmentInputComponents: 0);
+                maximumVertexOutputComponents: (int)vertexOutput,
+                maximumFragmentInputComponents: (int)fragmentInput);
         }
 
         // 规范化 body：字段顺序固定、无空白，唯一不含 profileHash。profileHash = sha256(这份字节)。
-        private static byte[] WriteBody(string closure, SupportLayout layout, Capabilities caps)
+        private static byte[] WriteBody(string closure, SupportLayout layout, Capabilities caps, bool tessellationShader)
         {
             using var stream = new MemoryStream();
             using (var w = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = false, SkipValidation = false }))
@@ -198,6 +214,7 @@ namespace S2A.DirectCompiler
                 w.WriteBoolean("supportsGeometryShader", caps.SupportsGeometryShader);
                 w.WriteBoolean("supportsGeometryShaderPassthrough", caps.SupportsGeometryShaderPassthrough);
                 w.WriteBoolean("supportsGeometryShaderOcclusionQuery", caps.SupportsGeometryShaderOcclusionQuery);
+                if (tessellationShader) w.WriteBoolean("supportsTessellationShader", true);
                 w.WriteBoolean("supportsTransformFeedback", caps.SupportsTransformFeedback);
                 w.WriteBoolean("supportsImageLoadFormatted", caps.SupportsImageLoadFormatted);
                 w.WriteBoolean("supportsLayerVertexTessellation", caps.SupportsLayerVertexTessellation);
@@ -236,6 +253,12 @@ namespace S2A.DirectCompiler
                 w.WriteNumber("textureBufferOffsetAlignment", caps.TextureBufferOffsetAlignment);
                 w.WriteNumber("gatherBiasPrecision", caps.GatherBiasPrecision);
                 w.WriteNumber("maximumGpuMemory", caps.MaximumGpuMemory);
+                // Omit unknown legacy facts to preserve historical bytes/hash. Newly
+                // measured facts intentionally change the global profile/cache identity.
+                if (caps.MaximumVertexOutputComponents > 0)
+                    w.WriteNumber("maximumVertexOutputComponents", caps.MaximumVertexOutputComponents);
+                if (caps.MaximumFragmentInputComponents > 0)
+                    w.WriteNumber("maximumFragmentInputComponents", caps.MaximumFragmentInputComponents);
                 w.WriteEndObject();
                 w.WriteEndObject();
             }

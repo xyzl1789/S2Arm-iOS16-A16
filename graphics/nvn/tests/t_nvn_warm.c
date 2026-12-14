@@ -1,4 +1,4 @@
-// 管线预热进度的纯逻辑（graphics/nvn/gfx/nvn/nvn_warm.h）：加载页何时交还宿主、速率滑动窗口。纯 C，不要 GPU。期望按规则手算，不跑被测实现推：
+// 管线预热进度的纯逻辑（graphics/nvn/gfx/nvn/nvn_warm.h）：加载页何时交还宿主、速率滑动窗口、云端种子按需表。纯 C，不要 GPU。期望按规则手算，不跑被测实现推：
 //   交还：玩家点「先开始玩」最优先；其次 idle ≥ 卡住阈值；最后总时长 ≥ 上限；阈值 / 上限为 0 不生效
 //   速率：每 0.1 秒完成 10 行（100 行/秒），第 3 秒、窗口 2 秒 → 窗口内最早样本 t = 1.0 s、完成 100 → (300 − 100) / 2 = 100；
 //         间隔不足 0.1 秒的样本不记；空环 0；窗口里没有样本（只在 0 秒有一个、完成 0，5 秒时完成 50）→ 用它：50 / 5 = 10
@@ -10,6 +10,36 @@ static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("✗ "); printf(__VA_ARGS__); putchar('\n'); } } while (0)
 #define S(x) ((uint64_t)((x) * 1e9))
 int main(void) {
+    // 云端种子按需建（warm_od，期望按规则手算）：表 N = 10 行，行 0–7 是 4 对着色器的管线行（每对 2 行：A A B B C C D D），行 8、9 不是管线行（键 0）。
+    //   本局游戏只登记了 A、C 两对（k = 2 对 → 4 行）：整张后台预热 0 行（表里不建），按需交出 4 行（0、1、4、5）；
+    //   同一对再登记一次 → 0 行（每行只交一次）；登记一对表里没有的 E → 0 行；不是管线行的 8、9 永远不交
+    { const uint64_t A = warm_od_hash("va", "fa"), B = warm_od_hash("vb", "fb"), C = warm_od_hash("vc", NULL), D = warm_od_hash("vd", "fd"), E = warm_od_hash("ve", "fe");
+      uint64_t keys[10] = {A, A, B, B, C, C, D, D, 0, 0}; warm_od o; memset(&o, 0, sizeof o);
+      CHECK(warm_od_build(&o, keys, 10) == 0 && o.n == 8 && o.rows == 10, "按需表：10 行里 8 行进表（实得 %ld）", o.n);
+      long out[16], n1 = warm_od_bump(&o, A, out, 16);
+      CHECK(n1 == 2 && out[0] == 0 && out[1] == 1, "登记 A：交出行 0、1（实得 %ld 行）", n1);
+      long n2 = warm_od_bump(&o, C, out, 16);
+      CHECK(n2 == 2 && out[0] == 4 && out[1] == 5, "登记 C（片元空）：交出行 4、5（实得 %ld 行）", n2);
+      CHECK(warm_od_bump(&o, A, out, 16) == 0, "A 再登记一次：0 行（每行只交一次）");
+      CHECK(warm_od_bump(&o, E, out, 16) == 0, "登记表里没有的 E：0 行");
+      long claimed = 0; for (long i = 0; i < o.rows; i++) claimed += o.claimed[i];
+      CHECK(claimed == 4 && !o.claimed[2] && !o.claimed[3] && !o.claimed[6] && !o.claimed[7] && !o.claimed[8] && !o.claimed[9], "本局 N = 10 行、碰到 2 对：共交出 4 行，B、D 与非管线行都没建（实得 %ld）", claimed);
+      CHECK(warm_od_hash("va", "fa") != warm_od_hash("vaf", "a") && warm_od_hash("v", NULL) == warm_od_hash("v", ""), "指纹：分隔符分得开、片元空与空串同");
+      warm_od_free(&o); }
+    // 首装窗口：清单 0..4 = 库 图 计 网 网（kind 0 1 2 4 4）。w0 = 0：网格先（下标 3、4）、再图形 / 计算（1、2）、库行（0）不进窗
+    { const uint8_t k5[5] = {0, 1, 2, 4, 4}; long out[WARM_WIN_ROWS]; long m = warm_win_order(k5, 5, 0, out);
+      CHECK(m == 4 && out[0] == 3 && out[1] == 4 && out[2] == 1 && out[3] == 2, "窗口序：网格、图形、计算；库行不进（得 %ld 条）", m);
+      CHECK(warm_win_order(k5, 5, 5, out) == 0 && warm_win_order(k5, 0, 0, out) == 0, "起点 = 清单末 / 空清单：0 条");
+      // 边界：窗口 1540 行；最后一行（w0 + 1539）在窗里、w0 + 1540 不在；网格只先 42 条，多出的排在图形 / 计算之后
+      static uint8_t kb[4000]; memset(kb, 1, sizeof kb); for (int i = 0; i < 60; i++) kb[100 + i] = 4;
+      long mb = warm_win_order(kb, 4000, 100, out); long hi = -1; for (long i = 0; i < mb; i++) if (out[i] > hi) hi = out[i];
+      CHECK(mb == 1540 && hi == 100 + 1539, "窗口边界：1540 条、最大行 %ld（期望 1639）", hi);
+      CHECK(out[0] == 100 && out[41] == 141 && out[42] == 160 && out[mb - 1] == 159 - 0, "网格先 42 条（100–141），图形 / 计算接上，其余 18 条网格（142–159）排最后");
+      // pm3 真机样本：截断 1945 之后 97 条慢等待的清单行，全在窗口里（1945 ≤ 行 < 3485）
+      const int r[] = {1972, 1984, 2003, 2010, 2022, 2026, 2028, 2048, 2056, 2101, 2107, 2139, 2145, 2153, 2175, 2596, 2867, 3351, 3482}; int in_ = 0;
+      for (unsigned i = 0; i < sizeof r / sizeof *r; i++) in_ += r[i] >= 1945 && r[i] < 1945 + WARM_WIN_ROWS;
+      CHECK(in_ == (int)(sizeof r / sizeof *r), "真机慢等待样本行全在窗口（%d / %zu）", in_, sizeof r / sizeof *r);
+      CHECK(warm_roll_ok(0, 0) && warm_roll_ok(1, WARM_ROLL_MIN) && !warm_roll_ok(1, WARM_ROLL_MIN - 1), "窗外低余量不跑：不知道 / 正好 1536 MB 可以，差 1 字节不可以"); }
     CHECK(warm_hold_why(S(1), S(30), 1, S(600), S(20)) == WARM_WHY_PLAYER, "玩家点了先开始玩：优先于卡住");
     CHECK(warm_hold_why(S(30), S(20), 0, S(600), S(20)) == WARM_WHY_STALL, "20 秒没进展：交还（卡住）");
     CHECK(warm_hold_why(S(30), S(19.9), 0, S(600), S(20)) == WARM_WHY_NONE, "19.9 秒没进展：继续等");

@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "sha256.h"
+#include "../../../runtime/src/s2a_sha256.h"
 
 #define DIAG_NAME_MAX 200
 #define DIAG_MANIFEST_MAX_FILES 8192

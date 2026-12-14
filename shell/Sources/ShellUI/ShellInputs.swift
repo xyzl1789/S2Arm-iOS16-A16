@@ -1,3 +1,4 @@
+// S2Arm modification: expose the host callback for persistent game reordering.
 import Foundation
 import CoreGraphics
 
@@ -6,10 +7,96 @@ public enum GameState: Equatable, Sendable {
     case playable
     case needsGameData
     case needsAppUpdate
+    /// The game's program on this device does not match this app (built for another version, signed from another computer or Apple ID,
+    /// or installed only partly). One state for all three: the fix is the same, install this game again from the computer.
+    case needsGameUpdate
+    /// Installed with S2Arm 0.5 (the program lived inside that app; installing the 0.6 app replaced it): saves and resources are still here,
+    /// the computer pushes this game's program once and it plays. Its own state so the card can say why and what to do.
+    case needsLegacyUpdate
+    /// S2Arm 0.6.0: this game is signed on this iPhone before it opens, and the iPhone has no certificate that can sign it.
+    /// Its primary action gets one right here (`ShellActions.onGetSigningCert`); once imported the game is playable again.
+    case needsCertificate(CertificateNeed)
+    /// S2Arm 0.6.0: the game's data is on this iPhone but its program (the game's .s2arm file) isn't yet, such as when only the
+    /// .img was put in. Its primary action picks the .s2arm here (`ShellActions.onImportProgram`).
+    case needsProgram
+    /// The game reads its data from a game source folder (Settings, Game sources), such as an external drive, and that folder
+    /// can't be reached right now. It stays in the library with a grey cover and comes back by itself once the folder is back.
+    case sourceOffline
     /// `reason` is one short line for under the title, such as "Game files damaged". `detail` is a plain sentence
     /// for the player (what happened, what to do), shown under the title and in the How to fix sheet. `technical`
     /// is the underlying message, shown only as small secondary Details in the sheet.
     case broken(reason: String, detail: String = "", technical: String = "")
+    /// On its way from the computer: copied over the cable, then unpacked here. Its cover is greyed until it can be played.
+    case installing(InstallStage)
+}
+
+/// Why a game needs a signing certificate on this iPhone. Each has its own words; the fix is the same: get the
+/// certificate of the app that installed S2Arm (AltStore or SideStore) and import it here.
+public enum CertificateNeed: Equatable, Sendable {
+    /// No certificate on this iPhone yet.
+    case missing
+    /// Only certificates of another team (Apple ID) than the one S2Arm was installed with.
+    case otherTeam
+    /// The certificate S2Arm was installed with has been replaced or revoked, so the one here no longer works.
+    case replaced
+    /// Signed in a way this iPhone doesn't accept, and there is no certificate here to sign it again.
+    case oldSignature
+    /// S2Arm was installed by a tool whose signing team can't be read, and games signed with the imported certificate were rejected:
+    /// that certificate isn't the one S2Arm was installed with.
+    case notInstallerCertificate
+}
+
+/// Where an arriving game is. `fraction` (0...1) is how far this phase has got; nil when it is not known yet.
+public struct InstallStage: Equatable, Sendable {
+    public enum Phase: Equatable, Sendable {
+        /// Being copied from the computer: the cable must stay connected.
+        case transferring
+        /// Copied; being unpacked on this device.
+        case installing
+        /// The copying stopped part way, such as when the cable came out. Connecting the computer again continues it.
+        case interrupted
+        /// The unpacking did not finish. Play tries it again.
+        case failed
+    }
+    public var phase: Phase
+    public var fraction: Double?
+    /// While installing, which part is under way (single-file game data): 1 unpacking what was sent, 2 taking the small files
+    /// out of the game data file, 3 checking the files on this device; 4 waiting for another game to finish installing, 5 the host is
+    /// organizing the game folders (S2Arm). 0: not told, shown as plain Installing.
+    public var step: Int
+    /// Why the install did not finish, in one plain sentence from the host; nil: the general explanation.
+    public var reason: String?
+    public init(_ phase: Phase, fraction: Double? = nil, step: Int = 0, reason: String? = nil) {
+        self.phase = phase; self.fraction = fraction.map { min(1, max(0, $0)) }; self.step = step; self.reason = reason
+    }
+}
+
+/// The version's "What's new" (0.6.0 on, decided 11-19): the pages docs/site/feature.json marks for iPhone, in the player's
+/// language, the same words and pictures as the computer's. The host reads it from the app (Feature/feature.json).
+public struct FeatureIntro: Equatable, Sendable {
+    public struct Page: Equatable, Sendable {
+        public var picture: Artwork?
+        public var kicker: String, title: String, what: String, how: String, whereText: String
+        /// Column headings this page renames (what / how / where → its own words, such as "Good to know").
+        public var labels: [String: String]
+        public init(picture: Artwork?, kicker: String, title: String, what: String, how: String, whereText: String, labels: [String: String] = [:]) {
+            self.picture = picture; self.kicker = kicker; self.title = title; self.what = what; self.how = how; self.whereText = whereText; self.labels = labels
+        }
+    }
+    public var id: String
+    public var badge: String
+    public var pages: [Page]
+    public init(id: String, badge: String, pages: [Page]) { self.id = id; self.badge = badge; self.pages = pages }
+}
+
+/// The game's saved moment (instant snapshot, 0.6.0): when it was saved and the picture of that moment. One per game.
+public struct SavedMoment: Equatable, Sendable {
+    public var savedAt: Date
+    /// The frame at the saved moment (thumb.png, else the full frame). Nil when the snapshot has no picture.
+    public var picture: Artwork?
+    /// The space it takes on this device, in bytes (what deleting it frees).
+    public var bytes: Int64
+    public init(savedAt: Date, picture: Artwork? = nil, bytes: Int64 = 0) { self.savedAt = savedAt; self.picture = picture; self.bytes = bytes }
 }
 
 public struct GameTile: Identifiable, Equatable, Sendable {
@@ -24,8 +111,18 @@ public struct GameTile: Identifiable, Equatable, Sendable {
     public var state: GameState
     /// Already localized, such as "Played today". Nil leaves the game out of Recently played.
     public var recentlyPlayed: String?
+    /// Installed (or updated) and not opened since: a blue dot before its name, as iOS marks a new app.
+    public var isNew: Bool
+    /// S-grade enhancements are built into this game (community patches / cheats in its cpatch.tsv): the cover lights a gold S (v0.4.0).
+    public var sgrade: Bool
+    /// A complete instant snapshot to go back to: the library lists it under "Continue from this moment". Nil: none.
+    public var moment: SavedMoment?
+    /// One plain line about a problem with a game that still starts, already localized. The library shows it in the selected
+    /// game's hint line and never blocks Start (D-P744: the game's shader library on this device is empty). Nil: nothing to say.
+    public var libraryNotice: String?
     public init(id: String, title: String, subtitle: String = "", banner: Artwork? = nil, icon: Artwork? = nil,
-                state: GameState = .playable, recentlyPlayed: String? = nil) {
+                state: GameState = .playable, recentlyPlayed: String? = nil, isNew: Bool = false, sgrade: Bool = false, moment: SavedMoment? = nil,
+                libraryNotice: String? = nil) {
         self.id = id
         self.title = title
         self.subtitle = subtitle
@@ -33,6 +130,10 @@ public struct GameTile: Identifiable, Equatable, Sendable {
         self.icon = icon
         self.state = state
         self.recentlyPlayed = recentlyPlayed
+        self.isNew = isNew
+        self.sgrade = sgrade
+        self.moment = moment
+        self.libraryNotice = libraryNotice
     }
 }
 
@@ -216,41 +317,81 @@ public struct PadSnapshot: Equatable, Sendable {
 }
 
 /// All effects leave the package through these closures. The game ID is always explicit.
+/// An optional closure the host leaves nil has no handler: the button for it is not shown, so nothing on screen does nothing.
 public struct ShellActions {
+    /// Inserts the dragged games before an ID, or at the end when the destination is nil.
+    public var onReorderGames: (([String], String?) -> Bool)? = nil
     public var onSelect: (String) -> Void
     public var onPlay: (String) -> Void
     public var onChange: (_ gameID: String, _ settingID: String, _ value: String) -> Void
     public var onPickGameData: (String) -> Void
-    public var onUseAppData: (String) -> Void
-    public var onPickCloudSaves: (String) -> Void
-    public var onDisableCloudSaves: (String) -> Void
-    public var onResetDefaults: (String) -> Void
-    public var onShowLog: (String) -> Void
-    public var onAppUpdate: () -> Void
+    public var onUseAppData: ((String) -> Void)?
+    public var onPickCloudSaves: ((String) -> Void)?
+    public var onDisableCloudSaves: ((String) -> Void)?
+    public var onResetDefaults: ((String) -> Void)?
+    public var onShowLog: ((String) -> Void)?
+    public var onAppUpdate: (() -> Void)?
     public var onBack: () -> Void
-    public var onPickShellData: () -> Void
-    public var onPickShellCloud: () -> Void
-    public var onUseShellCloud: (String) -> Void
-    public var onClearShellData: () -> Void
-    public var onClearShellCloud: () -> Void
-    public var onGlobalPadMapChange: (String, String) -> Void
-    public var onGlobalPadMapReset: () -> Void
+    public var onPickShellData: (() -> Void)?
+    public var onPickShellCloud: (() -> Void)?
+    public var onUseShellCloud: ((String) -> Void)?
+    public var onClearShellData: (() -> Void)?
+    public var onClearShellCloud: (() -> Void)?
+    /// S2Arm: settings → "Game sources": folders, such as one on an external drive, whose exported games are read in place.
+    /// Adding opens the folder picker; removing takes that folder's games off this device (the files in it stay). Nil hides the group.
+    public var onAddGameSource: (() -> Void)? = nil
+    public var onRemoveGameSource: ((_ sourceID: String) -> Void)? = nil
+    /// S2Arm: settings → "Storage" (read-only breakdown of the space S2Arm's data uses on this device). Nil hides the row.
+    public var onManageStorage: (() -> Void)?
+    /// S2Arm: settings → "Report a problem" (the host packs the logs, uploads them and shows a short code). Nil hides the row.
+    public var onReportProblem: (() -> Void)?
+    /// S2Arm: settings → "Signing certificate" (0.6.0): the certificate this iPhone signs imported games with ("" = none yet),
+    /// importing a .p12 (the host picks the file and asks for its password) and getting SideStore's. All nil hides the group.
+    public var signingCertStatus: (() -> String)? = nil
+    public var onImportSigningCert: (() -> Void)? = nil
+    public var onSideStoreSigningCert: (() -> Void)? = nil
+    /// S2Arm: a game's "Get certificate…" (state `.needsCertificate`): SideStore when it is installed, otherwise picking a .p12.
+    public var onGetSigningCert: (() -> Void)? = nil
+    /// S2Arm: "Import .s2arm…" on a game that needs its program (`.needsProgram`, or an older game `.needsLegacyUpdate`): pick the file here.
+    public var onImportProgram: ((String) -> Void)? = nil
+    /// S2Arm: settings → "Pack on this iPhone" (0.8.0): the host picks an original game file and packs it into the library on this
+    /// iPhone, showing its own progress page. Nil (the app has no packing tools) hides the group.
+    public var onPackOnPhone: (() -> Void)? = nil
+    public var onGlobalPadMapChange: ((String, String) -> Void)?
+    public var onGlobalPadMapReset: (() -> Void)?
     /// The button test opened (true) or closed: the host sends `PadSnapshot`s only in between.
     public var onButtonTest: (Bool) -> Void
     /// Deletes the game's data on this device and takes it off the list. `saves`: its saves go too.
-    public var onDeleteGame: (_ gameID: String, _ saves: Bool) -> Void
+    public var onDeleteGame: ((_ gameID: String, _ saves: Bool) -> Void)?
+    /// Opens the game's save management (export / import saves) before it starts. nil: no item in the card's menu.
+    public var onManageSaves: ((_ gameID: String) -> Void)?
+    /// S2Arm: "Export this game…" on a playable game (0.6.3): the host writes its .s2arm and .img and hands them to the Files
+    /// app. Nil: no item in the card's menu.
+    public var onExportGame: ((_ gameID: String) -> Void)? = nil
+    /// S2Arm: "Add to Home Screen…" on a playable game: after the library's three-step guide, the host opens the game's page
+    /// in Safari, which the player adds to the Home Screen; its icon then opens the game directly. Nil: no item in the menu.
+    public var onAddToHome: ((_ gameID: String) -> Void)? = nil
+    /// Instant snapshot (0.6.0): whether this game has a complete snapshot to go back to, and going back to it (starts the
+    /// game restored to that moment). Both nil: no snapshot item anywhere in the library.
+    public var snapshotAvailable: ((_ gameID: String) -> Bool)? = nil
+    public var onRestoreSnapshot: ((_ gameID: String) -> Void)? = nil
+    /// The version's "What's new" for iPhone. The host shows it once over the library (after the first-run guide) and
+    /// the library's settings offer it again; nil: this version has none, so no settings row either.
+    public var featureIntro: FeatureIntro? = nil
+    /// Deletes the game's saved moment and frees its space (the library asks the player first). Nil: no Delete item.
+    public var onDeleteSnapshot: ((_ gameID: String) -> Void)? = nil
     public init(onSelect: @escaping (String) -> Void = { _ in }, onPlay: @escaping (String) -> Void = { _ in },
                 onChange: @escaping (String, String, String) -> Void = { _, _, _ in },
-                onPickGameData: @escaping (String) -> Void = { _ in }, onUseAppData: @escaping (String) -> Void = { _ in },
-                onPickCloudSaves: @escaping (String) -> Void = { _ in }, onDisableCloudSaves: @escaping (String) -> Void = { _ in },
-                onResetDefaults: @escaping (String) -> Void = { _ in }, onShowLog: @escaping (String) -> Void = { _ in },
-                onAppUpdate: @escaping () -> Void = {}, onBack: @escaping () -> Void = {},
-                onPickShellData: @escaping () -> Void = {}, onPickShellCloud: @escaping () -> Void = {},
-                onUseShellCloud: @escaping (String) -> Void = { _ in }, onClearShellData: @escaping () -> Void = {},
-                onClearShellCloud: @escaping () -> Void = {},
-                onGlobalPadMapChange: @escaping (String, String) -> Void = { _, _ in },
-                onGlobalPadMapReset: @escaping () -> Void = {}, onButtonTest: @escaping (Bool) -> Void = { _ in },
-                onDeleteGame: @escaping (String, Bool) -> Void = { _, _ in }) {
+                onPickGameData: @escaping (String) -> Void = { _ in }, onUseAppData: ((String) -> Void)? = nil,
+                onPickCloudSaves: ((String) -> Void)? = nil, onDisableCloudSaves: ((String) -> Void)? = nil,
+                onResetDefaults: ((String) -> Void)? = nil, onShowLog: ((String) -> Void)? = nil,
+                onAppUpdate: (() -> Void)? = nil, onBack: @escaping () -> Void = {},
+                onPickShellData: (() -> Void)? = nil, onPickShellCloud: (() -> Void)? = nil,
+                onUseShellCloud: ((String) -> Void)? = nil, onClearShellData: (() -> Void)? = nil,
+                onClearShellCloud: (() -> Void)? = nil,
+                onGlobalPadMapChange: ((String, String) -> Void)? = nil,
+                onGlobalPadMapReset: (() -> Void)? = nil, onButtonTest: @escaping (Bool) -> Void = { _ in },
+                onDeleteGame: ((String, Bool) -> Void)? = nil, onManageSaves: ((String) -> Void)? = nil) {
         self.onSelect = onSelect
         self.onPlay = onPlay
         self.onChange = onChange
@@ -271,5 +412,6 @@ public struct ShellActions {
         self.onGlobalPadMapReset = onGlobalPadMapReset
         self.onButtonTest = onButtonTest
         self.onDeleteGame = onDeleteGame
+        self.onManageSaves = onManageSaves
     }
 }

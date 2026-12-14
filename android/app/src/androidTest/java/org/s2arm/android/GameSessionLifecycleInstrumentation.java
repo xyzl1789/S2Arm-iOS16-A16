@@ -64,7 +64,7 @@ public final class GameSessionLifecycleInstrumentation extends Instrumentation {
     private void openLibrary(Context context) {
         context.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             .setClass(context, LibraryActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .putExtra(GameActivity.REVISION_EXTRA, true).putExtra(GameActivity.LIFECYCLE_TEST_EXTRA, true));
+            .putExtra(GameActivity.LIFECYCLE_TEST_EXTRA, true));
     }
     private void play(String title) throws Exception {
         await(() -> {
@@ -118,7 +118,7 @@ public final class GameSessionLifecycleInstrumentation extends Instrumentation {
         Bundle result = new Bundle(); Context context = getTargetContext();
         int activePid = 0;
         try {
-            check(android.os.Build.VERSION.SDK_INT >= 30, "API 30+ is required to verify the actual exit status");
+            // minSdk 30 起步：getHistoricalProcessExitReasons（API 30+）恒可用
             String title = arguments.getString("titleId");
             check(title != null && title.matches("[0-9A-F]{16}"), "titleId argument required");
             check(gamePid(context) == 0, "no previous game process");

@@ -24,7 +24,7 @@ int s2a_android_guest_writers_ready(void);
 int s2a_android_guest_writers_installed(void);
 int s2a_android_guest_writers_begin(void);
 // 0x2C 已证明只向全空宿主页放新零页时使用：只取得串行锁并发布 epoch，不停其他
-// guest writers，也不建第二套映射表。成功后同样恰好一次 end。
+// guest writers，也不建第二套映射表；期间各停车点不停驻（发起方不等任何确认）。成功后同样恰好一次 end。
 int s2a_android_guest_writers_begin_serial(void);
 // 只串行事务在持锁状态下发现条件不再成立时升级为全体停稳。成功保留 serial/epoch；
 // 失败**已撤销** serial/epoch（active 清零）：调用方不能再走正常 end()（二次收尾会撞
@@ -36,6 +36,9 @@ int s2a_android_guest_writers_revoked(void);
 int s2a_android_guest_writers_serial_only(void);
 unsigned s2a_android_guest_writers_epoch(void);
 void s2a_android_guest_writers_end(void);
+// 宿主安全等待（thread_android.inc）：本线程接下来阻塞、不碰客体内存，全体停稳不必等它；end 时过屏障。svc_mem 协调到期重试的间隙用
+void s2a_android_guest_host_wait_begin(void);
+void s2a_android_guest_host_wait_end(void);
 #ifdef __cplusplus
 }
 #endif

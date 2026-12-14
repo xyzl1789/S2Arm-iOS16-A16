@@ -1,9 +1,9 @@
-# Translation chain tool fingerprints (written by dmsh_chain.py --update-lock; regenerate after changing tools and commit it)
-dmsh_xlate.dll	c93a8324a729e6f7
-Ryujinx.Graphics.Shader.dll	830dcacb76b16ab3
-Ryujinx.Common.dll	c8e097230c2427b3
-S2Arm.Gfx.Widen.Shader.dll	d2ff25ba580ed3b0
-xlate_source	e5ff7208926a6bab
+# Translation chain tool fingerprints (translator lines: dmsh_chain.py --update-lock; tool lines: --update-tools on the gate machine; commit it)
+dmsh_xlate.dll	f7b73541e068159b
+Ryujinx.Graphics.Shader.dll	83c493611f48e72c
+Ryujinx.Common.dll	b63a16a618c5a3b3
+S2Arm.Gfx.Widen.Shader.dll	89d924fff1d70724
+xlate_source	eba16b57bee7d2f3
 spirv-cross	1.4.363.0
 metal_macosx	Apple metal version 32023.883 (metalfe-32023.883)
 metal_iphoneos	Apple metal version 32023.883 (metalfe-32023.883)

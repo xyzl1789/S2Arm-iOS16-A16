@@ -10,9 +10,13 @@ public final class GameSessionAdmissionTest {
     static int checks;
     static final String TITLE = "0100000000ABCDEF";
     static final byte[] IMAGE = {1, 2, 3, 4};
+    static final byte[] CPATCH = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\ngfx:A\tmain\t0\tother-gfx\tA\t\ta.pchtxt\t\t0\n"
+        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
     static void check(boolean ok, String why) { checks++; if (!ok) throw new AssertionError(why); }
     static Path fixture(Path app) throws Exception { return fixture(app, true); }
-    static Path fixture(Path app, boolean addressNeeds) throws Exception {
+    static Path fixture(Path app, boolean addressNeeds) throws Exception { return fixture(app, addressNeeds, Map.of()); }
+    /** extra：另外放进包、进索引的文件（包内路径 → 字节），比如随包金手指原文 modules/cheat-src.*。 */
+    static Path fixture(Path app, boolean addressNeeds, Map<String, byte[]> extra) throws Exception {
         Path pack = Files.createDirectories(app.resolve("pack"));
         Map<String, byte[]> files = new LinkedHashMap<>();
         files.put("exefs/main.npdm", new byte[128]);
@@ -26,6 +30,7 @@ public final class GameSessionAdmissionTest {
         files.put("modules/main.patched.bin", IMAGE);
         files.put("modules/main.fixups.tsv", "# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n".getBytes(StandardCharsets.UTF_8));
         files.put("modules/main.gates.tsv", new byte[]{10});
+        files.putAll(extra);
         StringBuilder index = new StringBuilder(); long total = 0;
         for (var entry : files.entrySet()) {
             Path to = pack.resolve(entry.getKey()); Files.createDirectories(to.getParent()); Files.write(to, entry.getValue());
@@ -65,10 +70,10 @@ public final class GameSessionAdmissionTest {
     static void refuses(Path root, String name, boolean addressNeeds, Change change) throws Exception {
         Path app = Files.createDirectories(root.resolve(name)); Path game = fixture(app, addressNeeds);
         change.run(app, game);
-        try (GameSession ignored = GameSession.load(spec(app, game), app.toFile(), null, true, true)) {
+        try (GameSession ignored = GameSession.load(spec(app, game), app.toFile(), null, true)) {
             throw new AssertionError("admission accepted " + name);
         } catch (IOException | BootContract.BadGame | GamePack.BadPack expected) { checks++; }
-        try (GameStorage ignored = GameStorage.acquire(app.toFile())) { checks++; }
+        try (GameStorage ignored = GameStorage.acquire(app.toFile(), game.getFileName().toString())) { checks++; }
     }
 
     static GameSession.InstalledApk apk(Path app, Path game) throws Exception {
@@ -76,7 +81,8 @@ public final class GameSessionAdmissionTest {
         try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(path))) {
             for (var entry : Map.of("main.patched.bin", IMAGE, "main.fixups.tsv",
                     "# TARGET\tandroid\n# REWRITE_ABI\tandroid-sp-safe-v1\n".getBytes(StandardCharsets.UTF_8),
-                    "main.gates.tsv", new byte[]{10}, "widen_enable.handheld.tsv", "main\t0x10\tmovz\t1\n".getBytes(StandardCharsets.UTF_8)).entrySet()) {
+                    "main.gates.tsv", new byte[]{10}, "widen_enable.handheld.tsv", "main\t0x10\tmovz\t1\n".getBytes(StandardCharsets.UTF_8),
+                    "cpatch.tsv", CPATCH).entrySet()) {
                 zip.putNextEntry(new java.util.zip.ZipEntry("assets/game/modules/" + entry.getKey()));
                 zip.write(entry.getValue()); zip.closeEntry();
             }
@@ -89,7 +95,7 @@ public final class GameSessionAdmissionTest {
     }
     public static void main(String[] args) throws Exception {
         if (args.length == 2 && args[0].equals("lock-probe")) {
-            try (GameStorage ignored = GameStorage.acquire(new File(args[1]))) { System.out.println("ACQUIRED"); }
+            try (GameStorage ignored = GameStorage.acquire(new File(args[1]), TITLE)) { System.out.println("ACQUIRED"); }
             catch (IOException expected) { System.out.println("BUSY"); System.exit(2); }
             return;
         }
@@ -98,13 +104,16 @@ public final class GameSessionAdmissionTest {
             Path game = fixture(app);
             Map<String,Object> currentDoc = Json.object(Json.parse(Files.readString(game.resolve("current.json"))), "current");
             check(currentDoc.get("fingerprint") instanceof Map, "import publishes a fingerprint reference with current");
-            try (GameSession session = GameSession.load(spec(app, game), app.toFile(), null, true, true)) {
+            try (GameSession session = GameSession.load(spec(app, game), app.toFile(), null, true)) {
                 GameSession.FrozenStart start = session.begin(true,true,1280,720,320,60,BootSpec.ConsoleMode.HANDHELD);
                 check(start != null && start.assetRoot.isEmpty(), "revision is admitted without APK binding");
                 check("9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a".equals(start.moduleSha256.get("main")),
                     "revision executable hash has an independent known value");
-                try (GameStorage ignored = GameStorage.acquire(app.toFile())) { throw new AssertionError("live revision not pinned"); }
+                try (GameStorage ignored = GameStorage.acquire(app.toFile(), TITLE)) { throw new AssertionError("live revision not pinned"); }
                 catch (IOException expected) { checks++; }
+                // 锁按游戏分（不堵门）：这一款在跑时，别的游戏照样能取到自己的锁（导入 / 清扫不被挡）
+                try (GameStorage other = GameStorage.acquire(app.toFile(), "0100000000ABCDEE")) { checks++; }
+                catch (IOException wrong) { throw new AssertionError("another game's lock blocked by a live session", wrong); }
                 Process child = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin/java").toString(),
                     "-cp",System.getProperty("java.class.path"),GameSessionAdmissionTest.class.getName(),"lock-probe",app.toString())
                     .redirectErrorStream(true).start();
@@ -118,12 +127,11 @@ public final class GameSessionAdmissionTest {
             var oldMtime = Files.getLastModifiedTime(content);
             Files.setLastModifiedTime(content, java.nio.file.attribute.FileTime.fromMillis(oldMtime.toMillis()+5000));
             check(!oldMtime.equals(Files.getLastModifiedTime(content)), "touch changes actual target mtime");
-            try (GameSession ignored = GameSession.load(spec(app,game),app.toFile(),null,true,true)) { }
+            try (GameSession ignored = GameSession.load(spec(app,game),app.toFile(),null,true)) { }
             check(!beforeTouch.equals(Files.readString(game.resolve("current.json"))), "touch refreshes the current fingerprint");
-            for (boolean[] policy : new boolean[][]{{false,false},{false,true},{true,false}}) {
-                try (GameSession ignored = GameSession.load(spec(app,game),app.toFile(),null,policy[0],policy[1])) {
-                    throw new AssertionError("revision experimental gate bypassed");
-                } catch (IOException expected) { checks++; }
+            // Imported modules are admitted on a release (non-debuggable) app as well: no experimental gate.
+            try (GameSession released = GameSession.load(spec(app,game),app.toFile(),null,false)) {
+                check(released != null, "revision modules admitted without a debuggable app");
             }
             refuses(app,"bad-content",(a,g)-> {
                 Path file = g.resolve(BootContract.readCurrent(g.toFile()).revisionDir).resolve("modules/main.patched.bin");
@@ -134,9 +142,17 @@ public final class GameSessionAdmissionTest {
                 artifact(g,s->s.replace("\"indexSha256\":\""+hash+"\"", "\"indexSha256\":\""+"00".repeat(32)+"\""));
             });
             refuses(app,"bad-abi",(a,g)->artifact(g,s->s.replace("\"rewriteAbi\":\"android-sp-safe-v1\"", "\"rewriteAbi\":\"wrong-abi\"")));
-            refuses(app,"bad-rewriter",(a,g)->artifact(g,s->s.replace("runtime/rewriter@android-sp-safe-v1", "other/rewriter@android-sp-safe-v1")));
+            {   // 工具链标签不同、ABI 相同：照常准入（不堵门；ABI 不同见上面 bad-abi，照旧拒）
+                Path other = Files.createDirectories(app.resolve("other-rewriter-label")); Path otherGame = fixture(other, true);
+                artifact(otherGame, s -> s.replace("runtime/rewriter@android-sp-safe-v1", "other/rewriter@android-sp-safe-v1"));
+                try (GameSession ignored = GameSession.load(spec(other, otherGame), other.toFile(), null, true)) { checks++; }
+            }
             refuses(app,"missing-rewriter",(a,g)->artifact(g,s->s.replace("\"toolchain\":{\"rewriter\":\"runtime/rewriter@android-sp-safe-v1\"},", "")));
-            refuses(app,"bad-runtime",(a,g)->artifact(g,s->s.replace("0.1.0", "99.0.0")));
+            {   // 运行时版本号只是标签（ABI 另有核对）：不同照常准入（不堵门）
+                Path other = Files.createDirectories(app.resolve("other-runtime-version")); Path otherGame = fixture(other, true);
+                artifact(otherGame, s -> s.replace("0.1.0", "99.0.0"));
+                try (GameSession ignored = GameSession.load(spec(other, otherGame), other.toFile(), null, true)) { checks++; }
+            }
             refuses(app,"unindexed-module",(a,g)-> {
                 Path revision = g.resolve(BootContract.readCurrent(g.toFile()).revisionDir);
                 Files.createDirectory(revision.resolve("outside"));
@@ -144,6 +160,12 @@ public final class GameSessionAdmissionTest {
                     Files.copy(revision.resolve("modules/main."+suffix),revision.resolve("outside/main."+suffix));
                 artifact(g,s->s.replace("modules/main.","outside/main."));
             });
+            {   // 版本目录根上留着换 artifact 时没删掉的旧 artifact：游戏读不到它，照常准入（不堵门）
+                Path stale = Files.createDirectories(app.resolve("stale-root-artifact")); Path staleGame = fixture(stale, true);
+                Path staleRev = staleGame.resolve(BootContract.readCurrent(staleGame.toFile()).revisionDir);
+                Files.writeString(staleRev.resolve("game-build-artifact.0000000000000000.json"), "{}");
+                try (GameSession ignored = GameSession.load(spec(stale, staleGame), stale.toFile(), null, true)) { checks++; }
+            }
             refuses(app,"unindexed-romfs",(a,g)-> {
                 Path revision = g.resolve(BootContract.readCurrent(g.toFile()).revisionDir);
                 Files.writeString(revision.resolve("romfs/extra"),"outside content root");
@@ -183,7 +205,7 @@ public final class GameSessionAdmissionTest {
             });
             Path noNeeds = Files.createDirectories(app.resolve("missing-address-needs"));
             Path noNeedsGame = fixture(noNeeds, false);
-            try (GameSession session = GameSession.load(spec(noNeeds,noNeedsGame),noNeeds.toFile(),null,true,true)) {
+            try (GameSession session = GameSession.load(spec(noNeeds,noNeedsGame),noNeeds.toFile(),null,true)) {
                 check(session.begin(true,true,1280,720,320,60,BootSpec.ConsoleMode.HANDHELD) != null,
                     "production-shaped pack without an indexed or on-disk address table is valid");
             }
@@ -201,7 +223,7 @@ public final class GameSessionAdmissionTest {
             for (String late : List.of("file","dangling-link")) {
                 Path lateApp = Files.createDirectories(app.resolve("late-unindexed-needs-"+late));
                 Path lateGame = fixture(lateApp,false);
-                try (GameSession session = GameSession.load(spec(lateApp,lateGame),lateApp.toFile(),null,true,true)) {
+                try (GameSession session = GameSession.load(spec(lateApp,lateGame),lateApp.toFile(),null,true)) {
                     Path file = Path.of(session.spec.gameRoot,session.spec.game.revisionDir,"exefs/addr_need.tsv");
                     if (late.equals("file")) Files.write(file,new byte[]{1,2,3});
                     else Files.createSymbolicLink(file,Path.of("missing-table-target"));
@@ -212,7 +234,7 @@ public final class GameSessionAdmissionTest {
             Path noNeedsApk = Files.createDirectories(app.resolve("optional-needs-apk"));
             Path noNeedsApkGame = fixture(noNeedsApk,false);
             var noNeedsInstalled = apk(noNeedsApk,noNeedsApkGame);
-            try (GameSession session = GameSession.load(spec(noNeedsApk,noNeedsApkGame),noNeedsApk.toFile(),noNeedsInstalled,true,true)) {
+            try (GameSession session = GameSession.load(spec(noNeedsApk,noNeedsApkGame),noNeedsApk.toFile(),noNeedsInstalled,true)) {
                 check(session.begin(true,true,1280,720,320,60,BootSpec.ConsoleMode.HANDHELD) != null,
                     "APK arm also accepts the current production shape without an address table");
             }
@@ -234,7 +256,7 @@ public final class GameSessionAdmissionTest {
             for (String path : List.of("exefs/main.npdm", "exefs/addr_need.tsv")) {
                 Path metaApp = Files.createDirectories(app.resolve("metadata-"+path.replace('/','-')));
                 Path metaGame = fixture(metaApp);
-                try (GameSession session = GameSession.load(spec(metaApp,metaGame),metaApp.toFile(),null,true,true)) {
+                try (GameSession session = GameSession.load(spec(metaApp,metaGame),metaApp.toFile(),null,true)) {
                     Path file = Path.of(session.spec.gameRoot,session.spec.game.revisionDir,path);
                     Files.delete(file); Files.write(file,new byte[]{9});
                     try { session.begin(true,true,1280,720,320,60,BootSpec.ConsoleMode.HANDHELD); throw new AssertionError("changed native metadata accepted"); }
@@ -243,7 +265,7 @@ public final class GameSessionAdmissionTest {
             }
             Path assetApp = Files.createDirectories(app.resolve("apk")); Path assetGame = fixture(assetApp);
             GameSession.InstalledApk installed = apk(assetApp,assetGame);
-            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true)) {
+            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true)) {
                 var start = session.begin(true,true,1280,720,320,60,BootSpec.ConsoleMode.HANDHELD);
                 check(start.assetRoot.equals("game/modules") && "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a".equals(start.moduleSha256.get("main")),
                     "identical revision/APK executable bytes produce the same digest");
@@ -257,6 +279,14 @@ public final class GameSessionAdmissionTest {
                 policy[0] ^= 1;
                 check(!GameSession.verifyNativeBytes("game/modules/widen_enable.handheld.tsv", java.nio.ByteBuffer.wrap(policy)),
                     "changed widening policy is rejected");
+                // #48 D2：社区补丁表与宽屏表同口径进准入名单，原生读面按同一份哈希验
+                check(GameSession.nativeFileAdmission("game/modules/cpatch.tsv") == 1, "APK community patch table is admitted");
+                byte[] table = CPATCH.clone();
+                check(GameSession.verifyNativeBytes("game/modules/cpatch.tsv", java.nio.ByteBuffer.wrap(table)),
+                    "APK community patch table admitted for native authenticated reads");
+                table[table.length - 2] ^= 1;
+                check(!GameSession.verifyNativeBytes("game/modules/cpatch.tsv", java.nio.ByteBuffer.wrap(table)),
+                    "changed community patch table is rejected");
             }
             // The persisted (size, dev, ino, mtime) stamp lets a later boot skip re-hashing the APK.
             Map<String,Object> doc = Json.object(Json.parse(Files.readString(assetGame.resolve("current.json"))),"current");
@@ -264,7 +294,7 @@ public final class GameSessionAdmissionTest {
             check(stamp.get("sha256").equals(GamePack.sha256(Files.readAllBytes(installed.file.toPath()))),
                 "admission persists the measured APK stamp");
             GameFingerprint.Timing stampTiming = new GameFingerprint.Timing();
-            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true,stampTiming)) {
+            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,stampTiming)) {
                 check(String.join("\n", stampTiming.lines()).contains("phase=apk_sha_stamp_hit ns="),
                     "matching APK stamp admits without re-hashing the APK");
             }
@@ -275,11 +305,11 @@ public final class GameSessionAdmissionTest {
             Files.setLastModifiedTime(apkCopy, apkTime);
             Files.move(apkCopy, installed.file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             GameFingerprint.Timing recalcTiming = new GameFingerprint.Timing();
-            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true,recalcTiming)) {
+            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,recalcTiming)) {
                 check(String.join("\n", recalcTiming.lines()).contains("phase=apk_sha_recalculated ns="),
                     "inode change forces a fresh APK hash");
             }
-            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true,
+            try (GameSession session = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,
                     stampTiming = new GameFingerprint.Timing())) {
                 check(String.join("\n", stampTiming.lines()).contains("phase=apk_sha_stamp_hit ns="),
                     "refreshed APK stamp hits on the following boot");
@@ -291,7 +321,7 @@ public final class GameSessionAdmissionTest {
             Files.write(apkCopy, tampered);
             Files.setLastModifiedTime(apkCopy, apkTime);
             Files.move(apkCopy, installed.file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true)) {
+            try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true)) {
                 throw new AssertionError("stamp miss re-hash accepted different APK bytes");
             } catch (IOException expected) { checks++; }
             for (var wrong : List.of(
@@ -299,12 +329,12 @@ public final class GameSessionAdmissionTest {
                     new GameSession.InstalledApk(installed.file,installed.packageName,2,installed.signerSha256,false),
                     new GameSession.InstalledApk(installed.file,installed.packageName,1,List.of("00".repeat(32)),false),
                     new GameSession.InstalledApk(installed.file,installed.packageName,1,installed.signerSha256,true))) {
-                try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),wrong,true,true)) {
+                try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),wrong,true)) {
                     throw new AssertionError("APK identity check bypassed");
                 } catch (IOException expected) { checks++; }
             }
             Files.writeString(installed.file.toPath(),"different APK build");
-            try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true,true)) {
+            try (GameSession ignored = GameSession.load(spec(assetApp,assetGame),assetApp.toFile(),installed,true)) {
                 throw new AssertionError("APK SHA check bypassed");
             } catch (IOException expected) { checks++; }
             System.out.println("GameSession admission: " + checks + " checks PASS (synthetic host only)");

@@ -24,7 +24,6 @@ int s2a_fps60_display_source(void);
 #define DM_GAME_TEX_DYN_SLOTS    (s2a_nvn_prof()->t.tex_dyn_slots)
 #define DM_GAME_GPU_TS_SEGMENT   (s2a_nvn_prof()->t.gpu_ts_segment)
 #define DM_GAME_VCONV_RANGE      (s2a_nvn_prof()->t.vconv_range)
-#define DM_GAME_DRAW_BARRIERS_GAME (s2a_nvn_prof()->t.draw_barriers_game)
 #define DM_GAME_ALPHA_FROM_RED   (s2a_nvn_prof()->t.alpha_from_red)
 #define DM_GAME_FEEDBACK_SNAP    (s2a_nvn_prof()->t.feedback_snap)
 #define DM_GAME_ZERO_SKIP        (s2a_nvn_prof()->t.zero_skip)

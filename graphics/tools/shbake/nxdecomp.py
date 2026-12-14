@@ -8,22 +8,31 @@ import os, zlib, lzma, struct
 
 MAX_OUT = 512 << 20   # 单段解压上限（防坏数据把内存吃满）
 
+FEED0 = 64 << 10   # 内嵌流渐进喂的首块输入；之后每块翻倍
+
+def _feed(d, b, i):
+    """b[i:] 起一条流交解压对象 d（zlib / lzma / lz4 帧的增量解压器）渐进喂：首块 FEED0、之后每块翻倍，解到流尾（d.eof）就停，输入合计至多 MAX_OUT、输出超过 MAX_OUT 判失败。
+    → (内容, 压缩长度)；没解到流尾或没解出东西 → None。结果与「整段 b[i:i + MAX_OUT] 一次喂、输出封顶 MAX_OUT」相同，
+    但不再每遇到一个魔数先拷最多 512 MB 输入：背靠背几万个 LZ4 帧的归档（12-07 一款 16 GB 原件里的 .bsa，鸿蒙出包抽取 4298 秒里最慢 5 段占 3409 秒），
+    每帧都拷到文件尾或 512 MB，几乎全部时间花在这份拷贝上（同 nxsh_extract 的 _zlib_try / zstd_frame 修过的那一类）"""
+    lim = min(len(b) - i, MAX_OUT); fed = 0; n = FEED0; parts = []; got = 0
+    while fed < lim and not d.eof:
+        c = bytes(b[i + fed:i + min(fed + n, lim)]); fed += len(c); n <<= 1
+        o = d.decompress(c, MAX_OUT - got + 1); got += len(o); parts.append(o)
+        if got > MAX_OUT: return None
+    if not d.eof or not got: return None
+    return b''.join(parts), fed - len(getattr(d, 'unused_data', b'') or b'')   # python-lz4 解完整帧、后面没有多余字节时 unused_data 是 None
+
 def gzip_dec(b, i=0):
     """b[i:] 起一个 gzip 成员 → (内容, 压缩长度)；头校验 + 整段 deflate + CRC32 / ISIZE 都由 zlib 核"""
     if b[i:i + 3] != b'\x1f\x8b\x08': return None
-    d = zlib.decompressobj(31)
-    try: out = d.decompress(bytes(b[i:i + MAX_OUT]), MAX_OUT)
+    try: return _feed(zlib.decompressobj(31), b, i)
     except zlib.error: return None
-    if not d.eof or not out: return None
-    return out, min(len(b) - i, MAX_OUT) - len(d.unused_data)
 
 def xz_dec(b, i=0):
     if b[i:i + 6] != b'\xfd7zXZ\x00': return None
-    d = lzma.LZMADecompressor(lzma.FORMAT_XZ)
-    try: out = d.decompress(bytes(b[i:i + MAX_OUT]), MAX_OUT)
+    try: return _feed(lzma.LZMADecompressor(lzma.FORMAT_XZ), b, i)
     except lzma.LZMAError: return None
-    if not d.eof or not out: return None
-    return out, min(len(b) - i, MAX_OUT) - len(d.unused_data)
 
 def lzma_alone_dec(b):
     """.lzma 独立格式：属性字节 + 字典大小 u32 + 原长 u64（全 F = 未知）；只认整文件、属性 < 225、字典 2^n 或 2^n+2^(n-1)"""
@@ -40,10 +49,8 @@ def lz4f_dec(b, i=0):
     if b[i:i + 4] != b'\x04\x22\x4d\x18': return None
     try:
         import lz4.frame
-        d = lz4.frame.LZ4FrameDecompressor(); out = d.decompress(bytes(b[i:i + MAX_OUT]), MAX_OUT)
+        return _feed(lz4.frame.LZ4FrameDecompressor(), b, i)
     except Exception: return None
-    if not d.eof or not out: return None
-    return out, min(len(b) - i, MAX_OUT) - len(d.unused_data or b'')   # python-lz4 解完整帧、后面没有多余字节时 unused_data 是 None
 
 def yay0_dec(b):
     """Yay0（任天堂）：'Yay0' 原长 u32 BE、回指表偏移 u32、字面量表偏移 u32；位流 32 位一组，1 = 字面量、0 = 回指（16 位：长度 4 位 + 距离 12 位，长度 0 再读 1 字节 + 18）"""

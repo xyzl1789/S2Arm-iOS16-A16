@@ -1,0 +1,65 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
+index 8499ed32d49c1df599bb0c81c61f54fdb7a99bb9..7bc2a741b9a084ad225a433f4e4a81e04d92c59f 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
+@@ -336,7 +336,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                     return new AppleHardwareDeviceSessionInput(this, memoryManager, sampleFormat, sampleRate, channelCount);   // 平台例外：Apple 后端平台实现（收音会话，#2151）
+                 }
+ 
+-                AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);
++                AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+ 
+                 _sessions.TryAdd(session, 0);
+ 
+@@ -405,7 +405,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                 {
+                     if (_disposed) return;
+                     bool paceAlive = false;
+-                    foreach (AppleHardwareDeviceSession session in _sessions.Keys)
++                    foreach (AppleHardwareDeviceSession session in _sessions.Keys)   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+                     {
+                         session.Dispose();
+                         paceAlive |= session.S2APaceThreadAlive;
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index f823b1dd4412ecdbce68e06400d12a1a005e40bd..0ef27b88876751702fe77e3809da838765231f5d 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -171,7 +171,7 @@ namespace Ryujinx.Audio.Backends.Apple
+         private static readonly int _testSlowAfterHeal = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_SLOW_AFTER_HEAL"), out int sh) ? sh : 0;
+         private int _testSlowTick, _testSlowSaid;
+         private static readonly int _testStallAtS = int.TryParse(Environment.GetEnvironmentVariable("S2A_AUDIO_TEST_STALL_AT"), out int s) ? s : 0;
+-        private static readonly AppleHardwareDeviceSession[] _watched = new AppleHardwareDeviceSession[8];
++        private static readonly AppleHardwareDeviceSession[] _watched = new AppleHardwareDeviceSession[8];   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+         private static int _watchdogStarted;
+         private long _lastCallbackTicks;
+         private long _lastHealTicks;
+@@ -303,7 +303,7 @@ namespace Ryujinx.Audio.Backends.Apple
+         }
+ 
+         // S2Arm: 登记 / 注销看门狗（固定 8 槽，看门狗线程扫数组不分配）
+-        private static void S2AWatch(AppleHardwareDeviceSession s, bool add)
++        private static void S2AWatch(AppleHardwareDeviceSession s, bool add)   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+         {
+             lock (_watched)
+             {
+@@ -339,7 +339,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                 lock (_watched)
+                 for (int i = 0; i < _watched.Length; i++)
+                 {
+-                    AppleHardwareDeviceSession s = Volatile.Read(ref _watched[i]);
++                    AppleHardwareDeviceSession s = Volatile.Read(ref _watched[i]);   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+ 
+                     if (s == null)
+                     {
+@@ -982,9 +982,9 @@ namespace Ryujinx.Audio.Backends.Apple
+         // S2Arm: the device side of DeviceBufferPump: pool buffer i is _audioQueueBuffers[i]
+         private sealed unsafe class Pump : DeviceBufferPump
+         {
+-            private readonly AppleHardwareDeviceSession _s;
++            private readonly AppleHardwareDeviceSession _s;   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+ 
+-            public Pump(AppleHardwareDeviceSession s, int bufferBytes)
++            public Pump(AppleHardwareDeviceSession s, int bufferBytes)   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
+                 // S2Arm (10-22 杂音): 起播前预充 PrimeMilliseconds 的在途下限（约 3 个游戏缓冲），凑够才让设备开播
+                 : base(NumBuffers, bufferBytes, s._bytesPerFrame, s._bytesPerFrame * (int)s.RequestedSampleRate,
+                        (long)s._bytesPerFrame * s.RequestedSampleRate * PrimeMilliseconds / 1000)

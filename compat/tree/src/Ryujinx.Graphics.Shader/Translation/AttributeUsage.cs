@@ -119,7 +119,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             public void Validate()
             {
-                if (_enabled && (_limit <= 0 || _userEnd + _builtIns > _limit))
+                if (_enabled && _limit > 0 && _userEnd + _builtIns > _limit)
                 {
                     throw new NotSupportedException($"{(_output ? "Vertex output" : "Fragment input")} interface requires {_userEnd} user endpoint + {_builtIns} built-in components; host limit {_limit}.");
                 }
@@ -214,8 +214,17 @@ namespace Ryujinx.Graphics.Shader.Translation
         public int GetVaryingLocation(int logicalLocation, bool isOutput)
         {
             LinkedLocations locations = isOutput ? _linkedOutputs : _linkedInputs;
-            return locations?.GetLocation(logicalLocation) ?? logicalLocation;
+            int hostLocation = locations?.GetLocation(logicalLocation) ?? logicalLocation;
+            (isOutput ? _emittedOutputLocations : _emittedInputLocations)[logicalLocation] = hostLocation;
+            return hostLocation;
         }
+
+        // S2A：本阶段实际发射的「客体逻辑 location → 宿主 Location」，只记不改（诊断读，翻译结果不受影响）。
+        private readonly SortedDictionary<int, int> _emittedInputLocations = new();
+        private readonly SortedDictionary<int, int> _emittedOutputLocations = new();
+
+        public IReadOnlyDictionary<int, int> S2AEmittedVaryingLocations(bool isOutput) =>
+            isOutput ? _emittedOutputLocations : _emittedInputLocations;
 
         public void MergeFromtNextStage(bool gpPassthrough, bool nextUsesFixedFunctionAttributes, AttributeUsage nextStage)
         {
@@ -260,6 +269,20 @@ namespace Ryujinx.Graphics.Shader.Translation
             NextUsedInputAttributesPerPatch = new HashSet<int>();
             NextUsesFixedFuncAttributes = false;
             MergeOutputUserAttributes(gpPassthrough, -1, Array.Empty<int>());
+        }
+
+        /// <summary>S2A：单独翻译、不知道下一阶段读哪些分量时，当作下一阶段读本阶段写到的每个输出位置的全部 4 个分量——
+        /// 只写了部分分量的位置，其余分量按 Maxwell 缺省 (0, 0, 0, 1) 补写（EmitOutputsInitialization）。位置集合不变（不加 varying）；
+        /// 配上片元后读到的值与按实际片元链接翻译（SetNextStage）逐分量相同</summary>
+        public void S2ANextReadsOwnOutputs()
+        {
+            UInt128 mask = UInt128.Zero;
+            for (int used = UsedOutputAttributes; used != 0; used &= used - 1)
+            {
+                mask |= (UInt128)0xF << (BitOperations.TrailingZeroCount(used) * 4);
+            }
+
+            NextInputAttributesComponents |= mask;
         }
 
         private void MergeOutputUserAttributes(bool gpPassthrough, int mask, IEnumerable<int> perPatch)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# 门禁覆盖：*.sh
+# 门禁覆盖：*.sh tools/ccshim/shim
 # 仓库里的 *.sh（compat/tree 上游原样除外）不许出现「$变量紧跟非 ASCII 字符」（例：美元符 + X + 全角逗号）——bash 5.3（gate-host）在 UTF-8 区域下把全角字符读进变量名，set -u 下直接「未绑定的变量」
 # （10-20 测试设备2 局：dev_run.sh 行 45 DEVNAME… 未绑定）；本机 bash 5.2 不报，只能靠静态检查拦。一律写 ${X}。
 # 10-23 起扫全仓库：macOS 自带 /bin/bash 3.2 在 en_US / zh_CN.UTF-8（终端缺省）下同样报（不开 set -u 时静默展开成乱码），原先只扫 tools / pack / tests 顶层，
@@ -22,6 +22,12 @@ r = sys.argv[1]
 top = set(glob.glob(f'{r}/tools/*.sh') + glob.glob(f'{r}/pack/*.sh') + glob.glob(f'{r}/pack/*/*.sh') + glob.glob(f'{r}/tests/*.sh') + glob.glob(f'{r}/services/*.sh') + glob.glob(f'{r}/services/*/*.sh'))
 auto = set(auto_tests(r))
 ls = subprocess.run(['git', '-C', r, 'ls-files', '-z', '*.sh'], capture_output=True).stdout.decode('utf-8').split('\0')
+# 没后缀、shebang 是 bash 的命令也扫（11-30：tools/ccshim/shim 一处「变量紧跟中文」漏过，只扫 *.sh）
+def bash_cmd(x):
+    if '.' in os.path.basename(x) or x.startswith('compat/tree/') or not os.path.isfile(os.path.join(r, x)) or os.path.islink(os.path.join(r, x)): return False
+    with open(os.path.join(r, x), 'rb') as h: first = h.readline(200)
+    return first.startswith(b'#!') and b'bash' in first
+ls += [x for x in subprocess.run(['git', '-C', r, 'ls-files', '-z'], capture_output=True).stdout.decode('utf-8', 'surrogateescape').split('\0') if x and bash_cmd(x)]
 for f in sorted({os.path.join(r, x) for x in ls if x and not x.startswith('compat/tree/')} | top):
     source = open(f, encoding='utf-8').read()
     for i, message in stdin_violations(source, os.path.relpath(f, r)):

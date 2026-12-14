@@ -1,0 +1,24 @@
+diff --git a/src/Ryujinx.Horizon/Sdk/Audio/Detail/AudioDeviceManager.cs b/src/Ryujinx.Horizon/Sdk/Audio/Detail/AudioDeviceManager.cs
+index 09586f58e188417048951b5bfc42c55c60cb8029..39f83d06a9e687d2a770ebbdfe30982e42bb55d7 100644
+--- a/src/Ryujinx.Horizon/Sdk/Audio/Detail/AudioDeviceManager.cs
++++ b/src/Ryujinx.Horizon/Sdk/Audio/Detail/AudioDeviceManager.cs
+@@ -27,13 +27,16 @@ namespace Ryujinx.Horizon.Sdk.Audio.Detail
+         }
+ 
+         // IUserSessionManager 0：in u32 种类 @0、aruid @8、u64 @0x10，带 pid；回 IUserSession。
+-        //   SDK 的 devmgr::Initialize / CreateProxyContext 只发「种类 2、末字段 0」，别的取值语义不明
++        //   「种类」是客户端库修订号：sdk 的 devmgr::detail::InitializeImpl / CreateProxyContextImpl 都把它写成常量（0400380020056000 sdk 0x2a7118、
++        //   0x2a746c：mov w2, #2），不随调用方变。较早 sdk 的游戏发 1（0400DDB020648000，D-BQ8B / #2049 两位玩家 Mac 0.6.13：开局
++        //   GetDefaultVirtualOutputDevice → 这里报未实现 → 2010-0221 → AbortImpl）；1、2 开同一种会话，会话里各命令照旧按取值严格核对。
++        //   末字段两种修订都发 0；其余取值语义不明，报红
+         [CmifCommand(0)]
+         public Result OpenUserSession(out AudioDeviceManagerUserSession session, uint kind, AppletResourceUserId appletResourceId, ulong reserved, [ClientProcessId] ulong pid)
+         {
+-            if (kind != 2 || reserved != 0)
++            if ((kind != 1 && kind != 2) || reserved != 0)
+             {
+-                throw new NotImplementedException($"auddmg:u IUserSessionManager 0：种类 {kind}、末字段 0x{reserved:X}（SDK 只发种类 2、末字段 0，别的语义不明）");
++                throw new NotImplementedException($"auddmg:u IUserSessionManager 0：种类 {kind}、末字段 0x{reserved:X}（sdk 发修订号 1 或 2、末字段 0，别的语义不明）");
+             }
+ 
+             session = new AudioDeviceManagerUserSession(_registry);

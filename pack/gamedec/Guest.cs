@@ -1,8 +1,12 @@
 // 客体执行环境：游戏 main 映像在 Ryujinx 的 ARMeilleure（compat/tree/src/ARMeilleure，MIT）里按 AArch64 执行，x86-64（Windows 出包机）与 arm64（Mac）都能跑。
-// 只跑一个自包含的解码函数：不起 HLE 内核、不进 nnMain。地址空间（客体虚拟地址）：
-//   映像 IMG（main 代码 / 只读 / 数据 + bss，重定位按 IMG 基址做）、桩页 STUB（每个导入一对「svc #序号; ret」，0 号 = 返回桩）、
-//   栈 STACK、线程局部区 TLS（TPIDRRO_EL0 指它，清零）、堆 HEAP（导入的 malloc 等在这里线性分配，每次调用后按调用前的位置收回）。
-// 导入函数（main 里未定义的符号）只实现解码路径真会调到的那几个 C 运行时函数；调到别的就停下、报出名字，不猜返回值。
+// 只跑自包含的游戏函数（解码器 / GLSLC 编译器）：不起 HLE 内核、不进 nnMain。地址空间（客体虚拟地址）：
+//   映像（各模块代码 / 只读 / 数据 + bss，第一个模块在 IMG，其余依次往后按 1 MB 对齐摆，重定位按各自基址做）、
+//   桩页 STUB（每个宿主实现的函数一对「svc #序号; ret」，0 号保留；页末是调度循环）、
+//   栈 STACK、线程局部区 TLS（TPIDRRO_EL0 指它，清零；SDK 的 errno 在 TLS+0x1d8）、堆 HEAP（导入的 malloc 等在这里分配）。
+// 解码器模式（只装 main）：导入函数只实现解码路径真会调到的那几个 C 运行时函数，堆线性分配、每次调用后按调用前的位置收回。
+// 多模块模式（GLSLC，Program.cs GlslcTool）：按游戏真实的装载顺序（main、subsdk*、sdk）装，符号按这个顺序在各模块的全局符号里找（同动态链接器，先装的先中），
+//   host 里列的名字一律接到宿主实现（分配、互斥、文件、打印……，见 GlslcTool），其余跑游戏模块里的真代码；分配器真回收（free 进按块大小分的空闲表）。
+// 调到没有实现、哪个模块也没定义的函数就停下、报出名字，不猜返回值。
 using ARMeilleure.Memory;
 using Ryujinx.Cpu;
 using Ryujinx.Cpu.Jit;
@@ -20,7 +24,17 @@ namespace S2Arm.GameDec
         readonly ICpuContext _cpu;
         readonly ulong _heapSize;
         readonly List<string> _imports = new() { "<返回>" };
-        ulong _brk = Heap, _loop, _ret;
+        readonly Dictionary<string, int> _idx = new(StringComparer.Ordinal);
+        readonly HashSet<ulong> _sites = new();   // 模块里被原地改成 svc #i 的入口（接管的分配函数）：这里的 svc 也是宿主函数，不是系统调用
+        readonly string[] _names; readonly ulong[] _sizes;
+        public readonly ulong[] Bases;   // 各模块装载基址（第 0 个 = IMG）
+        public readonly Dictionary<string, Action<IExecutionContext>> Host = new(StringComparer.Ordinal);   // 宿主实现（多模块模式由调用方填）；先查它，再查下面 OnSvc 里的 C 运行时实现
+        readonly bool _realFree;
+        readonly IReadOnlyList<(string Name, Nso M)> _mods;
+        readonly ICollection<string> _forward;
+        readonly Dictionary<ulong, Stack<ulong>> _freeList = new();
+        ulong _brk = Heap, _ret;
+        readonly ulong _loop = Stub + StubSize - 16;   // 调度循环：svc #0（交回上次结果、取下一个调用）; blr x16; b 回到 svc #0; ret（收尾跳板）
         string? _fault;
         bool _started;
         volatile bool _quit;
@@ -29,62 +43,151 @@ namespace S2Arm.GameDec
         readonly System.Threading.SemaphoreSlim _go = new(0), _done = new(0);
         public bool Trace;
 
-        public Guest(Nso m, ulong heapSize)
+        public Guest(Nso m, ulong heapSize) : this(new[] { ("main", m) }, heapSize) { }
+
+        // mods：按装载顺序（符号解析顺序）；host：接到宿主实现的符号名（为 null = 解码器模式：只有未定义的导入走桩，定义了的符号用模块自己的）
+        // forward：host 里「可以转回游戏真实现」的名字——桩是 svc #i; br x16，宿主实现先把 x16 摆成返回跳板（= 宿主做完、直接返回），
+        //   要交给游戏自己的实现时把 x16 改成 Real(名字)（参数寄存器与 x30 原样，等于尾调）
+        public Guest(IReadOnlyList<(string Name, Nso M)> mods, ulong heapSize, ICollection<string>? host = null, ICollection<string>? forward = null)
         {
-            _heapSize = heapSize;
-            ulong img = (ulong)m.Image.Length, total = img + StubSize + StackSize + TlsSize + heapSize;
+            _heapSize = heapSize; _realFree = host != null; _mods = mods; _forward = forward ?? Array.Empty<string>();
+            int n = mods.Count; Bases = new ulong[n]; _names = new string[n]; _sizes = new ulong[n];
+            ulong va = Img, imgTotal = 0;
+            for (int k = 0; k < n; k++)
+            {
+                _names[k] = mods[k].Name; _sizes[k] = (ulong)mods[k].M.Image.Length; Bases[k] = va;
+                va = (va + _sizes[k] + 0xF_FFFF) & ~0xF_FFFFul; imgTotal += _sizes[k];
+                if (va > Stub) throw new InvalidOperationException("模块映像太大，摆不进桩页之前的地址空间");
+            }
+            ulong total = imgTotal + StubSize + StackSize + TlsSize + heapSize;
             _backing = new MemoryBlock(total);
             _mm = new MemoryManager(_backing, 1ul << 39);
             ulong pa = 0;
-            foreach (var (va, size) in new[] { (Img, img), (Stub, StubSize), (Stack, (ulong)StackSize), (Tls, TlsSize), (Heap, heapSize) }) { _mm.Map(va, pa, size, MemoryMapFlags.None); pa += size; }
-            var image = (byte[])m.Image.Clone();
-            var idx = new Dictionary<string, int>(StringComparer.Ordinal);
-            foreach (var r in m.Relocs)
+            var maps = new List<(ulong, ulong)>();
+            for (int k = 0; k < n; k++) maps.Add((Bases[k], _sizes[k]));
+            maps.AddRange(new[] { (Stub, StubSize), (Stack, (ulong)StackSize), (Tls, TlsSize), (Heap, heapSize) });
+            foreach (var (at, size) in maps) { _mm.Map(at, pa, size, MemoryMapFlags.None); pa += size; }
+            var images = new byte[n][];
+            for (int k = 0; k < n; k++)
             {
-                ulong v;
-                if (r.Type == Nso.R_RELATIVE) v = Img + (ulong)r.Addend;
-                else if (r.Defined) v = Img + r.Value + (ulong)r.Addend;
-                else
+                var m = mods[k].M; var image = images[k] = (byte[])m.Image.Clone(); ulong b = Bases[k];
+                foreach (var r in m.Relocs)
                 {
-                    if (!idx.TryGetValue(r.Sym, out int i)) { i = _imports.Count; idx[r.Sym] = i; _imports.Add(r.Sym); }
-                    if (i >= (int)(StubSize / 8)) throw new InvalidOperationException("main 的导入符号多于桩页能放的个数");
-                    v = Stub + (ulong)i * 8 + (ulong)r.Addend;
+                    ulong v;
+                    if (r.Type == Nso.R_RELATIVE) v = b + (ulong)r.Addend;
+                    else if (host != null && host.Contains(r.Sym)) v = StubOf(r.Sym) + (ulong)r.Addend;   // 接到宿主实现（定义了也接：同先装的模块抢先定义）
+                    else if (host != null && Find(mods, r.Sym) is ulong at) v = at + (ulong)r.Addend;     // 多模块：按装载顺序找第一个定义它的模块
+                    else if (r.Defined) v = b + r.Value + (ulong)r.Addend;
+                    else v = StubOf(r.Sym) + (ulong)r.Addend;
+                    BitConverter.TryWriteBytes(image.AsSpan((int)r.Off, 8), v);
                 }
-                BitConverter.TryWriteBytes(image.AsSpan((int)r.Off, 8), v);
             }
-            // main 自己定义并按名导出的 C 运行时分配函数（勇者斗恶龙 XI S：malloc / free / calloc / realloc / aligned_alloc 都在 main 里）也接到本工具的堆：
+            // 模块自己定义并按名导出的 C 运行时分配函数（勇者斗恶龙 XI S：malloc / free / calloc / realloc / aligned_alloc 都在 main 里）也接到本工具的堆：
             //   游戏的分配器要 SDK 初始化（nn::init）后才建好，没建好 malloc 直接回空——LZ5_decompress_safe 头一件事 malloc(512 KB)，回空就返回 -1、一个导入都不调。
-            //   Mac 宿主是等 SDK 初始化完再调解码器；这里不起 SDK，入口原地改成 svc #i; ret，走与导入同名函数同一套实现
-            foreach (var name in Taken)
-                if (m.Exports.TryGetValue(name, out ulong at) && !idx.ContainsKey(name))
-                {
-                    int i = _imports.Count; idx[name] = i; _imports.Add(name);
-                    BitConverter.TryWriteBytes(image.AsSpan((int)at, 4), 0xD4000001u | (uint)i << 5);   // svc #i
-                    BitConverter.TryWriteBytes(image.AsSpan((int)at + 4, 4), 0xD65F03C0u);             // ret
-                    TakenAt.Add(name);
-                }
-            _mm.Write(Img, image);
-            var stubs = new byte[_imports.Count * 8 + 16];
-            BitConverter.TryWriteBytes(stubs.AsSpan(_imports.Count * 8), 0xD4000001u);          // 调度循环：svc #0（交回上次结果、取下一个调用）
-            BitConverter.TryWriteBytes(stubs.AsSpan(_imports.Count * 8 + 4), 0xD63F0200u);      // blr x16
-            BitConverter.TryWriteBytes(stubs.AsSpan(_imports.Count * 8 + 8), 0x17FFFFFEu);      // b 回到 svc #0
-            _loop = Stub + (ulong)_imports.Count * 8;
-            for (int i = 1; i < _imports.Count; i++)
-            {
-                BitConverter.TryWriteBytes(stubs.AsSpan(i * 8), 0xD4000001u | (uint)i << 5);   // svc #i
-                BitConverter.TryWriteBytes(stubs.AsSpan(i * 8 + 4), 0xD65F03C0u);             // ret
-            }
+            //   Mac 宿主是等 SDK 初始化完再调解码器；这里不起 SDK，入口原地改成 svc #i; ret，走与导入同名函数同一套实现（模块内部直接 bl 过去的调用也接住）
+            for (int k = 0; k < n; k++)
+                foreach (var name in Taken)
+                    if (mods[k].M.Exports.TryGetValue(name, out ulong at))
+                    {
+                        int i = Index(name);
+                        BitConverter.TryWriteBytes(images[k].AsSpan((int)at, 4), 0xD4000001u | (uint)i << 5);   // svc #i
+                        BitConverter.TryWriteBytes(images[k].AsSpan((int)at + 4, 4), 0xD65F03C0u);             // ret
+                        _sites.Add(Bases[k] + at);
+                        TakenAt.Add(k == 0 && n == 1 ? name : $"{_names[k]}:{name}");
+                    }
+            for (int k = 0; k < n; k++) _mm.Write(Bases[k], images[k]);
+            var stubs = new byte[StubSize];
+            for (int i = 1; i < _imports.Count; i++) StubWrite(stubs, i, _forward.Contains(_imports[i]));
+            int L = (int)(_loop - Stub);
+            BitConverter.TryWriteBytes(stubs.AsSpan(L), 0xD4000001u);          // svc #0
+            BitConverter.TryWriteBytes(stubs.AsSpan(L + 4), 0xD63F0200u);      // blr x16
+            BitConverter.TryWriteBytes(stubs.AsSpan(L + 8), 0x17FFFFFEu);      // b 回到 svc #0
+            BitConverter.TryWriteBytes(stubs.AsSpan(L + 12), 0xD65F03C0u);     // ret（收尾跳板）
             _mm.Write(Stub, stubs);
             _cpu = new JitEngine(new TickSource(19_200_000)).CreateCpuContext(_mm, true);
         }
 
+        static ulong? Find(IReadOnlyList<(string Name, Nso M)> mods, string sym)
+        {
+            ulong b = Img;
+            foreach (var (_, m) in mods)
+            {
+                if (m.Globals.TryGetValue(sym, out ulong v)) return b + v;
+                b = (b + (ulong)m.Image.Length + 0xF_FFFF) & ~0xF_FFFFul;
+            }
+            return null;
+        }
+        int Index(string name)
+        {
+            if (_idx.TryGetValue(name, out int i)) return i;
+            i = _imports.Count; _idx[name] = i; _imports.Add(name);
+            if ((ulong)i * 8 + 8 > StubSize - 16) throw new InvalidOperationException("宿主函数多于桩页能放的个数");
+            return i;
+        }
+        ulong StubOf(string name) => Stub + (ulong)Index(name) * 8;
+        static void StubWrite(Span<byte> page, int i, bool fwd = false)
+        {
+            BitConverter.TryWriteBytes(page[(i * 8)..], 0xD4000001u | (uint)i << 5);           // svc #i
+            BitConverter.TryWriteBytes(page[(i * 8 + 4)..], fwd ? 0xD61F0200u : 0xD65F03C0u);  // br x16（可转回游戏实现）/ ret
+        }
+        // 游戏模块里这个名字的真实现（按装载顺序第一个定义它的模块），没有 → 0
+        public ulong Real(string name) => Find(_mods, name) ?? 0;
+        public ulong RetPad => _loop + 12;
+        // 宿主函数的客体地址（给客体当回调用，例如 glslcSetAllocator 的三个分配回调）：没有就现加一个桩
+        public ulong HostFn(string name)
+        {
+            bool fresh = !_idx.ContainsKey(name); int i = Index(name);
+            if (fresh) { var t = new byte[(i + 1) * 8]; StubWrite(t, i); _mm.Write(Stub + (ulong)i * 8, t.AsSpan(i * 8, 8)); }
+            return Stub + (ulong)i * 8;
+        }
+        // 客体地址 → 「模块+偏移」（报错用）
+        public string Where(ulong a)
+        {
+            for (int k = 0; k < Bases.Length; k++) if (a >= Bases[k] && a < Bases[k] + _sizes[k]) return $"{_names[k]}+{a - Bases[k]:x}";
+            return $"{a:x}";
+        }
+
         public int Imports => _imports.Count - 1;
         static readonly string[] Taken = { "malloc", "free", "calloc", "realloc", "aligned_alloc", "memalign", "_Znwm", "_Znam", "_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdaPvm" };
+        public static readonly string[] AllocNames = { "malloc", "free", "calloc", "realloc", "aligned_alloc", "memalign", "_Znwm", "_Znam", "_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdaPvm",
+            "_ZnwmRKSt9nothrow_t", "_ZnamRKSt9nothrow_t", "_ZdlPvRKSt9nothrow_t", "_ZdaPvRKSt9nothrow_t", "_ZnwmSt11align_val_t", "_ZnamSt11align_val_t", "_ZdlPvSt11align_val_t", "_ZdaPvSt11align_val_t" };
         public readonly List<string> TakenAt = new();   // main 里被接管的分配函数（导出名）
         public void Write(ulong va, ReadOnlySpan<byte> data) => _mm.Write(va, data);
         public void Read(ulong va, Span<byte> data) => _mm.Read(va, data);
+        public uint ReadU32(ulong va) { var t = new byte[4]; _mm.Read(va, t); return BitConverter.ToUInt32(t, 0); }
+        public ulong ReadU64(ulong va) { var t = new byte[8]; _mm.Read(va, t); return BitConverter.ToUInt64(t, 0); }
+        public string ReadCString(ulong va, int max) { var t = new List<byte>(); var c = new byte[1]; for (int i = 0; i < max; i++) { _mm.Read(va + (ulong)i, c); if (c[0] == 0) break; t.Add(c[0]); } return System.Text.Encoding.UTF8.GetString(t.ToArray()); }
         public ulong Mark => _brk;
         public void Release(ulong mark) => _brk = mark;
+        // 多模块模式的分配：块前 16 字节记 {块类大小, 块起点}；块类 = 2 的幂（≥ 32），大于 1 MB 的按 64 KB 取整；free 进该块类的空闲表，下次同类先复用。
+        //   分配器只决定东西放在哪，不改编译器输出字节（同 runtime/src/glslc_tool.c 换成宿主分配器的道理）；复用的块不清零（calloc 自己清）
+        public ulong Malloc(ulong n, ulong align = 16)
+        {
+            if (!_realFree) return Alloc(Math.Max(n, 1), Math.Max(align, 16));
+            align = Math.Max(align, 16); ulong need = Math.Max(n, 1) + align + 16, cls;
+            if (need <= 1 << 20) { cls = 32; while (cls < need) cls <<= 1; } else cls = (need + 0xFFFF) & ~0xFFFFul;
+            ulong raw = _freeList.TryGetValue(cls, out var st) && st.Count > 0 ? st.Pop() : Alloc(cls, 16);
+            ulong p = (raw + 16 + align - 1) & ~(align - 1);
+            var h = new byte[16]; BitConverter.TryWriteBytes(h.AsSpan(0), cls); BitConverter.TryWriteBytes(h.AsSpan(8), raw); _mm.Write(p - 16, h);
+            return p;
+        }
+        (ulong Cls, ulong Raw) Head(ulong p) { var h = new byte[16]; _mm.Read(p - 16, h); return (BitConverter.ToUInt64(h, 0), BitConverter.ToUInt64(h, 8)); }
+        public void Free(ulong p)
+        {
+            if (!_realFree || p == 0) return;
+            var (cls, raw) = Head(p);
+            if (raw < Heap || raw + cls > _brk || p <= raw || p > raw + cls) throw new InvalidOperationException($"free({p:x})：不是本工具分配的块");
+            if (!_freeList.TryGetValue(cls, out var st)) _freeList[cls] = st = new Stack<ulong>();
+            st.Push(raw);
+        }
+        public ulong Realloc(ulong p, ulong n)
+        {
+            if (!_realFree) { ulong q0 = Alloc(Math.Max(n, 1)); if (p != 0) Copy(q0, p, Math.Min(n, _brk - p)); return q0; }
+            if (p == 0) return Malloc(n);
+            var (cls, raw) = Head(p); ulong usable = raw + cls - p;
+            if (n <= usable) return p;
+            ulong q = Malloc(n); Copy(q, p, Math.Min(n, usable)); Free(p); return q;
+        }
         public ulong Alloc(ulong n, ulong align = 16)
         {
             ulong a = (_brk + align - 1) & ~(align - 1);
@@ -118,7 +221,7 @@ namespace S2Arm.GameDec
             if (_started) { _ret = ctx.GetX(0); _done.Release(); }
             _started = true;
             if (!_quit) _go.Wait();
-            if (_quit) { ctx.StopRunning(); ctx.SetX(16, Stub + 12); return; }   // 收尾：停止运行，blr 到一条 ret 桩（1 号导入桩的 ret），执行循环在下一个回跳处退出
+            if (_quit) { ctx.StopRunning(); ctx.SetX(16, _loop + 12); return; }   // 收尾：停止运行，blr 到调度循环末的 ret 跳板，执行循环在下一个回跳处退出
             var (fn, args) = _job;
             int stackArgs = Math.Max(0, args.Length - 8);
             ulong sp = (Stack + StackSize - 0x100 - (ulong)stackArgs * 8) & ~0xFul;
@@ -130,31 +233,36 @@ namespace S2Arm.GameDec
 
         // 出错：这次调用判失败（_fault），客体栈与寄存器重摆、跳回调度循环（x30 = 循环入口，桩里的 ret 回去）
         void Stop(IExecutionContext ctx, string why) { _fault ??= why; ctx.SetX(30, _loop); ctx.SetX(0, 0); }
-        void OnBreak(IExecutionContext ctx, ulong address, int imm) => Fatal($"客体执行到断点 brk #{imm}（main+{address - Img:x}）");
-        void OnUndefined(IExecutionContext ctx, ulong address, int opcode) => Fatal($"客体执行到未定义指令 {opcode:x8}（main+{address - Img:x}）");
-        void Fatal(string why) { _fault ??= why; _done.Release(); System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite); }   // 断点 / 未定义指令后没法安全接着跑：交回失败，执行线程就此停住
+        void OnBreak(IExecutionContext ctx, ulong address, int imm) => Fatal($"客体执行到断点 brk #{imm}（{Where(address)}）");
+        void OnUndefined(IExecutionContext ctx, ulong address, int opcode) => Fatal($"客体执行到未定义指令 {opcode:x8}（{Where(address)}）");
+        bool _wedged;   // 执行线程停在 Fatal 里了：收尾不再等它（#854）
+        void Fatal(string why) { _fault ??= why; _wedged = true; _done.Release(); System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite); }   // 断点 / 未定义指令后没法安全接着跑：交回失败，执行线程就此停住
 
         void OnSvc(IExecutionContext ctx, ulong address, int imm)
         {
-            if (imm == 0) { Dispatch(ctx); return; }   // 调度循环
-            if (imm >= _imports.Count) { Stop(ctx, $"客体执行了 svc #{imm:x}（main+{address - Img:x}）：游戏代码在调系统服务，解码路径不该走到"); return; }
+            bool stub = address >= Stub && address < Stub + StubSize;
+            if (imm == 0 && stub) { Dispatch(ctx); return; }   // 调度循环
+            if (!stub && !_sites.Contains(address) || imm == 0 || imm >= _imports.Count) { Stop(ctx, $"客体执行了 svc #{imm:x}（{Where(address)}）：游戏代码在调系统服务，本工具不起系统服务"); return; }
             string name = _imports[imm];
-            if (Trace) Console.Error.WriteLine($"  导入 {name}(x0={ctx.GetX(0):x}, x1={ctx.GetX(1):x}, x2={ctx.GetX(2):x}) 自 x30={ctx.GetX(30) - Img:x}");
+            if (Trace) Console.Error.WriteLine($"  导入 {name}(x0={ctx.GetX(0):x}, x1={ctx.GetX(1):x}, x2={ctx.GetX(2):x}) 自 x30={Where(ctx.GetX(30))}");
             ulong a0 = ctx.GetX(0), a1 = ctx.GetX(1), a2 = ctx.GetX(2);
             try
             {
+                if (Host.TryGetValue(name, out var h)) { if (_forward.Contains(name)) ctx.SetX(16, RetPad); h(ctx); return; }
                 switch (name)
                 {
                     case "memcpy": case "memmove": Copy(a0, a1, a2); break;   // x0 原样返回
                     case "memset": Fill(a0, (byte)a1, a2); break;
                     case "memcmp": ctx.SetX(0, (ulong)(long)Compare(a0, a1, a2)); break;
                     case "strlen": ctx.SetX(0, Strlen(a0)); break;
-                    case "malloc": case "_Znwm": case "_Znam": ctx.SetX(0, Alloc(Math.Max(a0, 1))); break;
-                    case "calloc": { ulong n = Math.Max(a0 * a1, 1); ulong p = Alloc(n); Fill(p, 0, n); ctx.SetX(0, p); break; }
-                    case "aligned_alloc": case "memalign": ctx.SetX(0, Alloc(Math.Max(a1, 1), Math.Max(a0, 16))); break;
-                    case "realloc": { ulong p = Alloc(Math.Max(a1, 1)); if (a0 != 0) Copy(p, a0, Math.Min(a1, _brk - a0)); ctx.SetX(0, p); break; }
-                    case "free": case "_ZdlPv": case "_ZdaPv": case "_ZdlPvm": case "_ZdaPvm": break;   // 线性堆：调用结束整体收回
-                    default: Stop(ctx, $"解码路径调到了未实现的导入函数 {name}（main 里没定义；本工具只实现 C 运行时的内存函数）"); break;
+                    case "malloc": case "_Znwm": case "_Znam": case "_ZnwmRKSt9nothrow_t": case "_ZnamRKSt9nothrow_t": ctx.SetX(0, Malloc(a0)); break;
+                    case "_ZnwmSt11align_val_t": case "_ZnamSt11align_val_t": ctx.SetX(0, Malloc(a0, a1)); break;
+                    case "calloc": { ulong n = Math.Max(a0 * a1, 1); ulong p = Malloc(n); Fill(p, 0, n); ctx.SetX(0, p); break; }
+                    case "aligned_alloc": case "memalign": ctx.SetX(0, Malloc(a1, a0)); break;
+                    case "realloc": ctx.SetX(0, Realloc(a0, a1)); break;
+                    case "free": case "_ZdlPv": case "_ZdaPv": case "_ZdlPvm": case "_ZdaPvm": case "_ZdlPvRKSt9nothrow_t": case "_ZdaPvRKSt9nothrow_t":
+                    case "_ZdlPvSt11align_val_t": case "_ZdaPvSt11align_val_t": Free(a0); break;   // 解码器模式：线性堆，调用结束整体收回（Free 不动）
+                    default: Stop(ctx, $"调到了未实现的导入函数 {name}（自 {Where(ctx.GetX(30))}；装的模块里都没定义，本工具也没实现）"); break;
                 }
             }
             catch (Exception e) { Stop(ctx, $"导入函数 {name} 出错：{e.Message}"); }
@@ -169,7 +277,7 @@ namespace S2Arm.GameDec
         //   不收的话 Windows 上进程解完不退（11-05 Windows 出包机：LZ5 对照 0.8 秒解完，进程挂到被杀；后台线程停在客体里，翻译器的线程还在）
         public void Dispose()
         {
-            if (_worker == null) return;
+            if (_worker == null || _wedged) return;   // 停住的执行线程等不回来：不白等 10 秒，翻译器交给进程退出（Program.Main 出错即 Environment.Exit）
             _quit = true; _go.Release();
             if (!_worker.Join(10_000)) return;   // 客体卡在别处退不出来：不释放仍在用的翻译器，交给进程退出
             _cpu.Dispose(); _backing.Dispose();

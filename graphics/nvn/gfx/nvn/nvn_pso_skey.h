@@ -27,6 +27,32 @@ static inline int pso_dual_source(const pso_key *k, int merged) {
     const blend_st *b = &k->blend[0];
     return pso_blend_src1(b->src_rgb) || pso_blend_src1(b->dst_rgb) || pso_blend_src1(b->src_a) || pso_blend_src1(b->dst_a);
 }
+// 附件 0 双源混合、同时还有别的颜色附件（D-94H2 / #2049：0400DDB020648000 角色外观界面 c0 + c2）：游戏这么用、NVN 不拦，Metal 的管线校验
+//   直接中止进程（"Dual source blending is used in combination with multiple render targets"）。这种管线的附件 0 走可编程混合（pso_pb_want），不用 Metal 的双源
+static inline int pso_dual_mrt(const pso_key *k, int merged) {
+    if (!pso_dual_source(k, merged)) return 0;
+    for (int i = 1; i < 8; i++) if (k->cfmt[i]) return 1;
+    return 0;
+}
+
+// Programmable blending (#674; also every target with an NVN advanced blend mode, any non-integer format): Maxwell's SET_BLEND_FLOAT_OPTION.ZERO_TIMES_ANYTHING_IS_ZERO, which the NVN driver sets at init, makes every factor × colour product in the blender 0 when
+//   either factor is 0 (0 × NaN / ±Inf = 0); Metal's fixed-function blender follows IEEE (0 × NaN = NaN). The targets a pipeline wants blended by the fragment shader instead: floating-point,
+//   blending on, some channel written; not on a merged pass (lmap) or a multisampled one. The shader side (graphics/dsx/gal_colorround.c) gives each float4 output n a function constant
+//   s2a_pb<n>_c (GAL_PB_FC0 + n) that turns on reading the target and blending from the state in slot 27; nvn_mtl.m pso_pb_eff narrows this to what the fragment shader can do
+static inline int pso_pb_fmt(uint32_t f) { return f == 25 || f == 65 || f == 115 || f == 92 || f == 55 || f == 105 || f == 125; }   // MTLPixelFormat R16 / RG16 / RGBA16Float, RG11B10Float, R32 / RG32 / RGBA32Float
+static inline uint32_t pso_pb_want(const pso_key *k, int merged) {
+    if (merged || k->samples > 1) return 0;
+    uint32_t m = 0;
+    for (int i = 0; i < 8; i++) if (k->cfmt[i] && (k->blend_en >> i & 1) && (k->chmask >> (4 * i) & 15u) && (pso_pb_fmt(k->cfmt[i]) || k->blend[i].adv_mode)) m |= 1u << i;
+    if (pso_dual_mrt(k, merged) && (k->chmask & 15u)) m |= 1u;   // 双源 + 多目标：Metal 建不出（见 pso_dual_mrt），附件 0 改在片元里混合（第二源 = 输出 1，任何非整数格式都读得回）
+    return m;
+}
+// NVN advanced blend (blend_st.adv_mode): computed in the fragment shader on any colour format it reads back as float (the framebuffer fetch gives normalized formats as [0, 1])
+static inline uint32_t pso_pb_adv_mask(const pso_key *k) {
+    uint32_t m = 0;
+    for (int i = 0; i < 8; i++) if (k->cfmt[i] && (k->blend_en >> i & 1) && k->blend[i].adv_mode) m |= 1u << i;
+    return m;
+}
 
 typedef struct {
     uint8_t kind, fbmask;
@@ -34,17 +60,40 @@ typedef struct {
 } pso_fz_desc;
 
 typedef struct { char vs[24], fs[24]; uint8_t vs_stage, fs_stage, merged, fz; pso_fz_desc fz_desc; pso_key k; } pso_skey;
+// 清单行的格式核对（D-HA7S：一份外部公开种子的 R 行，按本仓布局解出来颜色附件 0 是 Depth32Float——Metal 建这种管线不返回错误，直接断言中止进程）：
+//   颜色槽里不能是深度 / 模板格式，深度槽只能是深度格式，模板槽只能是带模板的格式。返回 0 = 能建；否则是第一处不合法的说明（预热丢掉这一行、计数）。
+//   只认 Metal 会当场中止的这几种，别的照旧交给 Metal 报错（建失败走原路）。MTLPixelFormat 原值：Depth16Unorm 250、Depth32Float 252、Stencil8 253、
+//   Depth24Unorm_Stencil8 255、Depth32Float_Stencil8 260、X32_Stencil8 261、X24_Stencil8 262。出包合种子（pso_seed.py）用同一判据：
+//   pso_layout_gen.m 把这两张表导出进 pso_layout.json（depth_formats / stencil_formats）。纯函数，t_nvn_warm_fmt 直接测
+static inline int pso_pf_depth(uint32_t f) { return f == 250 || f == 252 || f == 255 || f == 260; }
+static inline int pso_pf_stencil(uint32_t f) { return f == 253 || f == 255 || (f >= 260 && f <= 262); }
+static inline const char *pso_key_fmt_bad(const pso_key *k) {
+    for (int i = 0; i < 8; i++) if (pso_pf_depth(k->cfmt[i]) || pso_pf_stencil(k->cfmt[i])) return "a colour attachment has a depth / stencil format";
+    if (k->dfmt && !pso_pf_depth(k->dfmt)) return "the depth attachment has a non-depth format";
+    if (k->sfmt && !pso_pf_stencil(k->sfmt)) return "the stencil attachment has a non-stencil format";
+    return 0;
+}
 
+// 12-10：vs_stage 最高位 = 顶点着色器用的是图层入口（entry_layer：几何着色器只写图层时 nvn_mtl.m prog_fold_gs 换上的那一版）。图层版的管线描述
+//   与同键的普通版不同（顶点函数换了、带输入图元类），键里不分就记成同一行：预热 / 出包预建按普通版建、归档里没有图层版，玩家首遇现编（真机 xse 首开
+//   第 213 帧一条 1092.8 ms）。键长与十六进制格式不变；旧种子没有这一位，照旧当普通版建。哪个着色器是图层版由引用方给 PSO_SKEY_VS_LAYER（宿主读 lay_ent）
+#define PSO_SKEY_LAYER 0x80u
+#ifndef PSO_SKEY_VS_LAYER
+#define PSO_SKEY_VS_LAYER(vs) 0
+#endif
+#ifdef __OBJC__
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
     out->k.vs = out->k.fs = out->k.fsfn = NULL;
-    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)vs->stage; }
+    if (vs) { memcpy(out->vs, vs->key, sizeof out->vs); out->vs_stage = (uint8_t)(vs->stage | (PSO_SKEY_VS_LAYER(vs) ? PSO_SKEY_LAYER : 0)); }
     if (fs) { memcpy(out->fs, fs->key, sizeof out->fs); out->fs_stage = (uint8_t)fs->stage; }
     out->merged = merged != 0;
     out->fz = k->fsfn != NULL;
     if (fz) memcpy(&out->fz_desc, fz, sizeof out->fz_desc);
 }
+
+#endif
 
 static inline void pso_skey_hex(const pso_skey *key, char *out) {
     static const char hex[] = "0123456789abcdef";

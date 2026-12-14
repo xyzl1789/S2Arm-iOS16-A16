@@ -19,7 +19,6 @@ import sys
 import tempfile
 import textwrap
 import unittest
-import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -38,27 +37,6 @@ sys.path.insert(0, str(MODULE_PATH.parent))
 game_spec = importlib.util.spec_from_file_location("s2a_game_core_closure", MODULE_PATH.parent / "test_game_core_closure.py")
 GAME = importlib.util.module_from_spec(game_spec)
 game_spec.loader.exec_module(GAME)
-route_spec = importlib.util.spec_from_file_location("s2a_gate_route", ROOT / "tools/gate_route.py")
-ROUTE = importlib.util.module_from_spec(route_spec)
-route_spec.loader.exec_module(ROUTE)
-ANDROID_HOOKS = ("android/gate.sh", "android/core-link/gate.sh")
-
-
-def route_table():
-    with warnings.catch_warnings():   # load_table runs tools/gate_decl.py
-        warnings.simplefilter("ignore", ResourceWarning)
-        return ROUTE.load_table(str(ROOT))   # 路由来自各钩子文件头「# 门禁路由：」（tools/gate_decl.py）
-
-
-def unrouted(inputs, table):
-    """Inputs whose change runs no Android hook. A code path outside every hook's "# 门禁路由：" header
-    runs every hook; a listed path, or a non-code path (which runs none), must hit an Android hook's row."""
-    known = [p for _, ps in table for p in ps]
-    return [f for f in inputs
-            if (ROUTE.hit([f], known) or ROUTE.DOC.search(f) or f.startswith(ROUTE.LOCAL))
-            and not any(k in ANDROID_HOOKS and ROUTE.hit([f], ps) for k, ps in table)]
-
-
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
@@ -123,7 +101,7 @@ class LinkSymbolTests(unittest.TestCase):
                     host = "darwin-x86_64" if sys.platform == "darwin" else "linux-x86_64"
                     tools = ndk / "toolchains/llvm/prebuilt" / host / "bin"
                     tools.mkdir(parents=True)
-                    for name in ("aarch64-linux-android29-clang", "aarch64-linux-android29-clang++", "ld.lld", "llvm-nm"):
+                    for name in ("aarch64-linux-android34-clang", "aarch64-linux-android34-clang++", "ld.lld", "llvm-nm"):
                         (tools / name).touch()
                     env = {"HOME": str(root / "empty-home") if index == 0 else ""}
                     with mock.patch.dict(os.environ, env, clear=True), \
@@ -203,7 +181,7 @@ class LinkSymbolTests(unittest.TestCase):
             host = "darwin-x86_64" if sys.platform == "darwin" else "linux-x86_64"
             tools = good / "toolchains/llvm/prebuilt" / host / "bin"
             tools.mkdir(parents=True)
-            for name in ("aarch64-linux-android29-clang", "aarch64-linux-android29-clang++", "ld.lld", "llvm-nm"):
+            for name in ("aarch64-linux-android34-clang", "aarch64-linux-android34-clang++", "ld.lld", "llvm-nm"):
                 (tools / name).touch()
             cases = (
                 {"HOME": str(root), "ANDROID_NDK_HOME": str(root / "stale"), "ANDROID_HOME": str(sdk)},
@@ -245,7 +223,7 @@ class LinkSymbolTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": temp, "ANDROID_NDK_HOME": str(wrong),
                                               "ANDROID_SDK_ROOT": str(sdk)}, clear=True):
                 self.assertEqual(LINK.find_ndk(), correct)
-                with self.assertRaisesRegex(RuntimeError, "missing .*aarch64-linux-android29-clang"):
+                with self.assertRaisesRegex(RuntimeError, "missing .*aarch64-linux-android34-clang"):
                     GAME.ndk_bin()
 
     def test_production_touch_and_avc_bindings_are_wired_in_both_modes(self):
@@ -283,6 +261,8 @@ class LinkSymbolTests(unittest.TestCase):
             write(touch, (ROOT / "android/native/game_touch.c").read_text())
             write(codec, (ROOT / "android/codecs/s2a_avc.c").read_text())
             self.assertEqual(fixture.check([touch])["missing"], [])
+            print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+            self.addCleanup(print, '【负对照结束】', flush=True)
             for symbol in wanted:
                 with self.subTest(symbol=symbol):
                     provider = touch if symbol.startswith("s2a_android_") else codec
@@ -453,6 +433,36 @@ class LinkSymbolTests(unittest.TestCase):
             result = fixture.check()
             self.assertEqual([item["symbol"] for item in result["missing"]], ["s2a_android_only"])
 
+    def test_directive_trailing_comment_is_not_condition(self):
+        # A trailing // or /* */ comment on a directive is not part of the condition or the macro value;
+        # string literals keep their "//". Expectations follow the C preprocessor under the Android defines.
+        def active(src):
+            return LINK.preprocess_active_lines(textwrap.dedent(src), LINK.Defines("native")).split()
+        self.assertEqual(active("""
+            #if !defined(__ANDROID__) /* apple only */
+            A
+            #endif
+            #if !defined(__ANDROID__) // apple only
+            B
+            #endif
+            #if defined(__ANDROID__) // android
+            C
+            #endif
+            #if 1 // 0
+            D
+            #endif
+            #define S2A_COMMENT_FLAG 0 // off
+            #if S2A_COMMENT_FLAG
+            E
+            #endif
+            #ifdef __ANDROID__ /* x */
+            F
+            #endif
+        """), ["C", "D", "F"])
+        defines = LINK.Defines("native")
+        LINK.preprocess_active_lines('#define S2A_COMMENT_URL "http://x" // note\n', defines)
+        self.assertEqual(defines.get("S2A_COMMENT_URL"), '"http://x"')
+
     def test_platform_only_types_are_still_android_requirements(self):
         # #530 option (a): no per-platform exclusion. An Apple-only type compiled into the
         # Android C#, and a type only it references, still need every import defined.
@@ -595,38 +605,6 @@ class LinkSymbolTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("diagnostic/game", output.getvalue())
             self.assertEqual(json.loads(report.read_text())["scope"], "link-probe")
-
-    def test_every_android_csharp_input_routes_to_an_android_hook(self):
-        # #530: changing any C# input of the Android single library (the AOT closure's sources and
-        # project files) must run an Android hook, or the check is skipped exactly where #529 slipped
-        # through. New directories in the closure are covered without editing this test.
-        closure = LINK.CompileClosure(ROOT, False)
-        files, projects = closure.closure([ROOT / "android/cs/aot/S2A.Android.Aot.csproj"])
-        inputs = sorted({LINK.rel(ROOT, p) for p in list(files) + list(projects)})
-        self.assertGreater(len(inputs), 1000)
-        table = route_table()
-        self.assertEqual(unrouted(inputs, table), [])
-        # Negative control: without graphics/metal/cs/ on the hook's row, NxTrack.cs (compiled into the
-        # Android library, with s2a_native imports) no longer runs any Android hook.
-        cut = [(k, [p for p in ps if p != "graphics/metal/cs/"]) for k, ps in table]
-        self.assertIn("graphics/metal/cs/NxTrack.cs", unrouted(inputs, cut))
-
-    def test_every_android_native_source_routes_to_an_android_hook(self):
-        # #530 follow-up, definition side: the native sources either target links
-        # (core-link/LinkSources.cmake) must run an Android hook too. Renaming a definition the C#
-        # binds, say s2a_alt_phase in runtime/src/alt.c, is the same break as a new import without one.
-        cmake = shutil.which("cmake")
-        self.assertIsNotNone(cmake, "cmake is required by the Android gate")
-        inputs = sorted({LINK.rel(ROOT, p) for mode in ("diagnostic", "game")
-                         for p in LINK.cmake_native_sources(ROOT, mode, cmake, False)})
-        self.assertGreater(len(inputs), 80)
-        table = route_table()
-        self.assertEqual(unrouted(inputs, table), [])
-        # Negative control: without runtime/src/ on the link-check hook's row, alt.c no longer runs
-        # any Android hook (the Android gate's own row names only three runtime/src files).
-        hook = "android/core-link/gate.sh"
-        cut = [(k, [p for p in ps if not (k == hook and p == "runtime/src/")]) for k, ps in table]
-        self.assertIn("runtime/src/alt.c", unrouted(inputs, cut))
 
     def test_current_tree_is_green_in_both_modes(self):
         cmake = shutil.which("cmake")

@@ -31,13 +31,14 @@ W=
 KND=$(mktemp -d "${TMPDIR:-/tmp}/s2a_seed.XXXXXX") || { echo "【红】$G 建不了跑局知识快照的临时目录"; exit 1; }
 trap 'rm -rf "$KND"' EXIT
 "$PY" "$R/graphics/tools/direct/run_knowledge.py" "$KND/t" "$CUR" > "$KND/log" 2>&1 || soft "跑局知识快照出不来（graphics/tools/direct/run_knowledge.py：$(tail -1 "$KND/log" | cut -c1-200)）"
+"$PY" "$R/graphics/tools/direct/pso_seed.py" --m-rows "$KND/t/m.tsv" "$CUR" >> "$KND/log" 2>&1 || { : > "$KND/t/m.tsv"; echo "【黄】$G 网格行取不出来，这次种子表不带（$(tail -1 "$KND/log" | cut -c1-200)）"; }
 KT=$(stage_files_key direct_seed "$R") || exit 1   # 生成代码键：pack/stage_inputs/direct_seed.tsv「入」的文件（pso_seed.py、管线键布局、本脚本）
-K=$(printf '%s\n%s\n%s\n' "$(cat "$CUR/.stage_direct" 2> /dev/null)" "$(shasum -a 256 < "$KND/t/seen.tsv" | cut -c1-64)" "$KT" | shasum -a 256 | cut -c1-16)
+K=$(printf '%s\n%s\n%s\n' "$(cat "$CUR/.stage_direct" 2> /dev/null)" "$(cat "$KND/t/seen.tsv" "$KND/t/m.tsv" | shasum -a 256 | cut -c1-64)" "$KT" | shasum -a 256 | cut -c1-16)
 KB=$K; K=$(stage_deps_key "$CUR" direct_seed "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" direct_seed "$K" && { echo "🟢 $G 现行已是管线种子表 ${K}，跳过"; exit 0; }
 TAG=$(root_tag "$G" "sd-${K:0:8}"); W=$(root_begin "$G" "$TAG") || exit 1
 SK=$("$PY" "$R/graphics/tools/direct/pso_layout.py" skey-size) || soft "量不出管线键字节数（graphics/tools/direct/pso_layout.py）"
-rm -rf "$W/knowledge/seed"; mkdir -p "$W/knowledge/seed" && cp "$KND/t/seen.tsv" "$W/knowledge/seed/seen.tsv" || { echo "【红】$G 跑局知识快照拷不进工作根"; root_abort "$G" "$TAG"; exit 1; }
+rm -rf "$W/knowledge/seed"; mkdir -p "$W/knowledge/seed" && cp "$KND/t/seen.tsv" "$KND/t/m.tsv" "$W/knowledge/seed/" || { echo "【红】$G 跑局知识快照拷不进工作根"; root_abort "$G" "$TAG"; exit 1; }
 D=$W/shaders/direct
 # pso_seed.py 的第三个参数（着色器表）只为调用口径保留、不读
 GEN=$("$PY" "$R/graphics/tools/direct/pso_seed.py" "$D/pso_manifest.tsv" "$D/keys.tsv" "$D/shader_map.tsv" "$SK" "$W/knowledge/seed/seen.tsv" 2>&1) || soft "pso_seed.py 失败：$(tail -1 <<< "$GEN" | cut -c1-200)"

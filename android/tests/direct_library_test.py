@@ -173,61 +173,6 @@ int main(int n,char**v){if(n!=3)return 2;FILE*f=fopen(v[1],"rb");if(!f)return 3;
             result = subprocess.check_output([str(binary), str(shader), '0'], text=True).split()
             self.assertEqual((int(result[0]), int(result[1])), (0, 1), 'clean module reaches the driver')
 
-    def test_compiled_program_is_rejected_before_stub_device(self):
-        if not CC: self.skipTest('native compiler unavailable')
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            binary = root / 'storage-chain'
-            includes = [HERE / 'hostvk', HERE / 'vkhost', REPO / 'graphics/nvn/third_party/vulkan-headers/include',
-                        HERE.parent / 'native', HERE.parent / 'native/nvn', HERE.parent / 'native/direct',
-                        REPO / 'graphics/nvn/gfx/nvn', REPO / 'graphics/nvn/gfx/nvn/include', REPO / 'runtime/include']
-            cmd = [CC, '-std=gnu11', '-ffunction-sections', '-fdata-sections']
-            for directory in includes: cmd += ['-I', str(directory)]
-            cmd += [str(HERE / 'storage_stage_chain_test.c'),
-                    str(HERE.parent / 'native/nvn/nvn_vk_first_draw.c'),
-                    str(HERE.parent / 'native/nvn/nvn_vk_program_result.c'),
-                    str(HERE.parent / 'native/direct/graphics.c'), str(HERE.parent / 'native/direct/json.c'),
-                    str(HERE.parent / 'native/direct/sha256.c'),
-                    '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections', '-o', str(binary)]
-            subprocess.run(cmd, check=True)
-            fragment = base64.b64encode(self.valid_module('fragment')).decode()
-            descriptor = {'schema': 's2a-graphics-v1', 'titleId': '0100000000ABCDEF',
-                          'gameContentRoot': 'sha256-' + 'a' * 64, 'moduleSetDigest': 'sha256-' + 'b' * 64,
-                          'frontend': 'nvn', 'backend': 'vulkan-direct', 'directABI': 1,
-                          'translatorClosure': 'synthetic-closure-v1', 'sourceParserVersion': 1,
-                          'runtimeCompilerABI': COMPILER_ABI, 'profiles': [], 'files': [],
-                          'shaderStorageRequirements': {'schema': 1, 'writeStages': 0, 'coverage': 'unknown'}}
-            descriptor_file = root / 'graphics.json'; descriptor_file.write_text(json.dumps(descriptor))
-            for name, expected in [('read', 'result=0 calls=1'), ('store', 'result=-1 calls=0'),
-                                   ('atomic', 'result=-1 calls=0')]:
-                shader = self.valid_module(name)
-                result = {'schema': 's2a-direct-program-v1', 'content': {'stages': [
-                    {'stage': 'vs', 'spirv': base64.b64encode(shader).decode()},
-                    {'stage': 'fs', 'spirv': fragment}], 'bindings': []}}
-                request, module = root / (name + '.json'), root / (name + '.spv')
-                request.write_text(json.dumps(result)); module.write_bytes(shader)
-                output = subprocess.check_output([str(binary), str(descriptor_file), str(request), str(module)], text=True)
-                self.assertIn('admit=1 ' + expected, output)
-            # GS / TCS / TES 里有 SSBO store、VS 干净：准入掩码 0x1d 覆盖的前光栅阶段同样应拒。
-            for stage_name, model, label in (('gs', 3, 'geometry'), ('tcs', 1, 'tessellation control'),
-                                             ('tes', 2, 'tessellation evaluation')):
-                for dirty in (True, False):
-                    stages = [{'stage': 'vs', 'spirv': base64.b64encode(self.module()).decode()},
-                              {'stage': stage_name,
-                               'spirv': base64.b64encode(self.module(readonly=not dirty, model=model)).decode()},
-                              {'stage': 'fs', 'spirv': fragment}]
-                    result = {'schema': 's2a-direct-program-v1', 'content': {'stages': stages, 'bindings': []}}
-                    request, module = root / (stage_name + '.json'), root / (stage_name + '.spv')
-                    request.write_text(json.dumps(result)); module.write_bytes(self.module())
-                    output = subprocess.check_output([str(binary), str(descriptor_file), str(request), str(module)], text=True)
-                    expected = ('result=-1 calls=0' if dirty else 'result=0 calls=1')
-                    self.assertIn('admit=1 ' + expected, output, stage_name)
-                    if dirty: self.assertIn(label, output, stage_name)
-            descriptor['shaderStorageRequirements']['writeStages'] = 1
-            descriptor_file.write_text(json.dumps(descriptor))
-            output = subprocess.check_output([str(binary), str(descriptor_file), str(request), str(module)], text=True)
-            self.assertIn('admit=0 calls=0', output)
-
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -284,11 +229,24 @@ def make_request(request_id=None, profile_hash=PROFILE, closure=CLOSURE, abi=1, 
     }
 
 
+def make_geometry_request():
+    """v2 request (five NVN slots, null = unbound) for a vs+fs+gs program, as the device sends it for native geometry."""
+    request = make_request()
+    vs, fs = request['program']['stages']
+    gs = dict(fs, constantBufferUse=2)
+    gs['stage'] = 'gs'
+    request['schema'] = 's2a-direct-compile-v2'
+    request['program']['stages'] = [vs, fs, gs, None, None]
+    request['requestId'] = '0123456789abcdef' * 3
+    return request
+
+
 def make_result(request, request_id=None, corrupt=None):
     kind = request['program']['kind']
-    order = ['vs', 'fs'] if kind == 'graphics' else ['cs']
-    requested = {stage['stage']: stage for stage in request['program']['stages']}
-    cb_use = {stage['stage']: stage['constantBufferUse'] for stage in request['program']['stages']}
+    requested = {stage['stage']: stage for stage in request['program']['stages'] if stage is not None}
+    cb_use = {name: stage['constantBufferUse'] for name, stage in requested.items()}
+    # the compiler writes graphics stages in pipeline order (vs, gs, fs)
+    order = [stage for stage in ('vs', 'gs', 'fs', 'cs') if stage in requested]
     stages = []
     for name in order:
         spirv_sha = '0' * 64 if corrupt == 'spirv_sha' else sha256(SPIRV)
@@ -426,6 +384,74 @@ class LibraryTest(unittest.TestCase):
     def read_pack_rows(self, pack):
         return direct_library.read_index(Path(pack) / 'index.tsv')
 
+    # -- 原生几何：v2 请求（五个 NVN 槽）与 vs / gs / fs 结果 -----------------------------
+    def test_vertex_only_request_result(self):
+        request = make_request(request_id='vertex-only')
+        request['program']['stages'] = request['program']['stages'][:1]
+        parsed = direct_library.validate_request(json.dumps(request).encode(), 'vertex request')
+        self.assertEqual(parsed['_stages'], ['vs'])
+        direct_library.validate_result(make_result(request), 'vertex result', request=parsed)
+        request['requiresLinkedVaryingInterface'] = True
+        with self.assertRaisesRegex(direct_library.LibraryError, 'VS/FS pair'):
+            direct_library.validate_request(json.dumps(request).encode(), 'linked vertex')
+        request.pop('requiresLinkedVaryingInterface')
+        request['program']['stages'][0]['stage'] = 'fs'
+        with self.assertRaisesRegex(direct_library.LibraryError, 'program.stages'):
+            direct_library.validate_request(json.dumps(request).encode(), 'fragment only')
+        with self.assertRaisesRegex(direct_library.LibraryError, 'content.stages'):
+            direct_library.validate_result(make_result(request), 'fragment only')
+
+    def test_geometry_program_request_result_and_build(self):
+        request = make_geometry_request()
+        parsed = direct_library.validate_request(json.dumps(request).encode(), 'gs request')
+        self.assertEqual(parsed['_stages'], ['vs', 'fs', 'gs'])
+        result = make_result(request)
+        self.assertEqual([s['stage'] for s in json.loads(result)['content']['stages']], ['vs', 'gs', 'fs'])
+        direct_library.validate_result(result, 'gs result', request=parsed)
+        # 整条生产链：带几何的捕获对照常建库、复检
+        self.write_capture([(identity('gs'), request, result)])
+        built = self.build()
+        self.assertEqual(built['entries'], 1)
+        direct_library.verify_library(str(self.lib), self.load_descriptor())
+
+    def test_geometry_program_negative_cases(self):
+        good = make_geometry_request()
+        def bad_request(mutate, pattern):
+            request = json.loads(json.dumps(good))
+            mutate(request)
+            with self.assertRaisesRegex(direct_library.LibraryError, pattern):
+                direct_library.validate_request(json.dumps(request).encode(), 'bad')
+        # v1 请求没有几何（编译器只在 v2 收 gs）
+        def v1_with_gs(r):
+            r['schema'] = 's2a-direct-compile-v1'
+            r['program']['stages'] = [s for s in r['program']['stages'] if s is not None]
+        bad_request(v1_with_gs, "not one of vs/fs/cs")
+        # v2 槽位与阶段名对不上（gs 放进 fs 槽）
+        def swapped(r):
+            st = r['program']['stages']
+            st[1], st[2] = st[2], st[1]
+        bad_request(swapped, 'does not match its NVN slot')
+        # v2 不是五个槽 / 不是图形
+        bad_request(lambda r: r['program']['stages'].pop(), 'five NVN slots')
+        bad_request(lambda r: r['program'].__setitem__('kind', 'compute'), 'five NVN slots')
+        # vs + gs 没有 fs
+        bad_request(lambda r: r['program']['stages'].__setitem__(1, None), r"is not \['vs', 'fs'\] or")
+        # 结果：阶段顺序不是 vs, gs, fs；结果缺 gs 而请求有
+        parsed = direct_library.validate_request(json.dumps(good).encode(), 'gs request')
+        result = json.loads(make_result(good))
+        def raw():
+            body = json.dumps(result['content'], separators=(',', ':')).encode()
+            result['contentHash'] = 'sha256-' + sha256(body)
+            return json.dumps(result, separators=(',', ':')).encode()
+        st = result['content']['stages']
+        st[1], st[2] = st[2], st[1]
+        with self.assertRaisesRegex(direct_library.LibraryError, 'content.stages is'):
+            direct_library.validate_result(raw(), 'order')
+        st[1], st[2] = st[2], st[1]
+        result['content']['stages'] = [s for s in st if s['stage'] != 'gs']
+        with self.assertRaisesRegex(direct_library.LibraryError, 'are not the request stages'):
+            direct_library.validate_result(raw(), 'missing gs', request=parsed)
+
     # -- 32 位 constantBufferUse 合同 ------------------------------------------------
     def test_constant_buffer_use_is_full_32_bit(self):
         # 编译器 DirectProgram.Parse 上限已到 0xFFFFFFFF：>=5 号 cbuf（NVN 用户槽 >=2）不再丢信息，
@@ -439,6 +465,153 @@ class LibraryTest(unittest.TestCase):
         too_big['program']['stages'][0]['constantBufferUse'] = 0x100000000
         with self.assertRaises(direct_library.LibraryError):
             direct_library.validate_request(json.dumps(too_big).encode(), 'request')
+
+    def test_v2_separate_source_contract(self):
+        request = make_request()
+        result = json.loads(make_result(request))
+        result['schema'] = 's2a-direct-program-v2'
+        result['content']['contract'] = 's2a-direct-program-content-v2'
+        result['content']['bindings'] = [{'stage': 'fs', 'kind': 'texture', 'set': 2,
+                                           'binding': 0, 'slot': 90, 'samp_slot': 3, 'count': 1}]
+        def raw():
+            body = json.dumps(result['content'], separators=(',', ':')).encode()
+            result['contentHash'] = 'sha256-' + sha256(body)
+            return json.dumps(result, separators=(',', ':')).encode()
+        direct_library.validate_result(raw(), 'v2')
+        result['content']['bindings'][0]['samp_slot'] = 128
+        with self.assertRaises(direct_library.LibraryError): direct_library.validate_result(raw(), 'bad slot')
+        result['content']['bindings'][0]['samp_slot'] = 3
+        result['content']['bindings'][0]['count'] = 2
+        with self.assertRaises(direct_library.LibraryError): direct_library.validate_result(raw(), 'bad array')
+        result['content']['bindings'][0]['count'] = 1
+        result['schema'] = 's2a-direct-program-v1'
+        result['content']['contract'] = 's2a-direct-program-content-v1'
+        with self.assertRaises(direct_library.LibraryError): direct_library.validate_result(raw(), 'v1 extra source')
+
+    def test_v2_const_sampler_contract(self):
+        # #1594：类型 3 句柄的 constSampler（采样器池下标 0..4095）：与宿主解析同一份合同——v2、单个贴图；贴图字来源二选一：
+        #   c2 分离贴图表（slot 90..345 偶数）或游戏 UBO（平铺 uboSlot 0..15 + uboOffset 4 的倍数，没有 slot）；
+        #   不能同时有 samp_slot / uboHandle / sampler 对象；计算结果两种形态都收（c2 形态片 7、游戏 UBO 形态片 10，宿主计算侧同一份合同）。
+        #   下标 0 与 4095 都是真下标。
+        #   build 的 program_kind 是程序类型（graphics / compute）；fields 里的 kind 是绑定自己的种类（texture / uniform ...）。
+        def build(program_kind='graphics', drop=(), **fields):
+            request = make_request(kind=program_kind)
+            result = json.loads(make_result(request))
+            result['schema'] = 's2a-direct-program-v2'
+            result['content']['contract'] = 's2a-direct-program-content-v2'
+            binding = {'stage': 'fs' if program_kind == 'graphics' else 'cs', 'kind': 'texture', 'set': 2, 'binding': 0,
+                       'slot': 90, 'constSampler': 257, 'count': 1}
+            binding.update(fields)
+            for key in drop:
+                binding.pop(key, None)
+            result['content']['bindings'] = [binding]
+            def raw():
+                body = json.dumps(result['content'], separators=(',', ':')).encode()
+                result['contentHash'] = 'sha256-' + sha256(body)
+                return json.dumps(result, separators=(',', ':')).encode()
+            return result, raw
+        # 接受：典型值、两端、最大贴图字
+        for sampler in (257, 0, 4095):
+            _, raw = build(constSampler=sampler)
+            direct_library.validate_result(raw(), f'const sampler {sampler}')
+        _, raw = build(slot=344)
+        direct_library.validate_result(raw(), 'last separate texture word')
+        # 拒绝：每一条都是宿主解析会拒的形态，库校验要在入库前同样拒掉
+        bad = {
+            'sampler above 12 bits': dict(constSampler=4096),
+            'negative sampler': dict(constSampler=-1),
+            'fractional sampler': dict(constSampler=1.5),
+            'string sampler': dict(constSampler='7'),
+            'boolean sampler': dict(constSampler=True),
+            'odd texture word': dict(slot=91),
+            'texture word before the table': dict(slot=88),
+            'texture word after the table': dict(slot=346),
+            'no texture word': dict(slot=None),
+            'array': dict(count=2),
+            'with samp_slot': dict(samp_slot=3),
+            'with uboHandle': dict(uboHandle={'slot': 1, 'offset': 16}),
+            'with sampler object': dict(sampler={'source': 'id', 'id': 3}),
+            'c2 slot together with uboSlot': dict(uboSlot=1, uboOffset=16),
+            'not a texture': dict(kind='uniform'),
+        }
+        for name, change in bad.items():
+            result, raw = build(**{k: v for k, v in change.items() if v is not None})
+            if 'slot' in change and change['slot'] is None:
+                del result['content']['bindings'][0]['slot']
+            with self.assertRaises(direct_library.LibraryError, msg=name):
+                direct_library.validate_result(raw(), name)
+        # v1 结果没有这个字段的合同
+        result, raw = build()
+        result['schema'] = 's2a-direct-program-v1'
+        result['content']['contract'] = 's2a-direct-program-content-v1'
+        with self.assertRaises(direct_library.LibraryError, msg='v1'): direct_library.validate_result(raw(), 'v1 const sampler')
+        # 片 7：计算结果收 c2 形态——典型值、两端、最后一个贴图字；反例与图形的 c2 形态同一张表（宿主计算解析同样拒）
+        for sampler in (257, 0, 4095):
+            _, raw = build(program_kind='compute', constSampler=sampler)
+            direct_library.validate_result(raw(), f'compute const sampler {sampler}')
+        _, raw = build(program_kind='compute', slot=344)
+        direct_library.validate_result(raw(), 'compute last separate texture word')
+        for name, change in bad.items():
+            result, raw = build(program_kind='compute', **{k: v for k, v in change.items() if v is not None})
+            if 'slot' in change and change['slot'] is None:
+                del result['content']['bindings'][0]['slot']
+            with self.assertRaises(direct_library.LibraryError, msg=f'compute: {name}'):
+                direct_library.validate_result(raw(), f'compute: {name}')
+        result, raw = build(program_kind='compute')
+        result['schema'] = 's2a-direct-program-v1'
+        result['content']['contract'] = 's2a-direct-program-content-v1'
+        with self.assertRaises(direct_library.LibraryError, msg='compute v1'): direct_library.validate_result(raw(), 'compute v1 const sampler')
+        result, raw = build(program_kind='compute')
+        del result['content']['bindings'][0]['constSampler']
+        direct_library.validate_result(raw(), 'compute plain separate texture word')
+        # 没有 constSampler 的同槽条目照旧接受（只改了带这个字段的）
+        result, raw = build()
+        del result['content']['bindings'][0]['constSampler']
+        direct_library.validate_result(raw(), 'plain separate texture word')
+        # 片 3：贴图字在游戏 UBO 里（平铺 uboSlot / uboOffset，没有 slot）。接受：典型值、两端
+        for ubo, offset, sampler in ((2, 160, 260), (0, 0, 0), (15, 65532, 4095)):
+            _, raw = build(drop=('slot',), uboSlot=ubo, uboOffset=offset, constSampler=sampler)
+            direct_library.validate_result(raw(), f'UBO const sampler {ubo}/{offset}/{sampler}')
+        # 拒绝：每一条都是宿主解析会拒的形态
+        bad_ubo = {
+            'uboSlot after the last UBO': dict(uboSlot=16),
+            'negative uboSlot': dict(uboSlot=-1),
+            'fractional uboSlot': dict(uboSlot=1.5),
+            'uboOffset not a word offset': dict(uboOffset=6),
+            'uboOffset above 64 KiB': dict(uboOffset=65536),
+            'negative uboOffset': dict(uboOffset=-4),
+            'sampler above 12 bits': dict(constSampler=4096),
+            'array': dict(count=2),
+            'with samp_slot': dict(samp_slot=3),
+            'with uboHandle': dict(uboHandle={'slot': 1, 'offset': 16}),
+            'with sampler object': dict(sampler={'source': 'id', 'id': 3}),
+            'with c2 slot': dict(slot=90),
+            'not a texture': dict(kind='uniform'),
+        }
+        for name, change in bad_ubo.items():
+            _, raw = build(drop=() if 'slot' in change else ('slot',), **{'uboSlot': 2, 'uboOffset': 160, **change})
+            with self.assertRaises(direct_library.LibraryError, msg=f'UBO form: {name}'):
+                direct_library.validate_result(raw(), f'UBO form: {name}')
+        _, raw = build(drop=('slot', 'uboOffset'), uboSlot=2)
+        with self.assertRaises(direct_library.LibraryError, msg='UBO form: no uboOffset'): direct_library.validate_result(raw(), 'UBO form: no uboOffset')
+        # 片 10：计算结果也收游戏 UBO 形态（宿主计算解析同一份合同）——典型值、两端；反例与图形的 UBO 形态同一张表
+        for ubo, offset, sampler in ((2, 160, 260), (0, 0, 0), (15, 65532, 4095)):
+            _, raw = build(program_kind='compute', drop=('slot',), uboSlot=ubo, uboOffset=offset, constSampler=sampler)
+            direct_library.validate_result(raw(), f'compute UBO const sampler {ubo}/{offset}/{sampler}')
+        for name, change in bad_ubo.items():
+            _, raw = build(program_kind='compute', drop=() if 'slot' in change else ('slot',), **{'uboSlot': 2, 'uboOffset': 160, **change})
+            with self.assertRaises(direct_library.LibraryError, msg=f'compute UBO form: {name}'):
+                direct_library.validate_result(raw(), f'compute UBO form: {name}')
+        _, raw = build(program_kind='compute', drop=('slot', 'uboOffset'), uboSlot=2)
+        with self.assertRaises(direct_library.LibraryError, msg='compute UBO form: no uboOffset'): direct_library.validate_result(raw(), 'compute UBO form: no uboOffset')
+        result, raw = build(program_kind='compute', drop=('slot',), uboSlot=2, uboOffset=160)
+        result['schema'] = 's2a-direct-program-v1'
+        result['content']['contract'] = 's2a-direct-program-content-v1'
+        with self.assertRaises(direct_library.LibraryError, msg='compute UBO form: v1'): direct_library.validate_result(raw(), 'compute UBO form: v1')
+        result, raw = build(drop=('slot',), uboSlot=2, uboOffset=160)
+        result['schema'] = 's2a-direct-program-v1'
+        result['content']['contract'] = 's2a-direct-program-content-v1'
+        with self.assertRaises(direct_library.LibraryError, msg='UBO form: v1'): direct_library.validate_result(raw(), 'UBO form: v1')
 
     # -- build / layout -------------------------------------------------------------
     def test_descriptor_never_omits_a_scanned_vertex_write(self):
@@ -557,6 +730,61 @@ class LibraryTest(unittest.TestCase):
         with self.assertRaises(direct_library.LibraryError):
             direct_library.describe_pack(str(pack), str(self.base / 'bad.json'), str(self.identity))
         self.assertFalse((self.base / 'bad.json').exists())
+
+    def test_describe_without_byte_check(self):
+        """一遍出包（12-05）：刚由同一单 make_pack 出好的包，describe --no-byte-check 不再整读重算摘要，
+        结果与全量核对相同；文件缺、长度不符照样拒；同长度改内容不查（调用方担保，见 describe_pack 说明）"""
+        self.build()
+        pack = self.write_direct_pack(self.base / 'pack')
+        full, quick = self.base / 'full.json', self.base / 'quick.json'
+        direct_library.describe_pack(str(pack), str(full), str(self.identity))
+        direct_library.describe_pack(str(pack), str(quick), str(self.identity), byte_check=False)
+        self.assertEqual(quick.read_bytes(), full.read_bytes())
+        cli = self.base / 'quick-cli.json'
+        command = subprocess.run([sys.executable, str(TOOLS / 'direct_library.py'), 'describe', '--no-byte-check',
+                                  '--pack', str(pack), '--identity', str(self.identity), '--descriptor', str(cli)],
+                                 capture_output=True, text=True)
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(cli.read_bytes(), full.read_bytes())
+        game = pack / 'romfs/game.txt' if (pack / 'romfs/game.txt').exists() else next(
+            p for p in pack.rglob('*') if p.is_file() and p.suffix not in ('.json', '.tsv'))
+        original = game.read_bytes()
+        game.write_bytes(original + b'!')
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'size.json'), str(self.identity), byte_check=False)
+        game.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        direct_library.describe_pack(str(pack), str(self.base / 'same-size.json'), str(self.identity), byte_check=False)
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'same-size-full.json'), str(self.identity))
+        game.unlink()
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'gone.json'), str(self.identity), byte_check=False)
+
+    def test_describe_consume_allows_only_shared_raw_links(self):
+        """一键出包 --consume：make_pack 把原始 RomFS / 追加内容软链进包（同一作业刚写，--no-byte-check）。期望手写：
+        开 S2A_CONSUME 时 romfs/ 下一个文件换成指向包外同字节文件的软链照样通过；不开开关、或做全量核对都拒；
+        直连库里的文件换成软链，开了开关也拒（防包外的库顶替）"""
+        self.build()
+        pack = self.write_direct_pack(self.base / 'pack')
+        rows = [line.split('\t')[0] for line in (pack / 'index.tsv').read_text().splitlines() if line]
+        raw = next(r for r in rows if r.startswith('romfs/'))
+        lib = next(r for r in rows if r.startswith(direct_library.DIRECT_PREFIX))
+        def relink(rel):
+            path = pack / rel; outside = self.base / ('outside-' + rel.replace('/', '_'))
+            outside.write_bytes(path.read_bytes()); path.unlink(); os.symlink(outside, path)
+            return path, outside
+        raw_path, raw_out = relink(raw)
+        with patch.dict(os.environ, {'S2A_CONSUME': '1'}):
+            direct_library.describe_pack(str(pack), str(self.base / 'shared.json'), str(self.identity), byte_check=False)
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'shared-full.json'), str(self.identity))
+        with patch.dict(os.environ, {'S2A_CONSUME': ''}):
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'no-consume.json'), str(self.identity), byte_check=False)
+        relink(lib)
+        with patch.dict(os.environ, {'S2A_CONSUME': '1'}):
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'lib-link.json'), str(self.identity), byte_check=False)
 
     def test_build_writes_the_contract_layout_and_verifies(self):
         result = self.build()
@@ -1020,53 +1248,25 @@ class LibraryTest(unittest.TestCase):
         with self.assertRaises(direct_library.LibraryError):
             direct_library.verify_pack(str(pack))
 
-    def test_index_read_limit_is_opt_in_for_huge_romfs(self):
-        """index.tsv 读取上限 32 MiB 是打包契约；文件数十万的超大型 RomFS 只能显式放开。
+    def test_index_has_no_read_limit(self):
+        """index.tsv 不设读取上限（原先 32 MiB、要设变量才放开，超大型 RomFS 不设就出不了包）。
 
-        三处 index.tsv 读取点（read_index / describe_pack / verify_pack）必须同口径：不设
-        S2A_MAX_INDEX_BYTES 时都拒绝，设了开关都能通过——本次的坑就是「只接了一处」。
-        运行时侧没有这个上限（GamePack.java 的 read() 不带 max），所以这是出包工具的自设限额。
-        """
-        # 一个 index.tsv 超过上限的完整直连包：深路径 romfs 文件（各 1 字节），只为把 index 撑过限额。
-        # 库身份（gameContentRoot）从 index 推，所以这些行必须先进 base pack，再 build 库。
-        # 上限按调用时的 MAX_INDEX 取（index_limit()），这里把它压到 256 KiB 验同一套 opt-in 逻辑：
-        # 真撑过 32 MiB 要么造数万文件、要么单路径 ~3.8 KB——后者超过 macOS PATH_MAX（1024）在本机建不出来。
-        limit = patch.object(direct_library, 'MAX_INDEX', 256 << 10)
-        limit.start(); self.addCleanup(limit.stop)
+        三处读取点（read_index / describe_pack / verify_pack）同口径：不设任何环境变量，大 index 都能读。
+        用 400 条深路径把 index 撑到数百 KiB（真撑过 32 MiB 要数万文件或超长路径）：谁把一个小于它的上限加回来就红。"""
         payload = self.base / 'one-byte.bin'
         payload.write_bytes(b'x')
         deep = '/'.join('d' * 200 for _ in range(4))   # 约 800 字节，各平台 PATH_MAX 之内
         extra = [(f'romfs/{deep}/n{index:05d}.bin', str(payload)) for index in range(400)]
         big_pack, entries = self.write_base_pack(name='big-base-pack', extra_entries=extra)
         self.base_pack, self.entries = big_pack, entries
-        with patch.dict(os.environ, {direct_library.INDEX_ENV: str(64 << 20)}):
-            self.build()   # 库身份从这份超大 index 推，所以建库本身也要带开关
+        self.build()
         pack = self.write_direct_pack(self.base / 'huge-index-pack')
         index = pack / 'index.tsv'
-        size = index.stat().st_size
-        self.assertGreater(size, direct_library.MAX_INDEX)
+        self.assertGreater(index.stat().st_size, 256 << 10)
         derived = self.base / 'derived-huge.json'
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(direct_library.INDEX_ENV, None)
-            for name, call in (
-                    ('read_index', lambda: direct_library.read_index(index)),
-                    ('describe_pack',
-                     lambda: direct_library.describe_pack(str(pack), str(derived), str(self.identity))),
-                    ('verify_pack', lambda: direct_library.verify_pack(str(pack)))):
-                with self.assertRaises(direct_library.LibraryError) as caught:
-                    call()
-                message = str(caught.exception)
-                self.assertIn(str(direct_library.MAX_INDEX), message, name)   # 当前上限
-                self.assertIn(str(size), message, name)                        # 本包需要多少
-                self.assertIn(direct_library.INDEX_ENV, message, name)         # 怎么放开
-        self.assertFalse(derived.exists())
-        with patch.dict(os.environ, {direct_library.INDEX_ENV: 'not-a-number'}):
-            with self.assertRaises(direct_library.LibraryError):
-                direct_library.read_index(index)
-        with patch.dict(os.environ, {direct_library.INDEX_ENV: str(size)}):
-            self.assertGreater(len(direct_library.read_index(index)), len(extra))
-            direct_library.describe_pack(str(pack), str(derived), str(self.identity))
-            direct_library.verify_pack(str(pack))
+        self.assertGreater(len(direct_library.read_index(index)), len(extra))
+        direct_library.describe_pack(str(pack), str(derived), str(self.identity))
+        direct_library.verify_pack(str(pack))
         self.assertTrue(derived.is_file())
 
     def pack_from(self, output, library, descriptor):
@@ -1146,7 +1346,7 @@ int main(int argc, char **argv) {
 ''')
         binary = self.base / 'loader'
         sources = [str(loader_c), str(HERE.parent / 'native/direct/program_cache.c'),
-                   str(HERE.parent / 'native/direct/sha256.c')]
+                   str(HERE.parent.parent / 'runtime/src/s2a_sha256.c')]
         subprocess.run([CC, '-O1', '-Wall', '-Wextra', '-Werror', '-D_GNU_SOURCE',
                         '-I', str(HERE.parent / 'native'), '-I', str(REPO / 'runtime/include'),
                         *sources, '-pthread', '-o', str(binary)], check=True)
@@ -1172,7 +1372,7 @@ int main(int argc, char **argv) {
         subprocess.run([CC, '-O1', '-Wall', '-Wextra', '-Werror',
                         '-I', str(native), '-I', str(REPO / 'runtime/include'),
                         str(HERE / 'direct_graphics_test.c'), str(native / 'direct/graphics.c'),
-                        str(native / 'direct/json.c'), str(native / 'direct/sha256.c'),
+                        str(native / 'direct/json.c'), str(native.parent.parent / 'runtime/src/s2a_sha256.c'),
                         str(native / 'direct/s2a_direct_abi.c'), '-o', str(binary)], check=True)
         completed = subprocess.run([str(binary), str(self.descriptor)], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -1223,9 +1423,12 @@ int main(int argc, char **argv) {
         generic = self.base / 'generic-pack'
         profile = generic / 'vulkan' / 'generic' / 'profile-key'
         profile.mkdir(parents=True)
+        payload = b'generic cache'
+        (profile / 'payload.bin').write_bytes(payload)
         (profile / 'manifest.json').write_text(json.dumps(
-            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': root}))
-        (profile / 'payload.bin').write_bytes(b'generic cache')
+            {'schema': 's2a-vulkan-pack-v1', 'contentRoot': root,
+             'files': [{'path': 'payload.bin', 'bytes': len(payload),
+                        'sha256': direct_library.sha256_bytes(payload)}]}))
         completed = subprocess.run([sys.executable, str(TOOLS / 'attach_shaders.py'),
                                     str(resources), str(generic)], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)

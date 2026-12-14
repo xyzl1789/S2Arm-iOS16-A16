@@ -29,7 +29,8 @@ namespace Ryujinx.Audio.Backends.Common
         private long _submittedSampleBytes; // S2Arm (11-02): queued-sample bytes submitted so far (internal silence excluded), see PlaybackCredit
         // S2Arm (10-22 杂音): 起播前预充的在途下限（字节）。在途凑够它之前，缓冲已排进设备但不让设备开播（pre-roll），
         // 这样一开声就有深度，不会每个游戏缓冲边界掐边欠载（输出端每 21.3 ms 插静音 = 宽频噪声）。0 = 不设下限（旧行为）。
-        private readonly long _primeFloorBytes;
+        private long _primeFloorBytes;
+        private readonly long _cushionBytes;   // S2Arm: 补垫深度固定为构造时的预充深度；SetPrimeFloor 只改起播门槛，不改补垫
         private int _primed;   // 0/1，Volatile：在途首次达下限后置 1，之后一直 1（PrimedForStart）
         // S2Arm (10-23 马车8 杂音): 欠载后重建缓冲垫。开播后连续播放中途在途归零（一次 GC 停顿 / 渲染卡顿吃光了缓冲垫），
         //   游戏之后按实时节奏产出，产多少播多少，垫子永远补不回来：设备从此零余量播，每个 IO 周期都差一点（实测每秒约 42 次
@@ -81,8 +82,27 @@ namespace Ryujinx.Audio.Backends.Common
             }
 
             _primeFloorBytes = primeFloorBytes / bytesPerFrame * bytesPerFrame;
+            _cushionBytes = _primeFloorBytes;
 
             Samples = new AudioSampleQueue(maxCopiedBytes);
+        }
+
+        /// <summary>
+        /// S2Arm: lower (or raise) the pre-roll floor before the device starts. A renderer-backed session (5 ms output,
+        /// <see cref="Ryujinx.Audio.Common.AudioBuffer.Data"/> holds the samples) does not need the audout 64 ms pre-roll;
+        /// the cushion depth is unaffected. Ignored once primed.
+        /// </summary>
+        public void SetPrimeFloor(long primeFloorBytes)
+        {
+            lock (_lock)
+            {
+                if (Volatile.Read(ref _primed) != 0)
+                {
+                    return;
+                }
+
+                _primeFloorBytes = primeFloorBytes / _bytesPerFrame * _bytesPerFrame;
+            }
         }
 
         /// <summary>
@@ -131,7 +151,17 @@ namespace Ryujinx.Audio.Backends.Common
         /// </summary>
         public void ResetClock()
         {
-            lock (_lock)
+            // S2Arm (11-14 iPhone 实机 声音服务卡死): no lock here. Stop (the game pausing, or closing) called this under the pump lock and
+            //   waited for good behind a Pump stuck reading a stalled guest buffer; the pump applies the reset the next time it holds the lock
+            Volatile.Write(ref _clockResetPending, 1);
+        }
+
+        private int _clockResetPending;
+
+        // Under _lock
+        private void ApplyClockResetLocked()
+        {
+            if (Interlocked.Exchange(ref _clockResetPending, 0) != 0)
             {
                 _clockN = 0;
                 _clockW = 0;
@@ -142,6 +172,8 @@ namespace Ryujinx.Audio.Backends.Common
         // when that buffer is handed back normally (≤ 0 = the device has not run dry); long.MinValue when there is no clock / no baseline yet
         private long DeviceLateLocked()
         {
+            ApplyClockResetLocked();
+
             if (_clockN < ClockMinSamples)
             {
                 return long.MinValue;
@@ -198,7 +230,7 @@ namespace Ryujinx.Audio.Backends.Common
 
                         if (late != long.MinValue && late > _clockTolFrames)
                         {
-                            int z = (int)Math.Min(_primeFloorBytes, _slotBytes) / _bytesPerFrame * _bytesPerFrame;
+                            int z = (int)Math.Min(_cushionBytes, _slotBytes) / _bytesPerFrame * _bytesPerFrame;
 
                             if (z > 0)
                             {
@@ -234,12 +266,60 @@ namespace Ryujinx.Audio.Backends.Common
         }
 
         /// <summary>
+        /// S2Arm (#2505): drop the queued samples not yet submitted beyond <paramref name="keepBytes"/>, from the oldest. They count as
+        /// submitted (the caller credits them as handed back), so buffers queued after them are released in order as they play.
+        /// </summary>
+        /// <returns>The number of bytes dropped</returns>
+        public long DropQueuedBeyond(long keepBytes)
+        {
+            lock (_lock)
+            {
+                long excess = (Samples.Length - keepBytes) / _bytesPerFrame * _bytesPerFrame;
+
+                if (excess <= 0)
+                {
+                    return 0;
+                }
+
+                long n = Samples.Skip(excess);
+
+                Interlocked.Add(ref _submittedSampleBytes, n);
+
+                return n;
+            }
+        }
+
+        /// <summary>
         /// S2Arm: start the device anyway (prime floor could not be reached, e.g. a quiet game): latch primed so the
         /// caller's start gate opens. Only raises; never lowers.
         /// </summary>
         public void ForcePrimed()
         {
             Volatile.Write(ref _primed, 1);
+        }
+
+        /// <summary>
+        /// S2Arm (11-14 iPhone 实机 声音服务卡死): stop submitting for good, if the pump lock comes free within <paramref name="wait"/>.
+        /// False: a Pump is stuck inside (reading a stalled guest buffer, AudioSampleQueue.Read): the caller must not free the device's
+        /// buffers, which that Pump still writes into and submits when it returns.
+        /// </summary>
+        public bool TrySuspend(TimeSpan wait)
+        {
+            if (!_lock.TryEnter(wait))
+            {
+                return false;
+            }
+
+            try
+            {
+                _suspended = true;
+            }
+            finally
+            {
+                _lock.Exit();
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -250,14 +330,32 @@ namespace Ryujinx.Audio.Backends.Common
         /// or destroyed with its buffers): only then is every buffer still in flight put back into the pool.
         /// </summary>
         /// <returns>Queued-sample bytes reclaimed without being played, excluding internal silence.</returns>
-        public int Restart(Func<int> stopDevice)
+        public int Restart(Func<int> stopDevice) => TryRestart(stopDevice, System.Threading.Timeout.InfiniteTimeSpan, out int reclaimed) ? reclaimed : 0;
+
+        /// <summary>
+        /// S2Arm: <see cref="Restart"/>, giving up when the pump lock does not come free within <paramref name="wait"/> (a Pump is stuck
+        /// inside, reading a stalled guest buffer): the device is left alone and false is returned. The watchdog must never wait on the
+        /// game: it holds the locks closing a session needs.
+        /// </summary>
+        public bool TryRestart(Func<int> stopDevice, TimeSpan wait, out int reclaimed)
         {
-            lock (_lock)
+            reclaimed = 0;
+
+            if (!_lock.TryEnter(wait))
+            {
+                return false;
+            }
+
+            try
             {
                 _suspended = true;
             }
+            finally
+            {
+                _lock.Exit();
+            }
 
-            int rc = -1, reclaimed = 0;
+            int rc = -1;
 
             try
             {
@@ -272,7 +370,7 @@ namespace Ryujinx.Audio.Backends.Common
                 }
             }
 
-            return reclaimed;
+            return true;
         }
 
         // Under _lock
@@ -323,6 +421,8 @@ namespace Ryujinx.Audio.Backends.Common
                 _filled[slot] = 0;
                 _free[_freeCount++] = slot;
                 long inFlight = Interlocked.Add(ref _inFlightBytes, -bytes);
+
+                ApplyClockResetLocked();
 
                 if (bytes > 0 && !_suspended)
                 {

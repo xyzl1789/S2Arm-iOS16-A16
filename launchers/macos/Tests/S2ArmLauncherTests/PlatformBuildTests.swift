@@ -1,4 +1,5 @@
 import XCTest
+import TestPixels
 import SwiftUI
 import AppKit
 import Darwin
@@ -24,7 +25,7 @@ import Darwin
         store.platformChecks["android"] = [.init(name:"fixture",ok:true,message:"")]
         store.platformCheckRequests["android"] = NSDictionary(dictionary:store.platformRequest(.android))
         XCTAssertFalse(store.platformAvailable(.android))
-        XCTAssertEqual(store.platformUnavailableReason(.android),"即将上线，敬请期待")   // 11-02 维护者：安卓未开放，置灰
+        XCTAssertEqual(store.platformUnavailableReason(.android),"计划中")   // 11-02 维护者：安卓未开放，置灰
         store.selectBuildPlatform(.android)
         XCTAssertEqual(store.buildPlatform,.mac)
         store.buildPlatform = .android // persisted selection from an older engine
@@ -37,9 +38,9 @@ import Darwin
         XCTAssertFalse(store.platformAvailable(.android)) // marker alone is insufficient
         try Data().write(to:activity)
         XCTAssertTrue(store.platformAvailable(.android))   // 引擎能力探测照常
-        // 11-02 维护者：引擎有了安卓支持也不对玩家开放——选项卡选不中、页面不显示它，原因写「即将上线，敬请期待」；执行层仍按引擎探测
+        // 11-02 维护者：引擎有了安卓支持也不对玩家开放——选项卡选不中、页面不显示它，原因写「计划中」；执行层仍按引擎探测
         XCTAssertFalse(store.platformSelectable(.android))
-        XCTAssertEqual(store.platformUnavailableReason(.android),"即将上线，敬请期待")
+        XCTAssertEqual(store.platformUnavailableReason(.android),"计划中")
         store.selectBuildPlatform(.android)
         XCTAssertEqual(store.displayedBuildPlatform,.mac)
         XCTAssertTrue(store.canBuildPlatform(.android))
@@ -175,10 +176,10 @@ import Darwin
         XCTAssertTrue(store.platformAvailable(.ios)); XCTAssertTrue(store.platformAvailable(.mac))
         XCTAssertNil(store.platformUnavailableReason(.ios)); XCTAssertNil(store.platformUnavailableReason(.mac))
         XCTAssertFalse(store.platformAvailable(.ohos)); XCTAssertNotNil(store.platformUnavailableReason(.ohos))
-        // 11-02 维护者：iPhone / iPad、Mac 开放；安卓、鸿蒙置灰，写「即将上线，敬请期待」
+        // 11-02 维护者：iPhone / iPad、Mac 开放；安卓、鸿蒙置灰，写「计划中」
         XCTAssertEqual(BuildPlatform.allCases.filter(\.released),[.ios,.mac])
         XCTAssertEqual(BuildPlatform.ios.name,L("iPhone / iPad"))
-        for p in [BuildPlatform.android,.ohos] { XCTAssertFalse(store.platformSelectable(p)); XCTAssertEqual(store.platformUnavailableReason(p),L("即将上线，敬请期待")) }
+        for p in [BuildPlatform.android,.ohos] { XCTAssertFalse(store.platformSelectable(p)); XCTAssertEqual(store.platformUnavailableReason(p),L("计划中")) }
         store.setPlatformConfiguration(.init(enabled:true),for:.mac)
         store.games = [.init(id:"game",name:"Game",display:"Game",packages:[],hidden:false,compatibility:"experimental")]
         store.selectedGame = "game"
@@ -370,10 +371,11 @@ import Darwin
                     probe.frame = NSRect(x:0,y:0,width:870,height:height); probe.layoutSubtreeIfNeeded()
                     let rep = try XCTUnwrap(probe.bitmapImageRepForCachingDisplay(in:probe.bounds)); probe.cacheDisplay(in:probe.bounds,to:rep)
                     let scale = Double(rep.pixelsHigh) / height
-                    func inkBottom(_ image:NSBitmapImageRep)->Int {
-                        for y in stride(from:image.pixelsHigh - 1, through:0, by:-1) {
-                            for x in stride(from:0, to:image.pixelsWide, by:2) {
-                                if let c=image.colorAt(x:x,y:y), c.redComponent+c.greenComponent+c.blueComponent < 2.9 {return y}
+                    func inkBottom(_ rep:NSBitmapImageRep)->Int {
+                        guard let image = TestPixels(rep) else { return 0 }
+                        for y in stride(from:image.height - 1, through:0, by:-1) {
+                            for x in stride(from:0, to:image.width, by:2) {
+                                if let c=image[x,y], c.red+c.green+c.blue < 2.9 {return y}
                             }
                         }
                         return 0
@@ -414,7 +416,7 @@ import Darwin
         let sent = store.ipaRequest(game, target:target)["target"] as? [String:Any]
         XCTAssertEqual(sent?["gpuArch"] as? String, "applegpu_g18p")
         XCTAssertEqual(sent?["os"] as? Int, 27)
-        // 「装到 iPhone」照常选设备：选过的机型仍记住、仍是 iphoneTarget
+        // 「推到 iPhone」照常选设备：选过的机型仍记住、仍是 iphoneTarget
         store.chooseTarget(target)
         XCTAssertEqual(store.iphoneTarget, target)
         XCTAssertEqual(Store(privateRoot:root).preferences.iphoneTarget, target)

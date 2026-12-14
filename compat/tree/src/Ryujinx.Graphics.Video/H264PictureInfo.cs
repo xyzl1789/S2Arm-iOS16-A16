@@ -11,6 +11,8 @@ namespace Ryujinx.Graphics.Video
         public bool FieldPicFlag;
         public bool BottomFieldFlag;
         public uint NumRefFrames;
+        // S2Arm: 游戏侧驱动参考表（dpb[16]）里标为参考的条目数 = 真实解码过程在这一帧之前持有的参考帧数（自己做参考标记的软解用它推 max_num_ref_frames）
+        public uint DpbRefFrames;
         public bool MbAdaptiveFrameFieldFlag;
         public bool ConstrainedIntraPredFlag;
         public bool WeightedPredFlag;

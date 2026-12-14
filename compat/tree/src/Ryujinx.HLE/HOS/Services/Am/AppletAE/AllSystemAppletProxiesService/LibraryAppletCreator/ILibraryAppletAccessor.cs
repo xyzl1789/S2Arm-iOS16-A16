@@ -1,11 +1,13 @@
 using Ryujinx.Common.Logging;
 using Ryujinx.HLE.Exceptions;
 using Ryujinx.HLE.HOS.Applets;
+using Ryujinx.HLE.HOS.Applets.SoftwareKeyboard;
 using Ryujinx.HLE.HOS.Ipc;
 using Ryujinx.HLE.HOS.Kernel;
 using Ryujinx.HLE.HOS.Kernel.Threading;
 using Ryujinx.Horizon.Common;
 using System;
+using System.Threading;
 
 namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.LibraryAppletCreator
 {
@@ -28,7 +30,11 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
 
         private int _indirectLayerHandle;
 
-        private bool _cmd170Logged;
+        private readonly KEvent _cmd170Event;
+        private int _cmd170EventHandle;
+
+        // S2Arm：这个小程序记在「小程序开着」里没有（S2AHooks.AppletOpenAdd）：拉起时记上，结束（状态变了）/ 拉起失败 / 内嵌键盘 / 会话关掉时撤，只撤一次
+        private int _s2aOpen;
 
         public ILibraryAppletAccessor(AppletId appletId, Horizon system)
         {
@@ -37,6 +43,7 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
             _stateChangedEvent = new KEvent(system.KernelContext);
             _normalOutDataEvent = new KEvent(system.KernelContext);
             _interactiveOutDataEvent = new KEvent(system.KernelContext);
+            _cmd170Event = new KEvent(system.KernelContext);
 
             _applet = AppletManager.Create(appletId, system);
 
@@ -52,6 +59,7 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
 
         private void OnAppletStateChanged(object sender, EventArgs e)
         {
+            S2AOpenEnd();
             _stateChangedEvent.WritableEvent.Signal();
         }
 
@@ -86,13 +94,32 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
         // Start()
         public ResultCode Start(ServiceCtx context)
         {
-            return (ResultCode)_applet.Start(_normalSession.GetConsumer(), _interactiveSession.GetConsumer());
+            // S2Arm：先记上再拉起——同步的小程序（错误弹窗、手柄设置）在 Start 里就结束、发状态变了；内嵌键盘不占画面（游戏照常出帧），拉起后就撤
+            if (Interlocked.Exchange(ref _s2aOpen, 1) == 0) S2AHooks.AppletOpenAdd(1);
+            ResultCode rc = ResultCode.Success;
+            try
+            {
+                rc = (ResultCode)_applet.Start(_normalSession.GetConsumer(), _interactiveSession.GetConsumer());
+                return rc;
+            }
+            finally
+            {
+                if (rc != ResultCode.Success || _applet is SoftwareKeyboardApplet { IsBackground: true }) S2AOpenEnd();
+            }
+        }
+
+        private void S2AOpenEnd()
+        {
+            if (Interlocked.Exchange(ref _s2aOpen, 0) == 1) S2AHooks.AppletOpenAdd(-1);
         }
 
         [CommandCmif(20)]
         // RequestExit()
         public ResultCode RequestExit(ServiceCtx context)
         {
+            // S2Arm：显示中的离线网页按退出原因 2 收起、推回值后自己发状态变了
+            if (_applet.S2ARequestExit()) return ResultCode.Success;
+
             // TODO: Since we don't support software Applet for now, we can just signals the changed state of the applet.
             _stateChangedEvent.ReadableEvent.Signal();
 
@@ -254,24 +281,32 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
             return ResultCode.Success;
         }
 
-        [CommandCmif(170)] // Switch 2（S2Arm）
-        // 火纹 Fortune's Weave 建软键盘小程序后、启动前调它；未实现时回 ResultSfUnknownMethodId，sdk 视为致命 Break（2010-0221）。
-        // 同期 sdk 新增 nn::applet::SetStreamPlayShareEnabled(handle, bool, bool)：只把两个开关存进句柄、启动时才下发，判断本命令是这类串流 / 分享设置。
-        // 宿主没有串流 / 分享功能：收下回成功、不生效；首次把请求原始参数打进日志，留作以后对照语义
-        public ResultCode SwitchTwoAppletSetting170(ServiceCtx context)
+        [CommandCmif(170)] // 22.0.0+
+        // Cmd170() -> handle<copy>：无入参、回一个复制句柄（23.0.1 系统接口转储：inbytes 0、outhandles [copy]；另一实现同样回本小程序的一个可读事件）。
+        //   事件语义没有公开资料；本机没有能让它触发的状态，事件从不 signal（与 GetAppletStateChangedEvent 同法建句柄、同一句柄重复回）。
+        //   原先只回成功、不带句柄：客户端按协议取句柄会拿到 0
+        public ResultCode Cmd170(ServiceCtx context)
         {
-            if (!_cmd170Logged)
+            if (_cmd170EventHandle == 0)
             {
-                _cmd170Logged = true;
-                byte[] raw = context.RequestData.ReadBytes((int)System.Math.Min(16, context.RequestData.BaseStream.Length - context.RequestData.BaseStream.Position));
-                Logger.Info?.Print(LogClass.ServiceAm, $"ILibraryAppletAccessor 命令 170（Switch 2）：收下回成功、不生效；请求参数 {System.Convert.ToHexString(raw)}");
+                if (context.Process.HandleTable.GenerateHandle(_cmd170Event.ReadableEvent, out _cmd170EventHandle) != Result.Success)
+                {
+                    throw new InvalidOperationException("Out of handles!");
+                }
             }
+
+            context.Response.HandleDesc = IpcHandleDesc.MakeCopy(_cmd170EventHandle);
+
+            Logger.Stub?.PrintStub(LogClass.ServiceAm);
 
             return ResultCode.Success;
         }
 
         protected override void Dispose(bool isDisposing)
         {
+            S2AOpenEnd();   // S2Arm：游戏没等结束就关了会话
+            _applet.S2ARequestExit();   // S2Arm：还开着的离线网页一并收起
+
             if (isDisposing)
             {
                 if (_stateChangedEventHandle != 0)
@@ -287,6 +322,11 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Lib
                 if (_interactiveOutDataEventHandle != 0)
                 {
                     _kernelContext.Syscall.CloseHandle(_interactiveOutDataEventHandle);
+                }
+
+                if (_cmd170EventHandle != 0)
+                {
+                    _kernelContext.Syscall.CloseHandle(_cmd170EventHandle);
                 }
             }
 

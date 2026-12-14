@@ -69,6 +69,13 @@ final class ControlStateCache: @unchecked Sendable {
     public nonisolated let token: String
     public private(set) var port: UInt16 = 0
     public var controlFile: URL { privateRoot.appendingPathComponent("control.json") }
+
+    /// 控制口起不来时也就没有 /state：把原因写进数据目录，s2armctl start 读它报给用户。写不上不影响启动器本身。
+    public nonisolated static func reportStartFailure(privateRoot: URL, why: String) {
+        try? FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        try? Data(why.utf8).write(to: errorFile(privateRoot))
+    }
+    private nonisolated static func errorFile(_ root: URL) -> URL { root.appendingPathComponent("control.error") }
     private let privateRoot: URL
     private let listener: NWListener
     private let state: @MainActor () -> [String: Any]
@@ -127,11 +134,12 @@ final class ControlStateCache: @unchecked Sendable {
         let info: [String: Any] = ["port": Int(port), "token": token, "pid": Int(ProcessInfo.processInfo.processIdentifier)]
         try? FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true)
         guard let d = try? JSONSerialization.data(withJSONObject: info),
-              FileManager.default.createFile(atPath: controlFile.path, contents: d, attributes: [.posixPermissions: 0o600]) else {
+              FileManager.default.createFile(atPath: controlFile.path, contents: d) else {
             // 写不上 = AI 客户端连不进来（审计 18:00 P2-35）：停听，不当作已开
             fail("写不了 " + controlFile.path)
             return
         }
+        try? FileManager.default.removeItem(at: Self.errorFile(privateRoot))
         NSLog("S2Arm 控制口：127.0.0.1:\(port)（\(controlFile.path)）")
         readied(port)
     }
@@ -148,7 +156,11 @@ final class ControlStateCache: @unchecked Sendable {
             if let req = ControlRequest.parse(b) {
                 if req.headers["x-s2arm-token"] != self.token { Self.send(c, .bad("令牌不对", code: 401)); return }
                 if req.method == "GET" && req.path == "/state" { Self.send(c, ControlReply(code: 200, body: self.cache.get())); return }   // 不经主线程
-                Task { @MainActor in Self.send(c, await self.handle(req)) }
+                Task { @MainActor in
+                    let reply = await self.handle(req)
+                    self.refreshCache()   // 客户端接着读 /state，不能读到命令之前的状态
+                    Self.send(c, reply)
+                }
                 return
             }
             if done || err != nil || b.count > (8 << 20) { c.cancel(); return }
@@ -164,26 +176,94 @@ final class ControlStateCache: @unchecked Sendable {
     }
 }
 
-/// 作业层自己写的作业记录（pack/jobs/core.py：<私有目录>/jobs/<任务>.json，字段 id / operation / gameId / state / stage / milestone / milestones /
+/// 作业层自己写的作业记录（pack/jobs/core.py：<私有目录>/logs/jobs/<任务>.json，库没建好时 <私有目录>/logs/jobs，见 S2ArmPaths.jobsDir，字段 id / operation / gameId / state / stage / milestone / milestones /
 ///   done / total / unit / message / started / ended / diagnostics / ipaPath / outputPath / pid / pidStart）当 GET /state 的 tasks：
 ///   作业是独立进程，界面没有任务表也照样有据（s2armctl wait / errors / logs 读的就是这些字段；控制口不应答时 s2armctl 本来就读同一份文件）。
 public enum ControlJournal {
     /// 玩家看得见的作业（同旧启动器 Store.visibleOperations）；查环境、读游戏库这类后台小作业不进。
-    public static let visibleOperations: Set<String> = ["install", "installRemove", "build", "import", "keys", "downloadMetal", "downloadIosPlatform", "launch", "clean",
+    public static let visibleOperations: Set<String> = ["install", "installRemove", "installRestore", "installUpdate", "build", "moveGame", "import", "keys", "downloadMetal", "downloadIosPlatform", "launch", "clean",
                                                         "remove", "delete", "diagnostics", "prepareEngine", "pullDiagnostics", "ipa", "installDotnet", "setup", "spaceFree"]
 
+    /// 这条任务的原请求（<任务目录>/<任务号>.request.json）：控制口 /retry 照它回填装到哪台、团队、方式（#1946）；不在 / 读不了 → nil
+    public static func request(privateRoot: URL, id: String) -> [String: Any]? {
+        guard !id.isEmpty, !id.contains("/") else { return nil }
+        let url = S2ArmPaths.jobsDir(privateRoot: privateRoot).appendingPathComponent(id + ".request.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+
     /// 最近的 limit 条，按开始时间从旧到新。
+    /// 控制口每秒刷一次状态快照（ControlPort.refreshCache）都会调这里。原先每次把任务目录里所有记录重读、重解析一遍：
+    ///   任务多了（11-09 维护者机器 45207 条、290 MB）闲置也占 30–90% CPU、风扇狂转。记录都是先写临时文件再改名（pack/jobs/core.py atomic），
+    ///   每次更新都会改目录的修改时间：目录没变就直接用上次结果；变了只重新解析大小或修改时间变过的文件。没结束的任务每次单独再核一遍
     public static func tasks(privateRoot: URL, limit: Int = 60) -> [[String: Any]] {
-        let dir = privateRoot.appendingPathComponent("jobs")
+        lock.lock(); defer { lock.unlock() }
+        let dir = S2ArmPaths.jobsDir(privateRoot: privateRoot)
+        let stamp = stat(dir.path)
+        if let stamp, cache.dir == dir.path, cache.stamp == stamp, cache.limit == limit, !cache.hasLiveTaskChanged(dir: dir) {
+            return cache.result.map(orphanChecked)
+        }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        if cache.dir != dir.path { cache.files = [:] }
+        var files: [String: JournalCache.Entry] = [:]
         var out: [[String: Any]] = []
         for n in names where n.hasSuffix(".json") && !n.hasSuffix(".request.json") {
-            guard let d = try? Data(contentsOf: dir.appendingPathComponent(n)),
-                  let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-                  j["id"] is String, let op = j["operation"] as? String, visibleOperations.contains(op) else { continue }
-            out.append(j)
+            guard let st = stat(dir.appendingPathComponent(n).path) else { continue }
+            let entry: JournalCache.Entry
+            if let old = cache.files[n], old.stat == st {
+                entry = old
+            } else {
+                var record: [String: Any]?
+                if let d = try? Data(contentsOf: dir.appendingPathComponent(n)),
+                   let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                   j["id"] is String, let op = j["operation"] as? String, visibleOperations.contains(op) { record = j }
+                entry = JournalCache.Entry(stat: st, record: record)
+            }
+            files[n] = entry
+            if let j = entry.record { out.append(j) }
         }
         out.sort { ($0["started"] as? Double ?? 0) < ($1["started"] as? Double ?? 0) }
-        return Array(out.suffix(limit))
+        let result = Array(out.suffix(limit))
+        cache.dir = dir.path; cache.stamp = stamp; cache.limit = limit; cache.files = files; cache.result = result
+        cache.live = files.filter { _, e in e.record.map { !terminalStates.contains($0["state"] as? String ?? "") } ?? false }.mapValues(\.stat)
+        return result.map(orphanChecked)
+    }
+
+    /// 没到终态、可作业进程已经不在了（被强杀 / 崩溃，来不及写终态）：快照里按「中断」报，不再一直报在跑（#642：
+    ///   装机进程没了，next 还说 install 正在进行、cancel 又说没有在跑的作业）。只改报出去的这份，不改作业记录；
+    ///   每次快照都核（缓存命中时记录文件没变，进程却可能刚没）。没记 pid 的（还没起来）照原样
+    static func orphanChecked(_ j: [String: Any]) -> [String: Any] {
+        guard !terminalStates.contains(j["state"] as? String ?? ""), j["state"] as? String != "interrupted",
+              let pid = (j["pid"] as? NSNumber)?.int32Value, pid > 0, !processAlive(pid) else { return j }
+        var out = j
+        out["state"] = "interrupted"
+        out["message"] = "作业进程已经退出、没来得及写完结果（被中断）：可以重试，已做完的阶段会先核再用。"
+        return out
+    }
+
+    static func processAlive(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+
+    private static let terminalStates: Set<String> = ["completed", "failed", "cancelled"]
+    private static let lock = NSLock()
+    private static let cache = JournalCache()
+
+    /// 修改时间（纳秒）+ 大小：判断一个文件 / 目录变没变
+    fileprivate struct FileStamp: Equatable { let mtime: Int64; let size: Int64 }
+    fileprivate static func stat(_ path: String) -> FileStamp? {
+        var st = Darwin.stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return FileStamp(mtime: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec), size: Int64(st.st_size))
+    }
+
+    private final class JournalCache {
+        struct Entry { let stat: FileStamp; let record: [String: Any]? }
+        var dir = ""
+        var stamp: FileStamp?
+        var limit = 0
+        var files: [String: Entry] = [:]
+        var result: [[String: Any]] = []
+        var live: [String: FileStamp] = [:]   // 还没结束的任务：原地改写不会动目录的修改时间，每次单独核
+        func hasLiveTaskChanged(dir: URL) -> Bool {
+            live.contains { n, st in ControlJournal.stat(dir.appendingPathComponent(n).path) != st }
+        }
     }
 }

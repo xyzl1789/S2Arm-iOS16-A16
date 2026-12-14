@@ -4,15 +4,16 @@
 #include <string.h>
 
 #include "nvn.h"
+#include "../../../graphics/nvn/gfx/nvn/nvn_fmt_info.h"
 
 // NVN 颜色格式 → Ryujinx Format 名（编译器 TextureFormat 枚举）。表外的格式（BC / sRGB / 565 / 深度模板 …）照样出事实，格式写 "Unknown"：
-//   格式事实只在图像读写（QueryTextureFormat）时有意义，采样器类型、坐标是否归一化与格式无关，Ryujinx 自己对这类贴图也给 Unknown。
+//   表内格式用于图像读写与采样声明的数值类；表外的非整数格式沿用 Unknown，采样声明为浮点。
 //   编译器在图像读写查到 Unknown 时才报 MISSING_FACT（DirectGpuAccessor.QueryTextureFormat）。10-31 暗黑3 安卓：第一笔片元着色器采样 DXT1 / DXT5，
 //   原先整条事实不出，QueryTextureCoordNormalized 缺事实、整份请求被拒、进程退出。UI2F / I2F 仍拒（整数格式按浮点读，归一化与否要另证）。
 static const struct { uint32_t f; const char *name; } g_formats[] = {
     // 编译器 TextureFormat 是一个较小的枚举（Ryujinx.Graphics.Shader.TextureFormat）：只接受
     // 这里列出的名字。Bc*/sRGB/565/4444/3 通道/深度等格式不在枚举里，输出会被整份请求拒绝，
-    // 所以它们不产出事实（Shaders 若真查询则 MISSING_FACT，和空 textures[] 时一致，不回归）。
+    // 所以非整数格式用 Unknown；表外整数格式拒绝出事实，避免浮点声明读整数视图。
     { NVN_FORMAT_R8, "R8Unorm" }, { NVN_FORMAT_R8SN, "R8Snorm" },
     { NVN_FORMAT_R8UI, "R8Uint" }, { NVN_FORMAT_R8I, "R8Sint" },
     { NVN_FORMAT_R16F, "R16Float" }, { NVN_FORMAT_R16, "R16Unorm" }, { NVN_FORMAT_R16SN, "R16Snorm" },
@@ -52,21 +53,55 @@ static const struct { uint32_t target; const char *name; int layers_kind; } g_ta
     // RECTANGLE：上游 TextureTarget.Texture2DRect → ConvertSamplerType = Texture2D。
     // rect 的坐标空间就是纹素单位（不归一化），normalized 位按 0 出事实。
     { NVN_TEXTURE_TARGET_RECTANGLE, "2d", LAYERS_ONE },
+    // Append only: the table index is part of the persisted S2AI1 identity.
+    { NVN_TEXTURE_TARGET_BUFFER, "buffer", LAYERS_ONE },
+};
+
+// 表内名字的多项式散列（基数 89）在下面的槽中互不冲突。槽存规范下标 + 1，
+// 0 表示空槽。RECTANGLE 与 2D 同名，只登记首次出现的下标。命中后仍逐字核实，
+// 未知名字即使碰到占用的槽也不会得到身份。宿主测试枚举正向表核对全部槽位。
+static unsigned name_hash(const char *name, size_t limit) {
+    unsigned h = 0;
+    for (size_t i = 0; i < limit && name[i]; i++) h = h * 89u + (unsigned char)name[i];
+    return h;
+}
+static const uint8_t target_by_hash[64] = {
+    [45] = 1, [6] = 2, [31] = 3, [9] = 4, [50] = 5, [43] = 6,
+    [39] = 7, [23] = 8, [19] = 9, [18] = 11,
+};
+static const uint8_t format_by_hash[256] = {
+    [11] = 1, [73] = 2, [194] = 3, [48] = 4, [39] = 5, [202] = 6,
+    [8] = 7, [153] = 8, [7] = 9, [229] = 10, [135] = 11, [245] = 12,
+    [218] = 13, [24] = 14, [41] = 15, [151] = 16, [21] = 17, [184] = 18,
+    [246] = 19, [55] = 20, [165] = 21, [1] = 22, [3] = 23, [113] = 24,
+    [253] = 25, [59] = 26, [4] = 27, [114] = 28, [214] = 29, [121] = 30,
+    [183] = 31, [224] = 32, [78] = 33, [110] = 34, [56] = 35, [166] = 36,
+    [10] = 37, [217] = 38, [222] = 39, [152] = 40,
 };
 
 // 身份编码用：名字 → 稳定小整数。未知名字返回 -1（编码方必须明确失败，不截断、不猜）。
 int s2a_nvn_texture_target_index(const char *name, uint8_t *out) {
     if (!name || !out) return -1;
-    for (size_t i = 0; i < sizeof g_targets / sizeof g_targets[0]; i++)
-        if (!strcmp(g_targets[i].name, name)) { *out = (uint8_t)i; return 0; }
-    return -1;
+    unsigned slot = name_hash(name, S2A_TEX_SAMPLER_MAX) % sizeof target_by_hash;
+    unsigned entry = target_by_hash[slot];
+    if (!entry || strcmp(g_targets[entry - 1].name, name)) return -1;
+    *out = (uint8_t)(entry - 1);
+    return 0;
+}
+
+int s2a_nvn_texture_target_at(uint8_t index, const char **name) {
+    if (index >= sizeof g_targets / sizeof g_targets[0]) return -1;
+    if (name) *name = g_targets[index].name;
+    return 0;
 }
 
 int s2a_nvn_texture_format_index(const char *name, uint16_t *out) {
     if (!name || !out) return -1;
-    for (size_t i = 0; i < sizeof g_formats / sizeof g_formats[0]; i++)
-        if (!strcmp(g_formats[i].name, name)) { *out = (uint16_t)i; return 0; }
-    return -1;
+    unsigned slot = name_hash(name, S2A_TEX_FORMAT_MAX) % sizeof format_by_hash;
+    unsigned entry = format_by_hash[slot];
+    if (!entry || strcmp(g_formats[entry - 1].name, name)) return -1;
+    *out = (uint16_t)(entry - 1);
+    return 0;
 }
 
 static const char *format_name(uint32_t f) {
@@ -106,6 +141,9 @@ static struct {
 int s2a_nvn_texture_fact(uint32_t nvn_format, uint32_t nvn_target, uint32_t layers,
                          struct s2a_nvn_texture_fact *out, char *why, size_t why_size) {
     if (!out) return -1;
+    // Existing producers cannot bind a texel-buffer view yet. Preserve their
+    // missing-fact rejection until the result and replay paths are connected.
+    if (nvn_target == NVN_TEXTURE_TARGET_BUFFER) { setwhy(why, why_size, "buffer texture execution is not implemented"); return -1; }
     {
         uint32_t h = (nvn_format * 2654435761u) ^ (nvn_target * 40503u) ^ (layers * 2246822519u);
         unsigned k = h % FACT_MEMO;
@@ -129,7 +167,14 @@ static int s2a_nvn_texture_fact_compute(uint32_t nvn_format, uint32_t nvn_target
     memset(out, 0, sizeof *out);
     if (int_to_float_format(nvn_format)) { setwhy(why, why_size, "UI2F / I2F 格式不出事实（整数按浮点读）"); return -1; }
     const char *fmt = format_name(nvn_format);
-    if (!fmt) fmt = "Unknown";
+    if (!fmt) {
+        nvn_fmt_info info;
+        if (nvn_fmt_info_of(nvn_format, &info) && (info.kind == NVN_FMT_UINT || info.kind == NVN_FMT_SINT)) {
+            setwhy(why, why_size, "unmapped integer sampled format");
+            return -1;
+        }
+        fmt = "Unknown";
+    }
 
     const char *base = NULL;
     uint32_t array_length = 1;
@@ -151,10 +196,33 @@ static int s2a_nvn_texture_fact_compute(uint32_t nvn_format, uint32_t nvn_target
     snprintf(out->format, sizeof out->format, "%s", fmt);
     snprintf(out->sampler_type, sizeof out->sampler_type, "%s", base);
     out->array_length = array_length;
-    out->is_buffer = 0;
-    // UNORM/SNORM/浮点/压缩格式按归一化坐标采样；UINT/SINT 用整数坐标。
-    // RECTANGLE 例外：坐标空间是纹素单位，恒不归一化（TextureTarget.Texture2DRect）。
-    out->normalized = nvn_target == NVN_TEXTURE_TARGET_RECTANGLE
-        ? 0 : !(strstr(fmt, "Uint") || strstr(fmt, "Sint"));
+    out->is_buffer = nvn_target == NVN_TEXTURE_TARGET_BUFFER;
+    // 坐标归一不归一只看有效目标（视图设了目标取视图的，否则取贴图的）：RECTANGLE 不归一，其余一律归一，与格式无关。
+    // 依据同 graphics/nvn/gfx/nvn/nvn_unnorm.inc（从游戏自带的 NVN 驱动核出来的）。整数格式的二维贴图照样用归一化坐标采样。
+    out->normalized = nvn_target != NVN_TEXTURE_TARGET_RECTANGLE;
     return 0;
+}
+
+int s2a_nvn_default_texture_fact(int64_t id, int32_t pool_base, uint32_t pool_n, struct s2a_nvn_texture_fact *out) {
+    // Ryujinx 的 IsValidId：id <= 池 MaximumId，即 0 <= id - pool_base < pool_n；池基址未知（< 0）一律按池外
+    const int in_pool = pool_base >= 0 && id >= pool_base && (uint64_t)(id - pool_base) < pool_n;
+    if (!out) return in_pool;
+    memset(out, 0, sizeof *out);
+    memcpy(out->format, "Unknown", sizeof "Unknown");
+    memcpy(out->sampler_type, in_pool ? "1d" : "2d", sizeof "2d");
+    out->is_buffer = 0;
+    out->normalized = in_pool ? 0 : 1;
+    out->array_length = 1;
+    return in_pool;
+}
+
+int s2a_nvn_texture_buffer_fact(uint32_t nvn_format, struct s2a_nvn_texture_fact *out,
+                                char *why, size_t why_size) {
+    // Producers may supply this fact; replay must still reject a BUFFER
+    // resource until its binding is supported.
+    if (nvn_format == S2A_NVN_FORMAT_UNKNOWN || !format_name(nvn_format)) {
+        setwhy(why, why_size, "buffer texture format is not mapped");
+        return -1;
+    }
+    return s2a_nvn_texture_fact_compute(nvn_format, NVN_TEXTURE_TARGET_BUFFER, 1, out, why, why_size);
 }

@@ -20,6 +20,7 @@
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_fps.h"
 #include "vk_lib.h"
+#include "../tex/nvn_bcdec.h"   // 显卡不认 BC 时在 CPU 上解（vk_no_bc）
 #include "../../../metal/gal_samp_caps.h"   // 采样器 LOD 偏置在本机 GPU 上原生生效没有（s2a_lodbias_native，直连 / 通用同一份判法，#800）
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_vi.h>
@@ -89,6 +90,10 @@ static const fmt_t g_fmts[] = {
     FC(A2B10G10R10_UNORM_PACK32, RGB10A2Unorm, UInt1010102Normalized, 4), FI(A2B10G10R10_UINT_PACK32, RGB10A2Uint, Invalid, 4),
     FC(B10G11R11_UFLOAT_PACK32, RG11B10Float, FloatRG11B10, 4), FC(E5B9G9R9_UFLOAT_PACK32, RGB9E5Float, FloatRGB9E5, 4),
     FC(R5G6B5_UNORM_PACK16, B5G6R5Unorm, Invalid, 2),
+    // 4 位四通道（诊断#3156b9：一款 Vulkan 游戏建 B4G4R4A4 的图像回「不支持」，游戏不查返回值拿空图像取内存需求 → 崩）：Metal 只有 ABGR4Unorm
+    //   （16 位里 R 在高 4 位、A 在低 4 位 = Vulkan R4G4B4A4）。B4G4R4A4 是 B 在高 4 位：同一种存法、字节原样上传读回，存储里的「R」其实是 B——
+    //   视图混排与清色对调 R / B（rb_swapped），往里画（渲染输出不能混排）报红
+    FC(R4G4B4A4_UNORM_PACK16, ABGR4Unorm, Invalid, 2), FC(B4G4R4A4_UNORM_PACK16, ABGR4Unorm, Invalid, 2),
     FC(R16_UNORM, R16Unorm, UShortNormalized, 2), FC(R16_SNORM, R16Snorm, ShortNormalized, 2), FI(R16_UINT, R16Uint, UShort, 2), FI(R16_SINT, R16Sint, Short, 2),
     FC(R16_SFLOAT, R16Float, Half, 2),
     FC(R16G16_UNORM, RG16Unorm, UShort2Normalized, 4), FC(R16G16_SNORM, RG16Snorm, Short2Normalized, 4), FI(R16G16_UINT, RG16Uint, UShort2, 4),
@@ -110,6 +115,18 @@ static const fmt_t g_fmts[] = {
     FB(ASTC_4x4_UNORM_BLOCK, ASTC_4x4_LDR, 16, 4, 4), FB(ASTC_4x4_SRGB_BLOCK, ASTC_4x4_sRGB, 16, 4, 4), FB(ASTC_5x5_UNORM_BLOCK, ASTC_5x5_LDR, 16, 5, 5),
     FB(ASTC_5x5_SRGB_BLOCK, ASTC_5x5_sRGB, 16, 5, 5), FB(ASTC_6x6_UNORM_BLOCK, ASTC_6x6_LDR, 16, 6, 6), FB(ASTC_6x6_SRGB_BLOCK, ASTC_6x6_sRGB, 16, 6, 6),
     FB(ASTC_8x8_UNORM_BLOCK, ASTC_8x8_LDR, 16, 8, 8), FB(ASTC_8x8_SRGB_BLOCK, ASTC_8x8_sRGB, 16, 8, 8),
+    // 其余 10 种 ASTC 块（D-2R7S：一款 Vulkan 前端游戏建 ASTC 10x5 图像，原先表里没有 → vkCreateImage 回 FORMAT_NOT_SUPPORTED，游戏不查返回值、
+    //   拿空图像读 0 崩，3/3）。Apple GPU（A8 起 / Apple 芯片 Mac）全部 14 种块大小都直接采样，每块 16 字节
+    FB(ASTC_5x4_UNORM_BLOCK, ASTC_5x4_LDR, 16, 5, 4), FB(ASTC_5x4_SRGB_BLOCK, ASTC_5x4_sRGB, 16, 5, 4),
+    FB(ASTC_6x5_UNORM_BLOCK, ASTC_6x5_LDR, 16, 6, 5), FB(ASTC_6x5_SRGB_BLOCK, ASTC_6x5_sRGB, 16, 6, 5),
+    FB(ASTC_8x5_UNORM_BLOCK, ASTC_8x5_LDR, 16, 8, 5), FB(ASTC_8x5_SRGB_BLOCK, ASTC_8x5_sRGB, 16, 8, 5),
+    FB(ASTC_8x6_UNORM_BLOCK, ASTC_8x6_LDR, 16, 8, 6), FB(ASTC_8x6_SRGB_BLOCK, ASTC_8x6_sRGB, 16, 8, 6),
+    FB(ASTC_10x5_UNORM_BLOCK, ASTC_10x5_LDR, 16, 10, 5), FB(ASTC_10x5_SRGB_BLOCK, ASTC_10x5_sRGB, 16, 10, 5),
+    FB(ASTC_10x6_UNORM_BLOCK, ASTC_10x6_LDR, 16, 10, 6), FB(ASTC_10x6_SRGB_BLOCK, ASTC_10x6_sRGB, 16, 10, 6),
+    FB(ASTC_10x8_UNORM_BLOCK, ASTC_10x8_LDR, 16, 10, 8), FB(ASTC_10x8_SRGB_BLOCK, ASTC_10x8_sRGB, 16, 10, 8),
+    FB(ASTC_10x10_UNORM_BLOCK, ASTC_10x10_LDR, 16, 10, 10), FB(ASTC_10x10_SRGB_BLOCK, ASTC_10x10_sRGB, 16, 10, 10),
+    FB(ASTC_12x10_UNORM_BLOCK, ASTC_12x10_LDR, 16, 12, 10), FB(ASTC_12x10_SRGB_BLOCK, ASTC_12x10_sRGB, 16, 12, 10),
+    FB(ASTC_12x12_UNORM_BLOCK, ASTC_12x12_LDR, 16, 12, 12), FB(ASTC_12x12_SRGB_BLOCK, ASTC_12x12_sRGB, 16, 12, 12),
     // Vertex-only formats: integers read as unnormalized floats (USCALED / SSCALED, Metal converts the integer formats to the shader's float type) and three components.
     // Super Mario Galaxy's GX vertex data is mostly these (positions as R16G16B16_SSCALED, colours as R8G8B8A8_USCALED…)
     FV(R8_USCALED, UChar, 1), FV(R8_SSCALED, Char, 1), FV(R8G8_USCALED, UChar2, 2), FV(R8G8_SSCALED, Char2, 2),
@@ -122,6 +139,9 @@ static const fmt_t g_fmts[] = {
 };
 static const fmt_t *g_fmt_by[VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1];
 static void fmt_init(void) { for (size_t i = 0; i < sizeof g_fmts / sizeof *g_fmts; i++) g_fmt_by[g_fmts[i].vk] = &g_fmts[i]; }
+// B4G4R4A4 存成 Metal ABGR4Unorm（见格式表）：存储里的 R / B 与 Vulkan 的对调。纯函数，tests/vk_core 测
+static int rb_swapped(VkFormat f) { return f == VK_FORMAT_B4G4R4A4_UNORM_PACK16; }
+static MTLTextureSwizzle rb_swap(MTLTextureSwizzle c) { return c == MTLTextureSwizzleRed ? MTLTextureSwizzleBlue : c == MTLTextureSwizzleBlue ? MTLTextureSwizzleRed : c; }
 static const fmt_t *fmt_of(VkFormat f) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, fmt_init);
     return (unsigned)f < sizeof g_fmt_by / sizeof *g_fmt_by ? g_fmt_by[f] : NULL;
@@ -147,17 +167,25 @@ void dm_vk_indirect_stats(uint64_t *encoders, uint64_t *buffers, uint64_t *bytes
 // Shader table (<DM_MSL_DIR>/vk/vk_shaders.tsv): resource kind u / b / t / s / c, its (set, binding) in the game's SPIR-V and the Metal slot it was moved to;
 // kind p is the push-constant block (set and binding 0), whose bytes are set straight into its buffer slot
 typedef struct { char kind; uint8_t set, slot, count; uint16_t binding; } shres;   // count: an array of descriptors, elements in slots slot … slot + count − 1
-typedef struct { char key[17]; int frag, comp, nres; shres res[24]; uint16_t wg[3]; } shinfo;   // comp: a compute shader, wg its workgroup size (table token w:x.y=z)
+// 一只着色器的资源条目上限（12-04 D-53EK：原先 24，一款游戏的着色器有 25 个以上条目，多出的绑定被丢掉、画面缺东西）。
+//   硬上限按槽算：每个条目占 slot … slot + count − 1、都在 31 以内（sh_parse 判），缓冲（u / b / p）、贴图（t / c）、采样器（s）各自一套 31 个槽，
+//   条目至少占一个槽 → 一只着色器合法的条目不超过 3 × 31 = 93 个。每只多 432 字节，几千只着色器的款多 1–3 MB
+#define SH_RES_MAX 96
+typedef struct { char key[17]; int frag, comp, nres; shres res[SH_RES_MAX]; uint16_t wg[3]; } shinfo;   // comp: a compute shader, wg its workgroup size (table token w:x.y=z)
 static shinfo *g_sh; static int g_nsh;
 static id<MTLLibrary> g_lib;
 static int g_vk_lb_emu;   // #800：本机 GPU 的采样器 LOD 偏置不生效（gal_samp_caps.h 实测：M3 等；系统早于 26 也算；S2A_SAMP_EMU=1 强制）→ 带偏置的采样器不设偏置，着色器加（vk_lbias.inc）
 static int sh_cmp(const void *a, const void *b) { return memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); }
 // 表一行的资源栏（空格分隔 kind:set.binding=slot[*count]，计算着色器另有 w:x.y=z）→ shinfo；离线库表与设备现编（vk_rt.inc）共用
+// strtok_r（11-09 根修）：现编队列 s2a.vk.rt 是并发队列，几支同时编好时各自的 rt_finish 都进这里；strtok 的游标全进程共用一个，
+//   互相踩会丢字段——守望 t_vk_core ㉑ 计算那支丢了 w:（工作组大小），补建判「不是计算着色器或没有工作组大小」、派发被安全网跳过
 static void sh_parse(shinfo *s, char *res) {
-    for (char *t = res ? strtok(res, " ") : NULL; t; t = strtok(NULL, " ")) {
+    char *save = NULL;
+    for (char *t = res ? strtok_r(res, " ", &save) : NULL; t; t = strtok_r(NULL, " ", &save)) {
         char k; unsigned st, b, sl, n = 1;
         if (t[0] == 'w') { unsigned x, y, z; if (sscanf(t, "w:%u.%u=%u", &x, &y, &z) == 3) { s->wg[0] = (uint16_t)x; s->wg[1] = (uint16_t)y; s->wg[2] = (uint16_t)z; } continue; }
-        if (sscanf(t, "%c:%u.%u=%u*%u", &k, &st, &b, &sl, &n) < 4 || !n || sl + n > 31 || s->nres == 24) { LOG("[vk] 【红】 cannot parse a resource entry of shader table %s: %s", s->key, t); continue; }
+        if (sscanf(t, "%c:%u.%u=%u*%u", &k, &st, &b, &sl, &n) < 4 || !n || sl + n > 31) { LOG("[vk] 【红】 cannot parse a resource entry of shader table %s: %s", s->key, t); continue; }
+        if (s->nres == SH_RES_MAX) { LOG("[vk] 【红】 shader table %s has more than %d resource entries: %s is dropped", s->key, SH_RES_MAX, t); continue; }
         s->res[s->nres++] = (shres){k, (uint8_t)st, (uint8_t)sl, (uint8_t)n, (uint16_t)b};
     }
 }
@@ -243,11 +271,11 @@ struct VkDeviceMemory_T { VkDeviceSize size; uint32_t type; __strong id<MTLBuffe
 struct VkBuffer_T { VkDeviceSize size; VkBufferUsageFlags usage; VkDeviceMemory mem; VkDeviceSize off; };
 struct VkBufferView_T { VkBuffer buf; const fmt_t *f; VkDeviceSize off, range; __strong id<MTLTexture> tex; };
 struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; VkImageType type; uint32_t w, h, d, mips, layers, samples; VkDeviceSize size; uint64_t serial; uint32_t wid; int swap; uint32_t ext_w, ext_h;   // wid：宽屏核心的贴图号（vk_widen.inc）；w 是游戏的宽，贴图可能被放宽
-                  VkImageUsageFlags usage; uint32_t pitch;   // pitch: row pitch of a linear image (its texture is made over the bound memory), 0 otherwise
-                  VkImageView views; };   // 本图像的视图链（宽屏按内容判画布后重建存储时按原参数重派生，vk_widen.inc wd_promote）
+                  VkImageUsageFlags usage; uint32_t pitch; uint32_t bc; uint64_t mem, bc_orig;   // mem：贴图实际分配字节（Metal allocatedSize，记账用）；bc_orig：解压图按原 BC 格式本该占的字节   // bc：显卡不认 BC 时这张图建成了解压格式，这里记原来的 BC 格式号（nvn_bcdec 的编号；0 = 不是这种图）；pitch: row pitch of a linear image (its texture is made over the bound memory), 0 otherwise
+                  VkImageView views; VkDeviceMemory lmem; VkDeviceSize loff; };   // lmem / loff：线性图像绑的内存与偏移（即时存档恢复按它重派生贴图）   // 本图像的视图链（宽屏按内容判画布后重建存储时按原参数重派生，vk_widen.inc wd_promote）
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; uint32_t wid, gw, gh;   // wid / gw / gh：宽屏核心的视图号与游戏看到的宽高
                       VkImageView vnext; MTLPixelFormat pf; MTLTextureType tt; uint32_t lv0, lvn, ly0, lyn; MTLTextureSwizzleChannels sw; int whole; };   // 派生参数（whole = 就是图像本身的贴图）
-struct VkSampler_T { __strong id<MTLSamplerState> s; float lb; };   // lb：本机 GPU 不认的 LOD 偏置（g_vk_lb_emu），着色器模拟加它；0 = 没有或在采样器上
+struct VkSampler_T { __strong id<MTLSamplerState> s; float lb; VkSamplerCreateInfo ci; };   // ci：建法（pNext 置空；即时存档恢复按它重建，samp_fill）   // lb：本机 GPU 不认的 LOD 偏置（g_vk_lb_emu），着色器模拟加它；0 = 没有或在采样器上
 struct rt_ent;
 struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; struct rt_ent *rt; __strong NSData *spv; uint32_t vin_s, vin_u; };   // spv：g_vk_lb_emu 时 / 顶点输入有整型时留的 SPIR-V（LOD 偏置模拟变体、顶点输入重翻在设备上重翻用，vk_se_fn / vk_vin.inc）   // vin_s / vin_u：顶点入口有符号 / 无符号整型输入的 location 位（vk_vin.inc vin_scan）   // rt：离线库里没有、交设备现编的那一份（vk_rt.inc）   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
 struct VkPipelineCache_T { int unused; };
@@ -270,7 +298,8 @@ struct VkDescriptorSetLayout_T { uint32_t n, total, ndyn; lbind b[MAXB]; int8_t 
 // used to point at this layer's view / sampler / buffer structs, and Super Mario Galaxy 2 crashed reading a freed view's texture from element 1 of its 8-texture array
 // when the ship took off after its first galaxy (GitHub issue 68). buf / off: the buffer's memory and its offset there plus the descriptor's; tex: an image view's
 // texture or a texel buffer's
-typedef struct { __strong id<MTLBuffer> buf; VkDeviceSize off, range; __strong id<MTLTexture> tex; __strong id<MTLSamplerState> smp; uint32_t wid, gw, gh; float lb; } desc_t;   // lb：采样器的模拟 LOD 偏置（VkSampler_T.lb）   // range 0 = 到缓冲末尾；wid / gw / gh：图像视图的宽屏号与游戏宽高
+typedef struct { __strong id<MTLBuffer> buf; VkDeviceSize off, range; __strong id<MTLTexture> tex; __strong id<MTLSamplerState> smp; uint32_t wid, gw, gh; float lb;
+                 void *src_t, *src_s; uint64_t seq_t, seq_s; VkDeviceSize src_off; } desc_t;   // src_*：写它时的来源对象（视图 / 缓冲视图 / 缓冲，采样器）与其建立序号、缓冲内偏移（即时存档恢复按来源重建，vk_snap.inc）   // lb：采样器的模拟 LOD 偏置（VkSampler_T.lb）   // range 0 = 到缓冲末尾；wid / gw / gh：图像视图的宽屏号与游戏宽高
 struct VkDescriptorPool_T { struct VkDescriptorSet_T *sets; };
 struct VkDescriptorSet_T { VkDescriptorSetLayout L; VkDescriptorPool pool; struct VkDescriptorSet_T *prev, *next; desc_t *d; };   // d: L->total descriptors (ARC objects: no flexible array)
 struct VkDescriptorUpdateTemplate_T { uint32_t n; VkDescriptorUpdateTemplateEntry e[]; };
@@ -302,6 +331,7 @@ struct VkPipeline_T {
     //   着色器编好后第一次绘制 / 派发补建（pipe_finish / cpipe_finish）；编好之前的绘制照安全网跳过。原先顶点着色器在编的整条交空句柄回失败码（游戏不重试就永久缺这条），
     //   片元着色器在编的建成「没有片元函数」的管线、编好也不补（静默不出颜色）。指现编条目（rt_ent，整个进程不释放），不指模块：游戏建完管线可以销毁模块
     __strong MTLRenderPipelineDescriptor *pend_pd; struct rt_ent *pend_v, *pend_f, *pend_c; int pend_dual; __strong NSData *pend_spv;
+    void *recipe;   // 即时存档：快照开时的建法（区里，vk_snap.inc；图形 = 深拷贝的创建信息，计算 = 模块键 + 布局），恢复按它重填
 };
 struct VkCommandPool_T { struct VkCommandBuffer_T *cbs; };
 struct VkCommandBuffer_T { void *loader; VkCommandPool pool; struct VkCommandBuffer_T *prev, *next; uint8_t *buf; size_t n, cap; };
@@ -318,13 +348,95 @@ enum { OKB_MAP_TYPE0, OKB_PRESENT_IDX, OKB_FEAT_ROBUST, OKB_FEAT_SSR, OKB_N };
 static _Atomic uint64_t g_okb[OKB_N];
 uint64_t dm_vk_ok_but_bad(int k) { return k >= 0 && k < OKB_N ? atomic_load(&g_okb[k]) : 0; }
 static void *zalloc(size_t n) { void *p = calloc(1, n); if (!p) die("[vk] out of memory %zu", n); return p; }
+// ---------- 即时存档：宿主对象放固定地址区（vk_snap.inc 文件头讲为什么） ----------
+// 快照开（S2A_SNAP_MODE / S2A_SNAP_RESTORE）时，交给游戏的对象（句柄就是它们的地址）和对象自有的数组从命令记录区（runtime/src/vawin.c s2a_cmd_arena_map，
+//   固定地址、快照按原址存回）里切；快照关时一律 calloc / free，与原来逐字节相同。分配器自己的账（块链、空闲链）也放在区里，随区一起存回
+// 弱链接[nvntest]：s2a_cmd_arena_map（runtime/src/vawin.c 提供；图形单测不链宿主，没有就不进区）
+// 弱链接[nvntest]：s2a_snap_conv_get（runtime/src/snapshot.c 提供；vk_snap.inc 恢复时取布局转换表项，图形单测不链宿主）
+// 弱链接[nvntest]：s2a_vk_entry（graphics/nvn/host_adapt.m 提供；vk_snap.inc 恢复时按「vk:export:<名>」换算交给游戏的 vk* 地址，图形单测不链它）
+void *s2a_cmd_arena_map(uint64_t len) __attribute__((weak)); int s2a_cmd_arena_has(const void *p, uint64_t n) __attribute__((weak));
+int s2a_snap_mode(void) __attribute__((weak));
+enum { VS_NCLS = 17, VS_CHUNK = 4u << 20, VS_MAGIC = 0x56534131u };   // 尺寸档 16 B … 1 MB（2 的幂）；更大的整段切；"VSA1"
+typedef struct vs_blk { uint32_t magic, cls; uint64_t size, seq, pad; } vs_blk;   // 每块前 32 字节；cls = VS_NCLS 表示整段切的大块；seq：是对象时它的建立序号（obj_alloc 填）
+typedef struct { uint32_t magic, nseg; void *free_[VS_NCLS]; uint8_t *cur, *end; struct { uint64_t at, len; } seg[1024]; } vs_meta;   // seg：从区里切来的段（存档按它整段存）
+static vs_meta *g_vs; static int g_vs_on = -1; static pthread_mutex_t g_vs_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *vs_seg(uint64_t len) {   // 持 g_vs_mu
+    if (!g_vs || g_vs->nseg >= 1024) return NULL;
+    void *p = s2a_cmd_arena_map(len); if (!p) return NULL;
+    g_vs->seg[g_vs->nseg].at = (uint64_t)(uintptr_t)p; g_vs->seg[g_vs->nseg].len = len; g_vs->nseg++; return p;
+}
+static int vs_on(void) {
+    if (g_vs_on >= 0) return g_vs_on;
+    pthread_mutex_lock(&g_vs_mu);
+    if (g_vs_on < 0) {
+        g_vs_on = 0;
+        if (s2a_snap_mode && s2a_snap_mode() && s2a_cmd_arena_map) {
+            vs_meta *m = s2a_cmd_arena_map(VS_CHUNK);
+            if (m) { m->magic = VS_MAGIC; g_vs = m; m->seg[0].at = (uint64_t)(uintptr_t)m; m->seg[0].len = VS_CHUNK; m->nseg = 1; m->cur = (uint8_t *)m + ((sizeof *m + 4095) & ~4095ul); m->end = (uint8_t *)m + VS_CHUNK; g_vs_on = 1; }
+            else LOG("[vk] 【红】 即时存档：命令记录区切不出 Vulkan 对象区，这局的 Vulkan 状态存不进快照");
+        }
+    }
+    pthread_mutex_unlock(&g_vs_mu);
+    return g_vs_on;
+}
+static int vs_has(const void *p) { return p && g_vs && s2a_cmd_arena_has && s2a_cmd_arena_has(p, 1); }
+// room：块里另留的余量（不计进 size）。对象按 VS_ROOM 留：换版本后结构长了，只要还放得下原块，恢复时就地按新布局转，句柄与互指一个都不用改
+enum { VS_ROOM = 64 };
+static void *vs_alloc_room(size_t n, size_t room) {   // 清零的块；区切满时退回 calloc（记红一次）
+    uint32_t c = 0; while (c < VS_NCLS && (16ull << c) < n + room) c++;
+    pthread_mutex_lock(&g_vs_mu); vs_blk *b = NULL;
+    if (c < VS_NCLS && g_vs->free_[c]) { b = g_vs->free_[c]; g_vs->free_[c] = *(void **)(b + 1); }
+    else {
+        uint64_t need = sizeof(vs_blk) + (c < VS_NCLS ? (16ull << c) : (n + room + 16383) & ~16383ull);
+        if (c == VS_NCLS || g_vs->cur + need > g_vs->end) {
+            if (c == VS_NCLS) b = vs_seg((need + 16383) & ~16383ull);
+            else { uint8_t *p = vs_seg(VS_CHUNK); if (p) { g_vs->cur = p; g_vs->end = p + VS_CHUNK; } }
+        }
+        if (!b && c < VS_NCLS && g_vs->cur + need <= g_vs->end) { b = (vs_blk *)g_vs->cur; g_vs->cur += need; }
+    }
+    pthread_mutex_unlock(&g_vs_mu);
+    if (!b) { static int once; if (!once++) LOG("[vk] 【红】 即时存档：Vulkan 对象区切满，之后的对象不在区里（快照恢复后会缺）"); return zalloc(n); }
+    b->magic = VS_MAGIC; b->cls = c; b->size = n; b->seq = 0; memset(b + 1, 0, n); return b + 1;
+}
+static void *vs_alloc(size_t n) { return vs_alloc_room(n, 0); }
+static void vs_free(void *p) {
+    vs_blk *b = (vs_blk *)p - 1; if (b->magic != VS_MAGIC) die("[vk] 即时存档对象区：释放的块头不对 %p", p);
+    if (b->cls >= VS_NCLS) return;   // 整段切的大块：区地址不回收（同命令记录区），只少一块
+    pthread_mutex_lock(&g_vs_mu); *(void **)(b + 1) = g_vs->free_[b->cls]; g_vs->free_[b->cls] = b; pthread_mutex_unlock(&g_vs_mu);
+}
+// 设备内存段（虚拟池区里、按原址存回；mem_buf 记）：与对象段分开记，存档时整段存内容
+// 弱链接[nvntest]：s2a_vp_arena_map（runtime/src/vawin.c 提供；同上）
+void *s2a_vp_arena_map(uint64_t len) __attribute__((weak));
+static struct { uint64_t at, len; } *g_vs_mem; static uint32_t g_vs_nmem, g_vs_cmem;   // 宿主堆（不进区）：存档前按它整段存；恢复时从快照读回
+static void vs_note_mem(void *at, uint64_t len) {
+    pthread_mutex_lock(&g_vs_mu);
+    if (g_vs_nmem == g_vs_cmem) { g_vs_cmem = g_vs_cmem ? g_vs_cmem * 2 : 64; g_vs_mem = realloc(g_vs_mem, g_vs_cmem * sizeof *g_vs_mem); }
+    g_vs_mem[g_vs_nmem].at = (uint64_t)(uintptr_t)at; g_vs_mem[g_vs_nmem++].len = len;
+    pthread_mutex_unlock(&g_vs_mu);
+}
+static void vs_forget_mem(void *at) {
+    pthread_mutex_lock(&g_vs_mu);
+    for (uint32_t i = 0; i < g_vs_nmem; i++) if (g_vs_mem[i].at == (uint64_t)(uintptr_t)at) { g_vs_mem[i] = g_vs_mem[--g_vs_nmem]; break; }
+    pthread_mutex_unlock(&g_vs_mu);
+}
+static uint64_t vs_seq(const void *h) { return vs_has(h) ? ((const vs_blk *)h - 1)->seq : 0; }   // 对象的建立序号（不在区里 = 0：快照关）
+// 对象与对象自有数组的分配 / 释放 / 扩容：快照开走区，关走 calloc / free
+static void *vk_mem(size_t n) { return vs_on() ? vs_alloc(n) : zalloc(n); }
+static void vk_mfree(void *p) { if (!p) return; if (vs_has(p)) vs_free(p); else free(p); }
+static void *vk_mrealloc(void *p, size_t n) {
+    if (!vs_has(p) && !(vs_on() && !p)) return realloc(p, n);
+    void *q = vs_alloc(n); if (p) { size_t o = ((vs_blk *)p - 1)->size; memcpy(q, p, o < n ? o : n); vs_free(p); } return q;
+}
 typedef enum { O_PLAIN, O_MEMORY, O_BUFFER_VIEW, O_IMAGE, O_IMAGE_VIEW, O_SAMPLER, O_SHADER,
-    O_PIPELINE, O_LAYOUT, O_SET, O_COMMAND, O_QUERY } object_kind;
-typedef struct vk_object { struct vk_object *next; void *ptr; object_kind kind; } vk_object;
+    O_PIPELINE, O_LAYOUT, O_SET, O_COMMAND, O_QUERY, O_FENCE, O_SWAPCHAIN,
+    O_BUFFER, O_RENDERPASS, O_FRAMEBUFFER } object_kind;   // O_FENCE / O_SWAPCHAIN：即时存档恢复要改它们（vk_snap.inc）；O_BUFFER 起（只加在末尾，旧快照里的值不变）：
+                                                           //   带布局指纹的类型各有自己的种类，换版本布局变了按种类认出该按哪个布局原地转（vk_snap.inc vs_conv_objects）
+typedef struct vk_object { struct vk_object *next; void *ptr; object_kind kind; uint64_t seq; } vk_object;   // seq：建立序号（描述符记来源时连序号一起记，恢复时认得出来源是不是原来那个）
 static vk_object *g_objects;
 static pthread_mutex_t g_object_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *obj_alloc(size_t size, object_kind kind) {
-    void *ptr = zalloc(size); vk_object *node = zalloc(sizeof *node); node->ptr = ptr; node->kind = kind;
+    static _Atomic uint64_t seq; void *ptr = vs_on() ? vs_alloc_room(size, VS_ROOM) : zalloc(size); vk_object *node = vk_mem(sizeof *node); node->ptr = ptr; node->kind = kind; node->seq = atomic_fetch_add(&seq, 1) + 1;
+    if (vs_has(ptr)) ((vs_blk *)ptr - 1)->seq = node->seq;
     pthread_mutex_lock(&g_object_mu); node->next = g_objects; g_objects = node; pthread_mutex_unlock(&g_object_mu);
     return ptr;
 }
@@ -335,7 +447,7 @@ static void obj_free(void *ptr) {
     if (!*link) die("[vk] freeing an unregistered object %p", ptr);
     vk_object *node = *link; *link = node->next;
     pthread_mutex_unlock(&g_object_mu);
-    free(node); free(ptr);
+    vk_mfree(node); vk_mfree(ptr);
 }
 static VkResult debug_instance_create(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
 static void debug_instance_destroy(VkInstance, const VkAllocationCallbacks *);
@@ -456,6 +568,16 @@ VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t
     if (!*n) return;
     *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, 64, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
 }
+// 可当存储图像的格式（D-A5CS：原先一个都不报，Godot 4.3 的渲染目标 R8G8B8A8 带存储用途，查不到就不建颜色图、整局黑屏）。宿主建图像时存储用途已映射 ShaderWrite、
+//   R32 整数加 ShaderAtomic（vkCreateImage），这里只如实报：未压缩的颜色 / 整数格式都能写，除去 Apple GPU 不能着色器写的 sRGB 与 16 位紧排、RGB9E5
+static int fmt_storage(const fmt_t *f) {
+    if (f->kind != K_COLOR && f->kind != K_INT) return 0;
+    switch (f->pf) {
+    case MTLPixelFormatInvalid: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatABGR4Unorm: case MTLPixelFormatRGB9E5Float: return 0;
+    default: return 1;
+    }
+}
 VK(vkGetPhysicalDeviceFormatProperties, void, VkPhysicalDevice pd, VkFormat format, VkFormatProperties *p) {
     (void)pd; memset(p, 0, sizeof *p);
     const fmt_t *f = fmt_of(format); if (!f) return;
@@ -468,6 +590,7 @@ VK(vkGetPhysicalDeviceFormatProperties, void, VkPhysicalDevice pd, VkFormat form
         if (f->kind == K_COLOR) t |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         p->bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     }
+    if (fmt_storage(f)) t |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | (f->pf == MTLPixelFormatR32Uint || f->pf == MTLPixelFormatR32Sint ? VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT : 0);
     if (f->kind == K_DEPTH || f->kind == K_DS || f->kind == K_STENCIL) t |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     p->optimalTilingFeatures = t;
     p->linearTilingFeatures = f->kind == K_COLOR || f->kind == K_INT ? t : 0;
@@ -583,7 +706,12 @@ static id<MTLBuffer> mem_buf(VkDeviceMemory m) {
     if (r) return (__bridge id<MTLBuffer>)r;
     pthread_mutex_lock(&g_mem_mu);
     if (!m->buf) {
-        m->buf = [g_dev newBufferWithLength:m->size ? m->size : 16 options:MTLResourceStorageModeShared];
+        uint64_t vn = ((m->size ? m->size : 16) + 16383) & ~16383ull; void *va = vs_on() && s2a_vp_arena_map ? s2a_vp_arena_map(vn) : NULL;   // 即时存档：放虚拟池区（固定地址，映射指针恢复后原样有效）
+        if (va && mmap(va, vn, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == va) {
+            m->buf = (__bridge_transfer id<MTLBuffer>)mtl_nocopy_buf(va, vn);   // 同直连层一个记账入口：浮层「GPU 已分配」不重复计入这段内存（#1827）
+            if (m->buf) vs_note_mem(va, vn);
+        } else if (va) LOG("[vk] 【红】 即时存档：虚拟池区 %p 放不开写，这块设备内存退回普通分配（快照不含它）", va);
+        if (!m->buf) m->buf = [g_dev newBufferWithLength:m->size ? m->size : 16 options:MTLResourceStorageModeShared];
         if (!m->buf) LOG("[vk] 【红】 cannot create an MTLBuffer of %llu bytes", (unsigned long long)m->size);
         else { atomic_store_explicit(&m->raw, (__bridge void *)m->buf, memory_order_release); g_mem_bytes += m->size; }
     }
@@ -600,6 +728,7 @@ VK(vkAllocateMemory, VkResult, VkDevice d, const VkMemoryAllocateInfo *ai, const
 VKB(vkFreeMemory, void, VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
     (void)d; (void)a; if (!m) return;
     if (m->buf) g_mem_bytes -= m->size;
+    if (m->buf) vs_forget_mem(m->buf.contents);   // 即时存档：虚拟池区那段不再存（地址不回收，同命令记录区）
     m->buf = nil; obj_free(m);
 }
 VKB(vkMapMemory, VkResult, VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags fl, void **pp) {
@@ -618,11 +747,12 @@ VK(vkFlushMappedMemoryRanges, VkResult, VkDevice d, uint32_t n, const VkMappedMe
 VK(vkInvalidateMappedMemoryRanges, VkResult, VkDevice d, uint32_t n, const VkMappedMemoryRange *r) { (void)d; (void)n; (void)r; return VK_SUCCESS; }
 
 VK(vkCreateBuffer, VkResult, VkDevice d, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
-    (void)d; (void)a; VkBuffer b = obj_alloc(sizeof *b, O_PLAIN); b->size = ci->size; b->usage = ci->usage; *out = b; return VK_SUCCESS;
+    (void)d; (void)a; VkBuffer b = obj_alloc(sizeof *b, O_BUFFER); b->size = ci->size; b->usage = ci->usage; *out = b; return VK_SUCCESS;
 }
 VK(vkDestroyBuffer, void, VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)a; obj_free(b); }
+static VkDeviceSize buf_req_size(VkBuffer b) { return (b->size + 255) & ~255ull; }   // 报给游戏的内存需求大小：缓冲声明大小按 256 向上取整
 VK(vkGetBufferMemoryRequirements, void, VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
-    (void)d; r->alignment = 256; r->size = (b->size + 255) & ~255ull; r->memoryTypeBits = 7;   // 256: Metal's constant-buffer offset alignment on the Mac
+    (void)d; r->alignment = 256; r->size = buf_req_size(b); r->memoryTypeBits = 7;   // 256: Metal's constant-buffer offset alignment on the Mac
 }
 VK(vkGetBufferMemoryRequirements2, void, VkDevice d, const VkBufferMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
     h_vkGetBufferMemoryRequirements(d, i->buffer, &r->memoryRequirements); dedicated_req(r->pNext);
@@ -637,7 +767,9 @@ VKB(vkBindBufferMemory2, VkResult, VkDevice d, uint32_t n, const VkBindBufferMem
 VK(vkCreateBufferView, VkResult, VkDevice d, const VkBufferViewCreateInfo *ci, const VkAllocationCallbacks *a, VkBufferView *out) {
     (void)d; (void)a;
     // P1-45：偏移 / 范围越出缓冲（规范：offset < size；range 不是整段时 offset + range ≤ size）——不建，回失败码、交空句柄（vkCreateBufferView 只有内存类失败码，取设备内存那条）
-    VkDeviceSize bsz = ci->buffer->size;
+    //   界按报出去的内存需求大小算（D-A5CS：Godot 4.3 拿分配大小当视图范围，64 字节的缓冲我们报 256，按声明大小卡就回失败、整套渲染目标建不出）；
+    //   这 256 字节都在游戏绑的内存里，读写不出界
+    VkDeviceSize bsz = buf_req_size(ci->buffer);
     if (ci->offset >= bsz || (ci->range != VK_WHOLE_SIZE && (!ci->range || ci->range > bsz - ci->offset))) {
         RED1("vkCreateBufferView 越界：偏移 %llu 范围 %llu，缓冲 %llu 字节：回 VK_ERROR_OUT_OF_DEVICE_MEMORY", (unsigned long long)ci->offset, (unsigned long long)ci->range, (unsigned long long)bsz);
         *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -666,10 +798,61 @@ static VkDeviceSize img_bytes(const fmt_t *f, uint32_t w, uint32_t h, uint32_t d
     return s * layers * samples;
 }
 static uint32_t wd_new_id(void); static uint32_t wd_image(uint32_t id, uint32_t w, uint32_t h, int rebuild, uint32_t *rh); static void wd_track(VkImage im, int on); static void wd_view(uint32_t id, uint32_t parent, int level, uint32_t w0); static void wd_release(uint32_t id);   // vk_widen.inc
+// 不认 BC 压缩格式的显卡（A15 / A16 及更早，MTLDevice.supportsBCTextureCompression = NO）：用 BC 格式建贴图会被 Metal 校验中止（#542：首帧前崩，pixelFormat 152 = BC7）。
+// 做法同 NVN 那条路（nvn_mtl.m no_bc）：图像建成解压后的格式，缓冲 → 图像的上传在 CPU 上解码（tex/nvn_bcdec.c）。DM_TEST_NO_BC=1 在任何机器上强制走这条路（Mac 上验）。
+// 特性位与格式能力照报「支持 BC」：游戏的资源只有 BC，报不支持它也拿不出别的。
+static int vk_no_bc(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_TEST_NO_BC"); int t = e && *e && strcmp(e, "0"); v = t || ![g_dev supportsBCTextureCompression];
+        if (v) LOG("[vk] 显卡不认 BC 压缩格式%s：BC 图像建成解压格式，上传时解码", t ? "（测试开关 DM_TEST_NO_BC）" : ""); }
+    return v;
+}
+// 贴图内存账（#542：A16 标题画面进程足迹顶到单进程上限 ~4.1 GB 被系统结束，Vulkan 层原先没有贴图占用读数）：
+//   全部私有贴图的实际分配字节，其中「显卡不认 BC、建成解压格式」那部分，以及它们按原 BC 格式本该占多少。出图时总量变化满 64 MB 打一行
+static _Atomic uint64_t g_tex_mem, g_tex_n, g_bc_mem, g_bc_n, g_bc_orig;
+static uint64_t g_frames;   // 已上屏帧数（定义在 frame_end 旁）
+static void tex_mem_note(VkImage im, int add) {
+    if (!im->mem) return; int64_t sg = add ? 1 : -1;
+    atomic_fetch_add(&g_tex_mem, (uint64_t)(sg * (int64_t)im->mem)); atomic_fetch_add(&g_tex_n, (uint64_t)sg);
+    if (im->bc) { atomic_fetch_add(&g_bc_mem, (uint64_t)(sg * (int64_t)im->mem)); atomic_fetch_add(&g_bc_n, (uint64_t)sg); atomic_fetch_add(&g_bc_orig, (uint64_t)(sg * (int64_t)im->bc_orig)); }
+}
+static void tex_mem_report(void) {
+    static uint64_t last; uint64_t t = atomic_load(&g_tex_mem);
+    if ((t > last ? t - last : last - t) < (64ull << 20)) return; last = t;
+    LOG("[vk] 贴图内存：%llu 张共 %llu MB；其中 BC 解压建图 %llu 张 %llu MB（原 BC 格式本该 %llu MB）；Metal 设备已分配 %llu MB（第 %llu 帧）",
+        (unsigned long long)atomic_load(&g_tex_n), (unsigned long long)(t >> 20), (unsigned long long)atomic_load(&g_bc_n), (unsigned long long)(atomic_load(&g_bc_mem) >> 20),
+        (unsigned long long)(atomic_load(&g_bc_orig) >> 20), (unsigned long long)(g_dev.currentAllocatedSize >> 20), (unsigned long long)g_frames);
+}
+// BC 的 VkFormat → nvn_bcdec 的格式号与解压后的 VkFormat；不是 BC 回 0
+static uint32_t vk_bc_map(VkFormat f, VkFormat *plain) {
+    switch (f) {
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK: *plain = VK_FORMAT_R8G8B8A8_UNORM; return 0x41;
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: *plain = VK_FORMAT_R8G8B8A8_UNORM; return 0x42;
+        case VK_FORMAT_BC2_UNORM_BLOCK: *plain = VK_FORMAT_R8G8B8A8_UNORM; return 0x43;
+        case VK_FORMAT_BC3_UNORM_BLOCK: *plain = VK_FORMAT_R8G8B8A8_UNORM; return 0x44;
+        case VK_FORMAT_BC1_RGB_SRGB_BLOCK: *plain = VK_FORMAT_R8G8B8A8_SRGB; return 0x45;
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: *plain = VK_FORMAT_R8G8B8A8_SRGB; return 0x46;
+        case VK_FORMAT_BC2_SRGB_BLOCK: *plain = VK_FORMAT_R8G8B8A8_SRGB; return 0x47;
+        case VK_FORMAT_BC3_SRGB_BLOCK: *plain = VK_FORMAT_R8G8B8A8_SRGB; return 0x48;
+        case VK_FORMAT_BC4_UNORM_BLOCK: *plain = VK_FORMAT_R8_UNORM; return 0x49;
+        case VK_FORMAT_BC4_SNORM_BLOCK: *plain = VK_FORMAT_R8_SNORM; return 0x4a;
+        case VK_FORMAT_BC5_UNORM_BLOCK: *plain = VK_FORMAT_R8G8_UNORM; return 0x4b;
+        case VK_FORMAT_BC5_SNORM_BLOCK: *plain = VK_FORMAT_R8G8_SNORM; return 0x4c;
+        case VK_FORMAT_BC7_UNORM_BLOCK: *plain = VK_FORMAT_R8G8B8A8_UNORM; return 0x4d;
+        case VK_FORMAT_BC7_SRGB_BLOCK: *plain = VK_FORMAT_R8G8B8A8_SRGB; return 0x4e;
+        case VK_FORMAT_BC6H_SFLOAT_BLOCK: *plain = VK_FORMAT_R16G16B16A16_SFLOAT; return 0x4f;
+        case VK_FORMAT_BC6H_UFLOAT_BLOCK: *plain = VK_FORMAT_R16G16B16A16_SFLOAT; return 0x50;
+        default: return 0;
+    }
+}
 VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     (void)d; (void)a; dev_init();
     const fmt_t *f = fmt_of(ci->format);
     if (!f || f->pf == MTLPixelFormatInvalid) { LOG("[vk] 【红】 image format %d not mapped", ci->format); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    uint32_t bc = 0;   // 显卡不认 BC：这张图用解压后的格式建（表项整个换掉：之后图像的尺寸 / 视图 / 图像间拷贝都按不压缩的算），im->bc 记原格式供上传时解码
+    const fmt_t *f_orig = f;
+    if (f->kind == K_BLOCK && vk_no_bc()) { VkFormat plain = VK_FORMAT_UNDEFINED; uint32_t n = vk_bc_map(ci->format, &plain); const fmt_t *pf2 = n ? fmt_of(plain) : NULL;
+        if (pf2 && pf2->pf != MTLPixelFormatInvalid) { bc = n; f = pf2; } }
     // Linear 2D images with one level and layer alias their memory, as on the Switch: the texture is made over the bound buffer at vkBindImageMemory, with rows at
     // Metal's linear-texture alignment (which vkGetImageSubresourceLayout reports). Super Mario Galaxy fills staging images from the CPU this way and samples a 4x4 one
     if (ci->tiling == VK_IMAGE_TILING_LINEAR && ci->imageType == VK_IMAGE_TYPE_2D && ci->mipLevels <= 1 && ci->arrayLayers <= 1 && ci->samples <= 1 && f->kind != K_BLOCK && !fmt_has_depth(f) && !fmt_has_stencil(f)) {
@@ -712,15 +895,16 @@ VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAl
         id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
         if (!t) { LOG("[vk] 【红】 cannot create image %ux%ux%u format %d levels %u layers %u", ci->extent.width, ci->extent.height, ci->extent.depth, ci->format, ci->mipLevels, layers); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
         VkImage im = obj_alloc(sizeof *im, O_IMAGE);
-        im->tex = t; im->f = f; im->fmt = ci->format; im->type = ci->imageType; im->w = ci->extent.width; im->h = umax(1, ci->extent.height); im->d = (uint32_t)td.depth; im->wid = wid;   // 游戏的宽高（存储可能被放宽 / 加高）
+        im->tex = t; im->f = f; im->bc = bc; im->fmt = ci->format; im->type = ci->imageType; im->w = ci->extent.width; im->h = umax(1, ci->extent.height); im->d = (uint32_t)td.depth; im->wid = wid;   // 游戏的宽高（存储可能被放宽 / 加高）
         im->mips = (uint32_t)td.mipmapLevelCount; im->layers = layers; im->samples = samples; im->size = img_bytes(f, im->w, im->h, im->d, im->mips, layers, samples);
         OLOG("CreateImage %p %ux%ux%u format %d levels %u layers %u usage %#x", (void *)im, im->w, im->h, im->d, ci->format, im->mips, layers, ci->usage);
+        im->mem = t.allocatedSize; if (bc) im->bc_orig = img_bytes(f_orig, im->w, im->h, im->d, im->mips, layers, samples); tex_mem_note(im, 1);
         wd_track(im, 1);   // 本层存储可重建：宽屏核心按内容判成画布时按贴图号找回它（vk_widen.inc）
         *out = im;
     }
     return VK_SUCCESS;
 }
-VKB(vkDestroyImage, void, VkDevice d, VkImage im, const VkAllocationCallbacks *a) { (void)d; (void)a; if (im) { wd_track(im, 0); wd_release(im->wid); im->tex = nil; obj_free(im); } }
+VKB(vkDestroyImage, void, VkDevice d, VkImage im, const VkAllocationCallbacks *a) { (void)d; (void)a; if (im) { tex_mem_note(im, 0); wd_track(im, 0); wd_release(im->wid); im->tex = nil; obj_free(im); } }
 VK(vkGetImageMemoryRequirements, void, VkDevice d, VkImage im, VkMemoryRequirements *r) {
     (void)d; r->alignment = 4096; r->size = (im->size + 4095) & ~4095ull; r->memoryTypeBits = 7;
 }
@@ -738,6 +922,7 @@ VK(vkGetImageSubresourceLayout, void, VkDevice d, VkImage im, const VkImageSubre
 VKB(vkBindImageMemory, VkResult, VkDevice d, VkImage im, VkDeviceMemory m, VkDeviceSize off) {   // other images keep their own storage
     (void)d; if (!im->pitch) return VK_SUCCESS;
     id<MTLBuffer> b = mem_buf(m); if (!b) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    im->lmem = m; im->loff = off;
     @autoreleasepool {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:im->f->pf width:im->w height:im->h mipmapped:NO];
         td.storageMode = MTLStorageModeShared; td.resourceOptions = MTLResourceStorageModeShared;
@@ -767,6 +952,7 @@ static void h_vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCa
 VKB(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
     (void)d; (void)a;
     VkImage im = ci->image; const fmt_t *f = fmt_of(ci->format);
+    if (im->bc && f && f->kind == K_BLOCK) { VkFormat plain = VK_FORMAT_UNDEFINED; f = vk_bc_map(ci->format, &plain) ? fmt_of(plain) : NULL; }   // 解压图上的 BC 视图：换成解压后的对应格式（UNORM / sRGB 两种视图各归各的）
     MTLPixelFormat pf = f && f->pf != MTLPixelFormatInvalid ? f->pf : im->f->pf;
     const VkImageSubresourceRange *r = &ci->subresourceRange;
     if (r->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT && pf == MTLPixelFormatDepth32Float_Stencil8) pf = MTLPixelFormatX32_Stencil8;
@@ -790,6 +976,7 @@ VKB(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, co
     int bc1rgb = im->fmt == VK_FORMAT_BC1_RGB_UNORM_BLOCK || im->fmt == VK_FORMAT_BC1_RGB_SRGB_BLOCK;   // Metal decodes BC1 with punch-through alpha; Vulkan's RGB variant has none
     MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(swz(ci->components.r, MTLTextureSwizzleRed), swz(ci->components.g, MTLTextureSwizzleGreen),
                                                                  swz(ci->components.b, MTLTextureSwizzleBlue), bc1rgb ? MTLTextureSwizzleOne : swz(ci->components.a, MTLTextureSwizzleAlpha));
+    if (rb_swapped(im->fmt)) { sw.red = rb_swap(sw.red); sw.green = rb_swap(sw.green); sw.blue = rb_swap(sw.blue); sw.alpha = rb_swap(sw.alpha); }   // 存储里 R / B 是对调的（见格式表 B4G4R4A4）
     int ident = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
     VkImageView v = obj_alloc(sizeof *v, O_IMAGE_VIEW); v->img = im;
     v->pf = pf; v->tt = tt; v->lv0 = r->baseMipLevel; v->lvn = lv; v->ly0 = r->baseArrayLayer; v->lyn = ly; v->sw = sw; v->vnext = im->views; im->views = v;
@@ -821,8 +1008,8 @@ static MTLSamplerAddressMode addr_mode(VkSamplerAddressMode m) {
         default: return MTLSamplerAddressModeClampToEdge;
     }
 }
-VKB(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
-    (void)d; (void)a; dev_init();
+// 按建法填采样器的 Metal 状态（建采样器、即时存档恢复都走这里）
+static void samp_fill(VkSampler s, const VkSamplerCreateInfo *ci) {
     @autoreleasepool {
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = ci->minFilter == VK_FILTER_LINEAR ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -838,13 +1025,20 @@ VKB(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const 
         // LOD bias: Vulkan clamps it to ±maxSamplerLodBias (15, reported above; Super Mario Galaxy 2 asks for 1.0 on some samplers). Metal has it on the sampler from macOS / iOS 26
         //   (lodBias, S4.6, [-16, 15.999]), and only some GPUs apply it (#800, gal_samp_caps.h: M5 / M4 Pro yes, M3 silently not): where this GPU does not (g_vk_lb_emu, systems before 26
         //   too) the sampler carries none and the draws that bind it run the pipeline's emulation variant, which adds it to each sample's LOD (vk_lbias.inc, vk_se_pso)
-        VkSampler s = obj_alloc(sizeof *s, O_SAMPLER);
+        s->lb = 0;
         if (ci->mipLodBias != 0) {
             float b = fminf(fmaxf(ci->mipLodBias, -15.0f), 15.0f);
             if (g_vk_lb_emu) s->lb = b; else if (@available(macOS 26.0, iOS 26.0, *)) sd.lodBias = b;
         }
         s->s = [g_dev newSamplerStateWithDescriptor:sd];
         if (!s->s) LOG("[vk] 【红】 cannot create the sampler");
+    }
+}
+VKB(vkCreateSampler, VkResult, VkDevice d, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    (void)d; (void)a; dev_init();
+    @autoreleasepool {
+        VkSampler s = obj_alloc(sizeof *s, O_SAMPLER); s->ci = *ci; s->ci.pNext = NULL;
+        samp_fill(s, ci);
         *out = s;
     }
     return VK_SUCCESS;
@@ -878,7 +1072,7 @@ VK(vkCreateDescriptorSetLayout, VkResult, VkDevice d, const VkDescriptorSetLayou
         L->idx[b->binding] = (int8_t)L->n++; L->total += b->descriptorCount;
     }
     if (nimm) {
-        L->imm = zalloc(umax(1, L->total) * sizeof *L->imm);
+        L->imm = vk_mem(umax(1, L->total) * sizeof *L->imm);
         for (uint32_t i = 0, k = 0; i < ci->bindingCount; i++) {
             const VkDescriptorSetLayoutBinding *b = src[i]; if (b->binding >= 128) continue;
             if (L->b[k].imm) memcpy(&L->imm[L->b[k].base], b->pImmutableSamplers, b->descriptorCount * sizeof *L->imm);
@@ -902,7 +1096,7 @@ static void set_free(VkDescriptorSet s) {
     if (s->prev) s->prev->next = s->next; else p->sets = s->next;
     if (s->next) s->next->prev = s->prev;
     for (uint32_t k = 0; k < s->L->total; k++) s->d[k] = (desc_t){0};   // releases what the descriptors hold
-    free(s->d); obj_free(s);
+    vk_mfree(s->d); obj_free(s);
 }
 VK(vkResetDescriptorPool, VkResult, VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { (void)d; (void)f; while (p->sets) set_free(p->sets); return VK_SUCCESS; }
 VK(vkDestroyDescriptorPool, void, VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)a; if (p) { h_vkResetDescriptorPool(d, p, 0); obj_free(p); } }
@@ -910,9 +1104,9 @@ VK(vkAllocateDescriptorSets, VkResult, VkDevice d, const VkDescriptorSetAllocate
     (void)d;
     for (uint32_t i = 0; i < ai->descriptorSetCount; i++) {
         VkDescriptorSetLayout L = ai->pSetLayouts[i];
-        VkDescriptorSet s = obj_alloc(sizeof *s, O_SET); s->d = zalloc(umax(1, L->total) * sizeof(desc_t));
+        VkDescriptorSet s = obj_alloc(sizeof *s, O_SET); s->d = vk_mem(umax(1, L->total) * sizeof(desc_t));
         s->L = L; s->pool = ai->descriptorPool; s->next = s->pool->sets; if (s->next) s->next->prev = s; s->pool->sets = s;
-        if (L->imm) for (uint32_t k = 0; k < L->total; k++) { s->d[k].smp = L->imm[k] ? L->imm[k]->s : nil; s->d[k].lb = L->imm[k] ? L->imm[k]->lb : 0; }
+        if (L->imm) for (uint32_t k = 0; k < L->total; k++) { s->d[k].smp = L->imm[k] ? L->imm[k]->s : nil; s->d[k].src_s = L->imm[k]; s->d[k].seq_s = vs_seq(L->imm[k]); s->d[k].lb = L->imm[k] ? L->imm[k]->lb : 0; }
         out[i] = s;
     }
     return VK_SUCCESS;
@@ -930,14 +1124,15 @@ static desc_t *set_elem(VkDescriptorSet s, uint32_t binding, uint32_t elem, cons
 }
 static void desc_write(desc_t *e, const lbind *lb, VkDescriptorType t, const VkDescriptorImageInfo *ii, const VkDescriptorBufferInfo *bi, const VkBufferView *bv) {
     switch (t) {
-        case VK_DESCRIPTOR_TYPE_SAMPLER: if (!lb->imm) { e->smp = ii->sampler ? ii->sampler->s : nil; e->lb = ii->sampler ? ii->sampler->lb : 0; } break;
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: e->tex = ii->imageView ? ii->imageView->tex : nil; if (!lb->imm) { e->smp = ii->sampler ? ii->sampler->s : nil; e->lb = ii->sampler ? ii->sampler->lb : 0; }
+        case VK_DESCRIPTOR_TYPE_SAMPLER: if (!lb->imm) { e->smp = ii->sampler ? ii->sampler->s : nil; e->lb = ii->sampler ? ii->sampler->lb : 0; e->src_s = ii->sampler; e->seq_s = vs_seq(ii->sampler); } break;
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: e->tex = ii->imageView ? ii->imageView->tex : nil; e->src_t = ii->imageView; e->seq_t = vs_seq(ii->imageView);
+            if (!lb->imm) { e->smp = ii->sampler ? ii->sampler->s : nil; e->lb = ii->sampler ? ii->sampler->lb : 0; e->src_s = ii->sampler; e->seq_s = vs_seq(ii->sampler); }
             e->wid = ii->imageView ? ii->imageView->wid : 0; e->gw = ii->imageView ? ii->imageView->gw : 0; e->gh = ii->imageView ? ii->imageView->gh : 0; break;
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: e->tex = ii->imageView ? ii->imageView->tex : nil;
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: e->tex = ii->imageView ? ii->imageView->tex : nil; e->src_t = ii->imageView; e->seq_t = vs_seq(ii->imageView);
             e->wid = ii->imageView ? ii->imageView->wid : 0; e->gw = ii->imageView ? ii->imageView->gw : 0; e->gh = ii->imageView ? ii->imageView->gh : 0; break;
-        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: e->tex = *bv ? bview_tex(*bv) : nil; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: e->tex = *bv ? bview_tex(*bv) : nil; e->src_t = *bv; e->seq_t = vs_seq(*bv); break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-            VkBuffer b = bi->buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi->offset : 0; e->range = bi->range == VK_WHOLE_SIZE ? 0 : bi->range; break;   // a buffer is bound to its memory before it is written
+            VkBuffer b = bi->buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi->offset : 0; e->src_t = b; e->seq_t = vs_seq(b); e->range = bi->range == VK_WHOLE_SIZE ? 0 : bi->range; break;   // a buffer is bound to its memory before it is written
         }
         default: RED1("descriptor type %d not implemented", t); break;
     }
@@ -989,7 +1184,7 @@ VK(vkDestroyPipelineLayout, void, VkDevice d, VkPipelineLayout l, const VkAlloca
 VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
     (void)d; (void)a;
     if (ci->attachmentCount > 16 || !ci->subpassCount || ci->subpassCount > 8) { LOG("[vk] 【红】 render pass: %u attachments, %u subpasses", ci->attachmentCount, ci->subpassCount); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-    VkRenderPass rp = obj_alloc(sizeof *rp, O_PLAIN); rp->natt = ci->attachmentCount; rp->nsub = ci->subpassCount;
+    VkRenderPass rp = obj_alloc(sizeof *rp, O_RENDERPASS); rp->natt = ci->attachmentCount; rp->nsub = ci->subpassCount;
     memset(rp->first, -1, sizeof rp->first); memset(rp->last, -1, sizeof rp->last);
     for (uint32_t i = 0; i < rp->natt; i++) {
         const VkAttachmentDescription *at = &ci->pAttachments[i];
@@ -1016,7 +1211,7 @@ VK(vkDestroyRenderPass, void, VkDevice d, VkRenderPass rp, const VkAllocationCal
 VK(vkCreateFramebuffer, VkResult, VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
     (void)d; (void)a;
     if (ci->attachmentCount > 16) { LOG("[vk] 【红】 framebuffer with %u attachments", ci->attachmentCount); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-    VkFramebuffer fb = obj_alloc(sizeof *fb, O_PLAIN); fb->n = ci->attachmentCount; fb->w = ci->width; fb->h = ci->height; fb->layers = ci->layers;
+    VkFramebuffer fb = obj_alloc(sizeof *fb, O_FRAMEBUFFER); fb->n = ci->attachmentCount; fb->w = ci->width; fb->h = ci->height; fb->layers = ci->layers;
     memcpy(fb->v, ci->pAttachments, fb->n * sizeof *fb->v);
     *out = fb; return VK_SUCCESS;
 }
@@ -1083,18 +1278,34 @@ static id vk_se_obj(VkPipeline p, int comp) {
     }
     return p->se_state == 1 ? (comp ? (id)p->cps_se : (id)p->pso_se) : nil;
 }
-VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
-    (void)d; (void)a; dev_init();
-    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(ci->pCode, (CC_LONG)ci->codeSize, h);
-    VkShaderModule m = obj_alloc(sizeof *m, O_SHADER);
+// 即时存档：快照开时按源码键在固定区里留一份 SPIR-V（同键一份、不释放）——游戏建完管线常销毁模块，恢复时按键临时建回模块重建管线（vk_snap.inc）
+typedef struct vs_spv { struct vs_spv *next; char key[17]; uint32_t size; uint32_t code[]; } vs_spv;
+static vs_spv *g_vs_spv;   // 表头在区外（宿主静态区）：存档记它的值、恢复写回；节点在区里
+static void vs_spv_note(const char *key, const void *code, size_t size) {
+    if (!vs_on()) return;
+    pthread_mutex_lock(&g_vs_mu); vs_spv *e = g_vs_spv; while (e && memcmp(e->key, key, 16)) e = e->next; pthread_mutex_unlock(&g_vs_mu);
+    if (e) return;
+    e = vs_alloc(sizeof *e + size); memcpy(e->key, key, 17); e->size = (uint32_t)size; memcpy(e->code, code, size);
+    pthread_mutex_lock(&g_vs_mu); e->next = g_vs_spv; g_vs_spv = e; pthread_mutex_unlock(&g_vs_mu);
+}
+static const vs_spv *vs_spv_find(const char *key) { pthread_mutex_lock(&g_vs_mu); vs_spv *e = g_vs_spv; while (e && memcmp(e->key, key, 16)) e = e->next; pthread_mutex_unlock(&g_vs_mu); return e; }
+// 按 SPIR-V 填模块（建模块、即时存档恢复都走这里）
+static void mod_fill(VkShaderModule m, const uint32_t *code, size_t size) {
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(code, (CC_LONG)size, h);
     for (int i = 0; i < 8; i++) snprintf(m->key + 2 * i, 3, "%02x", h[i]);
-    sh_capture(m->key, ci->pCode, ci->codeSize);
-    vin_scan(ci->pCode, ci->codeSize / 4, &m->vin_s, &m->vin_u);
-    if (g_vk_lb_emu || m->vin_s || m->vin_u) m->spv = [NSData dataWithBytes:ci->pCode length:ci->codeSize];   // #800：偏置模拟变体要在设备上重翻它（vk_se_fn）；顶点输入格式与符号性不一致时重翻（vk_vin.inc）
+    sh_capture(m->key, code, size);
+    vs_spv_note(m->key, code, size);
+    vin_scan(code, size / 4, &m->vin_s, &m->vin_u);
+    if (g_vk_lb_emu || m->vin_s || m->vin_u) m->spv = [NSData dataWithBytes:code length:size];   // #800：偏置模拟变体要在设备上重翻它（vk_se_fn）；顶点输入格式与符号性不一致时重翻（vk_vin.inc）
     m->si = sh_find(m->key);
     @autoreleasepool { if (m->si && g_lib) m->fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]]; }
-    if (!m->fn) { m->rt = rt_get(m->key, ci->pCode, ci->codeSize); mod_ready(m); }   // 离线库没有：设备现编（已编好 / 上次持久化的直接用，否则后台编，编好前建的管线照安全网跳过）
+    if (!m->fn) { m->rt = rt_get(m->key, code, size); mod_ready(m); }   // 离线库没有：设备现编（已编好 / 上次持久化的直接用，否则后台编，编好前建的管线照安全网跳过）
     else OLOG("CreateShaderModule %s", m->key);
+}
+VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    (void)d; (void)a; dev_init();
+    VkShaderModule m = obj_alloc(sizeof *m, O_SHADER);
+    mod_fill(m, ci->pCode, ci->codeSize);
     *out = m; return VK_SUCCESS;
 }
 VKB(vkDestroyShaderModule, void, VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)a; if (m) { m->fn = m->fn_d = nil; m->spv = nil; obj_free(m); } }
@@ -1134,8 +1345,9 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
     return 0;
 }
 static int rt_state(struct rt_ent *e) { return e ? atomic_load_explicit(&e->state, memory_order_acquire) : 1; }
-static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
-    VkPipeline p = obj_alloc(sizeof *p, O_PIPELINE); p->layout = ci->layout;
+// 按创建信息填管线（建管线、即时存档恢复都走这里；恢复时 Metal 字段已清空）
+static void pipe_fill(VkPipeline p, const VkGraphicsPipelineCreateInfo *ci) {
+    p->layout = ci->layout;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         char keys[64] = ""; int dual = dual_source(ci->pColorBlendState); VkShaderModule vm = NULL; uint32_t u8 = 0, u16 = 0;
@@ -1158,7 +1370,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             else { RED1("shader stage %#x not implemented", st->stage); p->feat = 1; if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT) p->gs = 1; }
             strlcat(keys, s ? " " : "", sizeof keys); strlcat(keys, m->key, sizeof keys);
         }
-        if (!pd.vertexFunction && !p->pend_v) { LOG("[vk] 【红】 pipeline has no usable vertex shader (%s)", keys); return p; }
+        if (!pd.vertexFunction && !p->pend_v) { LOG("[vk] 【红】 pipeline has no usable vertex shader (%s)", keys); return; }
         const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         uint32_t used = 0;   // bindings some mapped attribute reads: Metal's validation rejects a buffer layout no attribute uses
@@ -1180,7 +1392,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         pd.vertexDescriptor = vd;
         if (u8 | u16) {   // 8 / 16 位无符号格式喂有符号输入：用按本管线格式重翻的那支顶点着色器（vk_vin.inc）
             rt_ent *v = vin_variant(vm, u8, u16); int vs = rt_state(v);
-            if (vs == 2) { LOG("[vk] 【红】 pipeline (%s): the vertex shader retranslated for its integer attribute formats is not usable", keys); return p; }
+            if (vs == 2) { LOG("[vk] 【红】 pipeline (%s): the vertex shader retranslated for its integer attribute formats is not usable", keys); return; }
             if (vs == 1) { pd.vertexFunction = v->fn; p->vs = &v->si; p->pend_v = NULL; } else { pd.vertexFunction = nil; p->pend_v = v; }
         }
         switch (ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
@@ -1250,7 +1462,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         if (!p->dyn_sc && vs && vs->pScissors && vs->scissorCount) { p->sc = vs->pScissors[0]; p->has_sc = 1; }
         if (p->pend_v || p->pend_f) {   // 着色器还在现编：描述存下，编好后第一次绘制补建（pipe_finish）
             p->pend_pd = pd; static _Atomic int n; if (n++ < 20) LOG("[vk] 现编：管线 (%s) 的着色器还在编，句柄先交，编好后第一次绘制补建（第 %llu 帧）", keys, (unsigned long long)g_frames);
-            return p;
+            return;
         }
         NSError *err = nil;
         p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -1258,6 +1470,13 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         else g_n_pso++;
         if (p->pso && p->se_spv) p->se_pd = pd;   // 偏置模拟变体照同一份描述建，只换片元函数
     }
+    return;
+}
+static void *vs_pipe_recipe(const VkGraphicsPipelineCreateInfo *ci);   // vk_snap.inc：快照开时把创建信息深拷贝进区（模块按键记）
+static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+    VkPipeline p = obj_alloc(sizeof *p, O_PIPELINE);
+    if (vs_on()) p->recipe = vs_pipe_recipe(ci);
+    pipe_fill(p, ci);
     return p;
 }
 static _Atomic uint64_t g_pend_made, g_pend_bad;   // 等现编的管线：补建成 / 着色器编不过（补不成，绘制照安全网跳过）
@@ -1339,7 +1558,7 @@ static void *rec(VkCommandBuffer cb, uint32_t op, size_t sz) {
     size_t need = (sizeof(chdr) + sz + 7) & ~(size_t)7;
     if (cb->n + need > cb->cap) {
         size_t c = cb->cap ? cb->cap * 2 : 4096; while (c < cb->n + need) c *= 2;
-        cb->buf = realloc(cb->buf, c); if (!cb->buf) die("[vk] out of command buffer memory %zu", c); cb->cap = c;
+        cb->buf = vk_mrealloc(cb->buf, c); if (!cb->buf) die("[vk] out of command buffer memory %zu", c); cb->cap = c;
     }
     chdr *h = (chdr *)(cb->buf + cb->n); h->op = op; h->size = (uint32_t)need; cb->n += need;
     return h + 1;
@@ -1351,7 +1570,7 @@ static void cb_free(VkCommandBuffer cb) {
     VkCommandPool p = cb->pool;
     if (cb->prev) cb->prev->next = cb->next; else p->cbs = cb->next;
     if (cb->next) cb->next->prev = cb->prev;
-    free(cb->buf); obj_free(cb);
+    vk_mfree(cb->buf); obj_free(cb);
 }
 VK(vkDestroyCommandPool, void, VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; if (p) { while (p->cbs) cb_free(p->cbs); obj_free(p); } }
 VK(vkTrimCommandPool, void, VkDevice d, VkCommandPool p, VkCommandPoolTrimFlags f) { (void)d; (void)p; (void)f; }   // command buffers keep no pooled memory to give back
@@ -1627,9 +1846,11 @@ static void open_sub(rs_t *s) {
         int first = rp->first[a] == k, last = rp->last[a] == k;
         ca.texture = fb->v[a]->tex; w = umin(w, rt_width(fb, fb->v[a])); h = umin(h, rt_height(fb, fb->v[a]));
         if (fb->v[a]->img && fb->v[a]->img->swap) s->swap_img = fb->v[a]->img;
+        if (fb->v[a]->img && rb_swapped(fb->v[a]->img->fmt)) RED1("B4G4R4A4 图像当颜色附件：Metal 存成 ABGR4Unorm，往里画的 R / B 会对调（渲染输出不能混排；清色已对调）");
         ca.loadAction = first && !part ? load_a(at->load) : MTLLoadActionLoad; s->st_col[i] = last && !part ? store_a(at->store) : MTLStoreActionStore; ca.storeAction = MTLStoreActionUnknown;
         if (first && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR && (uint32_t)a < c->nclear) {
-            const float *f = c->clear[a].color.float32; ca.clearColor = MTLClearColorMake(f[0], f[1], f[2], f[3]);
+            const float *f = c->clear[a].color.float32; int sw = fb->v[a]->img && rb_swapped(fb->v[a]->img->fmt);   // B4G4R4A4：存储里 R / B 对调
+            ca.clearColor = MTLClearColorMake(f[sw ? 2 : 0], f[1], f[sw ? 0 : 2], f[3]);
             if (part && clr->na < 8) clr->a[clr->na++] = (VkClearAttachment){VK_IMAGE_ASPECT_COLOR_BIT, i, c->clear[a]};
         }
         int r = sp->res[i];
@@ -2044,6 +2265,27 @@ static void replay_cmds(rs_t *s, VkCommandBuffer cb) {
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i];
                     uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
+                    if (im->bc) {   // 显卡不认 BC：缓冲里是压缩块（按原格式的块行排），解成像素放进一块临时缓冲再传；图像本身是解压格式
+                        const fmt_t *bf = fmt_of(im->fmt); uint32_t w = r->imageExtent.width, hh = r->imageExtent.height, nl = r->imageSubresource.layerCount;
+                        NSUInteger cbpr = (NSUInteger)((rl + bf->bw - 1) / bf->bw) * bf->bytes, cbpi = cbpr * ((ih + bf->bh - 1) / bf->bh), dpr = (NSUInteger)w * f->bytes;
+                        VkDeviceSize need = buf_box_bytes(bf, bf->bytes, cbpr, cbpi, w, hh, 1);
+                        if (im->type == VK_IMAGE_TYPE_3D || r->imageExtent.depth > 1) { RED1("显卡不认 BC：三维 BC 图像的上传没接（这一条不编码）"); continue; }
+                        if (!img_box_ok(im, r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer, nl, r->imageOffset, r->imageExtent) ||
+                            !mem_range_ok(x->src, sb, r->bufferOffset, (VkDeviceSize)(nl - 1) * cbpi + need)) {
+                            RED1("vkCmdCopyBufferToImage 越界（解压 BC）：图像 (%d,%d) %u×%u 级 %u 层 %u+%u，缓冲偏移 %llu：这一条不编码", r->imageOffset.x, r->imageOffset.y, w, hh,
+                                 r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer, nl, (unsigned long long)r->bufferOffset);
+                            continue;
+                        }
+                        id<MTLBuffer> tmp = [g_dev newBufferWithLength:dpr * hh * nl options:MTLResourceStorageModeShared];
+                        if (!tmp) { RED1("显卡不认 BC：解码用的临时缓冲分不出来（%lu 字节）", (unsigned long)(dpr * hh * nl)); continue; }
+                        const uint8_t *src = (const uint8_t *)sb.contents + x->src->off + r->bufferOffset; uint8_t *dst = tmp.contents; int bad = 0;
+                        for (uint32_t l = 0; l < nl; l++) bad |= nvn_bc_decode(im->bc, src + l * cbpi, cbpr, w, hh, dst + l * dpr * hh, dpr);
+                        if (bad) { RED1("显卡不认 BC：格式 %#x 解码失败（这一条不编码）", im->bc); continue; }
+                        for (uint32_t l = 0; l < nl; l++)
+                            [be copyFromBuffer:tmp sourceOffset:l * dpr * hh sourceBytesPerRow:dpr sourceBytesPerImage:dpr * hh sourceSize:MTLSizeMake(w, hh, 1) toTexture:im->tex
+                              destinationSlice:r->imageSubresource.baseArrayLayer + l destinationLevel:r->imageSubresource.mipLevel destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0)];
+                        continue;
+                    }
                     NSUInteger bpr = (NSUInteger)((rl + f->bw - 1) / f->bw) * f->bytes, bpi = bpr * ((ih + f->bh - 1) / f->bh);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
                     // P1-68：图像盒子出图（负原点 / 越出这一级 / 级别层越界）或缓冲读出所绑内存的那一条不编码
@@ -2104,6 +2346,7 @@ static void replay_cmds(rs_t *s, VkCommandBuffer cb) {
                     uint32_t cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
                     // P1-68：级别 / 层越界的那一条不编码；矩形（存储坐标）夹进两边这一级（clamp_span，同 Blit 等尺寸与局部解析），夹空不编码。界内的原样整块拷
                     uint32_t sm = r->srcSubresource.mipLevel, dm = r->dstSubresource.mipLevel;
+                    if (!a->bc != !b->bc) { RED1("显卡不认 BC：解压后的 BC 图像与别的格式之间按块拷贝没接（这一条不编码）"); continue; }
                     if (!img_sub_ok(a, sm, r->srcSubresource.baseArrayLayer, nl) || !img_sub_ok(b, dm, r->dstSubresource.baseArrayLayer, b3 ? 1 : nl)) {
                         RED1("vkCmdCopyImage 级别 / 层越界：源级 %u 层 %u+%u（%u 级 %u 层）→ 目标级 %u 层 %u（%u 级 %u 层）：这一条不编码", sm, r->srcSubresource.baseArrayLayer, nl, a->mips, a->layers,
                              dm, r->dstSubresource.baseArrayLayer, b->mips, b->layers);
@@ -2132,6 +2375,7 @@ static void replay_cmds(rs_t *s, VkCommandBuffer cb) {
                 id<MTLBlitCommandEncoder> be = blit(s, h->op); id<MTLBuffer> db = mem_buf(x->dst->mem);
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i]; int is3d = im->type == VK_IMAGE_TYPE_3D;
+                    if (im->bc) { RED1("显卡不认 BC：解压后的 BC 图像读回缓冲没接（游戏要的是压缩块，这里只有解出来的像素；这一条不编码）"); continue; }
                     uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
                     MTLBlitOption opt = MTLBlitOptionNone; NSUInteger tb = f->bytes;
                     if (f->kind == K_DS) {   // one aspect: Metal writes 4-byte depth or 1-byte stencil, as Vulkan's buffer layout for that aspect
@@ -2295,7 +2539,7 @@ void dm_vk_drain(void) { pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthr
 VKB(vkQueueWaitIdle, VkResult, VkQueue q) { (void)q; pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu); wait_done(v); return vk_stopping() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
 VKB(vkDeviceWaitIdle, VkResult, VkDevice d) { (void)d; return h_vkQueueWaitIdle(&g_queue); }
 VK(vkCreateFence, VkResult, VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
-    (void)d; (void)a; VkFence f = obj_alloc(sizeof *f, O_PLAIN); atomic_store(&f->val, ci->flags & VK_FENCE_CREATE_SIGNALED_BIT ? 0 : FENCE_NONE); *out = f; return VK_SUCCESS;
+    (void)d; (void)a; VkFence f = obj_alloc(sizeof *f, O_FENCE); atomic_store(&f->val, ci->flags & VK_FENCE_CREATE_SIGNALED_BIT ? 0 : FENCE_NONE); *out = f; return VK_SUCCESS;
 }
 VK(vkDestroyFence, void, VkDevice d, VkFence f, const VkAllocationCallbacks *a) { (void)d; (void)a; obj_free(f); }
 VK(vkResetFences, VkResult, VkDevice d, uint32_t n, const VkFence *f) { (void)d; for (uint32_t i = 0; i < n; i++) atomic_store(&f[i]->val, FENCE_NONE); return VK_SUCCESS; }
@@ -2319,12 +2563,12 @@ VK(vkCreateQueryPool, VkResult, VkDevice d, const VkQueryPoolCreateInfo *ci, con
     (void)d; (void)a;
     if (ci->queryType != VK_QUERY_TYPE_TIMESTAMP && ci->queryType != VK_QUERY_TYPE_OCCLUSION) LOG("[vk] 【红】 query pool type %d not implemented", ci->queryType);
     VkQueryPool q = obj_alloc(sizeof *q, O_QUERY); q->type = ci->queryType; q->n = ci->queryCount;
-    q->val = zalloc(umax(1, q->n) * sizeof *q->val); q->ticket = zalloc(umax(1, q->n) * sizeof *q->ticket);
+    q->val = vk_mem(umax(1, q->n) * sizeof *q->val); q->ticket = vk_mem(umax(1, q->n) * sizeof *q->ticket);
     for (uint32_t i = 0; i < q->n; i++) q->ticket[i] = FENCE_NONE;
     VLOG("query pool %p: type %d, %u queries", (void *)q, q->type, q->n);
     *out = q; return VK_SUCCESS;
 }
-VK(vkDestroyQueryPool, void, VkDevice d, VkQueryPool q, const VkAllocationCallbacks *a) { (void)d; (void)a; if (q) { free(q->val); free(q->ticket); obj_free(q); } }
+VK(vkDestroyQueryPool, void, VkDevice d, VkQueryPool q, const VkAllocationCallbacks *a) { (void)d; (void)a; if (q) { vk_mfree(q->val); vk_mfree(q->ticket); obj_free(q); } }
 VKB(vkGetQueryPoolResults, VkResult, VkDevice d, VkQueryPool q, uint32_t first, uint32_t n, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags fl) {
     (void)d; VkResult res = VK_SUCCESS; int w64 = fl & VK_QUERY_RESULT_64_BIT, av = fl & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
     for (uint32_t i = 0; i < n && first + i < q->n; i++) {
@@ -2356,7 +2600,7 @@ VKB(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *
     (void)d; (void)a; dev_init();
     const fmt_t *f = fmt_of(ci->imageFormat);
     if (!f || f->pf == MTLPixelFormatInvalid) { LOG("[vk] 【红】 swap chain format %d not mapped", ci->imageFormat); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
-    VkSwapchainKHR sc = obj_alloc(sizeof *sc, O_PLAIN); sc->n = umin(umax(ci->minImageCount, 2), 4);
+    VkSwapchainKHR sc = obj_alloc(sizeof *sc, O_SWAPCHAIN); sc->n = umin(umax(ci->minImageCount, 2), 4);
     @autoreleasepool {
         for (uint32_t i = 0; i < sc->n; i++) {
             uint32_t wid = wd_new_id(), th = ci->imageExtent.height, tw = wd_image(wid, ci->imageExtent.width, th, 0, &th);   // 交换链图像同样是放宽 / 加高的渲染目标（上屏时核心按屏幕比裁）
@@ -2439,6 +2683,7 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
         if (pi->pResults) pi->pResults[i] = VK_SUCCESS;
     }
     dm_gfx_leave();
+    tex_mem_report();
     frame_end();
     return VK_SUCCESS;
 }
@@ -2462,7 +2707,9 @@ static void *vk_lookup(const char *name) {
     return fn;
 }
 void *dm_vk_lookup(const char *name) { return vk_lookup(name); }   // S2Arm 改：给 S2Arm 装载器 / 适配层（host_adapt.m）按名字取实现
-VK(vkGetInstanceProcAddr, PFN_vkVoidFunction, VkInstance i, const char *name) { (void)i; return (PFN_vkVoidFunction)vk_lookup(name); }
-VK(vkGetDeviceProcAddr, PFN_vkVoidFunction, VkDevice d, const char *name) { (void)d; return (PFN_vkVoidFunction)vk_lookup(name); }
+void vs_ho(const void *p, const char *fmt, const char *arg);   // vk_snap.inc：交出的取函数地址按身份登记（即时存档）
+VK(vkGetInstanceProcAddr, PFN_vkVoidFunction, VkInstance i, const char *name) { (void)i; void *f = vk_lookup(name); vs_ho(f, "vk:proc:%s", name); return (PFN_vkVoidFunction)f; }
+VK(vkGetDeviceProcAddr, PFN_vkVoidFunction, VkDevice d, const char *name) { (void)d; void *f = vk_lookup(name); vs_ho(f, "vk:proc:%s", name); return (PFN_vkVoidFunction)f; }
 
 #include "vk_session.inc"
+#include "vk_snap.inc"   // 即时存档（缺省关）

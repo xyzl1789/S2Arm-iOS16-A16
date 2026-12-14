@@ -15,7 +15,7 @@ for directory in ['runtime/include','runtime/src','android/native','android/nati
 sources=[root/'android/core-link/runtime-tests/stop_admission_test.c',root/'runtime/src/guest_main.c']
 sources += [root/f'android/native/{name}.c' for name in ['host_android','hostapi','input','wsi_lease']]
 # 合并后的 runtime.c 引用 dev 的 v2/direct 选择器；stop-admission 夹具也需链接这些生产源。
-sources += [root/f'android/native/direct/{name}.c' for name in ['selection','attempt','graphics','json','sha256','s2a_direct_abi']]
+sources += [root/f'android/native/direct/{name}.c' for name in ['selection','attempt','graphics','json','s2a_direct_abi']] + [root/'runtime/src/s2a_sha256.c']
 # merged host_android.c 发布 HostApi.ui：链接真实 Android UI 表。
 sources += [root/'android/native/host_ui.c', root/'android/native/host_ui_android.c']
 results=[]

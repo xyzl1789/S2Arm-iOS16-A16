@@ -48,13 +48,76 @@ static inline int s2a_sub_add_block(struct s2a_sub_allocator *a, uint32_t type, 
     return -1;
 }
 
+static inline void s2a_sub_purge_block_free(struct s2a_sub_allocator *a, int block) {
+    int i = 0;
+    while (i < a->free_n) {
+        if (a->free_list[i].block == block) {
+            a->free_list[i] = a->free_list[--a->free_n];
+        } else {
+            i++;
+        }
+    }
+}
+
+// 整块已无活跃纹理时重置回空块（保留 slab 供复用，清零碎片）。
+static inline void s2a_sub_reset_block(struct s2a_sub_allocator *a, int block) {
+    if (block < 0 || block >= S2A_SUB_MAX_BLOCKS || !a->blocks[block].live) return;
+    s2a_sub_purge_block_free(a, block);
+    a->blocks[block].used = 0;
+}
+
+// 注销一块（调用方释放对应 VkDeviceMemory 前/后调，释放槽位供后续块复用）。
+static inline void s2a_sub_remove_block(struct s2a_sub_allocator *a, int block) {
+    if (block < 0 || block >= S2A_SUB_MAX_BLOCKS || !a->blocks[block].live) return;
+    s2a_sub_purge_block_free(a, block);
+    memset(&a->blocks[block], 0, sizeof a->blocks[block]);
+    while (a->block_n > 0 && !a->blocks[a->block_n - 1].live) a->block_n--;
+}
+
 static inline void s2a_sub_push_free(struct s2a_sub_allocator *a, uint64_t off, uint64_t size, uint32_t type, int block) {
     if (!size) return;
-    for (int i = 0; i < a->free_n; i++) {
-        struct s2a_sub_range *r = &a->free_list[i];
-        if (r->block != block || r->type != type) continue;
-        if (r->off + r->size == off) { r->size += size; return; }
-        if (off + size == r->off) { r->off = off; r->size += size; return; }
+    if (block < 0 || block >= S2A_SUB_MAX_BLOCKS || !a->blocks[block].live) return;
+    // 双向合并：同块同类型的左右相邻空闲区间合并成一个，并尝试回缩 bump 高水位。
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (int i = 0; i < a->free_n; ) {
+            struct s2a_sub_range r = a->free_list[i];
+            if (r.block == block && r.type == type) {
+                if (r.off + r.size == off) {
+                    off = r.off;
+                    size += r.size;
+                    a->free_list[i] = a->free_list[--a->free_n];
+                    merged = 1;
+                    continue;
+                }
+                if (off + size == r.off) {
+                    size += r.size;
+                    a->free_list[i] = a->free_list[--a->free_n];
+                    merged = 1;
+                    continue;
+                }
+            }
+            i++;
+        }
+        if (off + size == a->blocks[block].used) {
+            a->blocks[block].used = off;
+            // 回缩后再吸收可能紧贴新高水位的空闲段
+            int trimmed = 1;
+            while (trimmed) {
+                trimmed = 0;
+                for (int i = 0; i < a->free_n; i++) {
+                    struct s2a_sub_range r = a->free_list[i];
+                    if (r.block == block && r.type == type && r.off + r.size == a->blocks[block].used) {
+                        a->blocks[block].used = r.off;
+                        a->free_list[i] = a->free_list[--a->free_n];
+                        trimmed = 1;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
     }
     if (a->free_n < S2A_SUB_MAX_FREE)
         a->free_list[a->free_n++] = (struct s2a_sub_range){ off, size, type, block };
@@ -70,7 +133,7 @@ static inline int s2a_sub_alloc_in(struct s2a_sub_allocator *a, int block, uint6
         struct s2a_sub_range r = a->free_list[i];   // 先拷出来：摘除会覆盖本条
         if (r.block != block || r.type != b->type) continue;
         uint64_t start = s2a_sub_align_up(r.off, al);
-        if (start + need > r.off + r.size) continue;
+        if (start < r.off || start + need < start || start + need > r.off + r.size) continue;
         const uint64_t end = r.off + r.size;
         // 摘除本条（用末条填补），拷贝值在覆盖之前已经取好，不会读到别人的数据
         a->free_list[i] = a->free_list[--a->free_n];
@@ -79,9 +142,11 @@ static inline int s2a_sub_alloc_in(struct s2a_sub_allocator *a, int block, uint6
         *off = start;
         return 0;
     }
-    uint64_t start = s2a_sub_align_up(b->used, al);
-    if (start + need > b->size) return -1;
+    const uint64_t prev_used = b->used;
+    uint64_t start = s2a_sub_align_up(prev_used, al);
+    if (start < prev_used || start + need < start || start + need > b->size) return -1;
     a->blocks[block].used = start + need;
+    if (start > prev_used) s2a_sub_push_free(a, prev_used, start - prev_used, b->type, block);
     *off = start;
     return 0;
 }

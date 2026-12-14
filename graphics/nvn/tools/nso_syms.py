@@ -3,19 +3,11 @@
 Usage: nso_syms.py <repo dm/host dir> <gameA ExeFS | -> <gameB ExeFS>   (A = the game the host already supports, B = the new one; - = no reference game, compare with the host hooks only)
 dm/games/profile_guess.py imports it (dynsyms, host_hooks) to guess a provisional profile."""
 import collections, glob, os, re, struct, sys
-from lz4blk import lz4_block
+import nso_image   # NSO 映像共用加载器（按段现读，graphics/nvn/tools/nso_image.py）
 
 def load(path):
-    d = open(path, 'rb').read()
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2] + struct.unpack_from('<I', d, 0x3c)[0])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        if flags >> i & 1: raw = lz4_block(raw, sz)
-        img[mo:mo + sz] = raw
-    return bytes(img)
+    """三段解好铺成映像（含 bss）；按段现读，见 nso_image.py。返回 bytearray"""
+    return nso_image.load(path, bss=True)[0]
 
 def is_32(img):   # 32 位（aarch32）NSO：按 64 位读动态段找不到符号表 / 字符串表（dynsyms 同一判据）
     mod0 = struct.unpack_from('<I', img, 4)[0]; dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]; tags = set()
@@ -64,12 +56,12 @@ def host_hooks(host, forced=True):
     forced=False leaves out the HLE_FORCE hooks: some wrap the module's own function (glslcCompile), so the module that defines it is still needed"""
     hooks = set()
     for f in glob.glob(os.path.join(host, '*.c')) + glob.glob(os.path.join(host, '../gfx/*.c')) + glob.glob(os.path.join(host, '../gfx/nvn/*.c')):
-        t = open(f, encoding='utf-8', errors='replace').read()
+        with open(f, encoding='utf-8', errors='replace') as fh: t = fh.read()
         hooks |= set(re.findall(r'\bHLE\(\s*"([^"]+)"', t))
         if forced: hooks |= set(re.findall(r'\bHLE_FORCE(?:_BIG)?\(\s*"([^"]+)"', t))
         if os.path.basename(f) == 'hle_table.c': hooks |= set(re.findall(r'\bL\((\w+)\)', t))
     for f in glob.glob(os.path.join(host, '../gfx/vk/*.m')):
-        hooks |= set(re.findall(r'^VKB?\((vk\w+),', open(f, encoding='utf-8', errors='replace').read(), re.M))
+        with open(f, encoding='utf-8', errors='replace') as fh: hooks |= set(re.findall(r'^VKB?\((vk\w+),', fh.read(), re.M))
     return hooks
 
 if __name__ == '__main__':

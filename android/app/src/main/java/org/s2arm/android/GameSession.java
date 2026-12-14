@@ -24,6 +24,9 @@ final class GameSession implements AutoCloseable {
     private GameStorage storage;
     private Map<String, String> moduleSha256 = Collections.emptyMap();
     private Map<String, GamePack.Entry> admittedFiles = Collections.emptyMap();
+    // 私有版本目录里的准入文件 → 准入时核过（指纹命中或刚重算）的身份；原地来源不放（共享存储谁都能写，每次读都整份核）
+    private Map<String, GameFingerprint.Stamp> admittedStamps = Collections.emptyMap();
+    static final java.util.concurrent.atomic.AtomicLong nativeStampHits = new java.util.concurrent.atomic.AtomicLong();   // 单测读：原生读面按身份放行的次数
     String resourceValidation = "";
     GameFingerprint.Timing bootTiming;
     private static volatile GameSession nativeSession;
@@ -54,28 +57,38 @@ final class GameSession implements AutoCloseable {
      * Admission before any guest execution. Keep the storage lease until process exit, including native
      * shutdown: a later import cannot prune the live revision. Native module reads also check the copied bytes.
      */
-    static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable, boolean revisionEnabled)
+    static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable)
             throws IOException, BootContract.BadGame, GamePack.BadPack {
-        return load(spec, privateRoot, installed, debuggable, revisionEnabled, false, null);
+        return load(spec, privateRoot, installed, debuggable, false, null);
     }
 
     static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable,
-            boolean revisionEnabled, boolean debugEntriesOpen)
+            boolean debugEntriesOpen)
             throws IOException, BootContract.BadGame, GamePack.BadPack {
-        return load(spec, privateRoot, installed, debuggable, revisionEnabled, debugEntriesOpen, null);
+        return load(spec, privateRoot, installed, debuggable, debugEntriesOpen, null);
     }
 
     static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable,
-            boolean revisionEnabled, GameFingerprint.Timing timing)
+            GameFingerprint.Timing timing)
             throws IOException, BootContract.BadGame, GamePack.BadPack {
-        return load(spec, privateRoot, installed, debuggable, revisionEnabled, false, timing);
+        return load(spec, privateRoot, installed, debuggable, false, timing);
     }
 
     static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable,
-            boolean revisionEnabled, boolean debugEntriesOpen, GameFingerprint.Timing timing)
+            boolean debugEntriesOpen, GameFingerprint.Timing timing)
+            throws IOException, BootContract.BadGame, GamePack.BadPack {
+        return load(spec, privateRoot, installed, debuggable, debugEntriesOpen, timing, null);
+    }
+
+    interface SaveRecovery {
+        void beforeStart(BootContract.Game game) throws IOException;
+    }
+
+    static GameSession load(BootSpec spec, File privateRoot, InstalledApk installed, boolean debuggable,
+            boolean debugEntriesOpen, GameFingerprint.Timing timing, SaveRecovery saves)
             throws IOException, BootContract.BadGame, GamePack.BadPack {
         long phase = GameFingerprint.Timing.start(timing);
-        GameStorage storage = GameStorage.acquire(privateRoot);
+        GameStorage storage = GameStorage.acquire(privateRoot, new File(spec.gameRoot).getName());   // 只锁这一款（不堵门）
         GameFingerprint.Timing.end(timing, "storage_lock", phase);
         try {
             File gameRoot = new File(spec.gameRoot).getCanonicalFile();
@@ -84,20 +97,21 @@ final class GameSession implements AutoCloseable {
                 throw new IOException("game root is outside the private game library");
             phase = GameFingerprint.Timing.start(timing);
             BootContract.Game game = BootContract.open(gameRoot);
+            if (saves != null) saves.beforeStart(game);
             GameFingerprint.Timing.end(timing, "session_open", phase);
             if (game.apk != null)
                 BootContract.requireTestApkPermission(game.titleId, game.apk.packageName,
                     installed == null ? "" : installed.packageName, debuggable, debugEntriesOpen);
             phase = GameFingerprint.Timing.start(timing);
-            if (!game.hasApkModules() && (!debuggable || !revisionEnabled))
-                throw new IOException("revision execution is experimental: requires a debuggable APK and explicit s2arm.experimental_revision=true");
             File revision = BootContract.under(gameRoot, game.revisionDir, "revision");
             Map<String, Object> artifact = Json.object(Json.parse(new String(Files.readAllBytes(
                 BootContract.under(revision, game.artifact, "artifact").toPath()), java.nio.charset.StandardCharsets.UTF_8)), "artifact");
             Map<String, Object> toolchain = Json.object(artifact.get("toolchain"), "toolchain");
+            // 改写 ABI 已在 BootContract（artifact rewriteAbi + 每个模块 fixups 头）核过；这里的工具链标签和运行时版本号只是标签，
+            // 不同只记日志、不挡起局（不堵门）
             if (!("runtime/rewriter@" + BootContract.REWRITE_ABI).equals(toolchain.get("rewriter")))
-                throw new IOException("artifact rewriter identity is not supported");
-            if (!"0.1.0".equals(game.runtimeVersion)) throw new IOException("artifact runtime version is not supported");
+                System.err.println("S2Arm: artifact rewriter label " + toolchain.get("rewriter") + " differs; ABI " + BootContract.REWRITE_ABI + " verified");
+            if (!"0.1.0".equals(game.runtimeVersion)) System.err.println("S2Arm: artifact runtime version " + game.runtimeVersion + " (built for 0.1.0)");
             GameFingerprint.Timing.end(timing, "artifact_checks", phase);
             phase = GameFingerprint.Timing.start(timing);
             byte[] index = GamePack.read(BootContract.under(revision, "index.tsv", "index"));
@@ -117,22 +131,49 @@ final class GameSession implements AutoCloseable {
             GameFingerprint.Timing.end(timing, "fingerprint_reference", phase);
             GameFingerprint.ApkStamp apkStamp = fingerprint == null ? null : fingerprint.apk;
             boolean apkStampChanged = false;
-            GameFingerprint.Verification checked = GameFingerprint.verify(revision, entries, indexSha, fingerprint, timing, game.artifact);
+            // 内容文件的根：原地来源是登记的共享存储目录（元数据和指纹表仍在私有版本目录），否则就是版本目录
+            File content = game.inPlaceRoot != null ? new File(game.inPlaceRoot) : revision;
+            // 原地来源：可执行文件（revision 来源模块的 image / fixups / gates / widen、exefs 下的 npdm）共享存储上谁都能写，
+            //   身份（大小 / inode / 修改时间）可以被恢复，所以每次起局整份重算 SHA-256；数据文件照旧按身份命中
+            Map<String, String> executables = new LinkedHashMap<>();
+            if (game.inPlaceRoot != null) {
+                for (BootContract.Module module : game.modules) {
+                    if (!"revision".equals(module.source)) continue;   // apk-asset 模块在 APK 里，按 APK 字节绑定
+                    String[] kinds = {"image", "fixups", "gates", "widen"};
+                    String[] paths = {module.image, module.fixups, module.gates, module.widen};
+                    for (int i = 0; i < paths.length; i++)
+                        if (paths[i] != null && !paths[i].isEmpty()) executables.put(paths[i], "module " + module.name + " " + kinds[i]);
+                }
+                executables.put(game.npdm, "npdm");
+                for (GamePack.Entry entry : entries)
+                    if (entry.path.startsWith("exefs/") && entry.path.endsWith(".npdm")) executables.putIfAbsent(entry.path, "npdm");
+            }
+            GameFingerprint.Verification checked = GameFingerprint.verify(revision, content, entries, indexSha, fingerprint, timing,
+                game.artifact, executables);
             long resourceNanos = System.nanoTime() - resourceStart;
             GameFingerprint.replayStats(timing);
             phase = GameFingerprint.Timing.start(timing);
             // Index paths are already checked clean, so the admitted key is a plain join.
-            String admittedPrefix = revision.toPath().toAbsolutePath().normalize().toString() + File.separator;
-            for (GamePack.Entry entry : entries) {
+            String admittedPrefix = content.toPath().toAbsolutePath().normalize().toString() + File.separator;
+            Map<String, GameFingerprint.Stamp> stamps = new LinkedHashMap<>();
+            for (int n = 0; n < entries.size(); n++) {
+                GamePack.Entry entry = entries.get(n);
                 hashes.put(entry.path, entry.sha256); bytes += entry.size;
-                admitted.put(admittedPrefix + entry.path.replace('/', File.separatorChar), entry);
+                String key = admittedPrefix + entry.path.replace('/', File.separatorChar);
+                admitted.put(key, entry);
+                GameFingerprint.Stamp stamp = checked.stamps.get(n);
+                if (game.inPlaceRoot == null && stamp != null) stamps.put(key, stamp);
             }
-            if (entries.size() != game.packageFiles || bytes != game.packageBytes)
+            // 两件套：game.img 那行算在 artifact 的文件数 / 字节数里，但 readIndex 不把它放进 entries（文件在媒体目录、不哈希）——对数时加回
+            String[] imageRow = BootContract.imageRow(new java.io.ByteArrayInputStream(index));
+            long files = entries.size() + (imageRow == null ? 0 : 1);
+            if (imageRow != null) bytes += Long.parseLong(imageRow[0]);
+            if (files != game.packageFiles || bytes != game.packageBytes)
                 throw new IOException("artifact package counts differ from index");
             // Metadata is allowed only as metadata; runtime data must belong to this contentRoot.
             for (String path : new String[]{game.npdm, game.control})
                 if (!hashes.containsKey(path)) throw new IOException("runtime file is outside the content index: " + path);
-            File need = new File(new File(revision, game.npdm).getParentFile(), "addr_need.tsv");
+            File need = new File(new File(content, game.npdm).getParentFile(), "addr_need.tsv");
             if (Files.exists(need.toPath(), LinkOption.NOFOLLOW_LINKS)
                     && !admitted.containsKey(need.toPath().toAbsolutePath().normalize().toString()))
                 throw new IOException("addr_need.tsv is outside the content index");
@@ -174,7 +215,8 @@ final class GameSession implements AutoCloseable {
                     String mainImage = game.modules.get(0).image;
                     int slash = mainImage.lastIndexOf('/');
                     String moduleDir = slash < 0 ? "" : mainImage.substring(0, slash + 1);
-                    for (String policy : new String[]{"widen_enable.handheld.tsv", "widen_enable.docked.tsv", "widen_full.handheld.tsv", "widen_full.docked.tsv", "widen_verified.tsv"}) {
+                    // 整包一份的可选表（与 bridge.cpp k_optional_tables 一致）：宽屏策略表 + 社区补丁表 cpatch.tsv（#48 D2）
+                    for (String policy : new String[]{"widen_enable.handheld.tsv", "widen_enable.docked.tsv", "widen_full.handheld.tsv", "widen_full.docked.tsv", "widen_verified.tsv", "cpatch.tsv"}) {
                         String path = apk.assetRoot + "/" + moduleDir + policy;
                         if (zip.getEntry("assets/" + path) == null) continue;
                         byte[] policyBytes = asset(zip, path);
@@ -208,6 +250,7 @@ final class GameSession implements AutoCloseable {
                         modules.put(module.name, sha);
                         admitted.put(apk.assetRoot + "/" + module.image, new GamePack.Entry(module.image, image.getSize(), sha));
                     }
+                    admitNroModules(zip, apk.assetRoot + "/" + moduleDir, admitted);
                 }
                 GameFingerprint.Timing.end(timing, "apk_modules", phase);
             } else {
@@ -243,6 +286,7 @@ final class GameSession implements AutoCloseable {
             session.bootTiming = timing;
             session.moduleSha256 = Collections.unmodifiableMap(modules);
             session.admittedFiles = Collections.unmodifiableMap(admitted);
+            session.admittedStamps = Collections.unmodifiableMap(stamps);
             session.resourceValidation = "资源校验：指纹命中 " + checked.hits + " / 重算 " + checked.recalculated + " / 用时 " + resourceNanos / 1_000_000 + " ms";
             return session;
         } catch (IllegalArgumentException error) {
@@ -261,24 +305,60 @@ final class GameSession implements AutoCloseable {
     }
 
     /** Called on stable native memory, after copying and before handing bytes to the loader. Never reopens a path. */
-    static boolean verifyNativeBytes(String path, java.nio.ByteBuffer bytes) {
+    static boolean verifyNativeBytes(String path, java.nio.ByteBuffer bytes) { return verifyNativeBytes(path, bytes, null); }
+
+    /**
+     * 同上；stamp = 原生读这份时 fd 上的身份 {大小, dev, inode, 修改时间秒, 纳秒}（读前读后 fstat 一样才给）。
+     * 私有版本目录里的文件、身份等于准入时核过的那个（指纹命中或刚重算过 SHA-256）→ 不再整份算 SHA-256（12-04 起局效率：
+     * 主模块 137 MB 每次起局整份重算）。口径同 GameFingerprint：私有目录单写者约定下的缓存，不是认证——换文件（inode 变）、
+     * 原地改写（修改时间变）都按身份对不上、整份核。原地来源（共享存储）准入时不登记身份，照旧每次整份核。
+     */
+    static boolean verifyNativeBytes(String path, java.nio.ByteBuffer bytes, long[] stamp) {
         GameSession session = nativeSession;
         GamePack.Entry entry = session == null ? null : session.admittedFiles.get(path);
         if (entry == null || bytes == null || entry.size != bytes.remaining()) return false;
+        GameFingerprint.Stamp known = session.admittedStamps.get(path);
+        if (known != null && stamp != null && stamp.length == 5 && stamp[0] == entry.size
+                && known.same(new GameFingerprint.Stamp(stamp[0], stamp[1], stamp[2], stamp[3], (int) stamp[4]))) {
+            nativeStampHits.incrementAndGet();
+            return true;
+        }
         var digest = GamePack.digest(); digest.update(bytes.asReadOnlyBuffer());
         return entry.sha256.equals(GamePack.hex(digest.digest()));
     }
 
     private void recheckNativeMetadata() throws IOException {
         if (admittedFiles.isEmpty()) return; // Direct constructor is only used by host lifecycle fixtures.
-        File revision = new File(spec.gameRoot, spec.game.revisionDir);
-        File npdm = new File(revision, spec.game.npdm);
+        File npdm = new File(spec.game.contentDir(new File(spec.gameRoot)), spec.game.npdm);
         for (File file : new File[]{npdm, new File(npdm.getParentFile(), "addr_need.tsv")}) {
             String path = file.toPath().toAbsolutePath().normalize().toString();
             GamePack.Entry entry = admittedFiles.get(path);
             if (entry == null && !Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
             if (entry == null || !file.isFile() || file.length() != entry.size || !entry.sha256.equals(RuntimeLibrary.sha256(file)))
                 throw new IOException("native metadata changed after admission: " + file.getName());
+        }
+    }
+
+    /** NRO 子模块（包内 modules/nro/，make_pack.rewrite_nros）：表 nro/nro_modules.tsv 本身按 APK 里的字节算哈希准入；表里每个 NRO 的
+     *  patched.bin / fixups.tsv / gates.tsv 按表中的 SHA-256 与字节数登记，不在起局时整份读（一款可有几百个），游戏经 nn::ro 真装时
+     *  原生读面（bridge.cpp read_game_asset → verifyNativeBytes）按登记值核对实际字节。没有这张表 = 本款没有 NRO。 */
+    static void admitNroModules(ZipFile zip, String moduleRoot, Map<String, GamePack.Entry> admitted) throws IOException {
+        String tablePath = moduleRoot + "nro/nro_modules.tsv";
+        if (zip.getEntry("assets/" + tablePath) == null) return;
+        byte[] table = asset(zip, tablePath);
+        admitted.put(tablePath, new GamePack.Entry("nro/nro_modules.tsv", table.length, GamePack.sha256(table)));
+        String[] suffixes = {".patched.bin", ".fixups.tsv", ".gates.tsv"};
+        for (String line : new String(table, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String[] cols = line.split("\t");
+            if (cols.length < 10 || !cols[0].matches("nro[0-9]{1,5}")) throw new IOException("bad NRO table row: " + line);
+            for (int i = 0; i < suffixes.length; i++) {
+                String file = "nro/" + cols[0] + suffixes[i], sha = cols[4 + 2 * i];
+                long size;
+                try { size = Long.parseLong(cols[5 + 2 * i]); } catch (NumberFormatException e) { throw new IOException("bad NRO table size: " + line); }
+                if (!sha.matches("[0-9a-f]{64}") || size < 0) throw new IOException("bad NRO table row: " + line);
+                admitted.put(moduleRoot + file, new GamePack.Entry(file, size, sha));
+            }
         }
     }
 
@@ -311,7 +391,7 @@ final class GameSession implements AutoCloseable {
             region = spec.user.region == null ? "" : spec.user.region;
             timezone = spec.user.timezone;
             assetRoot = spec.game.hasApkModules() ? spec.game.apk.assetRoot : "";
-            revisionDir = new File(spec.gameRoot, spec.game.revisionDir).getPath();
+            revisionDir = spec.game.contentDir(new File(spec.gameRoot)).getPath();   // 原生按它读游戏文件：原地来源是登记的根
             npdmPath = new File(revisionDir, spec.game.npdm).getPath();
             this.stateDir = stateDir;
             programId = Long.parseUnsignedLong(titleId, 16);
@@ -416,6 +496,26 @@ final class GameSession implements AutoCloseable {
         return apkSha256(installedApk, timing).equals(expectedSha256);
     }
 
+    /** 一款游戏的用户根 / 存档根（BootSpecSource 起局时填 BootSpec 用的同一对路径）。 */
+    static File userRoot(File privateRoot) { return new File(privateRoot, "user/0"); }
+    static File saveRoot(File privateRoot, String titleId) { return new File(userRoot(privateRoot), "saves/" + titleId); }
+
+    /** state 目录下金手指的子目录名：金手指面板（CheatsPanel）与库页删游戏共用这一处（库页不依赖界面类）。 */
+    static final String CHEATS_DIR = "cheats";
+
+    /** 这款起局时交给原生层的 state 目录（安卓的 S2A_DOCS，runtime.c 绑定）：起局与库页导入 mod（GameMods）共用这一处算法。 */
+    static File stateDir(File privateRoot, String titleId) throws IOException {
+        return prepareState(privateRoot, userRoot(privateRoot), saveRoot(privateRoot, titleId));
+    }
+
+    /** state 目录在存档根下的名字（prepareState 建的就是它）。 */
+    static final String STATE_DIR = "ryujinx-android";
+
+    /** 同一个 state 目录，只算路径：不建目录、不查链接（库页读游玩时间这类只读展示用，起局与导入 mod 仍走 stateDir）。 */
+    static File statePath(File privateRoot, String titleId) {
+        return new File(saveRoot(privateRoot, titleId), STATE_DIR);
+    }
+
     /** Ryujinx 使用自己的持久目录；不把用户 saveRoot 当作导入种子，也不迁移或覆盖旧布局。 */
     static File prepareState(File privateRoot, File userRoot, File saveRoot) throws IOException {
         Path app = privateRoot.toPath().toAbsolutePath().normalize();
@@ -436,10 +536,11 @@ final class GameSession implements AutoCloseable {
         Files.createDirectories(save);
         File[] old = save.toFile().listFiles();
         if (old == null) throw new IOException("cannot inspect save root");
+        // 存档根目录里的其他东西（玩家放进来的原生格式存档、旧版布局）不挡起局：原样留着、不迁移不覆盖，只记日志（不堵门）
         for (File entry : old)
-            if (!entry.getName().equals("ryujinx-android"))
-                throw new IOException("save root contains an existing layout; no automatic migration");
-        Path state = save.resolve("ryujinx-android");
+            if (!entry.getName().equals(STATE_DIR))
+                System.err.println("S2Arm: save root keeps an existing entry untouched (no migration): " + entry.getName());
+        Path state = save.resolve(STATE_DIR);
         if (Files.isSymbolicLink(state) || (Files.exists(state, LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(state, LinkOption.NOFOLLOW_LINKS)))
             throw new IOException("Ryujinx state path conflicts with an existing file or link");

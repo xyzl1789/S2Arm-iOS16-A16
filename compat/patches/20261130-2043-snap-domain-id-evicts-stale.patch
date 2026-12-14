@@ -1,0 +1,26 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/IpcService.cs b/src/Ryujinx.HLE/HOS/Services/IpcService.cs
+index 7cf2b2b6cb356eaca5328d91b1f91777b41402e2..6bdaf66eb11900b19a91732a2ed44819a1844e2e 100644
+--- a/src/Ryujinx.HLE/HOS/Services/IpcService.cs
++++ b/src/Ryujinx.HLE/HOS/Services/IpcService.cs
+@@ -350,7 +350,20 @@ namespace Ryujinx.HLE.HOS.Services
+                 }
+ 
+                 S2AHooks.SnapForceDomainIdMiss++;
+-                // 原号被占：点名谁占着、本该是谁、改分到几号（2002-6457 恢复局两份诊断都有「原号被占」，只有计数看不出错位到哪个对象）
++                // 原号被占：存档那局把这个号分给了后一个对象 = 占着的那个当时已经关了（旧快照的请求日志漏收了它的打开）→ 关掉它、号给该得的对象；
++                //   不关的话游戏按原号发的请求全落到它上面，改分出去的那个没人关（写模式文件 → 提交被拒 2002-6457，D-FF22）。会话根对象不动
++                IpcService stale = GetObject(id);
++                if (stale != null && !ReferenceEquals(stale, this) && !ReferenceEquals(stale, _parent))
++                {
++                    string was = stale.GetType().Name;
++                    Delete(id);
++                    if (DomainObjects.Add(id, obj))
++                    {
++                        Console.Error.WriteLine($"[s2a] 【黄】即时存档恢复：域对象原号 {id} 被旧快照漏收的 {was} 占着，已关掉它，{obj.GetType().Name} 用回原号");
++                        return id;
++                    }
++                }
++                // 还占着：点名谁占着、本该是谁、改分到几号
+                 int got = DomainObjects.Add(obj);
+                 Console.Error.WriteLine($"[s2a] 【黄】即时存档恢复：域对象原号 {id} 已被 {DomainObjects.GetData(id)?.GetType().Name ?? "?"} 占着，{obj.GetType().Name} 改分到 {got}（游戏按原号发给它的请求会落到占着的那个对象上）");
+                 return got;

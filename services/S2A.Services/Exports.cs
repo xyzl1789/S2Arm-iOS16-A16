@@ -228,8 +228,14 @@ namespace S2A.Services
         // remain observable. The legacy unmanaged Apple entry above retains its ABI.
         public static void Initialize(HostConfiguration configuration = null) => InitializeCore(configuration, session: false);
 
+        private static int _unhandledHooked;
         private static void InitializeCore(HostConfiguration configuration, bool session, Action<Exception> sessionFailure = null)
         {
+            // 未接住的托管异常完整落一行（11-21 D-B2Q6：哈迪斯托管堆顶满后崩，运行时只写出「Unhandled exception.」半行，异常类型和栈被并发的心跳日志冲掉）：
+            //   运行时自己写 stderr 前先经 Red 一次写出整段（类型、消息、栈），进诊断。只挂一次
+            if (Interlocked.Exchange(ref _unhandledHooked, 1) == 0)
+                AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+                    Red.Report("服务层未接住的托管异常", (e.ExceptionObject as Exception)?.ToString() ?? e.ExceptionObject?.ToString() ?? "（无异常对象）", allowFailFast: false);
             if (!Native.Ready)
             {
                 if (configuration != null) throw new InvalidOperationException("Native provider must be bound before service initialization");
@@ -243,7 +249,14 @@ namespace S2A.Services
                     throw new InvalidOperationException("Game clock and deterministic memory providers are required");
                 if (!System.IO.File.Exists(System.IO.Path.Combine(configuration.GameDirectory, "exefs", "main.npdm")) ||
                     !System.IO.File.Exists(System.IO.Path.Combine(configuration.GameDirectory, "ctl", "control.nacp")) ||
-                    !System.IO.Directory.Exists(System.IO.Path.Combine(configuration.GameDirectory, "romfs")))
+                    !(System.IO.Directory.Exists(System.IO.Path.Combine(configuration.GameDirectory, "romfs")) ||
+                      System.IO.File.Exists(System.IO.Path.Combine(configuration.GameDirectory, RomFsIndex.ImageName)) ||
+                      // 两件套的单一 IMG game.img（RomFS 在里面，Application.cs 起局按 RomFsIndex.OpenImg 读；安卓版本目录里是指向媒体目录的链接）
+                      //   .NET 的 File.Exists 对悬空链接也是 true（.img 被玩家删 / 挪走）：解析到最终目标再判
+                      (new System.IO.FileInfo(System.IO.Path.Combine(configuration.GameDirectory, RomFsIndex.ImgName)) is var img && img.Exists &&
+                       (img.LinkTarget == null || img.ResolveLinkTarget(returnFinalTarget: true) is System.IO.FileInfo { Exists: true })) ||
+                      // 标准 RomFS 镜像 romfs.std（出包缺省不落散文件，8fe66d7fe；安卓包整份带它，Application.cs 起局按 StdOf 读）
+                      RomFsIndex.StdOf(System.IO.Path.Combine(configuration.GameDirectory, "romfs")) != null))
                     throw new InvalidOperationException("Validated game data requires NPDM, complete NACP and RomFS");
                 // Revision files may be content-pool symlinks. Validate the opened
                 // content, not FileInfo.Length (the symlink text length on Unix).
@@ -284,6 +297,17 @@ namespace S2A.Services
 
             string baseDir = configuration?.StateDirectory ?? Environment.GetEnvironmentVariable("S2A_RYU_DATA")
                 ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Personal), "S2A", "ryujinx");
+            if (SnapSwitch.Any)   // 即时存档开着：服务层起来之前把开关转给音频两处（它们在 Ryujinx 里，不读环境变量、不另判）
+            {
+                SnapLog.DataRoot = baseDir;
+                Ryujinx.Horizon.Audio.AudioManagers.S2ASnapOn = true;
+                Ryujinx.Audio.Renderer.Server.AudioRenderSystem.S2ASnapOn = true;
+            }   // 即时存档：存档树的根以服务层实际用的为准（关着不碰 SnapLog，不触发它的静态初始化）
+
+            if (!OperatingSystem.IsWindows())   // 音频内存池挂着期间常驻物理内存（见 GuestMemory.AudioPoolResident）
+            {
+                Ryujinx.Audio.Renderer.Server.S2AAudioPoolResident.Hook = &GuestMemory.AudioPoolResident;
+            }
 
             var audio = new AudioPeakDriver(CreateAudioDriver());
             try
@@ -322,6 +346,8 @@ namespace S2A.Services
             }
             else Register();
             InputPump.Start(Host.Device);
+            Cheats.Start();   // 金手指：$S2A_DOCS/cheats 有开着的条目才执行（缺省全关）
+            FpsLocker.Start();   // FPSLocker 帧率配置的定期写入（出包时编进包的 fpslocker.json；跟 60 帧开关）
             AfterBoot?.Invoke(Host.Device, Dispatcher.Instance.Memory.Tracking);
             Native.Mark("服务：输入泵与渲染循环起\0"u8);
         }
@@ -493,7 +519,10 @@ namespace S2A.Services
             if (guestJoined) MemDiag.Stop();
             ShutdownStep(mode, "停止图形生产", () => BeforeShutdown?.Invoke());
             ShutdownStep(mode, "停止输入泵", InputPump.Stop);
+            // 金手指 / FPSLocker 线程读写游戏内存：在停 Horizon、关设备之前停；下一局 Start 重新加载、把编进包的开关重新交原生层（审计 P1-185）
+            ShutdownStep(mode, "停止金手指与帧率写入", () => { Cheats.Stop(); FpsLocker.Stop(); });
             ShutdownStep(mode, "收起系统键盘", TextInput.CancelAll);   // 还开着的输入框按取消交回并收框，不留迟到的回复给下一局
+            ShutdownStep(mode, "收起离线网页", WebPage.CloseAll);   // 还开着的网页按游戏要求结束交回并收起
             // 输入泵停止后不会再次复位音频事件；先唤醒 DSP，再等待服务/设备关停。
             ShutdownStep(mode, "唤醒音频处理", Host.ResumeAudioForShutdown);
             ShutdownStep(mode, "停止联机发现", Host.StopLanDiscovery);
@@ -515,6 +544,9 @@ namespace S2A.Services
                     Console.Error.WriteLine(Dispatcher.AllocSummary(all: true));
                 }
             });
+
+            // 存档位置 SaveData：当前存档写回（SaveFolder.cs）。要在停 Horizon / 关设备之前，读的是存档事务锁里克隆的已提交版本
+            ShutdownStep(mode, "存档位置写回", () => SaveFolder.WriteBack(Host.Device));
 
             if (guestJoined)
             {
@@ -609,6 +641,7 @@ namespace S2A.Services
                 Ryujinx.Common.S2AShutdown.Request();
                 InputPump.Stop();
                 TextInput.CancelAll();
+                WebPage.CloseAll();
                 NativeTickSource.StopCatchUp();
                 MemDiag.Stop();
                 owner.StopHorizon(rethrowFailure: false);
@@ -624,7 +657,8 @@ namespace S2A.Services
 
         internal static IHardwareDeviceDriver CreateAudioDriver()
         {
-            if (AudioFactory != null) return AudioFactory();
+            // 平台驱动包一层 AudioFallbackDriver：起不来 / 中途没了改无声输出、打一条红行，不结束游戏（AudioFallback.cs）
+            if (AudioFactory != null) return AudioFallbackDriver.Create(() => AudioFactory());
             Red.Report("声音输出工厂没有登记，使用哑设备", allowFailFast: false);
             return new DummyHardwareDeviceDriver();
         }

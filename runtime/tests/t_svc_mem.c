@@ -1,5 +1,6 @@
 // svc_mem.c 单测：s2a_mem_mapped（C# IsRangeMapped 用）与「逐段 s2a_mem_query、遇权限 0 即否」同判，且不随映射段长变慢。
 //   期望值：手写几例（按 Horizon 语义直接写出）+ 随机区间对拍逐段查询的老算法（C# GuestMemory.IsRangeMapped 原循环原样搬来）
+// 等事件的上限只当兜底（11-19：原先 1～5 秒，负载高时线程没跑到就判红 → 一律 30 秒，正常时一到就返回）
 #include "../src/native.h"
 #include <time.h>
 #include <errno.h>
@@ -10,6 +11,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include "../include/s2a_init_fail.h"
+// 初启失败出口（宿主里 host_main.c 的强定义走提示页、不返回）：单测里记下码就返回，svc_mem.c 的弱定义被它顶替
+static int g_if_code;
+void s2a_init_failed(int code) { g_if_code = code; }
 #include <stdatomic.h>
 #include <mach/mach.h>
 #include <stdlib.h>
@@ -23,9 +28,12 @@ int plat_layout_override(const char *p, uint32_t t, uint64_t r, uint64_t id, uin
 void s2a_vaguard_open(void);
 S2A_TEST_MOD_TABLE(64); int g_nmod;
 void s2a_mem_test_setup(uint64_t, uint64_t, uint64_t, uint64_t, void *, uint64_t);
+int s2a_snap_page_released(uint64_t hp);   // svc_mem.c：即时存档跳过已释放待清零的页
+uint64_t s2a_mem_test_punch_pending(void); void s2a_mem_test_punch_stats(uint64_t *inline_zero, uint64_t *forget);   // #258 懒清零
 void s2a_mem_test_subpage(uint64_t a, int on); void s2a_mem_test_map(uint64_t b, uint64_t n);
 void s2a_mem_test_map_diag_reset(void); void s2a_mem_test_stack(uint64_t base, uint64_t size);
 void s2a_mem_test_astype(uint32_t t);
+void s2a_mem_test_host_avail(uint64_t v); void s2a_mem_test_headroom_div(uint64_t d); void s2a_mem_test_host_meminfo(int ok, uint64_t avail, uint64_t total, uint64_t avphys);   // 扩池上限 = 池 + 池 / d（缺省 8；单测调大好用小映射测到边界）   // 应用池按宿主余量扩：测试里的宿主余量（缺省 0 = 宿主给不了，照模拟的池拒）
 int s2a_mem_mapped(uint64_t addr, uint64_t size);
 int s2a_mem_readable(uint64_t addr, uint64_t size);
 uint32_t s2a_mem_tmem_borrow(uint64_t a, uint64_t n, uint32_t perm); void s2a_mem_tmem_unborrow(uint64_t a, uint64_t n); void s2a_mem_tmem_close(uint64_t a, uint64_t n);
@@ -38,6 +46,9 @@ void s2a_mem_test_sysres(uint64_t v, uint64_t heap_region); uint64_t s2a_mem_tes
 // svc_mem.c 的其余外部依赖（本单测不走到）
 void s2a_backtrace(uint64_t fp) { (void)fp; } int s2a_det_shmem_map(uint64_t ga, const void *h, uint64_t n, uint64_t sp, int pr) { (void)ga; (void)h; (void)n; (void)sp; (void)pr; return 0; } uint64_t s2a_det_tick(uint64_t t) { return t; } uint64_t s2a_entropy64(void) { return 0; }
 void s2a_host_shutdown(const char *w) { (void)w; }
+static uint32_t g_process_handle;
+uint32_t s2a_process_handle_new(void) { return g_process_handle; }
+int s2a_process_handle_is(uint32_t h) { return h == S2A_H_CUR_PROCESS || (g_process_handle && h == g_process_handle); }
 void s2a_low_holes(uint64_t *t, uint64_t *l) { *t = *l = 0; } uint64_t s2a_process_id(void) { return 0x51; } static uint8_t *g_shm; static uint64_t g_shm_n; void *s2a_shmem_lookup(uint32_t h, uint64_t *s) { if (h != 0x77 || !g_shm) return NULL; *s = g_shm_n; return g_shm; }   // 换页事务单测配
 void s2a_svc_frame(uint64_t pc) { (void)pc; } static int g_red_n; void s2a_svc_red(int n, const uint64_t *r, uint64_t o, const char *w) { (void)n; (void)r; (void)o; (void)w; g_red_n++; }   // 族 25 单测数报红次数
 // 族 28：s2a_thread_cpu_ns 替身——当前线程伪句柄 0xFFFF8000 累计 625 µs（= 12000 个 19.2 MHz 计数），其余句柄无效
@@ -45,8 +56,12 @@ int s2a_thread_alive_count(void) { return 0; } void s2a_thread_set_npdm(int c, i
 int s2a_svc_check_perm(const uint64_t perm[3], char *out, size_t cap) { (void)perm; if (cap) out[0] = 0; return 0; } int s2a_svc_ryu_missing(int n) { (void)n; return 0; }   // gate.c：NPDM 许可比对（本测不链 gate.c）
 uint64_t guest_tick(void) { return 0; }
 static uint64_t g_t_hz = 19200000; void s2a_guest_tick_hz_set(uint64_t hz) { g_t_hz = hz; } uint64_t s2a_guest_tick_hz(void) { return g_t_hz; }   // os.c 替身（本测不链 os.c）
-uint64_t s2a_ns_to_tick(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * g_t_hz / 1000000000u); } module_t *module_of(const void *p) { (void)p; return NULL; }
-void s2a_window_get(uint64_t *b, uint64_t *s) { *b = *s = 0; } void s2a_window_trim(uint64_t s) { (void)s; } int s2a_guest_zero(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }   // 没有文件后备（vawin.c S2A_GUEST_FILE）：还页照旧换匿名占位
+uint64_t s2a_ns_to_tick(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * g_t_hz / 1000000000u); } static module_t g_tmod; module_t *module_of(const void *p) { uint64_t x = (uint64_t)p; return g_tmod.base && x >= (uint64_t)g_tmod.base && x < (uint64_t)g_tmod.base + g_tmod.size ? &g_tmod : NULL; }
+static uint64_t g_tw_b, g_tw_s; void s2a_window_get(uint64_t *b, uint64_t *s) { *b = g_tw_b; *s = g_tw_s; } void s2a_window_trim(uint64_t s) { (void)s; } int s2a_guest_zero(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }   // 窗口替身缺省 0（即时存档暂存区用例设成真内存）
+// #258 懒清零的桩：g_gfile=1 时把 [g_gfile_lo, g_gfile_hi) 当成文件后备窗口（没有文件后备时还页照旧换匿名占位）
+static int g_gfile; static uint64_t g_gfile_lo, g_gfile_hi;
+int s2a_guest_in_file(uint64_t a, uint64_t n) { return g_gfile && n && a >= g_gfile_lo && a + n <= g_gfile_hi; }
+void s2a_guest_commit(uint64_t a, uint64_t n) { (void)a; (void)n; }   // vawin.c 的桩：放开前按块定后备（文件后备溢出模式；本测不链 vawin.c）
 uint64_t s2a_module_span(const char *d) { (void)d; return 0; }   // 桩：模块跨度（loader.c；本单测不装模块）
 
 static int bad, checks;
@@ -74,7 +89,7 @@ static void wb_host_write(uint64_t a, uint64_t n) {
     if (!g_wb_phase) return;
     if (g_wb_tx_open) g_wb_in_tx++;
     atomic_store(&g_wb_q, 0); pthread_t q; pthread_create(&q, NULL, wb_query, NULL);
-    for (int i = 0; i < 2000 && !atomic_load(&g_wb_q); i++) usleep(1000);
+    for (int i = 0; i < 30000 && !atomic_load(&g_wb_q); i++) usleep(1000);
     if (atomic_load(&g_wb_q)) pthread_join(q, NULL); else { g_wb_bad_lock++; pthread_detach(q); }
     uint64_t gs = g_wb_src + 0x10, gd = g_wb_dst + 0x20;
     if (g_wb_phase == 1 && a <= gs && gs < a + n) { g_wb_hit[0]++; *(uint8_t *)gs = 0x5a; }
@@ -118,6 +133,12 @@ static _Atomic int g_sp_done; static uint64_t g_sp_addr; static pthread_t g_sp_t
 static void *sp_thread(void *x) { (void)x; uint64_t r[8] = {g_sp_addr, 0x4000, 3}; svc_mem(0x02, r, 0); atomic_store(&g_sp_done, 1); return NULL; }
 static int sp_begin(uint64_t a, uint64_t n, uint64_t src) { (void)a; (void)n; (void)src; pthread_create(&g_sp_t, NULL, sp_thread, NULL); usleep(100000); g_sp_during = atomic_load(&g_sp_done); return 0; }
 
+int s2a_va_short_last(uint64_t fa, int *num, uint64_t *a, uint64_t *n, uint64_t *count);
+// #947 替身：进程内重开请求（真的在 runtime/src/session.c）。svc_mem 经 dlsym(RTLD_DEFAULT) 找它：记调用次数、按用例回受理 / 拒绝
+static int g_restart_calls, g_restart_rc;
+int s2a_host_restart(void (*cb)(int, const char *, void *), void *ctx) { (void)cb; (void)ctx; g_restart_calls++; return g_restart_rc; }
+int s2a_mem_heap_learned_restart(void);
+void s2a_mem_test_heap_floor(uint64_t v);
 int main(void) {
     const uint64_t W = 0x7000000000ull, AB = W + 0x200000, AS = 64ull << 20, HEAP = W + 0x10000000, HCUR = 4ull << 20, MAPB = W + 0x20000000, MAPN = 0x8000;
     // 复用宿主地址护栏，先给末尾大堆测试留出真地址，再放行 xzm；不带 MAP_FIXED，不覆盖已有映射。
@@ -133,6 +154,7 @@ int main(void) {
         uint64_t b = ((uint64_t)R + 2 * MB - 1) & ~(2 * MB - 1);
         s2a_mem_test_setup(b + 4 * MB, 4 * MB, b, RS, (void *)b, 0); s2a_mem_test_sysres(0x2000000, 4 * MB);
         FILE *log = tmpfile(); CHECK(log != NULL, "族 25 单测：日志临时文件");
+        char hn[] = "/tmp/s2a_t_heap_need_XXXXXX"; int hfd = mkstemp(hn); if (hfd >= 0) close(hfd); unlink(hn); setenv("S2A_HEAP_NEED", hn, 1);   // D-NGH9：超堆区时记下要的堆
         if (log) {
             int saved = g_s2a_logfd; g_s2a_logfd = fileno(log); g_red_n = 0;
             uint64_t r[8], rc[3];
@@ -145,7 +167,41 @@ int main(void) {
             CHECK(rc[0] == 0xD001 && rc[1] == 0xE401 && rc[2] == 0xF001 && g_red_n == 0 && logged,
                   "族 25：超堆区 / 普通句柄 / 未知信息类型 期望 回 0xd001 / 0xe401 / 0xf001、报红 0 次、三行普通失败日志 → 实 %#llx / %#llx / %#llx、报红 %d 次、日志%s",
                   (unsigned long long)rc[0], (unsigned long long)rc[1], (unsigned long long)rc[2], g_red_n, logged ? "齐" : "不齐");
+            // D-NGH9 / #947：超堆区那次（6 MB）记下要的堆；再要 5 MB 不降（只增不减）；要 8 MB 升到 8 MB。期望手写 6291456 → 6291456 → 8388608
+            unsigned long long v[3] = {0}; FILE *hf;
+            hf = fopen(hn, "r"); if (hf) { if (fscanf(hf, "%llu", &v[0]) != 1) v[0] = 0; fclose(hf); }
+            memset(r, 0, sizeof r); r[1] = 5 * MB; svc_mem(0x01, r, 0);
+            hf = fopen(hn, "r"); if (hf) { if (fscanf(hf, "%llu", &v[1]) != 1) v[1] = 0; fclose(hf); }
+            memset(r, 0, sizeof r); r[1] = 8 * MB; svc_mem(0x01, r, 0);
+            hf = fopen(hn, "r"); if (hf) { if (fscanf(hf, "%llu", &v[2]) != 1) v[2] = 0; fclose(hf); }
+            CHECK(v[0] == 6291456 && v[1] == 6291456 && v[2] == 8388608, "超堆区记下要的堆：期望 6291456 / 6291456 / 8388608 → 实 %llu / %llu / %llu", v[0], v[1], v[2]);
+            // #947：堆不够已记下 8 MB、本局布局没按任何记录给（单测没走 layout_prepare，按 0）→ 自动进程内重开：请求受理（替身回 0）→ 回 1、请求 1 次；
+            //   被拒（替身回 -2，如安卓不支持重建）→ 回 0（调用方改报「再点一次开始」）、请求 2 次。期望手写
+            g_restart_calls = 0; g_restart_rc = 0; int ok1 = s2a_mem_heap_learned_restart();
+            g_restart_rc = -2; int ok2 = s2a_mem_heap_learned_restart();
+            CHECK(ok1 == 1 && ok2 == 0 && g_restart_calls == 2, "堆不够自动重开：受理 / 被拒 期望 回 1 / 0、请求 2 次 → 实 %d / %d、%d 次", ok1, ok2, g_restart_calls);
+            // 防循环：本局布局已按 8 MB 给过（= 记下的）仍不够 → 不是堆区给小，不重开、不发请求；按 4 MB 给过（< 记下的 8 MB）→ 重开。期望手写 0 / 1、请求 0 / 1 次
+            g_restart_rc = 0; g_restart_calls = 0; s2a_mem_test_heap_floor(8ull << 20); int ok3 = s2a_mem_heap_learned_restart(); int c3 = g_restart_calls;
+            s2a_mem_test_heap_floor(4ull << 20); int ok4 = s2a_mem_heap_learned_restart(); s2a_mem_test_heap_floor(0);
+            CHECK(ok3 == 0 && c3 == 0 && ok4 == 1 && g_restart_calls == 1, "堆不够自动重开防循环：本局已按 8 / 4 MB 给 期望 回 0 / 1、请求 0 / 1 次 → 实 %d / %d、%d / %d 次", ok3, ok4, c3, g_restart_calls);
+            // 小内存 iPad：堆区声明 64 MB 装得下 8 MB，但窗口只剩 16 MB、堆起点 +4 MB → 8 MB 请求越过窗口尾。
+            //   期望手写：回 0xD001、把 8388608 记进 heap_need（下一局按它给窗口），不是静默 Break。
+            unlink(hn);
+            s2a_mem_test_setup(b + 4 * MB, 4 * MB, b, RS, (void *)(b + 10 * MB), 0); s2a_mem_test_sysres(0x2000000, 64 * MB);
+            memset(r, 0, sizeof r); r[1] = 8 * MB; svc_mem(0x01, r, 0);
+            unsigned long long vw = 0; hf = fopen(hn, "r"); if (hf) { if (fscanf(hf, "%llu", &vw) != 1) vw = 0; fclose(hf); }
+            CHECK(r[0] == 0xD001 && vw == 8388608, "窗口越界的堆请求：期望 回 0xd001 且记下 8388608 → 实 %#llx / %llu",
+                  (unsigned long long)r[0], vw);
+            // D-96J2：这款第一次起局，wire/<程序号>/ 两级目录都还没有 → 照样记下（建目录再写）。期望手写：回 0xd001、记下 8388608
+            { char dd[] = "/tmp/s2a_t_hn_dir_XXXXXX"; char hp[256] = "";
+              if (mkdtemp(dd)) { snprintf(hp, sizeof hp, "%s/wire/0100CD3010AE2000/heap_need", dd); setenv("S2A_HEAP_NEED", hp, 1);
+                  memset(r, 0, sizeof r); r[1] = 8 * MB; svc_mem(0x01, r, 0);
+                  unsigned long long vd = 0; hf = fopen(hp, "r"); if (hf) { if (fscanf(hf, "%llu", &vd) != 1) vd = 0; fclose(hf); }
+                  CHECK(r[0] == 0xD001 && vd == 8388608, "目录还没有时记下要的堆：期望 回 0xd001 且记下 8388608 → 实 %#llx / %llu", (unsigned long long)r[0], vd);
+                  char c[600]; snprintf(c, sizeof c, "rm -rf '%s'", dd); if (system(c)) {}
+                  setenv("S2A_HEAP_NEED", hn, 1); } }
         }
+        unsetenv("S2A_HEAP_NEED"); unlink(hn);
         munmap(R, RS + 2 * MB);
     }
     s2a_mem_test_setup(AB, AS, W, 64ull << 30, (void *)HEAP, HCUR);
@@ -174,11 +230,12 @@ int main(void) {
     for (uint64_t a = AB; a < AB + AS; a += 0x1000) s2a_mem_test_subpage(a, 1);
     const int M = 2000; volatile int sink = 0; double t0 = now_ms();
     for (int i = 0; i < M; i++) sink += old_mapped(AB + AS / 2 + (uint64_t)(i % 64) * 8, 8);
-    double t1 = now_ms();
+    double t1 = now_ms(); uint64_t s2a_mem_mapped_steps(void); uint64_t st0 = s2a_mem_mapped_steps();
     for (int i = 0; i < M; i++) sink += s2a_mem_mapped(AB + AS / 2 + (uint64_t)(i % 64) * 8, 8);
-    double t2 = now_ms(), told = t1 - t0, tnew = t2 - t1;
+    double t2 = now_ms(), told = t1 - t0, tnew = t2 - t1; uint64_t steps = s2a_mem_mapped_steps() - st0;
     CHECK(sink == 2 * M, "整段映射里查 8 字节都应已映射（%d / %d）", sink, 2 * M);
-    CHECK(tnew * 20 < told, "整段 64 MB 映射里查 8 字节 %d 次：新 %.2f ms 应比老 %.2f ms 快 20 倍以上", M, tnew, told);
+    // 判步数不判耗时（照 bufreg 的改法）：整段已映射的页掩码满，查 8 字节一步就过；逐页并（老算法约 4096 个宿主页）的实现步数会成千倍。耗时只打印
+    CHECK(steps <= 2 * (uint64_t)M, "整段 64 MB 映射里查 8 字节 %d 次：新算法应每次一步到位，共走 %llu 步（上限 %d；耗时新 %.2f ms / 老 %.2f ms 仅供参考）", M, (unsigned long long)steps, 2 * M, tnew, told);
     // Read permission is stricter than merely mapped: preserve the readonly-copy predicate.
     CHECK(s2a_mem_readable(HEAP + 8, 8) && !s2a_mem_readable(HEAP + HCUR - 4, 8), "可读检查：堆与跨尾");
     CHECK(s2a_mem_readable(UINT64_MAX, 0) && !s2a_mem_readable(UINT64_MAX - 3, 8), "可读检查：空范围与溢出");
@@ -255,12 +312,62 @@ int main(void) {
         CHECK(r[1] == POOL - 32 * MB, "总内存不含系统资源（GetInfo 21）应 = 池 − 32 MB：实 %llu MB", (unsigned long long)(r[1] >> 20));
         memset(r, 0, sizeof r); r[1] = 6; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
         CHECK(r[1] == POOL, "总内存（GetInfo 6）应 = 池：实 %llu MB", (unsigned long long)(r[1] >> 20));
+        // 报给游戏的别名区 = 内部别名区（12-12 起不另收，layout.c）：GetInfo 3 回 PAS
+        memset(r, 0, sizeof r); r[1] = 3; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
+        CHECK(r[0] == 0 && r[1] == PAS, "别名区大小（GetInfo 3）= 内部别名区 %llu MB：实 %llu MB", (unsigned long long)(PAS >> 20), (unsigned long long)(r[1] >> 20));
+        // SDK 申请地址区失败（gate.c 返回门调 s2a_aregion_failed）：只报红、不停局（结果码由 gate.c 原样还给游戏），不再记「下一局恢复原值」
+        { void s2a_aregion_failed(uint32_t); g_if_code = 0; s2a_aregion_failed(0x1803);
+          CHECK(g_if_code == 0, "申请地址区失败 0x1803：只报红、不停局（停局码 %d，期望 0）", g_if_code); }
         // Switch 2 新类型（switchbrew SVC [S2]）：29–32 远端区地址 / 大小 / 用量 / 峰值 = 0（宿主不给远端区），33 页大小 = Horizon 4 KB；子号非 0 回 InvalidCombination
         { uint64_t ok = 1; for (int t = 29; t <= 33; t++) { memset(r, 0, sizeof r); r[1] = t; r[2] = 0xFFFF8001; r[1] = (uint64_t)t; svc_mem(0x29, r, 0); ok &= r[0] == 0 && r[1] == (t == 33 ? 0x1000u : 0); }
           memset(r, 0, sizeof r); r[1] = 29; r[2] = 0xFFFF8001; r[3] = 1; svc_mem(0x29, r, 0);
           CHECK(ok && r[0] == 0xE801, "GetInfo 29–32 回 0、33 回 0x1000、29 子号 1 回 0xE801：实 ok=%llu rc=%#llx", (unsigned long long)ok, (unsigned long long)r[0]); }
         memset(r, 0, sizeof r); r[1] = HEAPC + 2 * MB; svc_mem(0x01, r, 0);
         CHECK(r[0] == 0x10801, "堆再加 2 MB（物理映射已占满池）：SetHeapSize 应回 0x10801，实回 %#llx", (unsigned long long)r[0]);
+        // 失败时出参 x1（堆基址）= 0（同 Ryujinx address = 0；D-ASK2：原先留着请求的大小，不看结果码的游戏拿它当基址写进宿主代码段）
+        CHECK(r[1] == 0, "SetHeapSize 失败（池满）：x1 应为 0，实 %#llx", (unsigned long long)r[1]);
+        // 应用池按宿主余量扩（#1493）：池已满 9 MB。宿主余量 512 MB + 3 MB（留 512 MB 不动 → 能多给 3 MB）：
+        //   再要 4 KB → 成功、GetInfo 6 总量 = 池 + 4 KB、已用 = 池 + 4 KB；接着要 3 MB + 4 KB（超出 3 MB 余量）→ 0x10801、记账不变；余量归 0 后池回模拟值
+        {
+            s2a_mem_test_host_avail(512 * MB + 3 * MB);
+            CHECK(PHYS(0x2C, b + 20 * MB, 0x1000) == 0 && s2a_mem_test_phys() == 9 * MB + 0x1000, "宿主有余量：超池 4 KB 应成功（记账 %llu KB）", (unsigned long long)(s2a_mem_test_phys() >> 10));
+            memset(r, 0, sizeof r); r[1] = 6; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0); uint64_t tot = r[1];
+            memset(r, 0, sizeof r); r[1] = 7; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
+            CHECK(tot == POOL + 0x1000 && r[1] == POOL + 0x1000, "扩池后总量 / 已用（GetInfo 6 / 7）都应 = 池 + 4 KB：实 %llu / %llu KB", (unsigned long long)(tot >> 10), (unsigned long long)(r[1] >> 10));
+            CHECK(PHYS(0x2C, b + 21 * MB, 3 * MB + 0x1000) == 0x10801 && s2a_mem_test_phys() == 9 * MB + 0x1000, "超出宿主余量（要 3 MB + 4 KB、能给 3 MB）：应回 0x10801 且记账不变");
+            CHECK(PHYS(0x2D, b + 20 * MB, 0x1000) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那 4 KB：记账回 9 MB");
+            // 扩的上限：模拟的池 + 池 / d（产品 d = 8）。单测设 d = 1024：上限 = 池 + 池/1024（约 3.2 MB，按 4 KB 向下取整）。宿主余量给足（64 GB），池已满：
+            //   要上限以内的整 4 KB 数 → 成功；再要 4 KB（超出上限）→ 0x10801、记账不变；d 回 8
+            s2a_mem_test_host_avail(64ull << 30); s2a_mem_test_headroom_div(1024);
+            uint64_t head = (POOL / 1024) & ~0xfffull, base = b + 32 * MB;
+            CHECK(PHYS(0x2C, base, head) == 0 && s2a_mem_test_phys() == 9 * MB + head, "扩到 池 + 池/1024（%llu KB）以内：应成功", (unsigned long long)(head >> 10));
+            uint64_t ph = s2a_mem_test_phys();
+            CHECK(PHYS(0x2C, base + head, 0x1000) == 0x10801 && s2a_mem_test_phys() == ph, "超出 池 + 池/1024：宿主余量再多也回 0x10801、记账不变");
+            CHECK(PHYS(0x2D, base, head) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那段：记账回 9 MB");
+            s2a_mem_test_headroom_div(8);
+            s2a_mem_test_host_avail(0);
+            memset(r, 0, sizeof r); r[1] = 6; r[2] = 0xFFFF8001; svc_mem(0x29, r, 0);
+            CHECK(r[1] == POOL, "余量归 0、扩过的池清掉：总量回到池：实 %llu MB", (unsigned long long)(r[1] >> 20));
+        }
+        // 宿主余量的口径（D-BW2D）：宿主接口给了 MemAvailable 就按它，不按完全空闲页。现场数字：MemAvailable 4961 MB、完全空闲页 516 MB（留 512 MB 不动 → 旧口径只能多给 4 MB）。
+        //   扩池上限放到 池 + 池（d = 1），本段只测余量口径、不测上限。期望按规则手写：新口径超池 8 MB 成功；负对照（接口没就绪，退回完全空闲页）多给 4 MB 成功、再 4 MB 回 0x10801
+        {
+            uint64_t base = b + 32 * MB;
+            s2a_mem_test_headroom_div(1);
+            s2a_mem_test_host_meminfo(1, 4961 * MB, 15432 * MB, 516 * MB);
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0 && s2a_mem_test_phys() == 17 * MB, "MemAvailable 4961 MB：超池 8 MB 应成功（记账 %llu KB）", (unsigned long long)(s2a_mem_test_phys() >> 10));
+            CHECK(PHYS(0x2D, base, 8 * MB) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那 8 MB：记账回 9 MB");
+            s2a_mem_test_host_meminfo(0, 4961 * MB, 15432 * MB, 516 * MB);
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0x10801 && s2a_mem_test_phys() == 9 * MB, "负对照（接口没就绪 → 完全空闲页 516 MB，只能多给 4 MB）：超池 8 MB 应回 0x10801（D-BW2D 现场）");
+            CHECK(PHYS(0x2C, base, 4 * MB) == 0 && s2a_mem_test_phys() == 13 * MB, "负对照：超池 4 MB 以内应成功");
+            CHECK(PHYS(0x2D, base, 4 * MB) == 0 && s2a_mem_test_phys() == 9 * MB, "解除那 4 MB：记账回 9 MB");
+            s2a_mem_test_host_meminfo(1, 15432 * MB + 1, 15432 * MB, 516 * MB);   // MemAvailable 超过总量（读数坏了）→ 退回完全空闲页
+            CHECK(PHYS(0x2C, base, 8 * MB) == 0x10801 && s2a_mem_test_phys() == 9 * MB, "MemAvailable 大于总量（读数不可信）：应退回完全空闲页、8 MB 被拒");
+            s2a_mem_test_headroom_div(8);
+            s2a_mem_test_host_avail(0);
+        }
+        memset(r, 0, sizeof r); r[1] = 3 * MB + 0x1000; svc_mem(0x01, r, 0);
+        CHECK(r[0] == 0xCA01 && r[1] == 0, "SetHeapSize 大小不对齐：应回 0xCA01 且 x1 为 0，实 %#llx / %#llx", (unsigned long long)r[0], (unsigned long long)r[1]);
         #undef PHYS
         g_nmod = 0;
     }
@@ -295,6 +402,40 @@ int main(void) {
         nz = 0; for (uint64_t i = 0; i < 0x1000; i++) nz += ap[i] != 0;
         CHECK(!rp[0] && !rp[1] && !rp[2] && !rp[3] && nz == 0, "物理映射 16 KB → 设只读 → 解除首个 4 KB → 再映射：四次应成功、再映射的 4 KB 非零字节应 0，实 %#llx/%#llx/%#llx/%#llx、%llu",
               (unsigned long long)rp[0], (unsigned long long)rp[1], (unsigned long long)rp[2], (unsigned long long)rp[3], (unsigned long long)nz);
+        // 11-09 玩家 iPhone 17 Pro Max（01001BA027DD8000）：游戏 DT_INIT 后 SetMemoryPermission 把 main 的 RELRO 改只读，nn::ro 装 NRO 时装载器补绑导入槽直接写 → SIGBUS。
+        //   期望（手写）：堆里一个宿主页写好桩值 → 游戏设只读（svc 0x02 读）→ 子进程直接写被信号杀（修前现场）→ s2a_loader_store64 回 0、槽 = 新值 →
+        //   子进程直接写仍被杀（权限恢复成只读）、查询仍报游戏设的「读」；可执行页（模拟签名代码页）回 -1、内容不变
+        {
+            int s2a_loader_store64(uint64_t *where, uint64_t v);
+            uint64_t *slot = (uint64_t *)(hz + 0x8000 + 0x8d0); *slot = 0x1111;
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 1; svc_mem(0x02, r, 0); uint64_t prc = r[0];
+            #define DIES_STORE(p) ({ fflush(stdout); pid_t c_ = fork(); if (!c_) { *(volatile uint64_t *)(p) = 0x3333; _exit(0); } int st_ = 0; waitpid(c_, &st_, 0); WIFSIGNALED(st_); })
+            int d0 = DIES_STORE(slot), w = s2a_loader_store64(slot, 0x2222); uint64_t got = *slot; int d1 = DIES_STORE(slot);
+            s2a_meminfo mi; s2a_mem_query((uint64_t)slot, &mi);
+            CHECK(prc == 0 && d0 && w == 0 && got == 0x2222 && d1 && mi.perm == 1,
+                  "装载器补绑只读页：设只读 %#llx、修前直接写被杀 %d、装载器写回 %d、槽 %#llx（应 0x2222）、写后直接写仍被杀 %d、游戏看到的权限 %u（应 1）",
+                  (unsigned long long)prc, d0, w, (unsigned long long)got, d1, mi.perm);
+            uint64_t *xp = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); xp[0] = 0x5555; mprotect(xp, 0x4000, PROT_READ | PROT_EXEC);
+            CHECK(s2a_loader_store64(xp, 0x6666) == -1 && xp[0] == 0x5555, "装载器不写可执行页（签名代码页同类）：回 -1、内容不变");
+            munmap(xp, 0x4000);
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 3; svc_mem(0x02, r, 0);
+            // #815（0100FA501AF90000，补丁 @rugal7699）：游戏把模块映像里的一段收紧成只读后，游戏 SDK 自己的 nn::ro 还往里写（不经装载器）→ SIGBUS。
+            //   期望（手写）：这段落在一个已载入模块的映像里 → 收紧回成功、游戏查到的权限是「读」，但宿主页仍可写（子进程直接写不被杀）；
+            //   不在任何模块映像里的同样请求照旧设宿主只读（直接写被杀）；放宽回读写照旧
+            strcpy(g_tmod.name, "main"); g_tmod.base = hz + 0x8000; g_tmod.size = 0x8000;
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 1; svc_mem(0x02, r, 0); uint64_t mrc = r[0];
+            s2a_mem_query((uint64_t)slot, &mi);
+            int md = DIES_STORE(slot);
+            CHECK(mrc == 0 && mi.perm == 1 && !md, "模块映像内收紧只读：回 %#llx、游戏看到的权限 %u（应 1）、宿主直接写被杀 %d（应 0：宿主保持可写）",
+                  (unsigned long long)mrc, mi.perm, md);
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 3; svc_mem(0x02, r, 0);
+            g_tmod.base = NULL; g_tmod.size = 0;
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 1; svc_mem(0x02, r, 0);
+            int od = DIES_STORE(slot);
+            CHECK(r[0] == 0 && od, "不在模块映像里的收紧照旧设宿主只读：直接写被杀 %d（应 1）", od);
+            memset(r, 0, sizeof r); r[0] = (uint64_t)(hz + 0x8000); r[1] = 0x4000; r[2] = 3; svc_mem(0x02, r, 0);
+            #undef DIES_STORE
+        }
         #undef PHYS
         #undef HEAPSZ
     }
@@ -372,6 +513,20 @@ int main(void) {
             CHECK(success == 0 && memcmp((void *)b, (void *)(b + 0x18000), 0x4000) == 0 &&
                   lseek(g_s2a_logfd, 0, SEEK_END) == 0, "MapMemory 成功复制且不记录失败日志");
             CHECK(SV(0x05, b + 0x18000, b, 0x4000, 0) == 0, "MapMemory 成功用例解除：还回源（映射期间源是借出的，不能作下面用例的源）");
+            // #4c853c：对齐的共享映射最大权限不含写（iPad 上源在主程序数据段的私有文件映射里）→ 撤回共享映射、改走拷贝：
+            //   期望按语义写死：返回 0、目标内容 = 源、目标可写且写目标不改源（拷贝，不是共享）、解除后源拿回目标里写的内容（拷回）
+            {
+                extern int s2a_mem_test_alias_eacces; s2a_mem_test_alias_eacces = 1;
+                s2a_mem_test_stack(b + 0x30000, 0x4000);
+                memset((void *)b, 0x3c, 0x4000);
+                uint64_t fb = SV(0x04, b + 0x30000, b, 0x4000, 0);
+                int same = fb == 0 && memcmp((void *)b, (void *)(b + 0x30000), 0x4000) == 0;
+                if (fb == 0) ((volatile uint8_t *)(b + 0x30000))[0x10] = 0x77;
+                int copy = fb == 0 && ((volatile uint8_t *)b)[0x10] == 0x3c;
+                CHECK(same && copy, "MapMemory 共享映射最大权限不含写：改走拷贝，返回 0、内容一致、写目标不改源（实得 %#llx / %d / %d）", (unsigned long long)fb, same, copy);
+                CHECK(SV(0x05, b + 0x30000, b, 0x4000, 0) == 0 && ((volatile uint8_t *)b)[0x10] == 0x77, "拷贝改道的解除：内容拷回源");
+                s2a_mem_test_alias_eacces = 0;
+            }
             // 子进程解除目标宿主页映射，让生产 mprotect 真正失败；父进程的窗口保持完整。源取 b+4K（不按宿主页对齐）走拷贝路径——对齐的走共享映射、不 mprotect（族 26）
             ftruncate(g_s2a_logfd, 0); lseek(g_s2a_logfd, 0, SEEK_SET); s2a_mem_test_map_diag_reset();
             s2a_mem_test_stack(b + 0x20000, 0x4000);
@@ -409,7 +564,7 @@ int main(void) {
                 }
                 close(qp[1]); close(lp[1]);
                 struct pollfd pf = {qp[0], POLLIN, 0};
-                int queried = held > 0 && poll(&pf, 1, 1200) > 0;
+                int queried = held > 0 && poll(&pf, 1, 30000) > 0;   // 30 秒兜底（原 1.2 秒：负载高时查询线程慢一点就被当成卡在锁上）
                 if (held > 0) { kill(held, SIGKILL); waitpid(held, NULL, 0); }
                 CHECK(held > 0 && !queried, "诊断关闭时 mprotect fatal 持 g_mu 终止，并发查询 1 s 内不得完成");
                 close(qp[0]); close(lp[0]);
@@ -466,6 +621,11 @@ int main(void) {
         s2a_mem_test_setup(AB, AS, W, WS, (void *)(tail + 128 * MB_), 0); s2a_mem_test_vamm(0x1800000, tail + 128 * MB_, 32 * MB_);
         void s2a_mem_test_peaks(uint64_t *, uint64_t *);
         uint64_t pk, ap;
+        {   // Switch 2 应用池诊断开关（S2A_APP_POOL_MB）：没设 = 9 GiB；9809 → 9809 MiB；0 / 负数 / 乱写 → 照旧 9 GiB（期望手写）
+            uint64_t s2a_ounce_pool(void); unsetenv("S2A_APP_POOL_MB"); uint64_t d0 = s2a_ounce_pool();
+            setenv("S2A_APP_POOL_MB", "9809", 1); uint64_t d1 = s2a_ounce_pool();
+            setenv("S2A_APP_POOL_MB", "-5", 1); uint64_t d2 = s2a_ounce_pool(); setenv("S2A_APP_POOL_MB", "x", 1); uint64_t d3 = s2a_ounce_pool(); unsetenv("S2A_APP_POOL_MB");
+            CHECK(d0 == 0x240000000ull && d1 == 9809ull << 20 && d2 == 0x240000000ull && d3 == 0x240000000ull, "Switch 2 应用池开关：缺省 9 GiB、9809 MiB、负数与乱写照旧"); }
         SVH(0x29, 0, 3, 0xFFFF8001, 0);
         CHECK(SVH(0x01, 0, 0x5a800000, 0, 0) == 0xD001, "无表32MiB仍真实拒绝惊奇申请");
         s2a_mem_test_peaks(&pk,&ap); CHECK(pk == 0x5a800000, "失败的合法申请必须计入需求");
@@ -495,11 +655,49 @@ int main(void) {
         if (!rc) { ((volatile uint8_t *)hb)[0]=1; ((volatile uint8_t *)hb)[0x83a00000-1]=2; }
         s2a_mem_test_peaks(&pk,&ap); CHECK(pk==0x83a00000, "成功请求继续提高需求峰值");
         SVH(0x01, 0, 0, 0, 0);
+        {   // #01b36b：窗口只有本机给得出的 3 GiB（小地址设备），游戏要的堆在堆区以内、却伸出窗口末端：物理上放不下 → 回 0xD001、出参 0，
+            //   并按「设备地址空间不够」停局（s2a_init_failed(S2A_INIT_FAIL_E_DEVICE_ADDRESS)）。原先只回 0xD001，不看结果码的游戏照样往下写进宿主映像 SIGBUS。
+            //   期望手写：堆从堆区基址起，请求 = 到窗口末端的长度 + 64 MiB（2 MiB 对齐、不超过堆区）
+            s2a_layout l3; uint64_t mb3, sb3;
+            CHECK(s2a_layout_compute(3,0,0,0,W,3*G,&l3,&mb3,&sb3)==0, "3 GiB 窗口按需布局应成功（SystemResourceSize 0，同 #01b36b 那款）");
+            s2a_mem_test_setup(l3.alias_base,l3.alias_size,W,l3.win_size,(void *)l3.heap_base,0);
+            s2a_mem_test_vamm(0x1000000,l3.heap_base,l3.heap_size);
+            uint64_t big = ((W + l3.win_size - l3.heap_base) + 64 * MB_ + 2 * MB_ - 1) & ~(2 * MB_ - 1);
+            CHECK(l3.heap_base >= W && l3.heap_base < W + l3.win_size && big <= l3.heap_size, "夹具：堆区起点在窗口内、请求 %#llx 不超过堆区 %#llx", (unsigned long long)big, (unsigned long long)l3.heap_size);
+            g_if_code = 0; uint64_t r3 = SVH(0x01, 0, big, 0, 0);
+            CHECK(r3 == 0xD001 && r[1] == 0 && g_if_code == S2A_INIT_FAIL_E_DEVICE_ADDRESS, "堆伸出本机窗口：回 %#llx、出参 %#llx、停局码 %d（期望 0xD001、0、%d）",
+                  (unsigned long long)r3, (unsigned long long)r[1], g_if_code, S2A_INIT_FAIL_E_DEVICE_ADDRESS);
+            g_if_code = 0; SVH(0x01, 0, 64 * MB_, 0, 0);
+            CHECK(r[0] == 0 && g_if_code == 0, "对照：窗口内放得下的堆照常成功、不停局（回 %#llx、码 %d）", (unsigned long long)r[0], g_if_code);
+            SVH(0x01, 0, 0, 0, 0);
+            s2a_mem_test_setup(layout.alias_base,layout.alias_size,W,layout.win_size,(void *)layout.heap_base,0);   // 还原 16 GiB 窗口，后面的用例照旧
+            s2a_mem_test_vamm(0x1000000,layout.heap_base,layout.heap_size);
+        }
         uint64_t a=layout.alias_base+2*G;
+        {   // #1143 续：学跨度只认空洞以内的地址。界设在这段映射中间（a − 窗口基址 + 0x2000）：别名区跨度截到界上 = 别名区内偏移 2 GiB + 0x2000，
+            //   完整高水位照记 2 GiB + 0x4000（地址需求表用）；界 0 = 不限
+            void s2a_mem_span_limit(uint64_t); uint64_t s2a_mem_test_alias_in(void);
+            s2a_mem_span_limit(a - W + 0x2000);
+            CHECK(SVH(0x2C,a,0x4000,0,0)==0, "跨界的别名映射照常成功");
+            CHECK(s2a_mem_test_alias_in()==2*G+0x2000, "别名区学跨度截到界上：期望 %#llx 实 %#llx", (unsigned long long)(2*G+0x2000), (unsigned long long)s2a_mem_test_alias_in());
+            s2a_mem_test_peaks(&pk,&ap); CHECK(ap==2*G+0x4000, "完整别名高水位不受界影响");
+            CHECK(SVH(0x2D,a,0x4000,0,0)==0, "解除");
+            s2a_mem_span_limit(0);
+            uint64_t s2a_span_pick(uint64_t, uint64_t, const uint64_t *, int);
+            const uint64_t B = 0x7000000000ull, e3[3] = {B + 2*G, B + 73*G, B - 0x1000};
+            CHECK(s2a_span_pick(B, 64*G, e3, 3)==2*G, "跨度：超出空洞（73 GiB > 64 GiB）的整项不算、窗口基址以下的不算 → 2 GiB");
+            CHECK(s2a_span_pick(B, 0, e3, 3)==73*G, "跨度：界 0 不限 → 73 GiB（旧口径）"); }
         CHECK(SVH(0x2C,a,0x4000,0,0)==0 && SVH(0x2D,a,0x4000,0,0)==0, "窗口内别名映射及解除");
         s2a_mem_test_peaks(&pk,&ap); CHECK(ap==2*G+0x4000, "解除映射后保留别名最高偏移");
         uint64_t far=W+layout.win_size+G;   // 16 GiB 窗口之外的别名区（远端），仍在本块预留里
         CHECK(SVH(0x2C,far,0x4000,0,0)==0xD001, "窗口外别名映射回内存不足");
+        {   // 11-14 D-G2JB 崩溃归因：最近一次地址越界的请求记下来，出事地址落在里面才点名（crash.c fault_region_note）
+            int vn=0; uint64_t va=0, vl=0, vk=0;
+            int in=s2a_va_short_last(far+0x40,&vn,&va,&vl,&vk), past=s2a_va_short_last(far+0x4000,&vn,&va,&vl,&vk), inwin=s2a_va_short_last(W+0x40,&vn,&va,&vl,&vk);
+            s2a_va_short_last(far,&vn,&va,&vl,&vk);
+            CHECK(in==1 && past==0 && inwin==0 && vn==0x2C && va==far && vl==0x4000 && vk>=1, "地址越界记账：请求内 1 / 请求末尾外 0 / 窗口内 0，记的 svc 0x2C、起点、长度（实 %d %d %d，svc %#x，%#llx +%#llx，次数 %llu）",
+                  in, past, inwin, vn, (unsigned long long)va, (unsigned long long)vl, (unsigned long long)vk);
+        }
         CHECK(SVH(0x2C,W+layout.win_size-0x4000,0x8000,0,0)==0xD001, "跨窗口末尾的映射整笔拒绝");
         {   // 审计 #806 第 2 条：跨窗口的物理映射，窗口外给影子页失败 → 回内存不足，窗口内那段不许已被放开、不许记账（原先先 mprotect 窗口内再要影子，失败直接返回）
             uint64_t xa=W+layout.win_size-0x4000, ph0=s2a_mem_test_phys();
@@ -706,6 +904,24 @@ int main(void) {
         void s2a_mem_test_svc_perm(int num, int on);
         uint64_t r[8];
         #define GI(t, h, s_) (memset(r, 0, sizeof r), r[1] = (t), r[2] = (h), r[3] = (uint64_t)(s_), svc_mem(0x29, r, 0), r[0])
+        g_process_handle = 0x10001;
+        {   // IdleTick 的安卓估算（#3148）。手算：系统计数 1000、进程用掉 400、4 核 → 1000 − 100 = 900；进程跑满 8 个宿主核、又过 10 → 1010 − 480/4 = 890 < 900，不许倒退仍回 900；
+            //   再到 2000、用掉 800 → 1800；刚开机计数还小于均摊 → 0 而不是绕回
+            uint64_t s2a_idle_tick_est(uint64_t, uint64_t, unsigned, _Atomic uint64_t *); _Atomic uint64_t last = 0, boot = 0;
+            uint64_t v1 = s2a_idle_tick_est(1000, 400, 4, &last), v2 = s2a_idle_tick_est(1010, 480, 4, &last), v3 = s2a_idle_tick_est(2000, 800, 4, &last), v4 = s2a_idle_tick_est(50, 400, 4, &boot);
+            CHECK(v1 == 900 && v2 == 900 && v3 == 1800 && v4 == 0, "IdleTick 估算：900 / 不倒退 900 / 1800 / 0：实 %llu / %llu / %llu / %llu",
+                  (unsigned long long)v1, (unsigned long long)v2, (unsigned long long)v3, (unsigned long long)v4);
+        }
+        CHECK(GI(65001, 0, 0) == 0 && r[1] == g_process_handle, "Mesosphere GetInfo 65001 返回当前客体进程句柄");
+        CHECK(GI(65001, S2A_H_CUR_PROCESS, 1) == 0xE401 && r[1] == 0, "GetInfo 65001 的输入句柄须为 0，先于子号校验");
+        CHECK(GI(65001, 0, 1) == 0xE801 && r[1] == 0, "GetInfo 65001 的子号须为 0");
+        CHECK(GI(33, g_process_handle, 0) == 0 && r[1] == 0x1000, "GetInfo 允许有效的当前进程句柄");
+        memset(r, 0, sizeof r);
+        r[1] = g_process_handle; svc_mem(0x24, r, 0);
+        CHECK(r[0] == 0 && r[1] == s2a_process_id(), "GetProcessId 允许有效的当前进程句柄");
+        g_process_handle = 0;
+        CHECK(GI(65001, 0, 0) == 0xD201 && r[1] == 0, "进程句柄表满时 GetInfo 65001 返回 HandleTableFull");
+        CHECK(GI(33, 0x10001, 0) == 0xE401 && r[1] == 0, "GetInfo 拒绝无效的进程句柄");
         uint64_t e25 = GI(25, 0xFFFF8000u, -1), v25 = r[1], eo = GI(0xF0000002u, 0xFFFF8000u, -1), vo = r[1], e25s = GI(25, 0xFFFF8000u, 4);
         CHECK(e25 == 0 && v25 == 12000 && eo == 0 && vo == 12000 && e25s == 0xE801,
               "族 28 类型 25：期望 0 / 12000、旧号 0 / 12000、子号 4 0xe801 → 实 %#llx / %llu、%#llx / %llu、%#llx",
@@ -852,7 +1068,125 @@ int main(void) {
         CHECK(mi.state == 0x10 && mi.base == W36 + 32 * G && mi.base + mi.size == T36, "36 位：窗口末到 2^36 → 不可访问、止于 2^36（实 起 %#llx 止 %#llx）", (unsigned long long)mi.base, (unsigned long long)(mi.base + mi.size));
         s2a_mem_test_astype(3); s2a_mem_query(T36 + 0x4000, &mi);
         CHECK(mi.state == 0x10 && mi.base == W36 + 32 * G && mi.base + mi.size == 1ull << 39, "39 位对照：窗口末之上止于 2^39（实 起 %#llx 止 %#llx）", (unsigned long long)mi.base, (unsigned long long)(mi.base + mi.size));
+        // #1419：36 位款窗口放在 2^36 以上按 2^36 对齐的一块（WH = 7 × 2^36）。期望按定义手写：QueryMemory 的地址空间末 = 这一块的末 WH + 2^36；
+        //   IPC 描述符只带地址 0–35 位（老 SDK），补上块基址后是游戏已映射的地址（堆）才补，补不上 / 本来就是游戏地址 / 0 原样；39 位款对照仍只试补第 39 位
+        { uint64_t s2a_ipc_addr39(uint64_t); const uint64_t WH = 7ull << 36, HP = WH + 2 * G, HL = 64ull << 20;
+          s2a_mem_test_setup(WH + 8 * G, 6 * G, WH, 32 * G, (void *)HP, HL); s2a_mem_test_astype(1);
+          s2a_mem_query(WH + 40 * G, &mi);
+          CHECK(mi.state == 0x10 && mi.base == WH + 32 * G && mi.base + mi.size == WH + T36, "36 位高位块：窗口末到块末 → 不可访问、止于 %#llx（实 起 %#llx 止 %#llx）", (unsigned long long)(WH + T36), (unsigned long long)mi.base, (unsigned long long)(mi.base + mi.size));
+          CHECK(s2a_ipc_addr39((HP + 0x10) & (T36 - 1)) == HP + 0x10, "36 位高位块：描述符丢了 36 位以上的堆地址 → 补回块基址（实 %#llx）", (unsigned long long)s2a_ipc_addr39((HP + 0x10) & (T36 - 1)));
+          CHECK(s2a_ipc_addr39(HP + 0x10) == HP + 0x10, "36 位高位块：本来就是游戏地址 → 原样");
+          CHECK(s2a_ipc_addr39((HP + HL + 0x1000) & (T36 - 1)) == ((HP + HL + 0x1000) & (T36 - 1)), "36 位高位块：补上也不是已映射的游戏地址 → 原样");
+          CHECK(s2a_ipc_addr39(0) == 0, "36 位高位块：0 → 0");
+          s2a_mem_test_astype(3);
+          CHECK(s2a_ipc_addr39((HP + 0x10) & (T36 - 1)) == ((HP + 0x10) & (T36 - 1)), "39 位对照：不按 2^36 块补（只试第 39 位，补上不是游戏地址 → 原样）");
+          s2a_mem_test_setup(W36 + 8 * G, 6 * G, W36, 32 * G, (void *)(W36 + 2 * G), HL); s2a_mem_test_astype(1);
+          CHECK(s2a_ipc_addr39(W36 + 2 * G + 0x10) == W36 + 2 * G + 0x10, "36 位窗口在 2^36 以下（原位置）：原样，不补"); }
+    }
+    {   // #ef04e6 即时存档档 TLS 块 / 线程对象回收：线程退出挂回同尺寸空闲表、新线程先复用（原先只分配不回收，线程起落多的游戏把 TLS/IO 区吃光后致命退出）
+        //   期望按「同尺寸后进先出复用、复用的块清零、不同尺寸互不串、不在 arena 的地址忽略」手写
+        void *s2a_det_arena_alloc(size_t); void s2a_det_arena_free(void *, size_t); void s2a_mem_test_tlsio(uint64_t, uint64_t);
+        const uint64_t TS = 8192, OS = 0x400, AR = 256 * 1024;   // 区 256 KB：不回收时约 28 个线程就满
+        uint8_t *R = mmap(NULL, AR, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(R != MAP_FAILED, "TLS 回收：预留 256 KB");
+        if (R != MAP_FAILED) {
+            s2a_mem_test_tlsio((uint64_t)R, AR);
+            uint8_t *a = s2a_det_arena_alloc(TS), *o = s2a_det_arena_alloc(OS);
+            CHECK(a && o && a != o, "TLS 回收①：分到 TLS 块与线程对象");
+            memset(a, 0x5a, TS); memset(o, 0x6b, OS);
+            s2a_det_arena_free(a, TS); s2a_det_arena_free(o, OS);
+            uint8_t *o2 = s2a_det_arena_alloc(OS), *a2 = s2a_det_arena_alloc(TS);
+            CHECK(a2 == a && o2 == o, "TLS 回收②：同尺寸取回同一块（a %p→%p，o %p→%p）", (void *)a, (void *)a2, (void *)o, (void *)o2);
+            int z = 1; for (uint64_t k = 0; k < TS; k++) z &= a2[k] == 0; for (uint64_t k = 0; k < OS; k++) z &= o2[k] == 0;
+            CHECK(z, "TLS 回收③：复用的块清零");
+            uint8_t *b = s2a_det_arena_alloc(TS);
+            CHECK(b && b < a2, "TLS 回收④：空闲表空了才往下新分");
+            uint8_t outside[64]; s2a_det_arena_free(outside, TS);
+            uint8_t *c = s2a_det_arena_alloc(TS);
+            CHECK(c && c < b, "TLS 回收⑤：不在 arena 的地址不收进空闲表");
+            int ok = 1;   // ⑥ 线程起落 10000 次（每次一块 TLS + 一块对象）不出区：原先只分不回收 256 KB 撑不过 30 次
+            for (int k = 0; k < 10000 && ok; k++) { void *t = s2a_det_arena_alloc(TS), *u = s2a_det_arena_alloc(OS); ok = t && u; s2a_det_arena_free(t, TS); s2a_det_arena_free(u, OS); }
+            CHECK(ok, "TLS 回收⑥：起落 10000 次不出区");
+            munmap(R, AR);
+        }
     }
     printf("%s t_svc_mem：%d / %d 项通过（对拍 %d 区间不一致 %d；64 MB 整段查 8 字节 %d 次 老 %.1f ms → 新 %.2f ms）\n", bad ? "✗" : "✓", checks - bad, checks, N, diff, M, told, tnew);
+    {   // #258 文件后备下还页懒清零：解除时锁内只改成不可访问并记「待清零」，不打洞；页重新放出来时就地清零（0x2C / MapMemory 拷贝路径）或只撤销标记（MapMemory 对齐路径盖掉原映射）。
+        //   期望按语义手写：解除后页立刻不可访问、待清零计数 = 页数；放出来一律读到零 / 源内容；非文件后备路径行为不变
+        const uint64_t HP = 0x4000, AZ = 4ull << 20;
+        uint8_t *az = mmap(NULL, AZ, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(az != MAP_FAILED, "#258 懒清零单测：预留别名区");
+        uint64_t b = (uint64_t)az, r[8], inl, fg, inl0, fg0;
+        #define PHYS(n, a, sz) (memset(r, 0, sizeof r), r[0] = (uint64_t)(a), r[1] = (sz), svc_mem((n), r, 0), r[0])
+        #define SV3(n, x0, x1, x2) (memset(r, 0, sizeof r), r[0] = (x0), r[1] = (x1), r[2] = (x2), svc_mem((n), r, 0), r[0])
+        #define NZ(p, n) ({ uint64_t _z = 0; for (uint64_t _i = 0; _i < (n); _i++) _z += ((uint8_t *)(p))[_i] != 0; _z; })
+        // 0) 非文件后备（桩判不在窗口）：解除即按原路还页，没有待清零
+        g_gfile = 0;
+        s2a_mem_test_setup(b, AZ, b, AZ, NULL, 0); s2a_mem_test_sysres(0x2000000, 0);
+        uint64_t rc0 = PHYS(0x2C, b, 8 * HP); memset(az, 0xA5, 8 * HP); uint64_t rc1 = PHYS(0x2D, b, 8 * HP);
+        CHECK(!rc0 && !rc1 && kprot(b) == 0 && s2a_mem_test_punch_pending() == 0, "#258 非文件后备：解除后不可访问、无待清零（rc %#llx/%#llx 保护 %d 待 %llu）", (unsigned long long)rc0, (unsigned long long)rc1, kprot(b), (unsigned long long)s2a_mem_test_punch_pending());
+        // 1) 文件后备：解除 8 页 → 立刻不可访问、待清零 8；映射回来 → 128 KB 全零、就地清零 8 页、待清零 0
+        g_gfile = 1; g_gfile_lo = b; g_gfile_hi = b + AZ;
+        s2a_mem_test_setup(b, AZ, b, AZ, NULL, 0); s2a_mem_test_sysres(0x2000000, 0); s2a_mem_test_punch_stats(&inl0, &fg0);
+        rc0 = PHYS(0x2C, b, 8 * HP); memset(az, 0xA5, 8 * HP); rc1 = PHYS(0x2D, b, 8 * HP);
+        uint64_t pend1 = s2a_mem_test_punch_pending(); int kp0 = kprot(b), kp7 = kprot(b + 7 * HP);
+        uint64_t rc2 = PHYS(0x2C, b, 8 * HP); uint64_t nz = NZ(az, 8 * HP); s2a_mem_test_punch_stats(&inl, &fg);
+        CHECK(!rc0 && !rc1 && !rc2 && pend1 == 8 && kp0 == 0 && kp7 == 0 && nz == 0 && inl == inl0 + 8 && s2a_mem_test_punch_pending() == 0, "#258 解除 8 页再映射回来：立刻不可访问、待清零 8，回来全零、就地清零 8、待 0（rc %#llx/%#llx/%#llx 待 %llu 保护 %d/%d 非零 %llu 清零 %llu→%llu）", (unsigned long long)rc0, (unsigned long long)rc1, (unsigned long long)rc2, (unsigned long long)pend1, kp0, kp7, (unsigned long long)nz, (unsigned long long)inl0, (unsigned long long)inl);
+        // 2) 解除前 4 页、只映射回第 1 页：待清零 3，第 1 页全零可访问，第 0 / 2 页仍不可访问；再全部映射回来 → 待 0
+        memset(az, 0xA5, 8 * HP); rc1 = PHYS(0x2D, b, 4 * HP); rc2 = PHYS(0x2C, b + HP, HP);
+        uint64_t pend3 = s2a_mem_test_punch_pending(); nz = NZ(az + HP, HP); kp0 = kprot(b); int kp1 = kprot(b + HP), kp2 = kprot(b + 2 * HP);
+        // 即时存档存游戏内存时按这个跳过已释放待清零的页（snapshot.c dump_mem）：第 0 / 2 / 3 页待清零 → 1；第 1 页已映射回来、第 4 页从没解除 → 0
+        int rl0 = s2a_snap_page_released(b), rl1 = s2a_snap_page_released(b + HP), rl2 = s2a_snap_page_released(b + 2 * HP), rl3 = s2a_snap_page_released(b + 3 * HP), rl4 = s2a_snap_page_released(b + 4 * HP);
+        CHECK(rl0 == 1 && rl1 == 0 && rl2 == 1 && rl3 == 1 && rl4 == 0, "#258 存档按页查已释放待清零：第 0/1/2/3/4 页期望 1/0/1/1/0，真结果 %d/%d/%d/%d/%d", rl0, rl1, rl2, rl3, rl4);
+        uint64_t rc3 = PHYS(0x2C, b, 8 * HP);
+        CHECK(s2a_snap_page_released(b) == 0 && s2a_snap_page_released(b + 2 * HP) == 0, "#258 全部映射回来后存档查已释放：期望第 0 / 2 页都 0");
+        CHECK(!rc1 && !rc2 && !rc3 && pend3 == 3 && nz == 0 && kp0 == 0 && kp2 == 0 && kp1 != 0 && s2a_mem_test_punch_pending() == 0, "#258 中间一页映射回来：待 3、该页全零可访问、两侧仍不可访问，全映射回来后待 0（rc %#llx/%#llx/%#llx 待 %llu 非零 %llu 保护 %d/%d/%d 待 %llu）", (unsigned long long)rc1, (unsigned long long)rc2, (unsigned long long)rc3, (unsigned long long)pend3, (unsigned long long)nz, kp0, kp1, kp2, (unsigned long long)s2a_mem_test_punch_pending());
+        // 3) 栈区 MapMemory 拷贝路径（大小不按宿主页对齐）：UnmapMemory 释放的整宿主页记待清零、不可访问；再 MapMemory 到同处先清零再拷 → 待清零撤销、就地清零 +1、内容等于源
+        uint64_t S = b + (1ull << 20); s2a_mem_test_stack(S, 4 * HP);
+        memset(az, 0x3C, 2 * HP); s2a_mem_test_punch_stats(&inl0, &fg0);
+        rc0 = SV3(0x04, S, b, HP + 0x1000); rc1 = SV3(0x05, S, b, HP + 0x1000);
+        uint64_t pendS = s2a_mem_test_punch_pending(); int kpS = kprot(S);
+        memset(az, 0x5A, 2 * HP); rc2 = SV3(0x04, S, b, HP + 0x1000); s2a_mem_test_punch_stats(&inl, &fg);
+        int eq = memcmp((void *)S, (void *)b, HP + 0x1000) == 0; uint64_t pendS2 = s2a_mem_test_punch_pending();
+        rc3 = SV3(0x05, S, b, HP + 0x1000);
+        CHECK(!rc0 && !rc1 && !rc2 && !rc3 && pendS == 1 && kpS == 0 && inl == inl0 + 1 && fg == fg0 && eq && pendS2 == 0 && s2a_mem_test_punch_pending() == 1, "#258 栈区拷贝路径：解除后待 1 不可访问，再映射就地清零 +1、内容等于源、待 0，再解除待 1（rc %#llx/%#llx/%#llx/%#llx 待 %llu 保护 %d 清零 %llu→%llu 撤销 %llu→%llu 相等 %d 待 %llu→%llu）", (unsigned long long)rc0, (unsigned long long)rc1, (unsigned long long)rc2, (unsigned long long)rc3, (unsigned long long)pendS, kpS, (unsigned long long)inl0, (unsigned long long)inl, (unsigned long long)fg0, (unsigned long long)fg, eq, (unsigned long long)pendS2, (unsigned long long)s2a_mem_test_punch_pending());
+        // 4) 栈区 MapMemory 对齐路径（vm_remap 共享源页盖掉原映射）：上面留下的待清零页只撤销标记、不清零，内容等于源；解除后待清零仍 0
+        memset(az, 0x77, HP); s2a_mem_test_punch_stats(&inl0, &fg0);
+        rc0 = SV3(0x04, S, b, HP); s2a_mem_test_punch_stats(&inl, &fg); eq = memcmp((void *)S, (void *)b, HP) == 0; pendS = s2a_mem_test_punch_pending();
+        rc1 = SV3(0x05, S, b, HP);
+        CHECK(!rc0 && !rc1 && fg == fg0 + 1 && inl == inl0 && eq && pendS == 0 && s2a_mem_test_punch_pending() == 0, "#258 栈区对齐路径：待清零只撤销标记 +1、不清零、内容等于源、待 0（rc %#llx/%#llx 撤销 %llu→%llu 清零 %llu→%llu 相等 %d 待 %llu/%llu）", (unsigned long long)rc0, (unsigned long long)rc1, (unsigned long long)fg0, (unsigned long long)fg, (unsigned long long)inl0, (unsigned long long)inl, eq, (unsigned long long)pendS, (unsigned long long)s2a_mem_test_punch_pending());
+        PHYS(0x2D, b, 8 * HP);
+        #undef NZ
+        #undef SV3
+        #undef PHYS
+        g_gfile = 0; munmap(az, AZ);
+    }
+    {   // 即时存档重放暂存区（s2a_snap_scratch_map）：取窗口顶下 n 字节。期望按布局手算——
+        //   ① 别名区整段在窗口外（没有扩展寻址的机型，D-PYHB）：窗口顶落在堆区，堆没提交的部分 → 给出 窗口顶 − n；堆提交到那里 → 0（不崩）
+        //   ② 别名区在窗口里：别名区掩码空 → 给出；掩码有页 → 0
+        uint64_t s2a_snap_scratch_map(uint64_t); void s2a_snap_scratch_unmap(uint64_t, uint64_t); void s2a_mem_test_vamm(uint64_t, uint64_t, uint64_t);
+        void s2a_mem_test_subpage(uint64_t, int);
+        const uint64_t M = 1ull << 20, RS = 512 * M; uint8_t *rv = mmap(NULL, RS, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(rv != MAP_FAILED, "暂存区：预留 512 MB 测试窗口");
+        uint64_t W = ((uint64_t)rv + 2 * M - 1) & ~(2 * M - 1), n = 64 * M;
+        // ① 窗口 [W, W+192M)；堆区 [W+64M, W+320M) 伸出窗口，已提交 32M；别名区 [W+320M, W+384M) 整段在窗口外
+        s2a_mem_test_setup(W + 320 * M, 64 * M, W, 192 * M, (void *)(W + 64 * M), 32 * M); s2a_mem_test_vamm(0, W + 64 * M, 256 * M);
+        g_tw_b = W; g_tw_s = 192 * M;
+        uint64_t got = s2a_snap_scratch_map(n);
+        CHECK(got == W + 128 * M, "暂存区①：别名区在窗口外，取堆区没提交的窗口顶段 W+128M（实得 %#llx，W %#llx）", (unsigned long long)got, (unsigned long long)W);
+        if (got) { memset((void *)got, 0x5a, (size_t)n); s2a_snap_scratch_unmap(got, n); }
+        s2a_mem_test_setup(W + 320 * M, 64 * M, W, 192 * M, (void *)(W + 64 * M), 100 * M); s2a_mem_test_vamm(0, W + 64 * M, 256 * M);
+        got = s2a_snap_scratch_map(n);
+        CHECK(got == 0, "暂存区①：堆已提交到窗口顶段（W+164M）→ 不给（0），不崩（实得 %#llx）", (unsigned long long)got);
+        // ② 窗口 [W, W+192M)；别名区 [W+96M, W+256M) 窗口里有一段
+        s2a_mem_test_setup(W + 96 * M, 160 * M, W, 192 * M, (void *)(W + 32 * M), 0);
+        got = s2a_snap_scratch_map(n);
+        CHECK(got == W + 128 * M, "暂存区②：别名区在窗口里、掩码空 → 窗口顶段 W+128M（实得 %#llx）", (unsigned long long)got);
+        if (got) s2a_snap_scratch_unmap(got, n);
+        s2a_mem_test_subpage(W + 150 * M, 1);
+        got = s2a_snap_scratch_map(n);
+        CHECK(got == 0, "暂存区②：那段别名区有已映射子页 → 0（实得 %#llx）", (unsigned long long)got);
+        g_tw_b = g_tw_s = 0; munmap(rv, RS);
+    }
     return bad ? 1 : 0;
 }

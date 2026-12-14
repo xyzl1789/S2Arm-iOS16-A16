@@ -1,5 +1,5 @@
 // 直连逐帧帧时间（宿主，确定性）：环形语义、丢弃/计数可见、分片转储字节级核回。
-// unity 引入实现文件：白盒测静态（g_fl / 开关缓存），另链接真实 sha256.c。
+// unity 引入实现文件：白盒测静态（g_fl / 开关缓存），另链接真实 runtime/src/s2a_sha256.c。
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +11,8 @@
 static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("    FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-// ---- emit 捕获：全部行进 blob（满环约 1000 行），另记首末行 ----
-static char g_blob[1100 * 1024];
+// 满环载荷经 base64 后膨胀至 4/3，额外留出分片前缀和首末行空间。
+static char g_blob[2u * S2A_FL_CAP * S2A_FL_REC_BYTES + 2048u];
 static size_t g_bloblen;
 static int g_nlines;
 static char g_first[1024], g_last[1024];
@@ -70,6 +70,9 @@ static size_t expect_payload(uint8_t *out, uint64_t first, uint64_t n,
         for (int k = 0; k < 8; k++) out[i * S2A_FL_REC_BYTES + k] = (uint8_t)(v >> (k * 8));
         for (int k = 0; k < 4; k++) out[i * S2A_FL_REC_BYTES + 8 + k] = (uint8_t)(u >> (k * 8));
         for (int k = 0; k < 4; k++) out[i * S2A_FL_REC_BYTES + 12 + k] = (uint8_t)(c >> (k * 8));
+        // bytes 16..23 = acquire/present（s2a_fl_note 写 0）；24..31 = gpu_us/gpu_seq、
+        // 32..39 = disp_us/disp_seq；本测试二进制桩在关态返 0（视同缺席）→ UINT32_MAX。
+        memset(out + i * S2A_FL_REC_BYTES + 24, 0xff, 16);
     }
     return (size_t)(n * S2A_FL_REC_BYTES);
 }
@@ -98,8 +101,8 @@ static void check_dump_roundtrip(struct s2a_frame_log *fl, uint64_t first, uint6
     g_bloblen = 0;
     s2a_fl_dump(fl, cap_emit, NULL);
     CHECK(g_nlines >= 2);
-    CHECK(strncmp(g_first, "direct frame-log meta: v=3 ", 27) == 0);
-    CHECK(strstr(g_first, "rec=24") != NULL);
+    CHECK(strncmp(g_first, "direct frame-log meta: v=5 ", 27) == 0);
+    CHECK(strstr(g_first, "rec=40") != NULL);
     {
         char needle[192];
         snprintf(needle, sizeof needle, "recorded=%llu presents=%llu dropped=%llu first=%llu bytes=%llu",
@@ -168,13 +171,118 @@ static void concurrent_snapshot_test(void) {
         CHECK(s2a_fl_fence_us(&fl, i) == s2a_fl_fence_n(&fl, i));
         total += s2a_fl_fence_n(&fl, i);
         if (i < 2000) CHECK(fl.rec[i].acquire_us == 1 && fl.rec[i].present_us == 2);
+        CHECK(fl.rec[i].gpu_us == UINT32_MAX && fl.rec[i].gpu_seq == UINT32_MAX);   // 无 gpu_last → 未采集
+        CHECK(fl.rec[i].disp_us == UINT32_MAX && fl.rec[i].disp_seq == UINT32_MAX); // dt 桩关态 → 未采集
     }
     CHECK(total == 40000);
 }
 
+// gpu 字段用例：强符号桩覆盖 s2a_fl_note_timed 里的弱符号——剧本化（ms, seq），
+// 核 gpu_us/gpu_seq 与「同一结算帧只报一次」去重。
+static double g_stub_ms; static uint64_t g_stub_seq; static int g_stub_on;
+int nvn_vk_first_draw_gpu_last(double *ms, int *passes, uint64_t *frame) {
+    if (!g_stub_on) return 0;
+    if (ms) *ms = g_stub_ms;
+    if (passes) *passes = 0;
+    if (frame) *frame = g_stub_seq;
+    return 1;
+}
+static void gpu_field_test(void) {
+    static struct s2a_frame_log fl;
+    s2a_fl_reset(&fl);
+    g_stub_on = 1; g_stub_ms = 8.25; g_stub_seq = 7;
+    s2a_fl_note(&fl, 1000);
+    CHECK(fl.rec[0].gpu_us == 8250 && fl.rec[0].gpu_seq == 7);
+    s2a_fl_note(&fl, 2000);   // 同一结算帧 → 去重写未采集
+    CHECK(fl.rec[1].gpu_us == UINT32_MAX && fl.rec[1].gpu_seq == UINT32_MAX);
+    g_stub_seq = 8; g_stub_ms = 1.5;
+    s2a_fl_note(&fl, 3000);
+    CHECK(fl.rec[2].gpu_us == 1500 && fl.rec[2].gpu_seq == 8);
+    g_stub_on = 0;
+    s2a_fl_note(&fl, 4000);   // 读数不可用 → 未采集，不写 0
+    CHECK(fl.rec[3].gpu_us == UINT32_MAX && fl.rec[3].gpu_seq == UINT32_MAX);
+    g_stub_on = 1; g_stub_seq = 9; g_stub_ms = 2.0;   // 新结算帧 → 再报
+    s2a_fl_note(&fl, 5000);
+    CHECK(fl.rec[4].gpu_us == 2000 && fl.rec[4].gpu_seq == 9);
+    g_stub_on = 0;
+}
+
+// 新回放层的 GPU 读数源（#1501 D①）：后端每段报 GPU 时间戳跨度、上屏段完成时结一帧。
+// first_draw 桩关着（新回放层不链它）时走这一路；同一帧只报一次；没开 nvk_diag 的 GPUTIME 位（不报段）时不发布。
+static void gpu_frame_source_test(void) {
+    static struct s2a_frame_log fl;
+    int saved_on = g_fl_on;
+    s2a_fl_reset(&fl); fl_gpu_frame_reset(); g_stub_on = 0;
+    g_fl_on = 0;                                   // 帧日志关着：段与帧末都不记
+    nvn_vk_frame_log_gpu_segment(9000000); nvn_vk_frame_log_gpu_frame_end();
+    s2a_fl_note(&fl, 500);
+    CHECK(fl.rec[0].gpu_us == UINT32_MAX && fl.rec[0].gpu_seq == UINT32_MAX);
+    g_fl_on = 1;
+    nvn_vk_frame_log_gpu_segment(3000000); nvn_vk_frame_log_gpu_segment(2250000);   // 一帧两段：3 + 2.25 ms
+    s2a_fl_note(&fl, 1000);                        // 上屏段还没完成：这一帧没结出
+    CHECK(fl.rec[1].gpu_us == UINT32_MAX && fl.rec[1].gpu_seq == UINT32_MAX);
+    nvn_vk_frame_log_gpu_frame_end();              // 第 1 次上屏段完成
+    s2a_fl_note(&fl, 2000);
+    CHECK(fl.rec[2].gpu_us == 5250 && fl.rec[2].gpu_seq == 1);
+    s2a_fl_note(&fl, 3000);                        // 同一帧 → 只报一次
+    CHECK(fl.rec[3].gpu_us == UINT32_MAX && fl.rec[3].gpu_seq == UINT32_MAX);
+    nvn_vk_frame_log_gpu_frame_end();              // 第 2 帧没有段读数（nvk_diag 的 GPUTIME 位 关）：不发布，不写 0
+    s2a_fl_note(&fl, 4000);
+    CHECK(fl.rec[4].gpu_us == UINT32_MAX && fl.rec[4].gpu_seq == UINT32_MAX);
+    nvn_vk_frame_log_gpu_segment(1000000); nvn_vk_frame_log_gpu_frame_end();          // 第 3 帧
+    s2a_fl_note(&fl, 5000);
+    CHECK(fl.rec[5].gpu_us == 1000 && fl.rec[5].gpu_seq == 3);
+    g_stub_on = 1; g_stub_ms = 7.0; g_stub_seq = 40;                                  // 旧层 first_draw 有读数时优先用它
+    nvn_vk_frame_log_gpu_segment(1000000); nvn_vk_frame_log_gpu_frame_end();
+    s2a_fl_note(&fl, 6000);
+    CHECK(fl.rec[6].gpu_us == 7000 && fl.rec[6].gpu_seq == 40);
+    g_stub_on = 0;
+    fl_gpu_frame_reset();                          // 新会话：帧号从 1 重新数，旧的去重记录不挡新会话第 1 帧
+    nvn_vk_frame_log_gpu_segment(2000000); nvn_vk_frame_log_gpu_frame_end();
+    s2a_fl_note(&fl, 7000);
+    CHECK(fl.rec[7].gpu_us == 2000 && fl.rec[7].gpu_seq == 1);
+    fl_gpu_frame_reset();                          // 再开一局：上一局最后报的也是第 1 帧，新一局的第 1 帧照样要报
+    nvn_vk_frame_log_gpu_segment(4000000); nvn_vk_frame_log_gpu_frame_end();
+    s2a_fl_note(&fl, 8000);
+    CHECK(fl.rec[8].gpu_us == 4000 && fl.rec[8].gpu_seq == 1);
+    fl_gpu_frame_reset(); g_fl_on = saved_on;
+}
+
+// disp 字段用例：强符号桩覆盖弱符号 nvn_vk_dt_last_gap——剧本化（已确认对的
+// 较新帧号, 间隔 ns），核 disp_us/disp_seq 与「同一对已确认对只报一次」去重。
+static uint64_t g_dt_frame; static uint64_t g_dt_gap_ns; static int g_dt_on;
+int nvn_vk_dt_last_gap(uint64_t *frame, uint64_t *gap_ns) {
+    if (!g_dt_on) return 0;
+    if (frame) *frame = g_dt_frame;
+    if (gap_ns) *gap_ns = g_dt_gap_ns;
+    return 1;
+}
+static void disp_field_test(void) {
+    static struct s2a_frame_log fl;
+    s2a_fl_reset(&fl);
+    g_dt_on = 1; g_dt_frame = 11; g_dt_gap_ns = 16666667;
+    s2a_fl_note(&fl, 1000);
+    CHECK(fl.rec[0].disp_us == 16667 && fl.rec[0].disp_seq == 11);
+    s2a_fl_note(&fl, 2000);   // 同一对已确认对 → 去重写未采集
+    CHECK(fl.rec[1].disp_us == UINT32_MAX && fl.rec[1].disp_seq == UINT32_MAX);
+    g_dt_frame = 12; g_dt_gap_ns = 33333333;
+    s2a_fl_note(&fl, 3000);
+    CHECK(fl.rec[2].disp_us == 33333 && fl.rec[2].disp_seq == 12);
+    g_dt_on = 0;              // 拿不到新确认 → 未采集，不写 0 不写 CPU 间隔
+    s2a_fl_note(&fl, 4000);
+    CHECK(fl.rec[3].disp_us == UINT32_MAX && fl.rec[3].disp_seq == UINT32_MAX);
+    g_dt_on = 1; g_dt_frame = 13; g_dt_gap_ns = 500000;
+    s2a_fl_note(&fl, 5000);   // 新确认对 → 再报
+    CHECK(fl.rec[4].disp_us == 500 && fl.rec[4].disp_seq == 13);
+    g_dt_on = 0;
+}
+
 int main(void) {
     concurrent_snapshot_test();
-    struct s2a_frame_log fl;
+    gpu_field_test();
+    gpu_frame_source_test();
+    disp_field_test();
+    static struct s2a_frame_log fl;
 
     printf("  case %-32s", "note_order_first");
     fill(&fl, 5, 1000000, 16000);
@@ -184,9 +292,10 @@ int main(void) {
     printf("ok\n");
 
     printf("  case %-32s", "exactly_cap_no_drop");
-    fill(&fl, S2A_FL_CAP, 5000, 1000);
-    CHECK(fl.kept == S2A_FL_CAP && fl.dropped == 0 && s2a_fl_first(&fl) == 0);
-    CHECK(s2a_fl_at(&fl, S2A_FL_CAP - 1) == 5000 + (S2A_FL_CAP - 1) * 1000);
+    const unsigned long_session_frames = 131072u;
+    fill(&fl, long_session_frames, 5000, 1000);
+    CHECK(fl.kept == long_session_frames && fl.dropped == 0 && s2a_fl_first(&fl) == 0);
+    CHECK(s2a_fl_at(&fl, long_session_frames - 1) == 5000 + (long_session_frames - 1) * 1000);
     printf("ok\n");
 
     printf("  case %-32s", "ring_wrap_drop_oldest");
@@ -205,7 +314,7 @@ int main(void) {
     fill(&fl, 40, 123456789, 16666);
     check_dump_roundtrip(&fl, 0, 40, 123456789, 16666, NULL, NULL, "dump_40_frames");
     fill(&fl, S2A_FL_CAP + 37, 64000, 8333);
-    check_dump_roundtrip(&fl, 37, S2A_FL_CAP, 64000, 8333, NULL, NULL, "dump_full_ring_999_chunks");
+    check_dump_roundtrip(&fl, 37, S2A_FL_CAP, 64000, 8333, NULL, NULL, "dump_full_ring");
     fill(&fl, 3, 0, 0);
     check_dump_roundtrip(&fl, 0, 3, 0, 0, NULL, NULL, "dump_zero_timestamps");
     fill(&fl, 2, UINT64_MAX - 20, 11);   // 时间戳接近 u64 顶（不进位）：编码照常

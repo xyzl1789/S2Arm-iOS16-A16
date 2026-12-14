@@ -8,7 +8,7 @@
 #include <sys/ucontext.h>
 module_t *module_of(const void *p) { (void)p; return NULL; }   // 单测不装模块：点全记成宿主代码
 static uint64_t g_he; uint64_t s2a_mem_heap_end(void) { return g_he; }   // 堆顶（svc_mem.c 的桩）：缺省 0 = 没有堆
-int s2a_guest_zero(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; } void *s2a_guest_map_any(uint64_t len) { (void)len; return MAP_FAILED; }   // vawin.c 的桩：没有客体内存文件后备
+int s2a_guest_zero(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; } int s2a_guest_in_file(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; } void *s2a_guest_map_any(uint64_t len) { (void)len; return MAP_FAILED; }   // vawin.c 的桩：没有客体内存文件后备
 static int bad, cnt;
 int s2a_far_session_reset(void);
 #define EQ(name, want, got) do { unsigned long long w_ = (unsigned long long)(want), g_ = (unsigned long long)(got); cnt++; if (w_ != g_) { bad++; printf("✗ %s：期望 %#llx → 真结果 %#llx\n", name, w_, g_); } } while (0)
@@ -20,12 +20,14 @@ static void on_fault(int sig, siginfo_t *si, void *ctx) {
     g_refused = 1; siglongjmp(g_jb, 1);
 }
 int main(void) {
+    setenv("S2A_FAR_LINEAR", "0", 1);   // 以下老用例测分块影子（iOS 的走法：影子放堆区、堆区不够改占宿主任意地址）；线性影子（Mac）在末尾单测
     const uint64_t MB = 1ull << 20, SPAN = 16 * MB;
     // 影子区：布局给的堆区（窗口里的不可访问保留，这里自己占 64 MiB，没有堆）；远端：只取地址、不预先映射，s2a_far_set 自己把空洞占成不可访问
     const uint64_t SH = 64 * MB; uint8_t *sraw = mmap(NULL, SH + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     uint8_t *shadow = (uint8_t *)(((uint64_t)sraw + 2 * MB - 1) & ~(2 * MB - 1));   // 同真实布局：堆区起止按 2 MiB 对齐
-    uint8_t *raw = mmap(NULL, SPAN + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); munmap(raw, SPAN + 2 * MB);
-    uint64_t G = ((uint64_t)raw + 2 * MB - 1) & ~(2 * MB - 1);   // 远端起点按 2 MiB 对齐（同布局：别名区伸出窗口处在 GiB 边界上）
+    uint8_t *raw = mmap(NULL, SPAN + 4 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint64_t G = ((uint64_t)raw + 0x4000 + 2 * MB - 1) & ~(2 * MB - 1);   // 远端起点按 2 MiB 对齐（同布局：别名区伸出窗口处在 GiB 边界上）
+    munmap((void *)G, SPAN);   // 只把远端那段放出去（s2a_far_set 自己占）；G 下方那页仍是本单测的保留，跨窗口末尾用例拿它当窗口末页
     s2a_far_set(G, G + SPAN, (uint64_t)shadow, (uint64_t)shadow + SH);
     typedef struct { uint64_t lo; int64_t *dir; } far_desc_t;   // 同 far.c s2a_far_desc 布局（C# Native.FarDesc 照它声明）
     const far_desc_t *fd = s2a_far_desc_get();
@@ -51,8 +53,42 @@ int main(void) {
     { memset(h0 + 0x80, 0xFF, 64); __asm__ volatile("dc zva, %0" :: "r"(G + 0x80) : "memory");
       uint64_t z = 0; for (int i = 0; i < 64; i++) z |= h0[0x80 + i]; EQ("DC ZVA 清影子 64 字节", 0, z); }
     __asm__ volatile("dc civac, %0" :: "r"(G + 0x100) : "memory"); EQ("DC CIVAC 跳过不崩", 0, g_refused);
+    {   // 快照区让掉的那段窗口另数缺页（快照被关根修 ⑥，far.c s2a_far_squeeze_band / s2a_far_squeeze_faults）：段 = [G, G + 16K)。
+        //   期望：段外（G + 2M）读一次 → 段内计数不变；段内（G + 0x200）读一次 → +1；段的上界不含（G + 16K）→ 不变
+        void s2a_far_squeeze_band(uint64_t, uint64_t); uint64_t s2a_far_squeeze_faults(void);
+        s2a_far_squeeze_band(G, G + 0x4000); uint64_t q0 = s2a_far_squeeze_faults(), v;
+        __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(G + 2 * MB) : "memory"); EQ("让掉段外读：段内计数不变", q0, s2a_far_squeeze_faults());
+        __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(G + 0x200) : "memory"); EQ("让掉段内读：段内计数 +1", q0 + 1, s2a_far_squeeze_faults());
+        __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(G + 0x4000) : "memory"); EQ("让掉段上界（不含）读：不变", q0 + 1, s2a_far_squeeze_faults());
+        (void)v; s2a_far_squeeze_band(0, 0); }
+    {   // 11-14 D-52P7：跨窗口末尾的访存（前半在窗口最后一页、后半在远端首页影子）：窗口里游戏地址 = 宿主地址，与远端首页影子并排进槽代执行。
+        //   期望从两边各写了什么直接推：窗口页末 4 字节 11 22 33 44、影子首 4 字节 55 66 77 88 → 8 字节读 = 0x8877665544332211；
+        //   写 8 字节 0xA1..A8 → 窗口页末 4 字节 A1 A2 A3 A4、影子首 4 字节 A5 A6 A7 A8。反证：去掉 far.c 窗口末页那行，两项都被拒绝（走崩溃老路）
+        uint8_t *W = (uint8_t *)(G - 0x4000);   // 本单测自己保留的那页（raw 里 G 下方）
+        if (mprotect(W, 0x4000, PROT_READ | PROT_WRITE)) { bad++; printf("✗ 窗口末页改可读写失败\n"); }
+        else {
+            memcpy(W + 0x3FFC, "\x11\x22\x33\x44", 4); memcpy(h0, "\x55\x66\x77\x88", 4);
+            uint64_t v = 0, zero = 0; g_refused = 0;
+            if (!sigsetjmp(g_jb, 1)) __asm__ volatile("ldr %0, [%1, %2]" : "=r"(v) : "r"(G - 4), "r"(zero) : "memory");
+            EQ("跨窗口末尾读 8 字节（寄存器偏移 LDR）：不拒绝", 0, g_refused); EQ("跨窗口末尾读 8 字节：前半窗口页、后半远端影子", 0x8877665544332211ull, v);
+            uint64_t x = 0xA8A7A6A5A4A3A2A1ull; g_refused = 0;
+            if (!sigsetjmp(g_jb, 1)) __asm__ volatile("str %0, [%1, %2]" :: "r"(x), "r"(G - 4), "r"(zero) : "memory");
+            EQ("跨窗口末尾写 8 字节：不拒绝", 0, g_refused); EQ("跨窗口末尾写：窗口页末 4 字节", 0xA4A3A2A1u, *(uint32_t *)(W + 0x3FFC)); EQ("跨窗口末尾写：影子首 4 字节", 0xA8A7A6A5u, *(uint32_t *)h0);
+            mprotect(W, 0x4000, PROT_NONE);
+        }
+    }
     g_refused = 0; if (!sigsetjmp(g_jb, 1)) { (void)*(volatile uint64_t *)(G + 4 * MB); }
     EQ("碰没映射的远端地址：拒绝代执行（走崩溃老路）", 1, g_refused);
+    {   // 影子页不可访问时不代执行（far.c g_pa）：原先代执行在信号处理里再缺页、同号信号被屏蔽，线程挂死。期望：被拒（走崩溃老路），不挂
+        //   ① 已分块里从没给过的页（[G, +32K) 给过，碰 G+32K）  ② 给过又还掉的页（还 G+16K 那页后碰它）；反证：去掉 far.c 缺页里的页查验，两例都挂死
+        g_refused = 0; if (!sigsetjmp(g_jb, 1)) { (void)*(volatile uint64_t *)(G + 0x8000); }
+        EQ("已分块里没给过的页：拒绝代执行（不挂）", 1, g_refused);
+        s2a_far_release(G + 0x4000, 0x4000);
+        g_refused = 0; if (!sigsetjmp(g_jb, 1)) { (void)*(volatile uint64_t *)(G + 0x4000 + 8); }
+        EQ("还掉的页：拒绝代执行（不挂）", 1, g_refused);
+        g_refused = 0; uint64_t v = 0; if (!sigsetjmp(g_jb, 1)) { v = *(volatile uint64_t *)(G + 8); }
+        EQ("同块里仍给着的页照常代执行（G+8 前面写的 0x1122334455667788）", 0x1122334455667788ull, g_refused ? 0 : v);
+        EQ("给回 G+16K", 0, s2a_far_map(G + 0x4000, 0x4000)); }
     { EQ("给页 [G+2M−16K, +16K)：与 [G+2M, …) 相邻", 0, s2a_far_map(G + 2 * MB - 0x4000, 0x4000));   // 第一块已分，只放开影子页
       uint64_t a = 0x0303030303030303ull, b = 0x0404040404040404ull; __asm__ volatile("stp %0, %1, [%2]" :: "r"(a), "r"(b), "r"(G + 2 * MB - 8) : "memory");
       EQ("跨 2 MiB 块（影子不相邻）的寄存器对写 前半（落第一块）", a, *(uint64_t *)(h0 + 2 * MB - 8)); EQ("跨块 后半（落第二块）", b, *(uint64_t *)h2);
@@ -76,6 +112,11 @@ int main(void) {
     { uint64_t g = G + 0x240; uint32_t st; *(uint64_t *)(h0 + 0x240) = 1; *(uint64_t *)(h0 + 0x248) = 2;
       __asm__ volatile("1: ldxp x8, x9, [%1]\n add x8, x8, #10\n add x9, x9, #20\n stxp %w0, x8, x9, [%1]\n cbnz %w0, 1b" : "=&r"(st) : "r"(g) : "x8", "x9", "memory");
       EQ("独占对 前半 1 → 11", 11, *(uint64_t *)(h0 + 0x240)); EQ("独占对 后半 2 → 22", 22, *(uint64_t *)(h0 + 0x248)); }
+    // 写独占对的第二个寄存器是 xzr（stlxp w8, x21, xzr, [x28]：一款游戏在远端清一个 16 字节槽的后半，玩家诊断三份因此 SIGSEGV）：前半写值、后半写 0
+    { uint64_t g = G + 0x250; uint32_t st; *(uint64_t *)(h0 + 0x250) = 5; *(uint64_t *)(h0 + 0x258) = 6;
+      g_refused = 0;   // 不认这一形的旧代码会拒绝代执行：跳回这里报红，不在独占循环里重试挂死
+      if (!sigsetjmp(g_jb, 1)) __asm__ volatile("1: ldaxp x8, x9, [%1]\n add x8, x8, #1\n stlxp %w0, x8, xzr, [%1]\n cbnz %w0, 1b" : "=&r"(st) : "r"(g) : "x8", "x9", "memory");
+      EQ("写独占对带 xzr：不拒绝", 0, g_refused); EQ("写独占对带 xzr 前半 5 → 6", 6, *(uint64_t *)(h0 + 0x250)); EQ("写独占对带 xzr 后半写成 0", 0, *(uint64_t *)(h0 + 0x258)); }
     // SDK 内存函数族（s2a_far_bind）：G 起两块已分（[G, +32K) 与 [G+2M−16K, G+2M+16K)，两块影子不相邻）
     { void *(*mc)(void *, const void *, size_t) = (void *)s2a_far_bind("memcpy", 1), *(*ms)(void *, int, size_t) = (void *)s2a_far_bind("memset", 1),
            *(*mm)(void *, const void *, size_t) = (void *)s2a_far_bind("memmove", 1);
@@ -184,6 +225,77 @@ int main(void) {
         if (ob != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), ob);
         EQ("新块放不开：已分块那页退回不可访问", 0, (uint64_t)p); }
       EQ("中途放不开用例退休", 0, s2a_far_session_reset()); munmap(sr, 10 * MB); }
+    // #419：游戏地址相邻、分两次映射的两块，显存池跨这两次映射时影子必须连续（nvn_mtl.m pool_host 整池建零拷贝缓冲）
+    {   const uint64_t A = G + 4 * MB;   // 两次请求：[A, A+2M) 与 [A+2M, A+4M)；池 [A+1M, A+3M) 跨界
+        setenv("S2A_FAR_LINEAR", "0", 1); s2a_far_set(G, G + SPAN, (uint64_t)shadow, (uint64_t)shadow + SH);
+        EQ("分块（负对照）：第一次请求", 0, s2a_far_map(A, 2 * MB)); EQ("分块（负对照）：第二次请求", 0, s2a_far_map(A + 2 * MB, 2 * MB));
+        EQ("分块（负对照）：跨两次映射的池影子不连续（#419 现场）", 0, s2a_far_g2h(A + 3 * MB - 0x4000) == s2a_far_g2h(A + MB) + 2 * MB - 0x4000);
+        EQ("分块退休", 0, s2a_far_session_reset());
+        setenv("S2A_FAR_LINEAR", "1", 1); s2a_far_set(G, G + SPAN, (uint64_t)shadow, (uint64_t)shadow + SH);
+        EQ("线性：第一次请求", 0, s2a_far_map(A, 2 * MB)); EQ("线性：第二次请求", 0, s2a_far_map(A + 2 * MB, 2 * MB));
+        uint8_t *h1 = s2a_far_g2h(A + MB), *h2 = s2a_far_g2h(A + 3 * MB - 0x4000);
+        EQ("线性：跨两次映射的池影子连续", 1, h1 && h2 == h1 + 2 * MB - 0x4000);
+        EQ("线性：影子不在堆区（不占堆）", 1, (uint64_t)(uintptr_t)h1 < (uint64_t)shadow || (uint64_t)(uintptr_t)h1 >= (uint64_t)shadow + SH);
+        EQ("线性：堆下限不被影子压低", (uint64_t)shadow + SH, s2a_far_floor());
+        if (h1 && h2) { h1[0] = 0x5a; h2[0] = 0xa5; }
+        EQ("线性：经游戏地址读到影子里写的（缺页代执行）", 0x5a, *(volatile uint8_t *)(uintptr_t)(A + MB));
+        EQ("线性：池尾页同样", 0xa5, *(volatile uint8_t *)(uintptr_t)(A + 3 * MB - 0x4000));
+        EQ("线性：反着先映射高的那块，再映射低的那块也连续", 0, s2a_far_map(A + 6 * MB, 2 * MB) | s2a_far_map(A + 4 * MB, 2 * MB));
+        EQ("线性：反序两块连续", 1, s2a_far_g2h(A + 6 * MB) == s2a_far_g2h(A + 4 * MB) + 2 * MB);
+        EQ("线性退休", 0, s2a_far_session_reset()); }
+    {   // #442 逐秒账：远端开着，这一秒碰了远端 → 打一行「远端每秒 … 缺页 N、代执行 N」；没碰的秒不出行。期望手写：先静 1.2 秒把前面用例的缺页结掉，
+        //   再碰 5 次远端（5 次读，各缺页一次），等 2.2 秒；截到的日志里恰有一行，缺页 5、代执行 5
+        setenv("S2A_FAR_LINEAR", "1", 1); s2a_far_set(G, G + SPAN, (uint64_t)shadow, (uint64_t)shadow + SH);
+        EQ("逐秒账：给页", 0, s2a_far_map(G, 0x4000));
+        // 按结算进度等，不按墙钟对齐秒边界：先等前面的缺页都记完账再截日志，读完 5 次再等这 5 次记完账（30 秒兜底）
+        uint64_t s2a_far_tick_seen(void), s2a_far_faults_total(void);
+        for (int i = 0; i < 3000 && s2a_far_tick_seen() != s2a_far_faults_total(); i++) usleep(10000);
+        char tp[] = "/tmp/t_far_tick.XXXXXX"; int tf = mkstemp(tp), save = dup(g_s2a_logfd);
+        dup2(tf, g_s2a_logfd);
+        uint64_t f0 = s2a_far_faults_total();
+        for (int i = 0; i < 5; i++) (void)*(volatile uint8_t *)(uintptr_t)(G + 0x100 + (uint64_t)i);
+        for (int i = 0; i < 3000 && s2a_far_tick_seen() < f0 + 5; i++) usleep(10000);
+        { uint64_t s2a_far_tick_n(void), n0 = s2a_far_tick_n(); for (int i = 0; i < 3000 && s2a_far_tick_n() < n0 + 2; i++) usleep(10000); }   // 再醒两次：窗口里必有没碰远端的一秒，验「不出行」
+        dup2(save, g_s2a_logfd); close(save);
+        char buf[4096] = {0}; lseek(tf, 0, SEEK_SET); ssize_t rn = read(tf, buf, sizeof buf - 1); close(tf); unlink(tp); (void)rn;
+        // 判各行合计（5 次读可能跨两秒记成两行，那是对的）：至少一行、缺页合计 5、代执行合计 5
+        int lines = 0, zero = 0; unsigned long long sf = 0, se = 0;
+        for (const char *q = buf; (q = strstr(q, "远端每秒")); q++) { unsigned long long sec_, a_, b_; const char *r = strstr(q, "秒：缺页 ");
+            if (r && sscanf(r, "秒：缺页 %llu、代执行 %llu", &a_, &b_) == 2) { sf += a_; se += b_; zero += a_ == 0; } (void)sec_; lines++; }
+        EQ("逐秒账：至少一行", 1, lines >= 1);
+        EQ("逐秒账：缺页合计 5、代执行合计 5", 1, sf == 5 && se == 5);
+        EQ("逐秒账：没碰远端的秒不出行（每行缺页 ≥ 1）", 0, zero);
+        if (lines < 1 || sf != 5 || se != 5) printf("  截到（%d 行、缺页 %llu、代执行 %llu）：%s\n", lines, sf, se, buf);
+        EQ("逐秒账退休", 0, s2a_far_session_reset()); }
+    {   // 即时存档：远端按游戏地址存 / 取。存完复位、换一块影子区重开（模拟新进程 / 新版本里影子落在别处），取回后经游戏地址读内容与权限
+        int s2a_snap_far_save(FILE *), s2a_snap_far_load(FILE *);
+        setenv("S2A_FAR_LINEAR", "0", 1);
+        uint8_t *s1raw = mmap(NULL, SH + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0), *s1 = (uint8_t *)(((uint64_t)s1raw + 2 * MB - 1) & ~(2 * MB - 1));
+        s2a_far_set(G, G + SPAN, (uint64_t)s1, (uint64_t)s1 + SH);
+        EQ("快照：给页 G+16K", 0, s2a_far_map(G + 0x4000, 0x4000)); EQ("快照：给页 G+4M+32K", 0, s2a_far_map(G + 4 * MB + 0x8000, 0x4000)); EQ("快照：给页 G+6M", 0, s2a_far_map(G + 6 * MB, 0x4000));
+        uint8_t *a1 = s2a_far_g2h(G + 0x4000), *b1 = s2a_far_g2h(G + 4 * MB + 0x8000), *c1 = s2a_far_g2h(G + 6 * MB);
+        for (int i = 0; i < 0x4000; i++) { a1[i] = (uint8_t)(i * 7 + 1); b1[i] = (uint8_t)(i * 13 + 5); c1[i] = (uint8_t)(i ^ 0x5a); }
+        mprotect(c1, 0x4000, PROT_READ);   // 游戏那页是只读的
+        FILE *sf = tmpfile(); EQ("快照：存", 0, s2a_snap_far_save(sf));
+        EQ("快照：复位", 0, s2a_far_session_reset());
+        uint8_t *s2raw = mmap(NULL, SH + 4 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0), *s2 = (uint8_t *)(((uint64_t)s2raw + 4 * MB - 1) & ~(2 * MB - 1));
+        s2a_far_set(G, G + SPAN, (uint64_t)s2, (uint64_t)s2 + SH);
+        rewind(sf); EQ("快照：取", 0, s2a_snap_far_load(sf)); fclose(sf);
+        uint8_t *a2 = s2a_far_g2h(G + 0x4000), *b2 = s2a_far_g2h(G + 4 * MB + 0x8000), *c2 = s2a_far_g2h(G + 6 * MB);
+        EQ("快照：取回后影子在新影子区里（不是原宿主地址）", 1, a2 && (uint64_t)a2 >= (uint64_t)s2 && (uint64_t)a2 < (uint64_t)s2 + SH);
+        int okA = 1, okB = 1, okC = 1; for (int i = 0; i < 0x4000; i++) { okA &= a2 && a2[i] == (uint8_t)(i * 7 + 1); okB &= b2 && b2[i] == (uint8_t)(i * 13 + 5); okC &= c2 && c2[i] == (uint8_t)(i ^ 0x5a); }
+        EQ("快照：G+16K 内容逐字节一致", 1, okA); EQ("快照：G+4M+32K 内容逐字节一致", 1, okB); EQ("快照：G+6M 内容逐字节一致", 1, okC);
+        { vm_address_t ra = (vm_address_t)(uintptr_t)c2; vm_size_t rs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t ct = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t ob;
+          int ro = c2 && vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &ct, &ob) == KERN_SUCCESS && (bi.protection & VM_PROT_READ) && !(bi.protection & VM_PROT_WRITE);
+          EQ("快照：只读页取回后仍只读", 1, ro); }
+        {   // 只读页（快照按原权限取回）：读照常代执行，写被拒（不挂）。期望：读回 c2[8..16) 的 8 字节，写拒绝
+            uint64_t want; memcpy(&want, c2 + 8, 8); uint64_t v = 0; g_refused = 0;
+            if (!sigsetjmp(g_jb, 1)) { v = *(volatile uint64_t *)(G + 6 * MB + 8); }
+            EQ("只读页：读照常代执行", want, g_refused ? 0 : v);
+            g_refused = 0; if (!sigsetjmp(g_jb, 1)) { *(volatile uint64_t *)(G + 6 * MB + 8) = 1; }
+            EQ("只读页：写拒绝（不挂）", 1, g_refused); }
+        EQ("快照：没给过的页（G+8M）取回后仍没分块", 0, (uint64_t)(uintptr_t)s2a_far_g2h(G + 8 * MB));
+        EQ("快照：收尾复位", 0, s2a_far_session_reset()); }
     printf("%s t_far：%d / %d 项通过\n", bad ? "✗" : "✓", cnt - bad, cnt);
     return bad != 0;
 }

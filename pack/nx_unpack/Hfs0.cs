@@ -4,10 +4,14 @@
 //   对不上的由调用方改核 NCA 头签名（Index）。布局：XCI 头 0x130 u64 根 HFS0 位置；HFS0 = 'HFS0'、u32 文件数、u32 串表长、4 字节；每项 0x40 字节：
 //   u64 偏移（相对数据区）、u64 大小、u32 名字在串表的偏移、u32 前段哈希长度、8 字节、32 字节 SHA-256；数据区紧跟串表。
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using LibHac;
+using LibHac.Fs;
+using Microsoft.Win32.SafeHandles;
 
 static partial class P {
     sealed record HfsEntry(string Name, long Offset, long Size, bool HashOk);
@@ -43,4 +47,47 @@ static partial class P {
         var sec = ParseHfs0(fh, root, false).Find(e => e.Name == "secure") ?? throw new InvalidDataException("根 HFS0 里没有 secure 分区");
         return ParseHfs0(fh, sec.Offset, true);
     }
+}
+
+// 源文件（xci / nsp）的读视图：一个源文件全进程只开一个句柄，各份内容都是它上面的切片，按偏移读（pread，多线程同时读安全、不加锁）。
+//   12-04 普查：13.0.1 补丁 + 99 个 DLC 的整合 xci 导入检查崩在「Too many open files」——原先每打开一份内容就 new LocalStorage 新开一个句柄、从不关，
+//   索引的截断核对一份一个、导入检查每份清单 / 内容又各一个，两百多个撞上 macOS 缺省每进程 256 个的上限（启动器从 Finder 起也是 256）。
+//   句柄数现在只随源文件个数涨，与内容个数、打开次数无关；并行抽取各线程照旧各拿一份视图，同一句柄上按偏移读互不干扰。
+//   Windows：同步句柄上的读由系统按文件对象串行（一个文件对象一次只走一个同步 I/O），32 路读线程退成一路。改成每个读线程各开一个同步句柄
+//   （各自的文件对象，彼此不排队）。12-05 曾改用一个重叠 I/O 句柄（FileOptions.Asynchronous）+ 同步 RandomAccess.Read：0.7.2 玩家解包
+//   随机崩在「'overlapped' has already been freed」（ThreadPoolBoundHandle.OnNativeIOCompleted，退出码 0xC0000409），被报成「文件结构校验没通过」
+//   （12-06 D-TK5G 等三台）。同步读不碰重叠 I/O 与完成端口；句柄数 = 读线程数 × 源文件数，只在 Windows、只随线程涨。Mac / Linux 的 pread 本来就并发，仍全进程一个句柄
+sealed class SourceSlice : IStorage {
+    static readonly ConcurrentDictionary<string, Lazy<SafeFileHandle>> Handles = new();
+    [ThreadStatic] static Dictionary<string, SafeFileHandle> perThread;   // Windows：本线程的句柄（路径 → 句柄），进程退出时由系统收
+    readonly SafeFileHandle handle; readonly string path; readonly long start, size;
+    SourceSlice(string path, long start, long size) { this.path = path; handle = Open(path); this.start = start; this.size = size; }
+    static SafeFileHandle OpenSync(string p) => File.OpenHandle(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+    internal static SafeFileHandle Open(string path) =>
+        Handles.GetOrAdd(System.IO.Path.GetFullPath(path), p => new Lazy<SafeFileHandle>(() => OpenSync(p))).Value;
+    SafeFileHandle Mine()
+    {
+        if (!OperatingSystem.IsWindows()) return handle;
+        perThread ??= new(StringComparer.Ordinal);
+        if (!perThread.TryGetValue(path, out var h)) perThread[path] = h = OpenSync(path);
+        return h;
+    }
+    internal static IStorage Of(string path, long start, long size) => new SourceSlice(System.IO.Path.GetFullPath(path), start, size);
+    internal static IStorage Whole(string path) { var p = System.IO.Path.GetFullPath(path); return new SourceSlice(p, 0, RandomAccess.GetLength(Open(p))); }
+    // 越界与 LocalStorage 同口径报 OutOfRange：索引的截断核对（读声明的最后一个字节）靠它认出被截断的内容
+    public override Result Read(long offset, Span<byte> destination) {
+        if (offset < 0 || offset + destination.Length > size) return ResultFs.OutOfRange.Log();
+        long at = start + offset; int done = 0; var h = Mine();
+        while (done < destination.Length) {
+            int got = RandomAccess.Read(h, destination[done..], at + done);
+            if (got <= 0) return ResultFs.OutOfRange.Log();
+            done += got;
+        }
+        return Result.Success;
+    }
+    public override Result Write(long offset, ReadOnlySpan<byte> source) => ResultFs.UnsupportedOperation.Log();
+    public override Result Flush() => Result.Success;
+    public override Result SetSize(long size) => ResultFs.UnsupportedOperation.Log();
+    public override Result GetSize(out long size) { size = this.size; return Result.Success; }
+    public override Result OperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => ResultFs.UnsupportedOperation.Log();
 }

@@ -6,14 +6,27 @@ import json
 import os
 import platform
 import re
+import tempfile
 import threading
 import time
 import subprocess
 import sys
-from core import Failure, atomic, digest, read, tree_hash
+from core import Failure, atomic, digest, read, tree_hash, make_dirs
 
 
-def installed_xcodes(apps_dirs=("/Applications", str(Path.home() / "Applications")), select="/usr/bin/xcode-select"):
+def default_app_dirs():
+    """自动找 Xcode 的目录：/Applications、~/Applications（xcode-select 指的那份由 installed_xcodes 另加）。与前端 XcodeLocator.searchDirs 同一组，两处改一处要同步改另一处。
+    不翻 /Volumes：列外接卷会弹系统隐私窗「想访问可移除卷上的文件」，6aaab23d4（11-18）起每建一个任务都列一遍，接着外接盘的玩家一开启动器就弹、
+    无人值守时作业挂在 opendir（0.6.2 验收卡在这里）。Xcode 装在外接盘上的玩家在设置页「选择 Xcode…」自己选（launch-settings.json 的 xcodeApp，玩家自选优先）"""
+    return ("/Applications", str(Path.home() / "Applications"))
+
+
+def installed_xcodes(apps_dirs=None, select="/usr/bin/xcode-select"):
+    """没给 apps_dirs 用 default_app_dirs（不含外接卷）；规则见 _scan_xcodes"""
+    return _scan_xcodes(default_app_dirs() if apps_dirs is None else apps_dirs, select)
+
+
+def _scan_xcodes(apps_dirs, select):
     """装着的完整 Xcode（com.apple.dt.Xcode 且有 usr/bin/xcodebuild），按（版本号, 构建号）认、去重，版本新的在前：[(版本元组, 版本串, 构建号, Developer 目录)]。
     11-07 gate-host：Xcode-27.1.app 是指向 Xcode-27.app 的软链，而 Xcode-27.app 已被 App Store 原地升到 27.1——按路径名认就成了「27.0 + 27.1 两套」，
     其实是同一份。所以路径名不参与判定：版本读 Contents/Info.plist（CFBundleShortVersionString），构建号读 Contents/version.plist（ProductBuildVersion，
@@ -55,7 +68,7 @@ def installed_xcodes(apps_dirs=("/Applications", str(Path.home() / "Applications
     return out
 
 
-def detect_xcode(apps_dirs=("/Applications", str(Path.home() / "Applications")), select="/usr/bin/xcode-select"):
+def detect_xcode(apps_dirs=None, select="/usr/bin/xcode-select"):
     """装着的 Xcode 里版本最新的一个（含 xcode-select 指的那个）的 Contents/Developer；没有返回 None。规则见 installed_xcodes（按版本号 + 构建号认，不按路径名）。
     与前端 Store.detectXcode 同一规则（打 iPhone 包的着色器按目标系统大版本出，老 SDK 出不了新系统的）；两处改一处要同步改另一处。
     tools/toolchain.sh 没指定 Xcode 时也调这里（11-07：壳也要最新 SDK 链接，旧 SDK 的壳在 iOS 新机型上缩小显示），select / apps_dirs 由它传（单测换假的）"""
@@ -155,13 +168,22 @@ def input_interface(c, executable=None):
     return False, "没有找到可检查的 Mac 宿主，无法确认该引擎是否支持输入接口"
 
 
+READER_RECIPE = "aot1"  # 读取器发布方式（NativeAOT 单文件）的配方号：改动发布命令时升它，缓存键跟着换（键只算源码内容，不含本文件的改动）
+
+
 def reader_key(c):
     c.require_source()
-    return tree_hash(c.engine, ["pack/nx_unpack", "compat/packages"])[:24]
+    return hashlib.sha256(
+        (tree_hash(c.engine, ["pack/nx_unpack", "compat/packages", "Directory.Build.props"]) + READER_RECIPE).encode()
+    ).hexdigest()[:24]
 
 
 def reader(c):
-    if os.name == "nt":   # Windows 发版只带预编件（launchers/windows/bundle_prepare_win.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用
+    linux = sys.platform.startswith("linux")
+    exe = c.engine / "Binaries/Prepare/nx_unpack" / ("nx_unpack.exe" if os.name == "nt" else "nx_unpack")
+    # Windows / Linux 发版只带预编件（launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_prepare_linux.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用。
+    #   Linux 引擎里没有它（源码树开发）就照 Mac 源码树往下现编
+    if os.name == "nt" or (linux and exe.is_file()):
         sys.path.insert(0, str(c.engine))
         from pack.orch import oneclick_win
         d = c.engine / "Binaries/Prepare/nx_unpack"
@@ -169,15 +191,24 @@ def reader(c):
             same = (d / ".src_digest").read_text(encoding="utf-8").strip() == oneclick_win.nx_unpack_id()
         except OSError:
             same = False
-        if same and (d / "nx_unpack.dll").is_file():
-            return d / "nx_unpack.dll"
-        raise Failure("S2Arm 读取工具缺失或与引擎版本不符，请重新安装完整的 S2Arm。", code="reader_unavailable")
+        # nx_unpack.exe 是 NativeAOT 单文件（v0.5.0 Windows 去 .NET，bundle_prepare_win.py），调用方直接执行，作业环境不带 .NET
+        #   维护者 11-17：校验不过不再整个拒绝——源码身份对不上但读取工具在，就黄字提示后照常用（读取器只读原件、只产出这款的产物）；工具根本不在才停
+        if exe.is_file():
+            if not same:
+                c.diagnostic("S2Arm 读取工具与引擎版本不符，这次照常使用；解包出错时请重新安装完整的 S2Arm。", code="reader_unavailable", severity="warning")
+            return exe
+        # D-9G73（windows/0.6.7）：安装包里一定带着它，装好后不见了就是杀毒软件当木马隔离了（玩家原话「被防火墙拦截，提示特洛伊木马」）；
+        #   归 app_control_blocked，与随包预编件缺（errors.missing_prebuilt）同一归因，玩家拿到「去保护历史还原 / 放行」而不是「重新安装」
+        raise Failure("S2Arm 自带的读取工具 nx_unpack.exe 不见了：是杀毒软件把它当成病毒隔离了。到「Windows 安全中心 → 保护历史记录」里把它还原并允许，"
+                      "把 S2Arm 安装文件夹加进信任后再点一次。", code="app_control_blocked")
     from embedded import artifact
     bundled = artifact(c, "Reader")
     if bundled:
-        return bundled / "nx_unpack.dll"
+        return (
+            bundled / "nx_unpack"
+        )  # 发版件：NativeAOT 单文件（bundle_engine.py 发版时照同一配方编），直接执行、不再要 .NET 运行时
     folder = c.private / "tools" / reader_key(c)
-    path = folder / "nx_unpack.dll"
+    path = folder / "nx_unpack"
     stamp = read(folder / "ready.json", {})
     if not path.is_file() or stamp.get("sha256") != digest(path):
         raise Failure("S2Arm 读取工具尚未准备或源码已变化，请点击准备引擎工具。", code="reader_unavailable")
@@ -189,14 +220,33 @@ def prepare(c):
     from embedded import artifact
     if artifact(c, "Reader"):
         return {"reader": str(reader(c))}
-    c.begin("编译 S2Arm 内容读取工具", 1, 1)
     folder = c.private / "tools" / reader_key(c)
-    folder.mkdir(parents=True, exist_ok=True)
-    c.run(["dotnet", "build", c.engine / "pack/nx_unpack/nx_unpack.csproj", "-c", "Release",
-           "-o", folder, "--nologo", "-p:UseAppHost=false", "-p:BaseIntermediateOutputPath=" + str(folder / "obj") + "/"],
-          c.private / "logs" / (c.task + "-reader.log"))
-    (folder / "nx_unpack").unlink(missing_ok=True)
-    path = folder / "nx_unpack.dll"
+    path = folder / "nx_unpack"
+    # 同一份源码已编过且产物完整（键 = 源码内容 + 配方号）：直接用，不再重编（12-03 真机测试链每局部署都白编一遍，约 90 秒）
+    if path.is_file() and read(folder / "ready.json", {}).get("sha256") == digest(path):
+        return {"reader": str(path)}
+    c.begin("编译 S2Arm 内容读取工具", 1, 1)
+    make_dirs(folder)
+    # NativeAOT 单文件（同发版件 Binaries/Reader 的形态，-r 按本机架构）：读取器在玩家机 / 源码树都是自包含可执行文件，作业环境不再需要 .NET 运行时
+    rid = "osx-arm64" if platform.machine() == "arm64" else "osx-x64"
+    c.run(
+        [
+            "dotnet",
+            "publish",
+            c.engine / "pack/nx_unpack/nx_unpack.csproj",
+            "-c",
+            "Release",
+            "-r",
+            rid,
+            "-o",
+            folder,
+            "--nologo",
+            "-p:PublishAot=true",
+            "-p:UseSharedCompilation=false",
+            "-p:BaseIntermediateOutputPath=" + str(folder / "obj") + "/",
+        ],
+        c.logs / (c.task + "-reader.log"),
+    )
     if not path.is_file():
         raise Failure("读取工具未生成完整产物。")
     atomic(folder / "ready.json", dict(schema=1, sha256=digest(path)))
@@ -220,10 +270,10 @@ def preflight_windows(c):
     try:
         report = json.loads(r.stdout)
     except ValueError:
-        raise Failure("Windows 环境检查没有给出结果：" + (r.stderr or r.stdout).strip()[-300:], code="win_check_failed")
+        raise Failure("Windows 环境检查没有给出结果：" + (r.stderr or r.stdout).strip()[-300:], code="win_check_failed")  # 非玩家句
     if report.get("error") or not report.get("checks"):   # winenv 自己报错（请求 / 错误码合同）= 检查没做成，不能当成一份空清单转给启动器
         err = report.get("error") or {}
-        raise Failure("Windows 环境检查没做成：" + str(err.get("message") or "清单为空") + "（" + str(err.get("code") or "") + "）", code="win_check_failed")
+        raise Failure("Windows 环境检查没做成：" + str(err.get("message") or "清单为空") + "（" + str(err.get("code") or "") + "）", code="win_check_failed")  # 非玩家句
     return dict(checks=report["checks"], ready=report["ready"], engineInfo={"inputConfig": False, "inputConfigReason": "Windows 版不出 Mac 宿主"},
                 canUninstallMetal=False)
 
@@ -232,20 +282,26 @@ def preflight(c):
     if os.name == "nt":   # Windows 走 winenv；本函数体（Mac 清单）里 add("Python", …) 的最低版本 winenv 按源码读（_python_minimum），别把它挪出本函数
         return preflight_windows(c)
     checks = []
-    c.last_log = c.private / "logs" / (c.task + "-preflight.log")
-    c.last_log.parent.mkdir(parents=True, exist_ok=True)
-    c.last_log.touch(mode=0o600)
-    def add(name, ok, message, scopes=("prepare",), action=None, code=None, group=None):
-        check = dict(name=name, ok=bool(ok), message=message, requiredFor=list(scopes),
+    c.last_log = c.logs / (c.task + "-preflight.log")
+    make_dirs(c.last_log.parent)
+    c.last_log.touch()
+    def add(cid, name, ok, message, scopes=("prepare",), action=None, code=None, group=None):
+        # cid：稳定的英文检查项 id（剃刀 M11：前端原先按中文 name 分组判状态，这里一改名四行工具全显示「等待」）；name 只给人看
+        check = dict(id=cid, name=name, ok=bool(ok), message=message, requiredFor=list(scopes),
                      group=group or ("bundled" if name.startswith(("Python", "S2Arm")) else "system"), action=action, help=message)
         with c.last_log.open("a") as log:
             log.write(c.redact(f"{name}: {'OK' if ok else 'FAIL'}: {message}") + "\n")
         if not ok:
-            code = code or {"Apple Silicon": "architecture_unsupported", "macOS": "os_unsupported",
-                            "Python": "engine_incomplete", "S2Arm 内置引擎": "engine_incomplete",
-                            ".NET 10": "dotnet_unavailable", "Metal 编译组件": "metal_unavailable",
-                            "Xcode": "xcode_unavailable", ".NET SDK（打 iPhone 包）": "dotnet_sdk_missing",
-                            "S2Arm 内容读取工具": "reader_unavailable"}.get(name, "tool_missing")
+            code = code or {
+                "apple_silicon": "architecture_unsupported",
+                "macos": "os_unsupported",
+                "python": "engine_incomplete",
+                "engine": "engine_incomplete",
+                "metal": "metal_unavailable",
+                "xcode": "xcode_unavailable",
+                "dotnet_sdk": "dotnet_sdk_missing",
+                "reader": "reader_unavailable",
+            }.get(cid, "tool_missing")
             check["diagnostic"] = c.describe_failure(Failure(message, code=code))
         checks.append(check)
         c.emit("check", check=check)
@@ -256,37 +312,45 @@ def preflight(c):
         from library import LIBRARY_FORMAT_MESSAGE, volume_format
         import libloc
         fmt = volume_format(library)
-        add("游戏库所在磁盘", fmt in ("", "apfs"),
-            LIBRARY_FORMAT_MESSAGE.format(fmt=fmt.upper()) if fmt not in ("", "apfs") else "游戏库在 APFS 格式的磁盘上。",
+        ok = libloc.format_ok(fmt, system="Darwin")   # APFS / HFS+ / exFAT（v0.3.1 放开，libloc.MAC_OK_FORMATS）
+        add("library_disk", "游戏库所在磁盘", ok,
+            LIBRARY_FORMAT_MESSAGE.format(fmt=fmt.upper()) if not ok else
+            HFS_NOTE if fmt == "hfs" else EXFAT_NOTE if fmt == "exfat" else "游戏库在 APFS 格式的磁盘上。",
             action="library", code="library_not_apfs", group="storage")
         # 云盘同步目录（11-07 启动器）：iCloud Drive / OneDrive / Dropbox 等同步目录里放游戏库，中间产物会被上传、换占位，拦下给「换游戏库」
         cloud = libloc.cloud_folder(library, system="Darwin", home=str(Path.home()), exists=os.path.exists)
-        add("游戏库所在位置", cloud is None,
-            libloc.CLOUD_MESSAGE.format(cloud=cloud) if cloud else "游戏库不在云盘同步目录里。",
+        accepted = bool(cloud) and libloc.cloud_accepted(library)   # 玩家换库时确认过放在云盘里也用：照提示、不算要处理
+        add("library_location", "游戏库所在位置", cloud is None or accepted,
+            (libloc.CLOUD_ACCEPTED_MESSAGE if accepted else libloc.CLOUD_MESSAGE).format(cloud=cloud) if cloud else "游戏库不在云盘同步目录里。",
             action="library", code="library_in_cloud", group="storage")
-    add("Apple Silicon", platform.system() == "Darwin" and platform.machine() == "arm64",
-        "需要 Apple Silicon Mac。", ("prepare", "launch"))
-    add("macOS", platform.system() == "Darwin" and int(platform.mac_ver()[0].split(".")[0] or 0) >= 15,
+    if platform.system() == "Darwin" and platform.machine() == "x86_64":
+        # 给 iPhone 出包是 Intel Mac 的正式用法（#152）：Mac 本机起游戏才要 Apple 芯片，别把出包路径整段标红
+        add("apple_silicon", "Apple Silicon", True, "Intel Mac：给 iPhone 出包可用；在 Mac 上起游戏仍要 Apple 芯片。", ("ipa",))
+    else:
+        add("apple_silicon", "Apple Silicon", platform.system() == "Darwin" and platform.machine() == "arm64",
+            "需要 Apple Silicon Mac。", ("prepare", "launch"))
+    add("macos", "macOS", platform.system() == "Darwin" and int(platform.mac_ver()[0].split(".")[0] or 0) >= 15,
         "启动器需要 macOS 15 或更新版本。", ("prepare", "launch"))
-    add("Python", sys.version_info >= (3, 11), "需要 Python 3.11 或更新版本。", ("prepare", "launch"))
+    add("python", "Python", sys.version_info >= PYTHON_MINIMUM, "需要 Python %s 或更新版本。" % ".".join(map(str, PYTHON_MINIMUM)), ("prepare", "launch"))
     try:
         c.require_source()
         source_ok = True
     except Failure:
         source_ok = False
-    add("S2Arm 内置引擎", source_ok, "应用内置 S2Arm 宿主和准备工具。", ("prepare", "launch"))
+    add("engine", "S2Arm 内置引擎", source_ok, "应用内置 S2Arm 宿主和准备工具。", ("prepare", "launch"))
+    # .NET 检查项已删（出包 C# 工具全为随 App 预编的原生单文件，运行不再要 .NET）：源码树要 SDK 的只剩「打 iPhone 包」（下面的 dotnet_sdk 项）与命令行现编入口（各自报红）
     packaged = bool(c.r.get("engineBundle"))
-    ok, version = probe(c, ["dotnet", "--list-runtimes" if packaged else "--list-sdks"])
-    add(".NET 10", ok and ("Microsoft.NETCore.App 10." in version if packaged else any(line.startswith("10.") for line in version.splitlines())),
-        "应用内置 .NET 10 运行时。" if packaged else "开发构建需要 .NET 10 SDK。")
     ok, version = probe(c, ["xcrun", "--sdk", "macosx", "metal", "--version"])
-    developer = Path(c.r.get("developerDir", ""))
-    has_xcode = (developer / "usr/bin/xcodebuild").is_file()
+    developer = Path(c.r.get("developerDir") or "")
+    # 没找到 Xcode 时启动器传空串：Path("") 拼出的相对路径会按工作目录（从 Finder 打开是 /）落到系统自带的
+    # /usr/bin/xcodebuild 空壳上，误判成装了 Xcode（#109）。只认绝对路径下的 xcodebuild
+    has_xcode = developer.is_absolute() and (developer / "usr/bin/xcodebuild").is_file()
     # 外部依赖只有这两项（其余全随应用）：缺什么就给一键处理（维护者 10-23）——Xcode 跳 App Store；装了没打开过（许可没同意）就打开它；缺 Metal 组件就一键下载
     # Xcode's missing-component shim can return zero while printing an error.
     metal_ok = ok and "Apple metal version" in version and "error:" not in version.lower()
     first_launch = has_xcode and not metal_ok and "license" in version.lower()
-    add("Metal 编译组件", metal_ok,
+    add("metal", "Metal 编译组件", metal_ok,
+        "Xcode 的 Metal 编译组件已就绪。" if metal_ok else
         "Xcode 还没完成首次设置：点「打开 Xcode」，同意许可后回来点重新检查。" if first_launch else
         "缺 Xcode 的 Metal 编译组件：点「一键下载」自动安装（约 1 GB），下完自动重新检查。" if has_xcode else
         "准备游戏需要 Xcode 的 Metal 编译组件；先安装 Xcode。",
@@ -295,7 +359,7 @@ def preflight(c):
     if has_xcode:   # 打 iPhone 包 / 装到 iPhone 都要（出壳 ShellUI、申请开发描述文件走 xcodebuild 真机目标）；只在 Mac 上玩不需要
         platform_ok, sdk, why, platform_action = ios_platform(c)
         with c.last_log.open("a") as log:
-            log.write(c.redact(f"iOS 平台组件判据：{why}") + "\n")
+            log.write(c.redact(f"iOS 平台组件判据：{why}") + "\n")  # 非玩家句
         if platform_ok is not None:
             if platform_ok:
                 message = f"已装 Xcode 的 iOS {sdk} 平台组件。"
@@ -305,37 +369,49 @@ def preflight(c):
             else:
                 message = (f"Xcode 的 iOS {sdk} 平台组件还没装（新装或刚升级的 Xcode 要另下）：打 iPhone 包、装到 iPhone 都要用它。"
                            "点「一键下载」自动安装（苹果官方，约 8 GB，要些时间），下完自动重新检查。只在 Mac 上玩不需要它。")
-            add("iOS 平台组件", platform_ok, message, ("ipa",), action=platform_action, code="ios_platform_missing")
+            add("ios_platform", "iOS 平台组件", platform_ok, message, ("ipa",), action=platform_action, code="ios_platform_missing")
     if has_xcode:   # 装到 iPhone 要用；不挡打包。团队号真出现才算过（只有账号不够）
         import install as inst
+        # 推到 iPhone（0.6.0 Mac）：Apple ID 是随包 plumesign 自己登录的账号（apple_login / install.mac_plume），不看 Xcode；没登录 → 启动器自己的登录面板。
+        #   用自己的开发者证书（mac_plume 为假）时 iPhone 不用 Apple ID，不出这一项
+        if inst.mac_plume(c):
+            acct = inst.plume_account(c, inst.win_install_mod(c))
+            add("apple_team", "Apple ID 团队", bool(acct), inst.APPLE_SIGN_IN, ("install",), action="appleLogin", code="apple_not_signed_in", group="apple")
+        # Apple TV 装机（tvos.install_tv）与下游独立 App 装机（downstream.install_ios）仍用 Xcode 账号的团队（install.pick_team(xcode_teams)）：
+        #   单列一项、写明给谁用，不挡推到 iPhone（requiredFor 只标 appleTV）
         logged_in, teams = inst.xcode_account(c.env())
-        add("Apple ID 团队", bool(teams), inst.TEAM_PENDING if logged_in else inst.ACCOUNT_NONE, ("install",), action="openXcode",
+        add("xcode_team", "Apple TV / 独立 App 方案用的 Xcode 团队", bool(teams), inst.TEAM_PENDING if logged_in else inst.ACCOUNT_NONE, ("appleTV",), action="openXcode",
             code="xcode_team_pending" if logged_in else "xcode_account_missing", group="apple")
     ok, _ = probe(c, ["xcrun", "--sdk", "macosx", "--show-sdk-path"])
-    add("Xcode", has_xcode and ok,
+    add("xcode", "Xcode", has_xcode and ok,
+        "已找到完整的 Xcode。" if has_xcode and ok else
         "没找到完整的 Xcode：点「去 App Store 安装」，装好打开一次后回来点重新检查；S2Arm 会自动找到它。",
         action="appStoreXcode")
     if packaged:
         from embedded import artifact
+        why = ""
         try:
             tools = artifact(c, "Prepare")
             ready_tools = tools is not None
-        except (Failure, OSError):
-            ready_tools = False
-        add("S2Arm 游戏准备工具", ready_tools, "应用内置着色器翻译器、资源索引器和 GAL 工具。")
+            if not ready_tools:
+                why = "内置引擎里没有准备工具清单"
+        except (Failure, OSError) as e:   # 原因写进检查项和日志，不再只剩一个 FAIL（v0.2.0 前回归时查不到为什么）
+            ready_tools, why = False, str(e)
+            c.emit("message", "S2Arm 游戏准备工具不可用：" + why)  # 非玩家句
+        add("pack_tools", "S2Arm 游戏准备工具", ready_tools, "应用内置着色器翻译器、资源索引器和 GAL 工具。" + ("（" + why + "）" if why else ""))
     for module in ("capstone", "lz4", "numpy", "zstandard"):   # zstandard：读 zstd 存储的 Switch 2 .nup（pack/ns2_nup.py；内置 Python 3.12 没有 compression.zstd）
         ok, _ = probe(c, [sys.executable, "-c", "import " + module])
-        add("Python / " + module, ok, "应用内置 " + module + "；组件损坏时请重新安装完整应用。")
+        add("python_" + module.lower(), "Python / " + module, ok, "应用内置 " + module + "；组件损坏时请重新安装完整应用。")  # 非玩家句
     # timeout 实跑一次限时命令判可用（#1133：内附的 tools/bin/timeout 不认 --version、返回 125，探 --version 把可用的它判成缺）
     for command, args in (("zstd", ["--version"]), ("spirv-as", ["--version"]), ("spirv-val", ["--version"]), ("timeout", ["5", "/usr/bin/true"])):
         ok, _ = probe(c, [command, *args])
-        add(command, ok,
-            "应用内置 " + command + "。" if packaged else "构建环境缺少 " + command + "。")
+        add(command.replace("-", "_"), command, ok,
+            "应用内置 " + command + "。" if packaged else "构建环境缺少 " + command + "。")  # 非玩家句
     # 打 iPhone 包要现编 iOS 版 C# 库：需要 .NET 10 SDK（用户目录 ~/.dotnet，一键安装不要管理员密码）。只算「打 iPhone 包」的条件，不挡 Mac 打包和启动
-    #   发版应用不要：C# 件随发版预编、iOS 壳随包（Resources/Shell），只用内置 .NET 运行时；只有源码树开发构建要
+    #   发版应用不要：C# 件随发版预编为原生单文件、iOS 壳随包（Resources/Shell），运行不要任何 .NET；只有源码树开发构建要
     if not packaged:
         from ipa import dotnet_sdk
-        add(".NET SDK（打 iPhone 包）", dotnet_sdk()[1] is not None,
+        add("dotnet_sdk", ".NET SDK（打 iPhone 包）", dotnet_sdk()[1] is not None,
             "打 iPhone 包需要 .NET 10 SDK：点「一键安装」，从微软官方下载装到你的用户目录（约 300 MB，不要管理员密码）。只在 Mac 上玩不需要它。",
             ("ipa",), action="installDotnet")
     try:
@@ -343,26 +419,66 @@ def preflight(c):
         ready = True
     except (Failure, OSError):
         ready = False
-    add("S2Arm 内容读取工具", ready, "应用内置 NSP/XCI 读取器；开发模式可重新编译。", action="prepareEngine" if not c.r.get("engineBundle") else None)
+    add("reader", "S2Arm 内容读取工具", ready, "应用内置 NSP/XCI 读取器；开发模式可重新编译。", action="prepareEngine" if not c.r.get("engineBundle") else None)
     supported, reason = input_interface(c)
     return dict(checks=checks, engineInfo={"inputConfig": supported, "inputConfigReason": reason},
                 canUninstallMetal=False)
 
 
+# 下载 Metal 编译组件时 xcodebuild 一直不出声多久，就上屏说明一次（D-6M7D：Xcode 27.2 只打「Beginning asset download...」，之后几分钟没有任何进度输出，
+#   玩家只看见转圈、等了 170 / 284 秒自己取消，分不清是网慢还是卡住）。组件大小按本机 Xcode 27.1 资产目录记的下载量 838,860,800 字节，写「近 1 GB」
+METAL_QUIET_S = 60
+METAL_QUIET = ("苹果的下载工具这一步不报进度：Metal 编译组件近 1 GB，网速慢时要十几分钟甚至更久，转圈就是还在下；"
+               "不想等可以在 Xcode → 设置 → Components 里手动下载 Metal Toolchain，下完回来点「重新检查」。")
+
+
 def download_metal(c):
     # 一键下载 Xcode 的 Metal 编译组件（xcodebuild -downloadComponent MetalToolchain，Xcode 26 起；不需要管理员密码）
     c.begin("下载 Metal 编译组件")
+    heard = threading.Event()   # xcodebuild 报过进度（或已结束）：不再说明
     def line(text):
-        m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+        m = DOWNLOAD_PERCENT.search(text)
         if m:
-            c.emit(done=float(m.group(1)), total=100.0, unit="%")
-    c.run(["xcodebuild", "-downloadComponent", "MetalToolchain"], on_line=line)
+            heard.set()
+            c.emit(done=float(m.group(1).replace(",", ".")), total=100.0, unit="%")
+    def quiet():
+        if not heard.wait(METAL_QUIET_S):
+            try:
+                c.emit("message", METAL_QUIET)
+            except Exception:   # noqa: BLE001 —— 作业已取消 / 已结束：不再说
+                pass
+    threading.Thread(target=quiet, name="metal-quiet", daemon=True).start()
+    try:
+        c.run(["xcodebuild", "-downloadComponent", "MetalToolchain"], on_line=line)
+    except Failure as e:
+        # 苹果原文有确凿根因字样就换成对应的码和人话（诊断#f5eae9：原先上屏只剩 xcodebuild 输出的最后一行「})」）；没有就照原样报
+        from errors import log_cause, PLAYER_REASON
+        log = getattr(c, "last_log", None)
+        try:
+            text = Path(log).read_text(encoding="utf-8", errors="replace")[-16000:] if log else ""
+        except OSError:
+            text = ""
+        code = log_cause([("下载日志", text)], log)[0]  # 非玩家句
+        if code:
+            raise Failure(PLAYER_REASON.get(code) or str(e), code=code) from e
+        raise
+    finally:
+        heard.set()
     return {}
 
 
 SDK_SIM_MAPPING = Path.home() / "Library/Developer/Xcode/SDKToSimulatorIndexMapping.plist"   # Xcode 自己写的「iOS SDK 构建号 → 可配的模拟器运行时构建号」表
 BYTE_SCALE = {"b": 1, "kb": 1000, "mb": 1000 ** 2, "gb": 1000 ** 3, "tb": 1000 ** 4}   # 与 ByteCountFormatter(.file) 一致，也和 xcodebuild 打印的 8.32 GB 对得上
-DOWNLOAD_BYTES = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*\(([\d.]+)\s*([kmgt]?b)\s+of\s+([\d.]+)\s*([kmgt]?b)\)", re.I)
+HFS_NOTE = "游戏库在 Mac OS 扩展（HFS+）格式的磁盘上：可以出包，但这种盘不能克隆，出包会多占一份资源包的空间。"   # v0.3.1 放开 HFS+
+EXFAT_NOTE = "游戏库在 exFAT 格式的磁盘上：可以出包，但这种盘不能克隆，出包会多占一份资源包的空间。"   # v0.3.1 放开 exFAT（外部 PR #395）
+PYTHON_MINIMUM = (3, 12)   # 作业层要的 Python 最低版本，唯一出处：预检（preflight）、Windows 环境检查（winenv）、applenv、oneclick.sh / stage_rewrite.sh（从这一行读）、
+#   tools/py_min_syntax_lint.py 都读它。= 随包 Python 的大版本（Mac python-build-standalone 3.12、Windows 3.12），11-26 维护者定
+
+
+# xcodebuild 按系统区域输出小数点或小数逗号；不能把 46,2% 的后半截读成 2%。
+DOWNLOAD_NUMBER = r"\d+(?:[.,]\d+)?"
+DOWNLOAD_PERCENT = re.compile(rf"(?<![\d.,])({DOWNLOAD_NUMBER})\s*%")
+DOWNLOAD_BYTES = re.compile(rf"(?<![\d.,])({DOWNLOAD_NUMBER})\s*%\s*\(({DOWNLOAD_NUMBER})\s*([kmgt]?b)\s+of\s+({DOWNLOAD_NUMBER})\s*([kmgt]?b)\)", re.I)
 IOS_PLATFORM_TIMEOUT = 6 * 3600    # 只防挂死：8.32 GB 在 400 KB/s 下约 6 小时，正常远快于这个上限
 IOS_PLATFORM_REGISTER_WAIT = 180   # 传输完后等 CoreSimulator 注册的上限（秒）
 
@@ -433,6 +549,24 @@ def _wait_runtime_ready(c, allowed, ver, seconds):
     return _runtime_ready(c, allowed, ver)
 
 
+def _iphoneos_sdk_usable(c):
+    """Intel Mac 不跑模拟器：只要 xcrun clang 能用这套 iphoneos SDK 编出 arm64 目标，就能出壳 / 打 IPA。
+    临时文件用完即删，不动仓库，也不下载。"""
+    env = c.env()
+    sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], env=env,
+                         capture_output=True, text=True)
+    if sdk.returncode != 0 or not sdk.stdout.strip():
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "probe.c"
+        source.write_text("int s2a_probe(void) { return 0; }\n", encoding="utf-8")
+        probe = subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64",
+                                "-isysroot", sdk.stdout.strip(), "-c", str(source),
+                                "-o", str(Path(folder) / "probe.o")],
+                               env=env, capture_output=True, text=True)
+        return probe.returncode == 0
+
+
 def ios_platform(c):
     """选中 Xcode 的 iOS 平台组件装了没有 → (ok, SDK 版本, 详情, 一键处理)；ok=None 表示读不到、不判。
     11-07 定因（本机 Xcode 26.6 编得过、gate-host 同版编不过对照）：Xcode 26 起「iOS 平台」= 与该 Xcode 的 iOS SDK 配套的 iOS 模拟器运行时，首次打开时另下；
@@ -448,15 +582,22 @@ def ios_platform(c):
     if rows is None:
         return None, ver, "读不到已装的 iOS 运行时", None
     have = [f"{v}（{b or '?'}）" for v, b, _ in rows]
-    why = (f"SDK {ver}（{build}）可配运行时 {sorted(allowed)}，已装 {have or '无'}" if allowed else
-           f"SDK {ver}（{build or '?'}）没有配套表，按同版本号比；已装 {have or '无'}")
+    why = (f"SDK {ver}（{build}）可配运行时 {sorted(allowed)}，已装 {have or '无'}" if allowed else  # 非玩家句
+           f"SDK {ver}（{build or '?'}）没有配套表，按同版本号比；已装 {have or '无'}")  # 非玩家句
+    # Intel Mac 不出 Mac 局、也不跑 iOS 模拟器：装 8 GB 模拟器运行时对出 iPhone 包没有用处。
+    # 只要本机 SDK 能直接编 arm64 目标就认这套 Xcode 可用（Xcode 26.5 / SDK 26.5 实走）。
+    if platform.system() == "Darwin" and platform.machine() == "x86_64" and _iphoneos_sdk_usable(c):
+        return True, ver, why + "；Intel Mac 用 iphoneos SDK 直接出壳，不要求模拟器运行时", None  # 非玩家句（拼进详情 why）
     ready = [r for r in rows if r[2] and _runtime_matches(ver, allowed, r[0], r[1])]
     pending = [r for r in rows if not r[2] and _runtime_matches(ver, allowed, r[0], r[1])]
     if ready:
         return True, ver, why, None
     if pending:
-        return False, ver, why + "；有已下载、还没就绪的镜像", "recheck"
+        return False, ver, why + "；有已下载、还没就绪的镜像", "recheck"  # 非玩家句
     return False, ver, why, "downloadIosPlatform"
+
+
+XCODEBUILD_USAGE_EXIT = 64
 
 
 def download_ios_platform(c):
@@ -471,14 +612,25 @@ def download_ios_platform(c):
         m = DOWNLOAD_BYTES.search(text)
         if m:
             unit = lambda u: BYTE_SCALE[u.lower()]
-            c.emit(done=float(m.group(2)) * unit(m.group(3)), total=float(m.group(4)) * unit(m.group(5)), unit="B")
+            c.emit(done=float(m.group(2).replace(",", ".")) * unit(m.group(3)), total=float(m.group(4).replace(",", ".")) * unit(m.group(5)), unit="B")
             return
-        found_pct = re.findall(r"(\d+(?:\.\d+)?)\s*%", text)
+        found_pct = DOWNLOAD_PERCENT.findall(text)
         if found_pct:
-            c.emit(done=float(found_pct[-1]), total=100.0, unit="%")
+            c.emit(done=float(found_pct[-1].replace(",", ".")), total=100.0, unit="%")
+    # 退出码 64 = xcodebuild 不认参数（只打用法）：-architectureVariant 是新版才有的，老版本去掉它重试（下的是通用包，大一点）
+    variants = (["-architectureVariant", "arm64"], [])
     try:
-        c.run(["xcodebuild", "-downloadPlatform", "iOS", "-architectureVariant", "arm64"], on_line=line,
-              until=lambda: _runtime_ready(c, allowed, ver), timeout=IOS_PLATFORM_TIMEOUT)
+        for index, variant in enumerate(variants):
+            try:
+                c.run(["xcodebuild", "-downloadPlatform", "iOS", *variant], on_line=line,
+                      until=lambda: _runtime_ready(c, allowed, ver), timeout=IOS_PLATFORM_TIMEOUT)
+                break
+            except Failure as error:
+                if getattr(c, "last_rc", None) != XCODEBUILD_USAGE_EXIT:
+                    raise
+                if index == len(variants) - 1:
+                    raise Failure("这个版本的 Xcode 不支持一键下载 iOS 平台组件。请到 App Store 把 Xcode 更新到 26 或更新的版本，打开一次，再回来点「重新检查」。",
+                                  code="xcode_sdk_too_old") from error
     except Failure as error:
         # 注册失败（DVTDownloadableErrorDomain Code=29 "Cannot resolve source file"）时运行时往往已经可用：以实际状态为准
         if error.code != "tool_exit" or not _wait_runtime_ready(c, allowed, ver, IOS_PLATFORM_REGISTER_WAIT):
@@ -496,7 +648,7 @@ def install_dotnet(c):
     # 一键安装 .NET 10 SDK 到 ~/.dotnet：微软官方安装脚本（https://dot.net/v1/dotnet-install.sh），只当数据下载、用 bash 执行官方脚本，不要管理员密码
     c.begin("下载 .NET 安装脚本", 1, 2)
     script = c.private / "cache" / "dotnet-install.sh"
-    script.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(script.parent)
     c.run(["curl", "-fsSL", "--max-time", "120", "-o", script, "https://dot.net/v1/dotnet-install.sh"])
     c.begin("下载并安装 .NET 10 SDK（约 300 MB）", 2, 2)
     # 官方脚本下载时不出进度（10-24 #152 Intel 机 172 KB/s 下 23 分钟零输出，看着像卡死）：先 --dry-run 取包地址和大小，
@@ -522,7 +674,7 @@ def install_dotnet(c):
             got = archive.stat().st_size if archive.exists() else 0
             if got:
                 c.emit(done=float(got), total=float(total or got), unit="B")
-                print(f"  .NET SDK 已下载 {got >> 20} MB" + (f" / {total >> 20} MB" if total else ""), file=sys.stderr, flush=True)
+                print(f"  .NET SDK 已下载 {got >> 20} MB" + (f" / {total >> 20} MB" if total else ""), file=sys.stderr, flush=True)  # 非玩家句
     t = threading.Thread(target=watch, daemon=True); t.start()
     try:
         c.run(args, env=env)

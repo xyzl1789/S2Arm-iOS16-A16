@@ -10,6 +10,46 @@ static unsigned checks, failures;
 
 static id<MTLComputePipelineState> add_pipeline;
 static id<MTLRenderPipelineState> color_pipeline;
+static __typeof__(&nvn_gpu_compute_to_graphics) publish_compute;
+
+@interface TestBarSpy : NSObject
+@property(nonatomic) NSUInteger after, before, vis;
+@property(nonatomic) unsigned called, ended;
+@end
+@implementation TestBarSpy
+- (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {
+    _after = (NSUInteger)a; _before = (NSUInteger)b; _vis = (NSUInteger)v; _called++;
+}
+- (void)endEncoding { _ended++; }
+@end
+
+// Resolve the actual production exports: a missing contract entry must fail an
+// assertion at runtime, not stop at a link error. Types and names come from the
+// real contract header; pool_release is the pre-existing loader control.
+static void contract_entries(void) {
+    CHECK(dlsym(RTLD_DEFAULT,"nvn_gpu_pool_release")!=NULL,"existing Metal contract export is visible");
+#define LOAD(fn) (__typeof__(&fn))dlsym(RTLD_DEFAULT,#fn)
+    __typeof__(&nvn_gpu_buf_access_span) buf_span=LOAD(nvn_gpu_buf_access_span);
+    __typeof__(&nvn_gpu_view_access_span) view_span=LOAD(nvn_gpu_view_access_span);
+    publish_compute=LOAD(nvn_gpu_compute_to_graphics);
+#undef LOAD
+    CHECK(buf_span!=NULL,"Metal exports nvn_gpu_buf_access_span");
+    CHECK(view_span!=NULL,"Metal exports nvn_gpu_view_access_span");
+    CHECK(publish_compute!=NULL,"Metal exports nvn_gpu_compute_to_graphics");
+    // The legacy Metal replay cannot construct these opaque contract handles.
+    // Unknown is 0, never a fabricated identity/success; clear stale output.
+    nvn_gpu_access_span span; unsigned char zero[sizeof span]={0};
+    if(buf_span) {
+        memset(&span,0xa5,sizeof span);
+        CHECK(buf_span(NULL,0,16,&span)==0 && !memcmp(&span,zero,sizeof span),"unknown buffer span returns 0 and clears output");
+        CHECK(buf_span(NULL,0,16,NULL)==0,"buffer span permits missing output");
+    }
+    if(view_span) {
+        memset(&span,0xa5,sizeof span);
+        CHECK(view_span(NULL,&span)==0 && !memcmp(&span,zero,sizeof span),"unknown view span returns 0 and clears output");
+        CHECK(view_span(NULL,NULL)==0,"view span permits missing output");
+    }
+}
 
 static void add_seven(id<MTLBuffer> data) {
     id e=enc_c_begin(NULL);
@@ -19,6 +59,11 @@ static void add_seven(id<MTLBuffer> data) {
 }
 
 static void color(id<MTLTexture> target,id<MTLBuffer> data) {
+    // Metal's legacy replay has no nvn_gpu_cmd wrapper. The compatibility hook
+    // must leave its existing encoder barriers in charge, without a submit/wait.
+    id cb=g_cb, blit=g_blit; uint64_t fence=g_fence, full=g_bar_full;
+    if(publish_compute) publish_compute(NULL);
+    CHECK(g_cb==cb && g_blit==blit && g_fence==fence && g_bar_full==full,"contract hook does not cut or submit the Metal command stream");
     MTL4RenderPassDescriptor *d=pass_desc();
     d.colorAttachments[0].texture=target;
     d.colorAttachments[0].loadAction=MTLLoadActionDontCare;
@@ -29,7 +74,8 @@ static void color(id<MTLTexture> target,id<MTLBuffer> data) {
     enc_r_draw(e,MTLPrimitiveTypeTriangle,0,3);
     g_stat_draw++; // This direct encoder draw participates in the real cut budget.
     enc_r_end_pass(e);
-    if(!g_m3 && barrier_game()) CHECK(!g_bar_main_full,"relaxed producer cannot certify full coverage");
+    CHECK(g_last_end_relaxed,"draw passes are ordered by game barriers by default: the pass end is relaxed");   // 12-03: the only scheme (negative control in nvn_producer_barrier.mk restores full ends)
+    if(!g_m3) CHECK(!g_bar_main_full,"relaxed producer cannot certify full coverage");
 }
 
 static void read_pixels(id<MTLTexture> target,id<MTLBuffer> out) {
@@ -54,6 +100,7 @@ static void pixels(id<MTLBuffer> out,uint32_t expected) {
 
 int main(int argc,char **argv) {
     @autoreleasepool {
+        contract_entries();
         REQUIRE(!setenv("DM_NVN_CUT","1",1));
         mtl_init();
         printf("backend=%s recorder=%d cover=%d\n",g_m3?"Metal3":"Metal4",rec_on(),producer_cover_on());
@@ -82,7 +129,7 @@ int main(int argc,char **argv) {
         nvn_be_sub_begin(); CHECK(!g_bar_main_full,"first encoder has no inherited producer");
         add_seven(data); color(target,data); read_pixels(target,out); add_seven(out); finish();
         pixels(out,0xff38220cu+7); // (5,27,49)+7 -> RGBA(12,34,56,255), then uint +7.
-        CHECK(g_bar_covered-covered_before==(g_m3||!producer_cover_on()?0u:barrier_game()?2u:3u),"only full-producer same-CB successor entries are covered");
+        CHECK(g_bar_covered-covered_before==(g_m3||!producer_cover_on()?0u:2u),"only full-producer same-CB successor entries are covered");
 
         nvn_be_sub_begin();
         add_seven(data);
@@ -128,6 +175,46 @@ int main(int argc,char **argv) {
         prior=g_bar_covered; read_pixels(target,out);
         CHECK(g_bar_covered==prior,"first copy after sub_cut keeps its consumer");
         add_seven(out); finish(); pixels(out,0xff4d3721u+7);
+
+        {
+            // Draw passes ordered by game barriers (the only scheme): fragment-only ordering/invalidate bits stay relaxed, while primitive/indirect ordering forces a full consumer barrier.
+            nvn_be_sub_begin();
+            color(target,data); // establishes g_last_end_relaxed=1
+            uint64_t skip0=g_bar_skip, full0=g_bar_full;
+            g_game_barrier=NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+            color(target,data);
+            CHECK(g_bar_skip==skip0+1 && g_bar_full==full0,"fragment-only NVN barrier keeps relaxed consumer skip");
+            skip0=g_bar_skip; full0=g_bar_full;
+            g_game_barrier=NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
+            color(target,data);
+            CHECK(g_bar_full==full0+1 && g_bar_skip==skip0,"indirect NVN barrier forces full consumer barrier");
+            skip0=g_bar_skip; full0=g_bar_full;
+            g_game_barrier=NVN_BARRIER_ORDER_PRIMITIVES_BIT;
+            color(target,data);
+            CHECK(g_bar_full==full0+1 && g_bar_skip==skip0,"primitive NVN barrier forces full consumer barrier");
+            skip0=g_bar_skip; full0=g_bar_full;
+            g_game_barrier=NVN_BARRIER_INVALIDATE_SHADER_BIT;
+            color(target,data);
+            CHECK(g_bar_full==full0+1 && g_bar_skip==skip0,"shader invalidate NVN barrier forces full consumer barrier");
+            CHECK(g_last_end_relaxed,"relaxed draw pass end still tracks same-CB chaining");
+            main_barrier_reset();
+            CHECK(!g_last_end_relaxed,"main_barrier_reset clears relaxed end across CB/submission boundaries");
+            full0=g_bar_full; skip0=g_bar_skip;
+            color(target,data);
+            CHECK(g_bar_full==full0+1 && g_bar_skip==skip0,"first draw after main_barrier_reset keeps full consumer barrier");
+            finish();
+            if(!g_m3) {
+                if(@available(macOS 26.0, iOS 26.0, *)) {
+                    TestBarSpy *spy=[TestBarSpy new];
+                    enc_r_end_pass(spy);
+                    CHECK(spy.called==1 && spy.ended==1,"relaxed draw pass end emits producer barrier and ends encoder");
+                    MTLStages need_before=MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+                    CHECK((spy.before & need_before)==need_before,"relaxed draw pass end orders Object|Mesh|Fragment|Dispatch|Blit");
+                    CHECK(!(spy.before & MTLStageVertex),"relaxed draw pass end leaves Vertex stage open for overlap");
+                    main_barrier_reset();
+                }
+            }
+        }
 
         if(argc==2 && !strcmp(argv[1],"--bench")) {
             // Original 4x4 render workload, not a game/performance acceptance.

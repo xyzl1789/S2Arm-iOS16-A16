@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 
-from merge_extract import STAGE_WORD, ctl_len, nx_key, records, split_rec
+from merge_extract import STAGE_WORD, Pack, ctl_len, nx_key, split_rec
 
 KEY = re.compile(r'[0-9a-f]{16}')
 CHAIN = re.compile(r'[0-9a-f]{12}')
@@ -97,7 +97,7 @@ def raw_record(cache, key, stage, index, packages):
         if package.is_symlink():
             raise ValueError('原料包不能为软链')
         if package not in packages:
-            packages[package] = records(package.read_bytes())
+            packages[package] = Pack(package)   # 按记录起点索引、现读，不整包读进内存（同 merge_extract）
         data = packages[package]
         if int(index) >= len(data):
             raise ValueError('原料记录序号越界')
@@ -206,7 +206,7 @@ def recover(dirs, cache, library, tables, header, host_log=None):
             if KEY.fullmatch(source.name[:-8]) and not (directory / (source.name[:-6] + '.json')).is_file():
                 counts['invalid'] += 1
                 issues.append({'path': str(source), 'reason': 'MSL 缺对应反射 JSON'})
-        for path in sorted(directory.glob('*_b.json')):
+        for path in sorted(p for p in directory.glob('*_b.json') if not p.name.startswith('._')):   # ._：exFAT 上的 AppleDouble 附属文件
             key = path.name[:-7]
             try:
                 if not KEY.fullmatch(key) or path.is_symlink():

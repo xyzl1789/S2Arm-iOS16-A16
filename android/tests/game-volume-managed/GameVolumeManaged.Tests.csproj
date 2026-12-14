@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AudioProject Condition="'$(AudioProject)' == ''">../../cs/audio/S2A.Audio.AAudio.csproj</AudioProject></PropertyGroup>
+  <ItemGroup><ProjectReference Include="$(AudioProject)" /></ItemGroup>
+</Project>

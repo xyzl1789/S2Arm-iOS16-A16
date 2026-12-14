@@ -1,0 +1,267 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index 0ef27b88876751702fe77e3809da838765231f5d..735e6f8a9fc572936c1c3424250ff4ff059c7a57 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -96,6 +96,9 @@ namespace Ryujinx.Audio.Backends.Apple
+         private bool _closedStuck;   // S2Arm (11-14): Dispose left the queue allocated (TrySuspend failed): a Pump returning later submits nothing
+         private const int CreditBurstGapMicroseconds = 2000;
+         private const int CreditMaxLeadMilliseconds = 100;
++        // S2Arm (D-VTR4): 设备这么久没交还（在途有数据）时，交还额度不再等设备、按采样率往下放到已交设备的为止（见 PlaybackCredit 类注释）。
++        //   正常回调间隔 iPhone 21 ms / Mac 11 ms，超过 40 ms 只会是设备停了或回调被拖住；设备随后交还的照常记账，游戏等设备追上，没有可听的代价
++        private const int CreditStallMilliseconds = 40;
+         private readonly ManualResetEvent _updateRequiredEvent;
+ 
+         private readonly AudioQueueOutputCallback _callbackDelegate;
+@@ -137,14 +140,23 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+         // S2Arm (10-23 维护者 塞尔达「杂音后没声」): 输出流自愈。开着播、在途有数据，设备却超过 VirtualAfterMs 不回调 = 设备停了
+         //   （系统停了队列：会话被打断 / 路由切换 / 媒体服务重置……，我们不会收到任何通知，之前就此永久没声）：
+-        //   iOS 重新激活音频会话 → 同步停队列 → 收回在途缓冲 → 重新排进去 → 开播。看门狗线程每 250 ms 查一次已登记会话。
++        //   iOS 重新激活音频会话 → 同步停队列 → 收回在途缓冲 → 重新排进去 → 开播。看门狗线程每 WatchTickMs 查一次已登记会话。
+         //   S2A_AUDIO_HEAL=0 关（同包 A/B）；S2A_AUDIO_TEST_STALL_AT=<秒>：开播后到点暂停一次队列（模拟系统停播，测试用）
+         // S2Arm (11-23 D-GJCX / D-4T8M 宝可梦剑中止)：交还永不停。Switch 的声音硬件从不停交还；游戏在跑、设备却不回调时（系统中断、路由切换、
+         //   失焦而客机还没冻结……），游戏约 0.8–1 秒收不到交还就自己关掉音频输出再重开，有的游戏重开路径不销毁上一个 SystemEvent，
+         //   nn::audio::OpenDefaultAudioOut 查到事件已初始化就中止（sdk：注册缓冲事件后 ldrb [事件+0x28] 非 0 → Abort；CloseAudioOut 不碰这个事件，
+         //   销毁归游戏，真机上这条重开路径走不到）。所以不论原因，设备超过 VirtualAfterMs 不回调就改走无设备播放（按采样率照常交还），
+         //   远早于游戏的阈值；系统中断时等「中断结束」/ 每 10 秒试重新激活，其余原因 VirtualProbeMs 后就试回设备，回不去再进无设备播放
+-        private const int VirtualAfterMs = 200;
++        // S2Arm (D-VTR4 宝可梦剑 / 盾中止，0.6.10 起 5 单)：200 ms + 看门狗 250 ms 一拍不够早。5 单都是回前台 / 系统中断 / 路由切换后设备停回调，
++        //   兜底在停回调后 227–363 ms 才进无设备播放，游戏随后 29–292 ms 关掉重开 → 中止；同局 208–223 ms 接住的都没事（游戏的阈值约四分之一秒，
++        //   不是上面估的 0.8–1 秒）。现在两层：① 交还额度停回调 40 ms 起就按采样率继续放（CreditStallMilliseconds，不动设备、没有可听代价），
++        //   在途 4096–5120 帧时把游戏看到的空档补到停回调后约 110–130 ms；② 150 ms 仍不回调进无设备播放，判停回调每 25 ms 一拍（WatchTickMs），
++        //   最晚停回调后 175 ms 交还接上。游戏看到的最长空档约 50–70 ms（在途很少的游戏约 135 ms）
++        private const int VirtualAfterMs = 150;
++        // 看门狗一拍：判「设备停回调」与系统通知每拍都看；其余（时间轴自愈、交设备卡死、解冻重启、无设备时试回设备、补开播）照旧每 WatchFullMs 一次。
++        //   看门狗自己晚醒超过 4 拍（本进程整体停顿：GC、挂起，回调线程同样没跑）：这一拍不按「设备没回调」下结论，停播起算点刷新到现在
++        private const int WatchTickMs = 25;
++        private const int WatchFullMs = 250;
+         private const int VirtualProbeMs = 500;
+         private const int HealBackoffMs = 2000;
+         // #1921：队列时钟越过交付量多少帧算真跑前（10 ms @48k；正常播放时时钟不会越过交付量，留一点读数时差）
+@@ -327,11 +339,21 @@ namespace Ryujinx.Audio.Backends.Apple
+         {
+             S2AAudioNotes.Install();
+ 
++            long prev = Stopwatch.GetTimestamp(), lastFull = prev;
++
+             while (true)
+             {
+-                Thread.Sleep(250);
++                Thread.Sleep(WatchTickMs);
+ 
+                 long now = Stopwatch.GetTimestamp();
++                bool paused = now - prev > 4L * WatchTickMs * Stopwatch.Frequency / 1000;   // 见 WatchTickMs
++                bool full = now - lastFull >= (long)WatchFullMs * Stopwatch.Frequency / 1000;
++                prev = now;
++                if (full)
++                {
++                    lastFull = now;
++                }
++
+                 int notes = S2AAudioNotes.TakePending();
+ 
+                 // Removing a session during Dispose waits for a watchdog pass that already
+@@ -347,7 +369,15 @@ namespace Ryujinx.Audio.Backends.Apple
+                     }
+ 
+                     s.S2ATestHooks(now);
+-                    s.S2APrimeFallback();
++                    if (full)
++                    {
++                        s.S2APrimeFallback();
++                    }
++
++                    if (paused && !Volatile.Read(ref s._virtual))
++                    {
++                        Volatile.Write(ref s._lastCallbackTicks, now);   // 见 WatchTickMs：停顿期间设备不回调不算设备停了
++                    }
+ 
+                     // 主路径：系统通知。中断结束 → 重新激活 + 重启；媒体服务重置 → 重建队列
+                     if ((notes & (S2AAudioNotes.Ended | S2AAudioNotes.Reset)) != 0)
+@@ -360,12 +390,19 @@ namespace Ryujinx.Audio.Backends.Apple
+                     }
+                     else if (Volatile.Read(ref s._virtual))
+                     {
+-                        s.S2AVirtualProbe(now);
++                        if (full)
++                        {
++                            s.S2AVirtualProbe(now);
++                        }
+                     }
+-                    else
++                    else if (full)
+                     {
+                         s.S2ACheckStall(now);
+                     }
++                    else
++                    {
++                        s.S2AFastStall(now);
++                    }
+                 }
+             }
+         }
+@@ -574,6 +611,28 @@ namespace Ryujinx.Audio.Backends.Apple
+                 _suspectWindowTicks = now;
+             }
+ 
++            S2AStallToVirtual(now);
++        }
++
++        // 两拍之间（见 WatchTickMs）只查设备停回调。没在播、冻结中、或有一次解冻整拍还没处理（iOS / tvOS 停播起算点要先刷新，Mac 要先重启输出队列）时不查
++        private void S2AFastStall(long now)
++        {
++            if (!_started || !_queueRunning || Ryujinx.Audio.Integration.S2AGuestFreeze.Frozen != 0)
++            {
++                return;
++            }
++
++            long seq = Interlocked.Read(ref Ryujinx.Audio.Integration.S2AGuestFreeze.Seq);
++            if (seq != (OperatingSystem.IsMacOS() ? _thawSeq : _graceSeq))   // 平台例外：苹果后端内部，Mac 解冻走 #1384 的重启、iOS / tvOS 走解冻宽限
++            {
++                return;
++            }
++
++            S2AStallToVirtual(now);
++        }
++
++        private void S2AStallToVirtual(long now)
++        {
+             long stall = now - Volatile.Read(ref _lastCallbackTicks);
+ 
+             if (stall < (long)VirtualAfterMs * Stopwatch.Frequency / 1000 || _pump.InFlightBytes == 0)
+@@ -797,7 +856,8 @@ namespace Ryujinx.Audio.Backends.Apple
+                 _samples = _pump.Samples;
+                 _credit = new PlaybackCredit(_bytesPerFrame, (long)_bytesPerFrame * RequestedSampleRate,
+                                              (long)_bytesPerFrame * RequestedSampleRate * CreditMaxLeadMilliseconds / 1000,
+-                                             Stopwatch.Frequency * CreditBurstGapMicroseconds / 1_000_000);
++                                             Stopwatch.Frequency * CreditBurstGapMicroseconds / 1_000_000,
++                                             Stopwatch.Frequency * CreditStallMilliseconds / 1000);
+                 _timeline = new QueueTimelineWatch((long)_bytesPerFrame * RequestedSampleRate);
+             }
+         }
+diff --git a/src/Ryujinx.Audio/Backends/Common/PlaybackCredit.cs b/src/Ryujinx.Audio/Backends/Common/PlaybackCredit.cs
+index 6bcf673670f4764b4c14d13984c43ea833b1d395..941e3da57925d3987041bfdadbbf263fe2306f78 100644
+--- a/src/Ryujinx.Audio/Backends/Common/PlaybackCredit.cs
++++ b/src/Ryujinx.Audio/Backends/Common/PlaybackCredit.cs
+@@ -24,6 +24,17 @@ namespace Ryujinx.Audio.Backends.Common
+     //   four at once every 21.3 ms, Pokopia's mixer (paced by its own 5 ms clock) had the fourth one ready only 81% of the time and
+     //   appended it silent: 7.3 holes of 5 ms per second (iPhone wav: holes at burst position 0/1/2/3 = 0 / 0 / 1.6% / 18.8%).
+     //   The session asks TicksUntil when the next buffer will be due and releases it then (one wakeup per buffer).
++    // S2Arm (D-VTR4 宝可梦剑 / 盾中止): hand-backs never stall. A Switch's audio hardware never stops releasing buffers; some games close and
++    //   reopen their audio output when none comes back for about a quarter of a second, and that reopen path aborts in the SDK
++    //   (OpenDefaultAudioOut finds the old SystemEvent still initialised). Five player reports: the device stopped calling back after a
++    //   return to the foreground / an interruption / a route change, the session's fallback (no-device playback) came 227–363 ms after the
++    //   last callback, the game reopened 29–292 ms later and aborted; stalls caught at 208–223 ms survived. So once the device has handed
++    //   nothing back for stallTicks (and something is outstanding), the cap stops waiting for it and grows at the sample rate from
++    //   hand-backs + lead, up to what was submitted: the game keeps getting buffers back at the pace it would on a Switch while the device
++    //   holds what it was given (the session's own fallback takes over if the device stays silent). A device that resumes hands back what
++    //   was already credited; the head is then held at hand-backs + lead and the game waits until the device has caught up, so a short
++    //   stall costs nothing audible and a long one never shows as a stop to the game. Progress starts at the later of the last hand-back
++    //   and the moment something became outstanding (a stream resuming after an idle stretch is not a stall).
+     public sealed class PlaybackCredit
+     {
+         private const int Window = 32;
+@@ -31,6 +42,7 @@ namespace Ryujinx.Audio.Backends.Common
+         private readonly int _bytesPerFrame;
+         private readonly long _maxLeadBytes;
+         private readonly long _burstGapTicks;
++        private readonly long _stallTicks;
+         private readonly long[] _bursts = new long[Window];
+         private int _burstN, _burstW;
+         private long _burstBytes, _lastReturnTicks;
+@@ -39,13 +51,16 @@ namespace Ryujinx.Audio.Backends.Common
+         // Play head (bytes, may hold a fraction of a frame) and when it was last moved (0: not yet)
+         private double _head;
+         private long _headTicks;
++        // Submitted bytes seen last, and when something last became outstanding (submitted beyond the hand-backs)
++        private long _seenSubmitted, _outstandingSince;
+ 
+-        public PlaybackCredit(int bytesPerFrame, long bytesPerSecond, long maxLeadBytes, long burstGapTicks)
++        public PlaybackCredit(int bytesPerFrame, long bytesPerSecond, long maxLeadBytes, long burstGapTicks, long stallTicks)
+         {
+             _bytesPerFrame = bytesPerFrame;
+             _bytesPerSecond = bytesPerSecond;
+             _maxLeadBytes = maxLeadBytes / bytesPerFrame * bytesPerFrame;
+             _burstGapTicks = burstGapTicks;
++            _stallTicks = stallTicks;
+         }
+ 
+         /// <summary>
+@@ -92,7 +107,7 @@ namespace Ryujinx.Audio.Backends.Common
+         {
+             lock (_lock)
+             {
+-                MoveHeadLocked(ticks);
++                MoveHeadLocked(submittedSampleBytes, ticks);
+                 long target = Math.Min(submittedSampleBytes, (long)_head / _bytesPerFrame * _bytesPerFrame);
+ 
+                 if (target <= _credited)
+@@ -108,37 +123,60 @@ namespace Ryujinx.Audio.Backends.Common
+         }
+ 
+         /// <summary>
+-        /// Stopwatch ticks from <paramref name="ticks"/> until <paramref name="moreBytes"/> more than credited so far count as played;
+-        /// long.MaxValue when that lies beyond the cap (it waits for the next hand-back) or beyond what was submitted (it waits for that).
++        /// Stopwatch ticks from <paramref name="ticks"/> until <paramref name="moreBytes"/> more than credited so far count as played:
++        /// when the head reaches it and the cap allows it (beyond hand-backs + lead only once the device has been silent for stallTicks);
++        /// long.MaxValue when that lies beyond what was submitted (it waits for that).
+         /// </summary>
+         public long TicksUntil(long moreBytes, long submittedSampleBytes, long ticks)
+         {
+             lock (_lock)
+             {
+-                MoveHeadLocked(ticks);
++                MoveHeadLocked(submittedSampleBytes, ticks);
+                 long want = _credited + moreBytes;
+ 
+-                if (want > _handedBack + _leadBytes || want > submittedSampleBytes)
++                if (want > submittedSampleBytes)
+                 {
+                     return long.MaxValue;
+                 }
+ 
+                 double ahead = want - _head;
++                long untilHead = ahead <= 0 ? 0 : (long)Math.Ceiling(ahead * Stopwatch.Frequency / _bytesPerSecond);
++                double beyond = want - (_handedBack + _leadBytes);
++                long untilCap = beyond <= 0 ? 0 : ProgressTicksLocked() + _stallTicks + (long)Math.Ceiling(beyond * Stopwatch.Frequency / _bytesPerSecond) - ticks;
+ 
+-                return ahead <= 0 ? 0 : (long)Math.Ceiling(ahead * Stopwatch.Frequency / _bytesPerSecond);
++                return Math.Max(0, Math.Max(untilHead, untilCap));
+             }
+         }
+ 
+-        // Under _lock: the head moves at the sample rate since the last move, never past hand-backs + lead nor behind the hand-backs
+-        private void MoveHeadLocked(long ticks)
++        // Under _lock: the last sign of the device moving (a hand-back, or something becoming outstanding)
++        private long ProgressTicksLocked() => Math.Max(_lastReturnTicks, _outstandingSince);
++
++        // Under _lock: the head moves at the sample rate since the last move, never behind the hand-backs nor past the cap: hand-backs + lead,
++        //   growing at the sample rate once the device has been silent for stallTicks with something outstanding (see the class comment)
++        private void MoveHeadLocked(long submittedSampleBytes, long ticks)
+         {
++            if (submittedSampleBytes > _handedBack && _seenSubmitted <= _handedBack)
++            {
++                _outstandingSince = ticks;
++            }
++
++            _seenSubmitted = submittedSampleBytes;
++
+             if (_headTicks != 0 && ticks > _headTicks)
+             {
+                 _head += (double)(ticks - _headTicks) * _bytesPerSecond / Stopwatch.Frequency;
+             }
+ 
+             _headTicks = ticks;
+-            _head = Math.Max(Math.Min(_head, _handedBack + _leadBytes), _handedBack);
++            double cap = _handedBack + _leadBytes;
++            long silent = ticks - ProgressTicksLocked() - _stallTicks;
++
++            if (silent > 0)
++            {
++                cap += (double)silent * _bytesPerSecond / Stopwatch.Frequency;
++            }
++
++            _head = Math.Max(Math.Min(_head, cap), _handedBack);
+         }
+ 
+         // Under _lock: a burst closed; the lead is the median of the last Window bursts (allocation-free: the callback thread is real time)

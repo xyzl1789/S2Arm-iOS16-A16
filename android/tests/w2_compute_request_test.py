@@ -36,7 +36,7 @@ def main():
             cmd=[os.environ.get('CC','cc'),'-std=c11','-Wall','-Wextra','-Werror','-pthread']
             cmd += ['-I'+str(p) for p in (inc,NATIVE,NATIVE/'nvn',ROOT/'graphics/nvn/gfx/nvn',ROOT/'graphics/nvn/gfx/nvn/include')]
             cmd += [str(ROOT/'android/tests/w2_compute_request_test.c'),str(src)]
-            cmd += [str(NATIVE/'direct'/f) for f in ('source_store.c','control.c','input_identity.c','texture_facts.c','sha256.c','json.c')]
+            cmd += [str(NATIVE/'direct'/f) for f in ('source_store.c','control.c','input_identity.c','texture_facts.c','json.c')] + [str(ROOT/'runtime/src/s2a_sha256.c')]
             subprocess.run(cmd+['-o',str(exe)],check=True,timeout=30)
             return subprocess.run([str(exe)],capture_output=True,text=True,timeout=10)
         text=source.read_text();result=run('positive',text)
@@ -63,7 +63,7 @@ def main():
         for label,old,new,failure in [
             ('wrong-profile-A','out->storage_alignment = (uint32_t)field->unsigned_value;','out->storage_alignment = 32;','profile facts exact'),
             ('zero-alignment','id.compute_unaligned_ssbo = unaligned_ssbo;','id.compute_unaligned_ssbo = 0 * unaligned_ssbo;','alignment changes identity'),
-            ('zero-local','out->local_memory_bytes = le32(out->source.control + 0x758);','out->local_memory_bytes = 0 * le32(out->source.control + 0x758);','control facts exact'),
+            ('zero-local','out->local_memory_bytes = cs_v2 ? 0x1000u : le32(out->source.control + 0x758);','out->local_memory_bytes = cs_v2 ? 0x1000u : 0 * le32(out->source.control + 0x758);','control facts exact'),
             ('omit-release','if (r->source.ref) s2a_source_release(r->source.ref);','/* mutation: leaked source pin */','last release reclaims source'),
             ('narrow-cbuf-mask','(s->ubo_use[5] & ~0x7FFFFu)','(s->ubo_use[5] & ~31u)','cbuf 5 accepted'),
             ('compute-ins-offset','cs_off = 0x100;','cs_off = 0x30;','0x12345679 compute header strips 0x100 bytes (instructions at +0x100)'),

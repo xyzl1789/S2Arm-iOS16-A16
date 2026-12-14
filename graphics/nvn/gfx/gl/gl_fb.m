@@ -12,7 +12,7 @@ enum { GL_DEPTH_BUFFER_BIT = 0x100, GL_STENCIL_BUFFER_BIT = 0x400, GL_COLOR_BUFF
        GL_NONE = 0, GL_BACK = 0x0405, GL_BACK_LEFT = 0x0402,
        GL_FRAMEBUFFER_UNSUPPORTED = 0x8CDD,
        GL_INVALID_ENUM = 0x0500, GL_INVALID_VALUE = 0x0501, GL_INVALID_OPERATION = 0x0502, GL_OUT_OF_MEMORY = 0x0505, GL_INVALID_FRAMEBUFFER_OPERATION = 0x0506 };
-#define CTX(ret) do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
+#define CTX(ret) GL_LOCK(); do { if (!gl_cur) { GLRED1("%s：没有当前上下文", __func__); return ret; } } while (0)
 
 GL(glViewport, void, GLint x, GLint y, GLsizei w, GLsizei h) {
     CTX(); if (w < 0 || h < 0) { gl_set_error(GL_INVALID_VALUE); return; }
@@ -24,7 +24,13 @@ GL(glScissor, void, GLint x, GLint y, GLsizei w, GLsizei h) {
 }
 static uint32_t cap_bit(GLenum cap) {
     switch (cap) { case GL_CULL_FACE: return GLE_CULL; case GL_DEPTH_TEST: return GLE_DEPTH; case GL_STENCIL_TEST: return GLE_STENCIL; case GL_SCISSOR_TEST: return GLE_SCISSOR;
-                   case GL_POLYGON_OFFSET_FILL: return GLE_POLY_OFFSET; case GL_COLOR_TABLE: return GLE_COLOR_TABLE; }
+                   case GL_POLYGON_OFFSET_FILL: return GLE_POLY_OFFSET; case GL_COLOR_TABLE: return GLE_COLOR_TABLE;
+                   case 0x8DB9 /* GL_FRAMEBUFFER_SRGB */: return GLE_FB_SRGB;
+                   case 0x92E0 /* GL_DEBUG_OUTPUT */: return GLE_DEBUG; case 0x8242 /* GL_DEBUG_OUTPUT_SYNCHRONOUS */: return GLE_DEBUG_SYNC; }   // 只记开关：本层不发调试消息
+                   //   （glDebugMessageCallback 是安全空实现）；小丑牌 / LÖVE 起局 glDisable(GL_DEBUG_OUTPUT)，原先置 0x500、LÖVE 查到 GL 错误抛异常   // 只记开关（LÖVE 11 起局先 glIsEnabled 再 glDisable，原先两处都置 0x500）
+    // GL_CLIP_DISTANCE0..7（0x3000–0x3007，#2575 D-P4VB：游戏起局 glEnable(0x3000)，原先报「没实现」并置 0x500）：只记开关。
+    //   着色器写了 gl_ClipDistance[i] 时翻出的 MSL 带 [[clip_distance]]，Metal 恒按它裁 = GL 打开时的行为；关着时 GL 应忽略那一路，这里仍会裁（没写的不受影响）
+    if (cap >= 0x3000 && cap <= 0x3007) return (uint32_t)GLE_CLIP0 << (cap - 0x3000);
     return 0;
 }
 // 对 Metal 无作用的开关：GL_TEXTURE_2D（固定管线纹理，程序取代）、抖动、多重采样（单采样附件上无效）、程序点大小（着色器总写点大小）、立方体无缝（Metal 恒无缝）
@@ -34,6 +40,7 @@ static void cap_set(GLenum cap, int on) {
     if (cap == GL_BLEND) { for (int i = 0; i < GL_COLOR_TARGETS; i++) gl_cur->color[i].blend = on; gl_cur->dirty |= GLD_PIPE; return; }
     uint32_t b = cap_bit(cap);
     if (!b) { if (!cap_noop(cap)) { GLRED1("gl%s %#x 没实现", on ? "Enable" : "Disable", cap); gl_set_error(GL_INVALID_ENUM); } return; }
+    if (b == GLE_FB_SRGB && on) { static int n; if (!n++) GLOG("GL_FRAMEBUFFER_SRGB 打开：Metal 的 sRGB 目标恒做线性 → sRGB 转换，关着时 GL 不转、这里照转（非 sRGB 目标两边一样）"); }
     if (on) gl_cur->enable |= b; else gl_cur->enable &= ~b;
     gl_cur->dirty |= GLD_PIPE | GLD_DSS | GLD_SC;
 }
@@ -131,6 +138,13 @@ GL(glLineWidth, void, GLfloat w) {
     if (w != 1) GLRED1("glLineWidth(%g)：Metal 没有宽线，线照 1 像素宽画（宽度只记作查询值）", w);
     gl_cur->line_width = w;
 }
+// 点大小（桌面 GL）：记作上下文状态供查询；点的实际大小由顶点着色器的 gl_PointSize 决定（core 配置开 PROGRAM_POINT_SIZE 的情形）
+GL(glPointSize, void, GLfloat s) { CTX(); if (!(s > 0)) { gl_set_error(GL_INVALID_VALUE); return; } gl_cur->point_size = s; }
+// 实现提示：只核枚举，不改行为（规范允许实现忽略提示）
+GL(glHint, void, GLenum target, GLenum mode) {
+    CTX(); (void)target;
+    if (mode != 0x1100 && mode != 0x1101 && mode != 0x1102) { gl_set_error(GL_INVALID_ENUM); return; }   // DONT_CARE / FASTEST / NICEST
+}
 // 多边形模式（桌面 GL，Slay the Spire）：GL_LINE → Metal 线框填充（setTriangleFillMode，gl_draw.m setup）；GL_POINT Metal 没有，报红后按填充画。
 //   Metal 只能两面同设：只收 GL_FRONT_AND_BACK（core 配置的规定；兼容配置的单面设置报红）
 GL(glPolygonMode, void, GLenum face, GLenum mode) {
@@ -165,6 +179,28 @@ GLB(glClear, void, GLbitfield mask) { @autoreleasepool {
     if (!mask) return;
     gl_clear(mask);
 }}
+// 按缓冲清除（GL 3.0 / ES 3.0 §17.4.3.1）：GL_COLOR 只清第 i 路 draw buffer，GL_DEPTH 只清深度；同 glClear 受写掩码和裁剪约束，不改上下文的清除值。
+//   做法：临时只留第 i 路的颜色写掩码、换上这次的值，走 glClear 的同一条路，再还原（LÖVE 引擎在 GL 3.0 以上用它清画布）
+GLB(glClearBufferfv, void, GLenum buffer, GLint i, const GLfloat *value) { @autoreleasepool {
+    CTX();
+    if (buffer == 0x1800) {   // GL_COLOR
+        if (i < 0 || i >= GL_COLOR_TARGETS) { gl_set_error(GL_INVALID_VALUE); return; }
+        GLuint mask[GL_COLOR_TARGETS][4]; GLfloat cc[4]; memcpy(cc, gl_cur->clear_color, sizeof cc); int any = 0;
+        for (int k = 0; k < GL_COLOR_TARGETS; k++) for (int c = 0; c < 4; c++) { mask[k][c] = gl_cur->color[k].mask[c]; if (k != i) gl_cur->color[k].mask[c] = 0; else any |= mask[k][c]; }
+        memcpy(gl_cur->clear_color, value, sizeof cc);
+        if (any) gl_clear(GL_COLOR_BUFFER_BIT);
+        for (int k = 0; k < GL_COLOR_TARGETS; k++) for (int c = 0; c < 4; c++) gl_cur->color[k].mask[c] = mask[k][c];
+        memcpy(gl_cur->clear_color, cc, sizeof cc);
+        return;
+    }
+    if (buffer == 0x1801) {   // GL_DEPTH：drawbuffer 必须是 0
+        if (i != 0) { gl_set_error(GL_INVALID_VALUE); return; }
+        if (!gl_cur->depth_mask) return;
+        GLfloat d = gl_cur->clear_depth; gl_cur->clear_depth = depth_clamp(value[0]); gl_clear(GL_DEPTH_BUFFER_BIT); gl_cur->clear_depth = d;
+        return;
+    }
+    gl_set_error(GL_INVALID_ENUM);
+}}
 // ---------- 帧缓冲对象与渲染缓冲 ----------
 // 附件存「对象 + 级 / 面」不存 Metal 贴图：纹理重定义某级（TexImage2D 换存储）后，绘制时重新解析就画进新存储，同 GL 的附件语义
 enum { ATT_COL = 0, ATT_DEPTH = GL_COLOR_TARGETS, ATT_STEN, ATT_N };
@@ -183,6 +219,12 @@ static void renderbuffer_destroy(void *object) {
 }
 void gl_fb_session_reset(void) {
     gl_names_clear(&framebuffers, framebuffer_destroy); gl_names_clear(&renderbuffers, renderbuffer_destroy);
+}
+// 作废附件内容（GL 4.3 / ES 3.0 §17.4.4）：只是告诉实现这些附件的内容以后不再需要，实现可以不做任何事。只核参数（LÖVE 切画布时对深度 / 模板调它）
+GL(glInvalidateFramebuffer, void, GLenum target, GLsizei n, const GLenum *attachments) {
+    CTX(); (void)attachments;
+    if (target != 0x8D40 && target != 0x8CA9 && target != 0x8CA8) { gl_set_error(GL_INVALID_ENUM); return; }   // FRAMEBUFFER / DRAW_ / READ_FRAMEBUFFER
+    if (n < 0) { gl_set_error(GL_INVALID_VALUE); return; }
 }
 GL(glGenFramebuffers, void, GLsizei n, GLuint *out) {
     CTX(); if (n < 0) { gl_set_error(GL_INVALID_VALUE); return; }
@@ -293,7 +335,21 @@ static MTLPixelFormat rb_format(GLenum f) {
     }
     return MTLPixelFormatInvalid;
 }
-// 渲染缓冲查询（FINAL FANTASY VII 建帧缓冲后读回宽高 / 格式）：宽、高、内部格式、采样数；其它参数报红
+// 渲染缓冲各分量位数（GL 4.6 §9.2.6 RENDERBUFFER_{RED..STENCIL}_SIZE）：按建存储时要的内部格式报（深度 24 实存 32 位浮点，报游戏要的 24）；
+//   没建存储 / 不认的格式全 0（规范初值）。顺序 红 绿 蓝 alpha 深度 模板
+static void rb_bits(GLenum f, int b[6]) {
+    static const struct { GLenum f; uint8_t b[6]; } t[] = {
+        {0x8058, {8, 8, 8, 8, 0, 0}}, {0x1908, {8, 8, 8, 8, 0, 0}}, {0x8051, {8, 8, 8, 0, 0, 0}}, {0x1907, {8, 8, 8, 0, 0, 0}},
+        {0x8C43, {8, 8, 8, 8, 0, 0}}, {0x881A, {16, 16, 16, 16, 0, 0}}, {0x8814, {32, 32, 32, 32, 0, 0}},
+        {0x822D, {16, 0, 0, 0, 0, 0}}, {0x822E, {32, 0, 0, 0, 0, 0}}, {0x8C3A, {11, 11, 10, 0, 0, 0}}, {0x8059, {10, 10, 10, 2, 0, 0}},
+        {0x81A5, {0, 0, 0, 0, 16, 0}}, {0x1902, {0, 0, 0, 0, 24, 0}}, {0x81A6, {0, 0, 0, 0, 24, 0}}, {0x81A7, {0, 0, 0, 0, 32, 0}}, {0x8CAC, {0, 0, 0, 0, 32, 0}},
+        {0x84F9, {0, 0, 0, 0, 24, 8}}, {0x88F0, {0, 0, 0, 0, 24, 8}}, {0x8CAD, {0, 0, 0, 0, 32, 8}}, {0x8D48, {0, 0, 0, 0, 0, 8}},
+    };
+    for (int k = 0; k < 6; k++) b[k] = 0;
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (t[i].f == f) { for (int k = 0; k < 6; k++) b[k] = t[i].b[k]; return; }
+}
+// 渲染缓冲查询（FINAL FANTASY VII 建帧缓冲后读回宽高 / 格式）：宽、高、内部格式、采样数、各分量位数；其它参数报红。
+//   报错时 *v 不写（规范），游戏不查 glGetError 就读到自己栈上的旧值——所以游戏会问的都要答
 GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum what, GLint *v) {
     CTX(); if (target != GL_RENDERBUFFER) { gl_set_error(GL_INVALID_ENUM); return; }
     gl_renderbuffer *r = gl_name_get(&renderbuffers, gl_cur->rb_bound); if (!r) { gl_set_error(GL_INVALID_OPERATION); return; }
@@ -302,6 +358,8 @@ GL(glGetRenderbufferParameteriv, void, GLenum target, GLenum what, GLint *v) {
         case 0x8D43: *v = r->tex ? (GLint)r->tex.height : 0; return;             // RENDERBUFFER_HEIGHT
         case 0x8D44: *v = r->format ? (GLint)r->format : 0x8056; return;          // RENDERBUFFER_INTERNAL_FORMAT（没建存储 = RGBA4，GL 缺省）
         case 0x8CAB: *v = r->tex ? (GLint)(r->tex.sampleCount > 1 ? r->tex.sampleCount : 0) : 0; return;   // RENDERBUFFER_SAMPLES
+        case 0x8D50: case 0x8D51: case 0x8D52: case 0x8D53: case 0x8D54: case 0x8D55: {   // RENDERBUFFER_RED / GREEN / BLUE / ALPHA / DEPTH / STENCIL_SIZE
+            int b[6]; rb_bits(r->tex ? r->format : 0, b); *v = b[what - 0x8D50]; return; }
     }
     GLRED1("glGetRenderbufferParameteriv 参数 %#x 没实现", what); gl_set_error(GL_INVALID_ENUM);
 }
@@ -400,6 +458,26 @@ GL(glCheckFramebufferStatus, GLenum, GLenum target) {
     id<MTLTexture> images[ATT_N] = {nil};
     for (int i = 0; i < ATT_N; i++) images[i] = att_tex(&f->att[i]);
     return fb_status(f, images);
+}
+// GL 4.5 直接状态访问（DSA，§6.1 / §8.1 / §9.2）：Create* 建出来就是对象（不用先绑定），按名字改对象的入口不动当前绑定。
+//   实现：临时把名字放进对应绑定槽、调同名的非 DSA 实现、放回。绑定槽里只是名字，绘制时才解析，临时换不触发任何副作用。
+//   D-3G2E / D-KZ5B（Yoku's Island Express，桌面 GL 4.5）：这一族全部交空实现回 0，纹理 / 帧缓冲一个没建，有声黑屏
+GL(glCreateFramebuffers, void, GLsizei n, GLuint *out) {
+    CTX(); gl_glGenFramebuffers(n, out);
+    for (GLsizei i = 0; i < n; i++) { struct gl_framebuffer *f = gl_name_get(&framebuffers, out[i]); if (f) f->used = 1; }
+}
+// 按名字挂纹理：2D 纹理挂第 level 级（同 glFramebufferTexture2D）；立方体 / 数组 / 3D 不带面或层的挂法是分层附件，本层没实现 → 报红、INVALID_OPERATION（不悄悄挂成别的）
+GL(glNamedFramebufferTexture, void, GLuint fb, GLenum attachment, GLuint tex, GLint level) {
+    CTX(); if (!fb || !gl_name_get(&framebuffers, fb)) { gl_set_error(GL_INVALID_OPERATION); return; }   // 0 号的附件不可改（同 draw_fb）
+    GLenum tt = tex ? gl_tex_target(tex) : 0x0DE1;
+    if (tt != 0x0DE1) { if (tt) GLRED1("glNamedFramebufferTexture 纹理 %u 目标 %#x：分层附件没实现（只有 2D）", tex, tt); gl_set_error(GL_INVALID_OPERATION); return; }
+    GLuint keep = gl_cur->fb_read; gl_cur->fb_read = fb; gl_glFramebufferTexture2D(0x8CA8, attachment, 0x0DE1, tex, level); gl_cur->fb_read = keep;
+}
+GL(glCheckNamedFramebufferStatus, GLenum, GLuint fb, GLenum target) {
+    CTX(0); if (target != GL_FRAMEBUFFER && target != 0x8CA9 && target != 0x8CA8) { gl_set_error(GL_INVALID_ENUM); return 0; }
+    if (fb && !gl_name_get(&framebuffers, fb)) { gl_set_error(GL_INVALID_OPERATION); return 0; }
+    GLuint keep = gl_cur->fb_read; gl_cur->fb_read = fb; GLenum r = gl_glCheckFramebufferStatus(0x8CA8); gl_cur->fb_read = keep;   // fb = 0：缺省帧缓冲（同非 DSA 的 0 号）
+    return r;
 }
 // Metal 不允许同一颜色贴图在一遍占多槽；按片元输出槽顺序保留第一路。
 static void unique_colors(gl_target *t) {
@@ -567,8 +645,14 @@ GLB(glBlitFramebuffer, void, GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint d
 GLB(glReadPixels, void, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *data) { @autoreleasepool {
     CTX();
     if (w < 0 || h < 0) { gl_set_error(GL_INVALID_VALUE); return; }
-    if (!w || !h || !data) return;
     if (format != 0x1908 || type != 0x1401) { GLRED1("glReadPixels 格式 %#x / 类型 %#x 没实现（只有 RGBA / UNSIGNED_BYTE）", format, type); gl_set_error(GL_INVALID_OPERATION); return; }
+    // 绑着像素打包缓冲：data 是缓冲内偏移，读回写进缓冲（GL 4.5 §18.2 / ES 3.0 §4.3.2）。缓冲映射着（持久映射除外）或放不下 → INVALID_OPERATION
+    if (gl_pack_buffer_name()) {
+        struct gl_buffer *pb = gl_pack_buffer(); size_t off = (size_t)(uintptr_t)data, need = (size_t)w * (size_t)h * 4;
+        if (!pb || !pb->buf || (pb->map_access && !(pb->map_bits & 0x40)) || off > pb->size || need > pb->size - off) { gl_set_error(GL_INVALID_OPERATION); return; }
+        data = (uint8_t *)pb->buf.contents + off; pb->idx16 = nil; pb->fan32_cache = nil;   // 写进新内容：索引副本失效（同 BufferSubData）
+    }
+    if (!w || !h || !data) return;
     fb_side rs; if (!fb_resolve(1, &rs)) return;
     id<MTLTexture> t = rs.col; if (!t) { gl_set_error(GL_INVALID_OPERATION); return; }   // 读缓冲 GL_NONE / 没有附件（规范：INVALID_OPERATION）
     MTLPixelFormat pf = t.pixelFormat; int bgra = pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB;
@@ -605,24 +689,40 @@ static const char *const k_exts[] = {"GL_ARB_ES3_2_compatibility", "GL_ARB_ES3_c
     "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_filter_anisotropic", "GL_ARB_vertex_array_object", "GL_ARB_direct_state_access", "GL_ARB_half_float_vertex",
     "GL_ARB_framebuffer_object", "GL_ARB_texture_float", "GL_EXT_texture_sRGB", "GL_KHR_texture_compression_astc_ldr", "GL_NV_shadow_samplers_cube"};
 enum { NEXTS = sizeof k_exts / sizeof *k_exts };
-GL(glGetString, const GLchar *, GLenum name) {
-    CTX(NULL);
+// 交出的串（静态区地址，游戏可能拷走指针）：按「gl:str:<名>:<es>」/「gl:str:i:<号>」登记身份，恢复时 gl_snap_str 按身份找回本进程的串
+static const char *gl_str_of(GLenum name, int es) {
     switch (name) {
         case 0x1F00: return "NVIDIA Corporation";                              // VENDOR
         case 0x1F01: return "NVIDIA Tegra X1 (nvgpu)/integrated (Metal)";      // RENDERER
-        case 0x1F02: return gl_es() ? "OpenGL ES 3.2 NVIDIA 349.00" : "4.5.0 NVIDIA 349.00";      // VERSION
-        case 0x8B8C: return gl_es() ? "OpenGL ES GLSL ES 3.20" : "4.50 NVIDIA";                   // SHADING_LANGUAGE_VERSION
+        case 0x1F02: return es ? "OpenGL ES 3.2 NVIDIA 349.00" : "4.5.0 NVIDIA 349.00";      // VERSION
+        case 0x8B8C: return es ? "OpenGL ES GLSL ES 3.20" : "4.50 NVIDIA";                   // SHADING_LANGUAGE_VERSION
         case 0x1F03: {                                                          // EXTENSIONS：兼容配置的整串
             static char all[1024]; if (!all[0]) for (int i = 0; i < NEXTS; i++) { strlcat(all, k_exts[i], sizeof all); strlcat(all, " ", sizeof all); }
             return all;
         }
     }
+    return NULL;
+}
+void s2a_snap_handout_id(uint64_t v, const char *id) __attribute__((weak));
+int s2a_snap_mode(void) __attribute__((weak));
+static void str_ho(const char *p, const char *fmt, unsigned a, unsigned b) {
+    if (!p || !s2a_snap_handout_id || !s2a_snap_mode || !s2a_snap_mode()) return;
+    char id[48]; snprintf(id, sizeof id, fmt, a, b); s2a_snap_handout_id((uint64_t)(uintptr_t)p, id);
+}
+const char *gl_snap_str(const char *id) {
+    unsigned a = 0, b = 0;
+    if (sscanf(id, "i:%u", &a) == 1) return a < NEXTS ? k_exts[a] : NULL;
+    return sscanf(id, "%x:%u", &a, &b) == 2 ? gl_str_of((GLenum)a, (int)b) : NULL;
+}
+GL(glGetString, const GLchar *, GLenum name) {
+    CTX(NULL);
+    const char *r = gl_str_of(name, gl_es()); if (r) { str_ho(r, "gl:str:%x:%u", name, (unsigned)gl_es()); return r; }
     gl_set_error(GL_INVALID_ENUM); return NULL;
 }
 GL(glGetStringi, const GLchar *, GLenum name, GLuint i) {
     CTX(NULL); if (name != 0x1F03) { gl_set_error(GL_INVALID_ENUM); return NULL; }
     if (i >= NEXTS) { gl_set_error(GL_INVALID_VALUE); return NULL; }
-    return k_exts[i];
+    str_ho(k_exts[i], "gl:str:i:%u", i, 0); return k_exts[i];
 }
 // 每个 draw buffer 的颜色状态；普通查询取第 0 路，indexed 查询按 i 取。
 static int color_query(GLenum p, GLuint i, double v[4]) {
@@ -637,7 +737,15 @@ static int color_query(GLenum p, GLuint i, double v[4]) {
     }
     return 0;
 }
-// 整数与浮点查询共用一张表：返回分量个数（0 = 没实现），值写进 v（double 不丢 uint32 掩码精度）
+// 当前绘制帧缓冲的采样数（SAMPLE_BUFFERS / SAMPLES）：0 号帧缓冲是单采样窗口表面；帧缓冲对象取第一个有存储的附件（同一帧缓冲的附件采样数必须一致，否则不完整）
+static int draw_samples(void) {
+    if (!gl_cur->fb_draw) return 1;
+    struct gl_framebuffer *f = gl_name_get(&framebuffers, gl_cur->fb_draw); if (!f) return 1;
+    for (int k = 0; k < ATT_N; k++) if (f->att[k].kind == 2) { gl_renderbuffer *r = gl_name_get(&renderbuffers, f->att[k].name); if (r && r->tex) return (int)r->tex.sampleCount; }
+    return 1;   // 纹理附件：本层没有多采样纹理
+}
+// 整数与浮点查询共用一张表：返回分量个数（0 = 没实现；QUERY_EMPTY = 认得、清单长度 0、一个都不写），值写进 v（double 不丢 uint32 掩码精度）
+enum { QUERY_EMPTY = -1 };
 static int query(GLenum p, double v[4]) {
     int n = color_query(p, 0, v); if (n) return n;
     if (p == 0x0C01 || (p >= 0x8825 && p < 0x8825 + GL_COLOR_TARGETS)) {   // DRAW_BUFFER / DRAW_BUFFERi
@@ -678,6 +786,8 @@ static int query(GLenum p, double v[4]) {
         case 0x8B8D: v[0] = gl_cur->prog; return 1;                             // CURRENT_PROGRAM
         case 0x85B5: v[0] = gl_cur->vao; return 1;                              // VERTEX_ARRAY_BINDING
         case 0x8894: v[0] = gl_cur->buf_bound[0]; return 1;                     // ARRAY_BUFFER_BINDING
+        case 0x88ED: v[0] = gl_pack_buffer_name(); return 1;                    // PIXEL_PACK_BUFFER_BINDING
+        case 0x88EF: v[0] = gl_unpack_buffer_name(); return 1;                  // PIXEL_UNPACK_BUFFER_BINDING
         case 0x84E0: v[0] = 0x84C0 + gl_cur->active_unit; return 1;             // ACTIVE_TEXTURE
         case 0x8069: v[0] = gl_cur->tex_unit[gl_cur->active_unit][0]; return 1; // TEXTURE_BINDING_2D
         case 0x8514: v[0] = gl_cur->tex_unit[gl_cur->active_unit][1]; return 1; // TEXTURE_BINDING_CUBE_MAP
@@ -691,11 +801,31 @@ static int query(GLenum p, double v[4]) {
         case 0x0D50: v[0] = 8; return 1; case 0x0D51: v[0] = 0; return 1;       // SUBPIXEL_BITS / INDEX_BITS（RGBA 模式没有颜色索引）
         case 0x0D56: v[0] = 24; return 1; case 0x0D57: v[0] = 8; return 1;      // DEPTH_BITS / STENCIL_BITS
         case 0x86A2: v[0] = 0; return 1;                                        // NUM_COMPRESSED_TEXTURE_FORMATS（逐个格式按扩展认）
+        // D-5MW2（一款 GL 款游戏 1.3.1，iPad，起局 3/3 崩）：开局逐个查统一块上限与格式清单，原先没实现、置 INVALID_ENUM 且往 *v 写 0——
+        //   游戏按 NUM_COMPRESSED_TEXTURE_FORMATS = 0 开了个空缓冲（空指针）再查 COMPRESSED_TEXTURE_FORMATS，写 0 正好写到空指针上崩。
+        //   统一块：本层每个程序最多 8 个命名块（gl_int.h blk[8]）、绑定点 32 个（gl_buf.m）；块大小按 64 KB（Metal 常量缓冲在这以内无额外限制）
+        case 0x8A2B: case 0x8A2D: case 0x8A2E: v[0] = 8; return 1;              // MAX_VERTEX / FRAGMENT / COMBINED_UNIFORM_BLOCKS
+        case 0x8A2F: v[0] = 32; return 1;                                       // MAX_UNIFORM_BUFFER_BINDINGS
+        case 0x8A30: v[0] = 65536; return 1;                                    // MAX_UNIFORM_BLOCK_SIZE
+        case 0x87FE: case 0x8DF9: v[0] = 0; return 1;                           // NUM_PROGRAM_BINARY_FORMATS / NUM_SHADER_BINARY_FORMATS：都不支持
+        case 0x86A3: case 0x87FF: case 0x8DF8: return QUERY_EMPTY;              // COMPRESSED_TEXTURE / PROGRAM_BINARY / SHADER_BINARY_FORMATS：清单长度是上面的 0，一个都不写
         case 0x826E: v[0] = 1024; return 1;                                     // MAX_UNIFORM_LOCATIONS
         case 0x82DA: v[0] = 16; return 1;                                       // MAX_VERTEX_ATTRIB_BINDINGS
         case 0x8A34: v[0] = 256; return 1;                                      // UNIFORM_BUFFER_OFFSET_ALIGNMENT（Metal 常量缓冲偏移按 256 对齐；NVIDIA 同值）
         case 0x8DFA: v[0] = 1; return 1;                                        // SHADER_COMPILER（ES：支持 glCompileShader，源码按离线库取）
+        // 以下 Balatro（LÖVE 引擎）建上下文时逐个查，原先没实现回 0 并置 GL_INVALID_ENUM
+        case 0x80A8: { int s = draw_samples(); v[0] = s > 1; return 1; }       // SAMPLE_BUFFERS
+        case 0x80A9: { int s = draw_samples(); v[0] = s > 1 ? s : 0; return 1; }   // SAMPLES（单采样报 0）
+        case 0x8073: v[0] = 2048; return 1;                                     // MAX_3D_TEXTURE_SIZE（Metal 3D 纹理每维上限 2048）
+        case 0x88FF: v[0] = 2048; return 1;                                     // MAX_ARRAY_TEXTURE_LAYERS（Metal 纹理数组上限 2048 层）
+        case 0x0B11: v[0] = gl_cur->point_size; return 1;                       // POINT_SIZE
+        case 0x0B12: case 0x846D: v[0] = 1; v[1] = 511; return 2;               // POINT_SIZE_RANGE（桌面）/ ALIASED_POINT_SIZE_RANGE：Metal [[point_size]] 上限 511
+        // glReadPixels 推荐的读回格式 / 类型（D-S6VQ：一款 GL 前端游戏开局查这两项，原先没实现回 0 并置 INVALID_ENUM，之后一帧不出）：
+        //   RGBA / UNSIGNED_BYTE 是 ES 规范必须支持的那一对，本层 glReadPixels 就按它读
+        case 0x8B9A: v[0] = 0x1401; return 1;                                   // IMPLEMENTATION_COLOR_READ_TYPE = UNSIGNED_BYTE
+        case 0x8B9B: v[0] = 0x1908; return 1;                                   // IMPLEMENTATION_COLOR_READ_FORMAT = RGBA
     }
+    if (p == 0x9126 && !gl_es()) { v[0] = 1; return 1; }                        // CONTEXT_PROFILE_MASK：core（本层没有固定管线 / 显示列表这些兼容配置的入口）；ES 没有这个查询
     return 0;
 }
 static void query_red(const char *fn, GLenum p) {
@@ -704,20 +834,24 @@ static void query_red(const char *fn, GLenum p) {
     if (!known && n < 64) { seen[n++] = p; GLOG("【红】 %s(%#x) 没实现（回 0）", fn, p); }
     pthread_mutex_unlock(&mu);
 }
+// 查不到的 pname：置 INVALID_ENUM、不写输出（GLES 3.2 §2.3.1：出错的命令除置错外没有别的作用；原先写 *v = 0，D-5MW2 空指针上崩）
 GL(glGetIntegerv, void, GLenum p, GLint *v) {
     CTX(); double d[4]; int n = query(p, d);
-    if (!n) { query_red("glGetIntegerv", p); gl_set_error(GL_INVALID_ENUM); *v = 0; return; }
+    if (n == QUERY_EMPTY) return;
+    if (!n) { query_red("glGetIntegerv", p); gl_set_error(GL_INVALID_ENUM); return; }
     // 颜色 / 深度类浮点值按规范线性映射到整数全域；其余取整
     int norm = p == 0x0C22 || p == 0x0B73 || p == 0x0B70 || p == 0x8005;
     for (int i = 0; i < n; i++) v[i] = norm ? (GLint)llround(d[i] * 2147483647.0) : (GLint)(int64_t)d[i];
 }
 GL(glGetFloatv, void, GLenum p, GLfloat *v) {
     CTX(); double d[4]; int n = query(p, d);
-    if (!n) { query_red("glGetFloatv", p); gl_set_error(GL_INVALID_ENUM); *v = 0; return; }
+    if (n == QUERY_EMPTY) return;
+    if (!n) { query_red("glGetFloatv", p); gl_set_error(GL_INVALID_ENUM); return; }
     for (int i = 0; i < n; i++) v[i] = (GLfloat)d[i];
 }
 GL(glGetBooleanv, void, GLenum p, GLboolean *v) {
     CTX(); double d[4]; int n = query(p, d);
+    if (n == QUERY_EMPTY) return;
     if (!n) { query_red("glGetBooleanv", p); gl_set_error(GL_INVALID_ENUM); return; }
     for (int i = 0; i < n; i++) v[i] = d[i] != 0;
 }
@@ -812,3 +946,38 @@ GL(glGetFramebufferAttachmentParameteriv, void, GLenum target, GLenum attachment
     }
     GLRED1("glGetFramebufferAttachmentParameteriv 参数 %#x 没实现", what); gl_set_error(GL_INVALID_ENUM);
 }
+
+// ---------- 即时存档：帧缓冲对象（附件按「对象名字 + 级 / 面」，不含 Metal 贴图）与渲染缓冲（存储整张存） ----------
+enum { GF_NAME = 1, GF_ATT, GF_DRAW, GF_READ, GF_USED, GR_NAME = 1, GR_FORMAT, GR_USED, GR_HAS };
+int gl_fb_snap_save(FILE *f) {
+    if (!nvn_snap_tex_save) return -1;
+    sfw w; sfw_sec(&w, f, "gl.fbo", 1);
+    for (GLuint i = 1; i < framebuffers.n; i++) { struct gl_framebuffer *b = framebuffers.v[i]; if (!b) continue;
+        sfw_rec(&w); GLSF_W(&w, GF_NAME, i); GLSF_W(&w, GF_ATT, b->att); GLSF_W(&w, GF_DRAW, b->draw); GLSF_W(&w, GF_READ, b->read); GLSF_W(&w, GF_USED, b->used); sfw_end_rec(&w); }
+    if (sfw_end(&w)) return -1;
+    sfw_sec(&w, f, "gl.rbo", 1);
+    for (GLuint i = 1; i < renderbuffers.n; i++) { gl_renderbuffer *b = renderbuffers.v[i]; if (!b) continue; int has = b->tex != nil;
+        sfw_rec(&w); GLSF_W(&w, GR_NAME, i); GLSF_W(&w, GR_FORMAT, b->format); GLSF_W(&w, GR_USED, b->used); GLSF_W(&w, GR_HAS, has); sfw_end_rec(&w); }
+    if (sfw_end(&w)) return -1;
+    for (GLuint i = 1; i < renderbuffers.n; i++) { gl_renderbuffer *b = renderbuffers.v[i]; if (b && b->tex && nvn_snap_tex_save(f, (__bridge void *)b->tex) < 0) return -1; }
+    return 0;
+}
+int gl_fb_snap_restore(FILE *f) {
+    if (!nvn_snap_tex_load) return -1;
+    sfr r; int bad = sfr_sec(&r, f, "gl.fbo", 1) != 0;
+    while (!bad && sfr_rec(&r) == 1) { GLuint nm = 0; GLSF_R(&r, GF_NAME, nm); struct gl_framebuffer *b = calloc(1, sizeof *b); if (!nm || !b) { free(b); continue; }
+        GLSF_RC(&r, GF_ATT, b->att, "gl.att", gl_att); GLSF_R(&r, GF_DRAW, b->draw); GLSF_R(&r, GF_READ, b->read); GLSF_R(&r, GF_USED, b->used);
+        if (!gl_name_put(&framebuffers, nm, b)) { free(b); bad = 1; } }
+    sfr_done(&r);
+    if (bad || sfr_sec(&r, f, "gl.rbo", 1)) return -1;
+    GLuint *has = NULL; uint32_t n = 0, cap = 0;
+    while (sfr_rec(&r) == 1) { GLuint nm = 0; int h = 0; GLSF_R(&r, GR_NAME, nm); gl_renderbuffer *b = calloc(1, sizeof *b); if (!nm || !b) { free(b); continue; }
+        GLSF_R(&r, GR_FORMAT, b->format); GLSF_R(&r, GR_USED, b->used); GLSF_R(&r, GR_HAS, h);
+        if (!gl_name_put(&renderbuffers, nm, b)) { free(b); bad = 1; break; }
+        if (h) { if (n == cap) { cap = cap ? cap * 2 : 64; has = realloc(has, cap * sizeof *has); } has[n++] = nm; } }
+    sfr_done(&r);
+    for (uint32_t i = 0; !bad && i < n; i++) { void *p = nvn_snap_tex_load(f); if (!p) { bad = 1; break; } gl_renderbuffer *b = gl_name_get(&renderbuffers, has[i]); b->tex = (__bridge_transfer id<MTLTexture>)p; }
+    free(has);
+    return bad ? -1 : 0;
+}
+void gl_fb_snap_fps(gl_fp_cb cb) { cb("gl.att", SNAP_FP_TYPE(gl_att)); }

@@ -4,6 +4,8 @@
 //     随之「带层 / 整数输出入口编不过就去掉重编」的退路（finish 的 MTL.compile 失败分支）也不做——它要编过才知道；
 //   · _bv（影子输入库，DshVin）/ _bf（读帧缓冲版，DshFetch）/ _ft（输出类型变体，DshFt）只写源码 + 元数据（<键>_bv/_bf/_ft.metal + .json，Finish 末尾），不编、_b.json 不带 vin / fetch：
 //     出包时由 Python 编排层编库并写回索引（同离线 vin_finish / fetch_finish / ft_finish）；载入端缺省时各有退路，见 DshCApi.cs 文件头；
+//   · _bp（拉取式顶点输入，DshPull）不在翻译里出：出库层 Build.cs PullBuild 拿翻译产物 _b.metal 现生成（12-06：它只依赖 _b.metal 与 Pull.cs，放在翻译缓存外、独立程序集（本程序集编译上引用不了它），
+//     改它不让全部着色器重译、也不进翻译器指纹 Xfp，见 pull/S2A.Dsh.Pull.csproj）；
 //   · json 的 chain_metal 写本库的编法（载入端不读它），source / pc_paired 取 shader_map.tsv，表里没有这个键时写 "s2a_dsh" / null。
 // 翻译器 dmsh_xlate/Program.cs 原样编进本程序集，进程内用临时目录写 job.json、反射调它的 Main。
 using System;
@@ -22,6 +24,7 @@ using static S2A.Dsh.Py;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("dsh_cmp")]   // 对拍工具的逐函数对照（t_dsh_fn.py）
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("dsh_batch")]   // 出包批量进程（batch/Program.cs）：设本款曲面模式表
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("S2A.Dsh.Pull")]   // 拉取版生成（pull/S2A.Dsh.Pull.csproj）用本程序集的 Py 工具；它引用本程序集，本程序集引用不了它
 
 namespace S2A.Dsh
 {
@@ -46,7 +49,7 @@ namespace S2A.Dsh
         public static HashSet<string> PackMslKeep;   // 出包：要留的那些名字（<片元键>_b.metal，配对表第二列）；null = 全留   // 出包批量进程（batch/Program.cs）置真：另写 <键>_b.plain.metal 与变体源码 _bv / _bf / _ft（编译归出包编排层；设备现编不出变体）
         /// <summary>翻译器指纹（S2A.Dsh.csproj DshXfpHash：本库与所引翻译器工程源码的哈希）：现编结果 json 带它，宿主比 s2a_dsh_xfp() 不等就不复用（链号不随翻译器变，兜底目录跨 App 更新保留）</summary>
         public static string Xfp => DshChain.Xfp;
-        static readonly string[] Stages = { "vs", "ps", "cs", "gs", "ts", "ms" };   // C 导出的阶段号：4 / 5 = NVN2 任务 / 网格（dsh_miss.inc dsh_stage）
+        static readonly string[] Stages = { "vs", "ps", "cs", "gs", "ts", "ms", "hs", "ds" };   // C 导出的阶段号：4 / 5 = NVN2 任务 / 网格，6 / 7 = Switch 1 曲面外壳 / 域（dsh_miss.inc dsh_stage）
         public static string StageName(int stage) => stage >= 0 && stage < Stages.Length ? Stages[stage] : null;
 
         // NVN 驱动常量段布局（dmsh_build.py 同名常量）
@@ -58,19 +61,21 @@ namespace S2A.Dsh
         const int TF_SLOT = 8;
 
         /// <summary>Android Vulkan 运行时补编的翻译段：与 iOS 现编同一 JobFor / 翻译器，只取 SPIR-V + 反射，不出 MSL。
-        /// 没有离线答案表时用空表（查询按缺省）；返回 control 键（也是 .xgs 文件名）与 c1。</summary>
+        /// 没有离线答案表时用空表（查询按缺省）；返回 control 键（也是 .xgs 文件名）与 c1。
+        /// imgLoadRaw = 目标档案的 shaderStorageImageReadWithoutFormat（job imgload_raw）：缺省 false = 最低档案，只读非缓冲图像声明具体格式。</summary>
         public static (string Key, byte[] Spv, JsonObject Res, byte[] C1) TranslateForVulkan(
-            string stage, byte[] code, byte[] ctl, string workRoot = null)
+            string stage, byte[] code, byte[] ctl, string workRoot = null, bool imgLoadRaw = false, bool orderedHmma = true)
         {
-            if (Array.IndexOf(Stages, stage) < 0) throw new DshError("bad stage", "阶段 " + stage + " 不支持（只认 vs / ps / cs / gs）");
+            if (Array.IndexOf(Stages, stage) is < 0 or > 5) throw new DshError("bad stage", "阶段 " + stage + " 不支持（只认 vs / ps / cs / gs）");   // 安卓 Vulkan 不接曲面阶段（hs / ds）
             if (ctl == null || ctl.Length < 0x880) throw new DshError("bad record", $"控制段只有 0x{ctl?.Length ?? 0:x} 字节（要 0x880）");
             string key = Convert.ToHexStringLower(Sha256.HashData(ctl.AsSpan(0, 0x880)))[..16];
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvk_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(w);
-            var c = new Ctx { Key = key, Out = w, W = w, Xc = null, T = DshTables.Empty() };
+            var c = new Ctx { Key = key, Out = w, W = w, Xc = null, T = DshTables.Empty(), ImageLoadRaw = imgLoadRaw };
             try
             {
                 (JsonObject j, byte[] c1) = c.JobFor(stage, code, ctl);
+                if (stage == "cs" && orderedHmma) j["ordered_hmma"] = true;
                 c.TranslateFirst(j);
                 byte[] spv = File.ReadAllBytes(Path.Combine(w, key + ".spv"));
                 var res = JsonNode.Parse(File.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject();
@@ -81,11 +86,11 @@ namespace S2A.Dsh
 
         public const string AstMemKept = "_astmem_kept";   // #1429 验收计数在出包产物（PackFiles）里的后缀
         /// <summary>出一个键：成功返回写出的文件名；失败抛 DshError。tablesDir = 答案表 / 配对表所在目录（运行时 $S2A_GAME_DATA/shaders/direct）</summary>
-        public static List<string> Compile(string key, string stage, byte[] code, byte[] ctl, string outDir, ISpvCross xc, string tablesDir, string workRoot = null)
+        public static List<string> Compile(string key, string stage, byte[] code, byte[] ctl, string outDir, ISpvCross xc, string tablesDir, string workRoot = null, bool bindlessUniformHandles = true)
         {
             if (!Regex.IsMatch(key ?? "", @"\A[0-9a-f]{16}\z")) throw new DshError("bad key", "键不是 16 位小写十六进制：" + key);
-            if (Array.IndexOf(Stages, stage) < 0 && !(PackOut && (stage == "hs" || stage == "ds")))   // 曲面外壳 / 域只在出包（dsh_batch）翻：设备首遇现编不支持曲面阶段（宿主没有曲面现编路径）
-                throw new DshError("bad stage", "阶段 " + stage + " 不支持（只认 vs / ps / cs / gs / ts / ms）");
+            // 曲面外壳 / 域出包与设备首遇现编都翻（D-KZH5：包里没有曲面着色器的款，设备上遇到就现编；外壳没有本款域表时 TessDomains 三种域都出）
+            if (Array.IndexOf(Stages, stage) < 0) throw new DshError("bad stage", "阶段 " + stage + " 不支持（只认 vs / ps / cs / gs / ts / ms / hs / ds）");
             var t = DshTables.Get(tablesDir);
             // 工作文件（翻译器的作业、机器码、SPIR-V、反射）在本线程的内存表里（XIo，dmsh_xlate/Program.cs），不落临时目录；出包（PackOut）连产物也留内存（PackFiles）
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dsh_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
@@ -96,9 +101,15 @@ namespace S2A.Dsh
             try
             {
                 if (!PackOut) foreach (var n in OutNames(key)) { try { File.Delete(Path.Combine(outDir, n)); } catch { } }   // 这次出的就是留下的（离线链部分重建先删这些键的产物）
+                long a0 = GC.GetAllocatedBytesForCurrentThread(), ap = a0;
                 var (j, c1) = c.JobFor(stage, code, ctl);
+                ap = AllocProbe.Add("JobFor", ap);
+                j["bindless_uniform_handles"] = bindlessUniformHandles;
                 c.TranslateFirst(j);
+                ap = AllocProbe.Add("TranslateFirst（含翻译器）", ap);
                 c.Finish(j, c1);
+                AllocProbe.Add("Finish 合计", ap);
+                AllocProbe.Add("整键 Compile", a0);
                 // #1429 验收：本键各次翻译里 #1414 规则保留下来的定义数（每线程计数，本线程刚翻完本键），随产物进出库缓存，dsh_batch 汇总行「ast mem order kept」读它
                 if (PackFiles != null) PackFiles[key + AstMemKept] = Ryujinx.Graphics.Shader.StructuredIr.AstMemoryOrderStats.Take().ToString(System.Globalization.CultureInfo.InvariantCulture);
                 return c.Written;
@@ -106,9 +117,25 @@ namespace S2A.Dsh
             finally { XIo.Mem = mem0; }
         }
 
+        /// <summary>翻译各步的托管分配（12-09 出包分堆档大对象堆 OOM 定位：每键托管分配 p50 32 MB、最大 651 MB，要知道是哪一步分的）。
+        ///   按步累计「本线程分配字节」的总和 / 单次最大 / 次数；Report 给出包汇总行。只读计数，不改翻译</summary>
+        internal static class AllocProbe
+        {
+            static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long[]> s_b = new(StringComparer.Ordinal);
+            /// <summary>记一步：从 a0 到此刻本线程分配的字节；返回此刻读数（下一步的起点）</summary>
+            public static long Add(string step, long a0)
+            {
+                long now = GC.GetAllocatedBytesForCurrentThread(), d = now - a0; var b = s_b.GetOrAdd(step, _ => new long[3]);
+                System.Threading.Interlocked.Add(ref b[0], d); System.Threading.Interlocked.Increment(ref b[2]);
+                for (long m = System.Threading.Volatile.Read(ref b[1]); d > m && System.Threading.Interlocked.CompareExchange(ref b[1], d, m) != m; m = System.Threading.Volatile.Read(ref b[1])) { }
+                return now;
+            }
+            public static string Report() => string.Join("；", s_b.OrderByDescending(x => x.Value[0]).Select(x => $"{x.Key} 合计 {x.Value[0] >> 20} MB / 单次最大 {x.Value[1] >> 20} MB / {x.Value[2]} 次"));
+        }
+
         public static IEnumerable<string> OutNames(string key)
         {
-            foreach (var s in new[] { "_b", "_bg0", "_bg1", "_bg2", "_bg3", "_bg4", "_bgv", "_bgs0", "_bgs1", "_bgs2", "_bgs3", "_bgs4", "_bgc" })
+            foreach (var s in new[] { "_b", "_b_t0", "_b_t1", "_b_t2", "_bg0", "_bg1", "_bg2", "_bg3", "_bg4", "_bgv", "_bgs0", "_bgs1", "_bgs2", "_bgs3", "_bgs4", "_bgc" })   // _b_t<域>：曲面外壳的其余域（TessFinish）
                 foreach (var e in new[] { ".metal", ".json" }) yield return key + s + e;
         }
 
@@ -127,14 +154,18 @@ namespace S2A.Dsh
             var main = XlateMain();
             ThreadCapture.Begin();
             int rc; string err;
+            long a0 = GC.GetAllocatedBytesForCurrentThread();
             try { rc = main(new[] { jobPath, outDir }); }
-            finally { ThreadCapture.End(out _, out err); }
+            finally { ThreadCapture.End(out _, out err); AllocProbe.Add("翻译器", a0); }
             return (rc, err);
         }
 
         internal sealed class Ctx
         {
             public string Key, Out, W; public ISpvCross Xc; public DshTables T;
+            // 出库目标档案的 shaderStorageImageReadWithoutFormat（job imgload_raw）：false = 最低档案，只读非缓冲图像声明具体格式，
+            //   在任何设备上都是合法 SPIR-V；真档案有这能力才写 true 声明 Unknown（dmsh_xlate Accessor 答问，#1774 ②）
+            public bool ImageLoadRaw;
             public readonly List<string> Written = new();
             string Spv => Path.Combine(W, Key + ".spv");
 
@@ -157,7 +188,7 @@ namespace S2A.Dsh
                 }
                 string cp = Path.Combine(W, Key + ".bin"); XIo.WriteAllBytes(cp, code);
                 var tf = stage == "vs" ? TfLayout(Key, ctl) : null;
-                var j = new JsonObject { ["key"] = Key, ["stage"] = stage, ["code"] = cp, ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1) };
+                var j = new JsonObject { ["key"] = Key, ["stage"] = stage, ["code"] = cp, ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1), ["imgload_raw"] = ImageLoadRaw };
                 if (tf != null) j["tf"] = TfJson(tf);
                 if (stage == "gs" && TfLayout(Key, ctl) is { } gtf) j["gs_tf"] = TfJson(gtf);   // 几何着色器的变换反馈由宿主按输出记录写（同 dmsh_build.py tf_entries → geometry_finish geo_tf，审计 P2-40）
                 // S2Arm 曲面细分：域着色器的模式在控制段 +0x738 / +0x73c / +0x744（GL 枚举，TessCtl.Nvn1）；外壳没有自己的模式，取本款第一种域的，其余域在 TessFinish 里重翻
@@ -199,9 +230,16 @@ namespace S2A.Dsh
                 if (stage is "ts" or "ms") return MeshJob(stage, code, ctl, ilen, c1);
                 code = Sl(code, 0, (int)ilen);
                 string cp = Path.Combine(W, Key + ".bin"); XIo.WriteAllBytes(cp, code);
-                var j = new JsonObject { ["key"] = Key, ["stage"] = stage, ["code"] = cp, ["arch"] = "sm86", ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1) };
+                var j = new JsonObject { ["key"] = Key, ["stage"] = stage, ["code"] = cp, ["arch"] = "sm86", ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1), ["imgload_raw"] = ImageLoadRaw };
+                if (stage == "cs") j["tensor_mma_count"] = DshTensor.Count(code);
                 // 计算阶段的驱动常量在 c[0] 里按程序排（推送常量字数 +0xa9，uniform / storage / 纹理项数 +0xb1..+0xb3，分离纹理 / 分离采样器项数 +0xb4 / +0xb5（图像在它们之后，上游参考实现（MIT）67f1d0055），大小 +0xba），翻译器按它映射（InstEmitAmpere.cs AMapC0）
-                if (stage == "cs") j["nvn2_cs"] = new JsonArray(ctl[0xb1], ctl[0xb2], ctl[0xb3], BitConverter.ToUInt16(ctl, 0xba), ctl[0xa9] * 4, ctl[0xb4], ctl[0xb5]);
+                //   推常量块 1（+0xaa 字数，排在推常量块 0 之后、uniform 项之前）：游戏推进来的 {地址, 大小} 存储缓冲项或 8 字节句柄，翻译器映射到推常量槽 1 = c[25]（上游参考实现（MIT）nvn2_cs[7]）。
+                //   不给它时，一款 Switch 2 游戏的计算着色器（+0xb2 = 0、+0xaa = 4 × 1..7）把这些项读进了 uniform / 句柄表的位置，存储缓冲解不出槽、整支不载
+                if (stage == "cs") j["nvn2_cs"] = new JsonArray(ctl[0xb1], ctl[0xb2], ctl[0xb3], BitConverter.ToUInt16(ctl, 0xba), ctl[0xa9] * 4, ctl[0xb4], ctl[0xb5], ctl[0xaa] * 4);
+                // 早期深度（NVN2）：像素着色器控制段 +0x5b（NVN1 在 +0x718，见上）。原先 NVN2 不读，Switch 2 款里该先测深度再着色的像素着色器（先写内存、后测深度）全部晚测，
+                //   被遮挡的像素也整片着色。搬 nxnative a888e668（MIT）：NVN2 驱动按单字节读 +0x58..+0x62 的片元标志，+0x5b 即早测；对方读数（一款第三方 Switch 2 游戏，M4 Pro）GPU 19.0 → 16.6 ms、
+                //   p95 64 → 26 ms；040074A01BF12000 的 13546 支像素着色器里 2855 支、0400486024DEC000 的 22352 支里 746 支带它。自己写深度的（SPH 字 19 位 1，OmapDepth）不提前：先测的深度不是它算出的那个
+                if (stage == "ps" && ctl.Length > 0x5b && ctl[0x5b] != 0 && !(code.Length >= 0x50 && (BitConverter.ToUInt32(code, 19 * 4) & 2) != 0)) j["early_z"] = true;
                 if (stage == "ds") j["tess_mode"] = (long)Nvn2.TessMode(ctl);
                 if (stage == "hs") j["tess_mode"] = T.TessModes.Count > 0 ? (long)T.TessModes.First().Value : 1L;
                 j["debug"] = stage is "gs" or "cs"; j["reduced"] = true;
@@ -234,10 +272,11 @@ namespace S2A.Dsh
                 var code = Sl(area, 0x80, (int)ilen);
                 // 不支持的明确报红（接口约定 9）：自有共享内存会压在阶段内存上、控制段不给它的大小；阶段内存超 Metal 线程组内存；线程数为 0
                 if (MeshStage.OwnShared(code)) throw new DshError("mesh stage failed", stage + ": 指令里有自己的共享内存访问（LDS / STS / ATOMS），会压在阶段内存上");
-                if (size > MeshStage.METAL_MAX_SHARED) throw new DshError("mesh stage failed", $"{stage}: 阶段内存 {size} 字节超 Metal 线程组内存 {MeshStage.METAL_MAX_SHARED}");
+                // 载荷超 16 KB 的网格（MeshStage.Relay）：阶段内存整段在设备中转缓冲里，不受线程组内存限
+                if (size > MeshStage.METAL_MAX_SHARED && !(stage == "ms" && MeshStage.Relay(mi))) throw new DshError("mesh stage failed", $"{stage}: 阶段内存 {size} 字节超 Metal 线程组内存 {MeshStage.METAL_MAX_SHARED}");
                 if (mi.Threads == 0 || mi.Threads > 1024) throw new DshError("mesh stage failed", $"{stage}: 控制段 +0x58 每组线程数 {mi.Threads}");
                 string cp = Path.Combine(W, Key + ".bin"); XIo.WriteAllBytes(cp, code);
-                var j = new JsonObject { ["key"] = Key, ["stage"] = "cs", ["code"] = cp, ["arch"] = "sm86", ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1) };
+                var j = new JsonObject { ["key"] = Key, ["stage"] = "cs", ["code"] = cp, ["arch"] = "sm86", ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(), ["c1"] = Convert.ToHexStringLower(c1), ["imgload_raw"] = ImageLoadRaw };
                 j["stage_memory"] = new JsonArray(lay.Select(v => (JsonNode)JsonValue.Create((long)v)).ToArray());
                 j["local"] = new JsonArray(JsonValue.Create((long)mi.Threads), JsonValue.Create(1L), JsonValue.Create(1L));
                 j["shared"] = JsonValue.Create((long)size);
@@ -255,7 +294,11 @@ namespace S2A.Dsh
                 uint a_sph = U(ctl, 0x748), a_len = U(ctl, 0x74c), b_sph = U(ctl, 0x754), b_len = U(ctl, 0x758);
                 if (a_sph == 0 && a_len == 0 && b_sph == 0 && b_len == 0) return null;
                 uint bw0 = 0x80 <= b_sph && b_sph <= code.Length - 0x50 ? U(code, (int)b_sph) : 0;
-                if (a_sph != 0x30 || b_sph != U(ctl, 0x700) + 0x30 || (bw0 & 0x1f) != 1 || ((bw0 >> 10) & 0xf) != 1 || (a_len - 0x50) % 32 != 0 || (b_len - 0x50) % 32 != 0 || (long)b_sph + b_len > code.Length)
+                // 控制段 +0x700 = 本程序内嵌常量（c1）起点：没有常量时 B 的 0x30 前缀紧跟着它；有常量时常量夹在 A 与 B 之间，B 往后挪常量那么长，
+                //   A、B 两段读的 c[1] 都落在这段里（12-02 D-8H5R / D-BP8D：补料 164 支这种形状，夹层都是 0x100 字节，A / B 读 c[1] 1965 处全在夹层内、全读到非零；
+                //   37 支没有夹层的读 c[1] 0 处）。原先只认没有夹层的，夹层那种整支报「without a VertexB part」翻不了
+                uint c1o = U(ctl, 0x700); long c1n = (long)b_sph - 0x30 - c1o;
+                if (a_sph != 0x30 || c1n < 0 || (c1n > 0 && c1o < a_sph + a_len) || (bw0 & 0x1f) != 1 || ((bw0 >> 10) & 0xf) != 1 || (a_len - 0x50) % 32 != 0 || (b_len - 0x50) % 32 != 0 || (long)b_sph + b_len > code.Length)
                     throw new DshError("bad record", $"vertex shader of shader type 0 without a VertexB part in the expected place (control +0x748 0x{a_sph:x} 0x{a_len:x} 0x{b_sph:x} 0x{b_len:x})");
                 var sa = new uint[20]; var sb = new uint[20];
                 for (int i = 0; i < 20; i++) { sa[i] = U(code, (int)a_sph + 4 * i); sb[i] = U(code, (int)b_sph + 4 * i); }
@@ -276,7 +319,7 @@ namespace S2A.Dsh
                 ms.Write(code, 0, 0x30);
                 foreach (var x in sph) ms.Write(BitConverter.GetBytes(x));
                 ms.Write(a); ms.Write(b);
-                return (ms.ToArray(), Sl(code, (int)(b_sph + b_len), code.Length));
+                return (ms.ToArray(), c1n > 0 ? Sl(code, (int)c1o, (int)(c1o + c1n)) : Sl(code, (int)(b_sph + b_len), code.Length));   // 有夹层：c1 = 夹层；没有：照旧取 B 之后
             }
             static uint U(byte[] d, int o) => BitConverter.ToUInt32(d, o);
 
@@ -346,12 +389,22 @@ namespace S2A.Dsh
             // 直连三条链交 SPIRV-Cross 都过这里（顶点 / 片元 / 计算 / 几何）与下面的 TessMsl（曲面）：先加固（NxgalSpvCross.Harden，#1204 T1），同通用路径 xc_shader1
             string Msl(string spvPath, string status = "MSL failed", string resKey = null)   // resKey：资源表取别的键的（直通几何只算副作用的核 .side.spv 与本键同一份存储缓冲表）
             {
+                long a0 = GC.GetAllocatedBytesForCurrentThread();
                 var s = Xc.Msl(NxgalSpvCross.Harden(XIo.ReadAllBytes(spvPath)), out var e);
+                a0 = AllocProbe.Add("SPIRV-Cross", a0);
                 if (s == null) throw new DshError(status, Sl(e ?? "", 0, 160));
                 s = GatherOffsets(s);   // 四偏移 gather 拆成四次常量偏移（见 GatherOffsets）
+                a0 = AllocProbe.Add("MSL 改写·GatherOffsets", a0);
                 s = PoolArrays(s);   // 追不到槽的句柄读宿主的池表（见 PoolArrays）
+                a0 = AllocProbe.Add("MSL 改写·PoolArrays", a0);
+                s = MulExtended(s);   // 标量宽乘法离开 optnone 模板（见 MulExtended）
+                a0 = AllocProbe.Add("MSL 改写·MulExtended", a0);
+                s = WideLoads(s);   // 同一只读存储缓冲的相邻字一次读（见 WideLoads）
+                a0 = AllocProbe.Add("MSL 改写·WideLoads", a0);
                 string resPath = Path.Combine(Path.GetDirectoryName(spvPath) ?? "", (resKey ?? Path.GetFileNameWithoutExtension(spvPath)) + ".res.json");
-                return XIo.Exists(resPath) ? PoolNoInline(s, JsonNode.Parse(XIo.ReadAllText(resPath)) as JsonObject) : s;
+                var r = XIo.Exists(resPath) ? PoolNoInline(s, JsonNode.Parse(XIo.ReadAllText(resPath)) as JsonObject) : s;
+                AllocProbe.Add("MSL 改写·PoolNoInline", a0);
+                return r;
             }
 
             void Save(string name, string text)
@@ -369,7 +422,7 @@ namespace S2A.Dsh
             // ---- finish ----
             public void Finish(JsonObject j, byte[] c1)
             {
-                string stage = (string)j["stage"];
+                string stage = (string)j["stage"]; long ap = GC.GetAllocatedBytesForCurrentThread();
                 if (j["mesh_stage"] is JsonObject mo) { MeshFinish(j, c1, MeshInfo.FromJson(mo)); return; }
                 if (stage == "hs" || stage == "ds") { TessFinish(j, c1); return; }
                 if (stage == "gs")
@@ -387,7 +440,9 @@ namespace S2A.Dsh
                     catch (Exception e) when (e is ArgumentException || e is FormatException || e is InvalidOperationException) { throw new DshError("geometry failed", Sl(e.Message, 0, 160)); }
                 }
                 if (stage == "vs") SpvSingleLane(Spv);
+                ap = AllocProbe.Add("收尾·SpvSingleLane", ap);
                 string src = Msl(Spv);
+                ap = AllocProbe.Add("收尾·Msl 合计", ap);
                 if (stage == "vs")
                 {
                     var extra = new PyDict();
@@ -402,17 +457,35 @@ namespace S2A.Dsh
                     }
                 }
                 src = Precise(src);
+                ap = AllocProbe.Add("收尾·Precise（含顶点整数输入重翻）", ap);
+                int tensorMma = stage == "cs" ? j["tensor_mma_count"]?.GetValue<int>() ?? 0 : 0;
+                if (tensorMma > 0)
+                {
+                    long threads = j["local"] is JsonArray tl && tl.Count == 3 ? tl.Aggregate(1L, (n, v) => n * v.GetValue<long>()) : 0;
+                    if (threads <= 0 || threads > 1024 || threads % 32 != 0) tensorMma = -1;
+                }
+                if (tensorMma > 0) src = DshTensor.Lower(src);
                 uint spill = 0;   // 共享内存超过 32 KB 的计算核：最大的数组挪到设备缓冲（同 dmsh_build.py spill_fix，在 fs_lb 之前）
                 if (stage == "cs") (src, spill) = NxgalSpvCross.SpillFix(src, SPILL_SLOT);
+                ap = AllocProbe.Add("收尾·Tensor/SpillFix", ap);
+                if (stage == "ps" && j["atlas_mask_gradient_samples"] is JsonValue maskCount && maskCount.TryGetValue<int>(out int count))
+                    src = AtlasMaskGradients(src, count);
                 if (stage == "ps") src = FsUvx(src);   // 宽屏 16:9 采样换算，在整数输出入口复制 main0 之前（同 dmsh_build.py）
+                ap = AllocProbe.Add("收尾·AtlasMask/FsUvx", ap);
                 if (stage == "ps" || stage == "cs") src = FsLb(src);   // #800 采样器偏置进主体，在整数输出入口复制前
+                ap = AllocProbe.Add("收尾·FsLb", ap);
                 var first = new List<(string Name, long Word, long Value)>();
                 if (stage == "cs") (src, first) = FirstStore(src, j["local"] as JsonArray);   // 只有第一个调用做的存储挪给宿主（见 FirstStore）
+                if (stage == "cs") src = MaxThreads(src, j["local"] as JsonArray);   // 线程组大的计算核声明线程数上限（见 MaxThreads）
+                ap = AllocProbe.Add("收尾·FirstStore/MaxThreads", ap);
                 string colorAnalysis = src;
                 if (stage == "ps") src = NxgalSpvCross.ColorRound(src);
+                ap = AllocProbe.Add("收尾·ColorRound", ap);
                 var pad = new List<object>();
                 if (stage == "vs") src = VsLayer(VsInit(src));
+                ap = AllocProbe.Add("收尾·VsLayer/VsInit", ap);
                 if (stage == "vs" && T.Pairs.TryGetValue(Key, out var ps) && ps.Count > 0) { var (s2, miss) = VsPadCore(Out, ps, src, T.PsInputs); src = s2; foreach (var x in miss) pad.Add(x); }
+                ap = AllocProbe.Add("收尾·VsPadCore", ap);
                 string full = src, plain = null; PyDict lay = null;   // plain：不带层入口 / 整数输出入口的那份（出包成批合编时带不上就退回它，dmsh_build.py unity_flush）
                 if (stage == "vs")
                 {
@@ -424,17 +497,24 @@ namespace S2A.Dsh
                     (full, lay) = VsLayerEntry(full);
                     full = VsPush(full);
                 }
+                ap = AllocProbe.Add("收尾·VsDepth/GeoCapture/VsTf/VsPush/VsLayerEntry", ap);
                 // 片元：Alpha 测试与多重采样关的可选函数常量（FsAlphaMs，族 34 / 37）进库里的主入口；src 不带它（反射、可读瓦片 _bf、输出类型 _ft 照旧读 src）
-                string srcx = stage == "ps" ? FsAlphaMs(src) : src;
+                string srcx = stage == "ps" ? FsFout(FsAlphaMs(src)) : src;
                 if (stage == "ps") full = srcx;
-                var (fu, uMask) = stage == "ps" ? FsUint(srcx, colorAnalysis) : (null, 0u);
+                bool fout = srcx.Contains(FOUT_MARK, StringComparison.Ordinal);   // 输出类型由常量选（FsFout）：不再另出整数输出入口 main0_u / 输出类型变体 _ft
+                var (fu, uMask) = stage == "ps" && !fout ? FsUint(srcx, colorAnalysis) : (null, 0u);
                 if (fu != null) { plain = srcx; full = fu; }
+                ap = AllocProbe.Add("收尾·FsFout/FsAlphaMs/FsUint", ap);
                 var res = JsonNode.Parse(XIo.ReadAllText(Path.Combine(W, Key + ".res.json"))).AsObject();
                 full = DshFlat.GiantFix(full).Item1;   // 巨型着色器的尾部阶梯压平（同 dmsh_build.py giant_fix）
+                if (stage == "ps" || stage == "cs") full = FsSe(full);   // 采样模拟由常量开关并进主入口（FsSe）：出包不再另编 _se 变体库，宿主特化 main0 即得
+                ap = AllocProbe.Add("收尾·res 读 + GiantFix", ap);
                 Save(Key + "_b.metal", full);
-                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", stage == "ps" || stage == "cs" ? FsSe(DshFlat.GiantFix(plain).Item1) : DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                ap = AllocProbe.Add("收尾·Save _b / plain", ap);
                 var entry = Search(@"(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(", src);
                 var dr = DrvReads(src);
+                ap = AllocProbe.Add("收尾·Search/DrvReads", ap);
                 var notes = new List<object>(); foreach (var n in res["notes"].AsArray()) notes.Add((string)n);
                 if (j["no_facts"] != null) notes.Add("not in the answer table, queries use defaults");
                 if ((stage == "ps" || stage == "cs") && HelperSamples(src)) notes.Add("sampler LOD bias / reduction not applied: a sample outside main0 (helper function)");
@@ -445,10 +525,14 @@ namespace S2A.Dsh
                 if (lay != null) { refl["entry_layer"] = "main0_l"; refl["entry_layer_z"] = "main0_lz"; refl["layer_from"] = lay; }
                 if (fu != null) { refl["entry_u"] = "main0_u"; refl["u_mask"] = (long)uMask; }
                 refl["threadgroup_size"] = j["local"]?.DeepClone();
+                if (stage == "cs") { refl["tensor_mma_abi"] = tensorMma >= 0 ? 1L : 0L; refl["tensor_mma_count"] = (long)tensorMma; }
                 if (spill != 0) { refl["spill"] = (long)spill; refl["spill_slot"] = (long)SPILL_SLOT; }
                 refl["c1"] = Convert.ToHexStringLower(c1); refl["notes"] = notes; refl["drv_reads"] = dr; refl["drv_unfillable"] = Unfillable(dr);
                 var binds = Reflect(stage, src, res);
                 refl["bindings"] = binds;
+                ap = AllocProbe.Add("收尾·Reflect", ap);
+                if (stage == "ps") refl["tex_color_only"] = DshTaint.ColorOnlyTex(colorAnalysis, JsonNode.Parse(Dumps(binds)).AsArray()).Cast<object>().ToList();   // 采样结果只进颜色 RGB 的贴图槽（Taint.cs；宿主只画深度的遍里读本遍深度不拷）
+                ap = AllocProbe.Add("收尾·ColorOnlyTex", ap);
                 if (first.Count > 0)   // 宿主在派发前按序写这些字（上游参考实现（MIT）反射 first_store：reg = 存储缓冲槽，即该成员 sbuf 绑定的 index）
                     refl["first_store"] = first.Select(f => (object)new PyDict { ["reg"] = binds.OfType<PyDict>().FirstOrDefault(b => (string)b["msl_name"] == f.Name && (string)b["kind"] == "sbuf")?["index"]
                         ?? throw new DshError("reflection failed", "first-invocation store to " + f.Name + ", which is no storage buffer binding"), ["word"] = f.Word, ["value"] = f.Value }).ToList();
@@ -467,11 +551,15 @@ namespace S2A.Dsh
                     refl["pos_ubo"] = pu;
                 }
                 if (stage == "ps" && res["uses_frag_coord"] is JsonNode ufc && (bool)ufc) refl["frag_coord"] = true;   // 宽屏：读片元坐标（同 dmsh_build.py，宿主按它写 render_scale[0]）
+                if (stage == "ps" && FragZ(src)) refl["frag_z"] = true;   // 读片元深度 gl_FragCoord.z（分量级，frag_coord 连只读 .xy 也算）：宿主据此给「拿它和深度贴图比」的绘制补 Apple GPU 的 1 ULP 差（nvn_mtl.m draw_pass_state）
                 if (res["cbuf_use"] is JsonNode cu) refl["cbuf_use"] = (string)cu;   // 宽屏：每个常量寄存器读哪些 vec4（同 dmsh_build.py，宿主交给 s2a_widen_shader）
                 foreach (var field in ScaleMetadata(res)) refl[field.Key] = field.Value;
                 SaveJson(Key + "_b.json", refl);
+                ap = AllocProbe.Add("收尾·反射其余 + SaveJson", ap);
                 if (PackOut && stage == "vs") VinFinish(full);   // 同 dmsh_build.py finish：vin_finish(key, open(msl).read(), refl)，msl 此时 = 写出的 _b.metal（全部入口、压平后）
-                if (PackOut && stage == "ps") { FtFinish(src, refl); BfFinish(src, refl); }   // 同 fetch_finish(key, src, refl)：src = color_round 之后、未接 main0_u（fs_uint 只出 fu，不改 src）
+                ap = AllocProbe.Add("收尾·VinFinish", ap);
+                if (PackOut && stage == "ps") { if (!fout) FtFinish(src, refl); BfFinish(src, refl); }   // 同 fetch_finish(key, src, refl)：src = color_round 之后、未接 main0_u（fs_uint 只出 fu，不改 src）
+                AllocProbe.Add("收尾·FtFinish/BfFinish", ap);
             }
 
             // ---- 任务 / 网格（上游参考实现（MIT） dmsh_build.py finish 1d4b8e82b，MIT）：计算核 MSL 包成对象 / 网格函数（MeshStage.ToStage）；反射字段按接口约定 6 ----
@@ -489,6 +577,12 @@ namespace S2A.Dsh
                     ["entry"] = "main0", ["msl_entry_kind"] = kind == "ts" ? "object" : "mesh" };
                 if (kind == "ms") refl["entry_z"] = "main0_z";
                 refl["mesh_threads"] = (long)mi.Threads; refl["mesh_payload"] = (long)mi.Payload;
+                if (MeshStage.Relay(mi))   // 载荷走设备中转（MeshStage.Relay）：宿主按这几个数分配、绑中转缓冲（nvn_geometry.inc mtk_encode）
+                {
+                    var (pw, sw) = MeshStage.RelayWords(mi);
+                    refl["mesh_relay"] = (long)MeshStage.RELAY_SLOT; refl["mesh_relay_payload_words"] = (long)pw;
+                    if (kind == "ms") refl["mesh_relay_slice_words"] = (long)sw;   // 每个任务组的片数 = 任务线程数（mesh_threads），宿主写进中转头
+                }
                 if (kind == "ms") { refl["mesh_task"] = mi.Task; refl["max_vertices"] = (long)mi.MaxV; refl["max_primitives"] = (long)mi.MaxP; }
                 refl["threadgroup_size"] = j["local"]?.DeepClone();
                 refl["c1"] = Convert.ToHexStringLower(c1); refl["notes"] = notes; refl["drv_reads"] = dr; refl["drv_unfillable"] = Unfillable(dr, kind);
@@ -541,22 +635,36 @@ namespace S2A.Dsh
             //   json 的 tess 写各域的库名、记录标志（gal_internal.h GAL_REC_*）与输出控制点数
             static readonly Dictionary<int, string> TESS_DOM = new() { [0] = "isolines", [1] = "triangles", [2] = "quads" };
             const uint TESS_BASE = 20;   // 曲面接口缓冲的第一个 Metal 槽（同 dmsh_build.py TESS_BASE）
+            // 外壳要出的各域 →（域, 模式字, 是否本款扫到）。本款域着色器扫到的域按扫到的模式字在前（第一种进 <键>_b，同原先）；没扫到的域也补上：运行时才配上的域着色器
+            //   （romfs 晚装、设备上现编）用到它时包里就有核（诊断 18 款「hull shader … has no isolines-domain kernel (variants: triangles)」，那组曲面绘制整笔跳过）。
+            //   补的域取外壳自己的模式字、换掉低 2 位的域（外壳翻译里只有域改变曲面因子的布局，分区 / 绕序 / 点模式运行时由域着色器交给固定核）。域着色器只出它自己那一个域
+            internal static List<(int Dom, uint Mode, bool Seen)> TessDomains(string stage, long mode, IReadOnlyDictionary<int, uint> seen)
+            {
+                var r = new List<(int, uint, bool)>();
+                if (stage != "hs") { r.Add(((int)(mode & 3), (uint)mode, true)); return r; }
+                if (seen.Count > 0) foreach (var kv in seen) r.Add((kv.Key, kv.Value, true));
+                else r.Add(((int)(mode & 3), (uint)mode, true));
+                for (int d = 0; d < 3; d++) if (!r.Any(x => x.Item1 == d)) r.Add((d, (uint)((mode & ~3L) | (long)d), false));
+                return r;
+            }
             void TessFinish(JsonObject j, byte[] c1)
             {
                 string stage = (string)j["stage"]; long mode = (long)j["tess_mode"];
-                var doms = stage == "hs" && T.TessModes.Count > 0 ? T.TessModes.Keys.ToList() : new List<int> { (int)(mode & 3) };
                 var variants = new PyDict(); string first = null;
-                foreach (int d in doms)
+                foreach (var (d, dmode, seen) in TessDomains(stage, mode, T.TessModes))
                 {
                     string lk = Key + (first == null ? "_b" : "_b_t" + d), spv = Spv;
                     if (stage == "hs" && first != null)   // 同一外壳按这一域的模式再翻一次
                     {
-                        var jj = (JsonObject)j.DeepClone(); jj["key"] = Key + "_t" + d; jj["tess_mode"] = (long)T.TessModes[d];
+                        var jj = (JsonObject)j.DeepClone(); jj["key"] = Key + "_t" + d; jj["tess_mode"] = (long)dmode;
                         var (rc, err) = RunXlate(WriteJobs(new[] { jj }, "job_t_" + Key + "_" + d + ".json"), W); spv = Path.Combine(W, Key + "_t" + d + ".spv");
-                        if (rc != 0 || !XIo.Exists(spv)) throw new DshError("translation failed", Sl($"hull shader for {TESS_DOM.GetValueOrDefault(d, d.ToString())}: " + err.Trim(), 0, 160));
+                        if (rc != 0 || !XIo.Exists(spv)) {
+                            if (!seen) continue;   // 补出的域翻不出来：只是少这一域，本款扫到的域照旧（原先没有它）
+                            throw new DshError("translation failed", Sl($"hull shader for {TESS_DOM.GetValueOrDefault(d, d.ToString())}: " + err.Trim(), 0, 160));
+                        }
                     }
-                    var (src, flags, ocp) = NxgalSpvCross.TessMsl(NxgalSpvCross.Harden(XIo.ReadAllBytes(spv)), 0, TESS_BASE);
-                    src = Precise(PoolArrays(GatherOffsets(src))); Save(lk + ".metal", src);
+                    var (src, flags, ocp) = NxgalSpvCross.TessMsl(NxgalSpvCross.Harden(XIo.ReadAllBytes(spv)), 0, TESS_BASE, Xc is IMsl30Target { UseMsl30: true });
+                    src = Precise(WideLoads(MulExtended(PoolArrays(GatherOffsets(src))))); Save(lk + ".metal", src);
                     variants[TESS_DOM.GetValueOrDefault(d, d.ToString())] = new PyDict { ["library"] = lk, ["flags"] = (long)flags, ["output_control_points"] = (long)ocp };
                     first ??= src;
                 }
@@ -710,6 +818,17 @@ namespace S2A.Dsh
         const string FirstStoreOne = @"(?:\(\*\w+\.(?<n>\w+)\)\._m0\[(?<w>\d+)\] = (?<v>\d+u|uint\(\w+\));"
             + @"|uint (?<i>\w+) = uint\((?<w>\d+)\);\s*if \(\k<i> < \w+\)\s*\{\s*\(\*\w+\.(?<n>\w+)\)\._m0\[min\(\k<i>, \w+\)\] = (?<v>\d+u|uint\(\w+\));\s*\})";
         static readonly Regex s_firstOne = R(FirstStoreOne);
+        // #2118（11-23，玩家在 M1 Pro 实测）：SPIRV-Cross 出的计算核不带线程数上限，Metal 编译器按寄存器压力自定管线上限——游戏要 1024×1×1 的实例剔除核
+        //   管线只给 640，宿主照样按 1024 派发（未定义行为），剔除结果不对、场景物件不显示；核前加 [[max_total_threads_per_threadgroup(1024)]] 后上限 1024、物件恢复。
+        //   线程组 > 256 的核按本地尺寸声明（≤ 256 的不改源码：库键不动）；属性单独一行，「kernel void main0(」行首不变（Outline.Entry 按行首认入口）
+        internal static string MaxThreads(string msl, JsonArray local)
+        {
+            long n = local is { Count: 3 } ? local.Aggregate(1L, (a, v) => a * v.GetValue<long>()) : 0;
+            if (n <= 256 || n > 1024) return msl;
+            int at = msl.StartsWith("kernel void main0(", StringComparison.Ordinal) ? 0 : msl.IndexOf("\nkernel void main0(", StringComparison.Ordinal) + 1;
+            if (at <= 0 && !msl.StartsWith("kernel void main0(", StringComparison.Ordinal)) return msl;
+            return msl.Insert(at, $"[[max_total_threads_per_threadgroup({n})]]\n");
+        }
         internal static (string Src, List<(string Name, long Word, long Value)> Stores) FirstStore(string msl, JsonArray local)
         {
             var none = (msl, new List<(string, long, long)>());
@@ -762,19 +881,114 @@ namespace S2A.Dsh
         internal const int POOL_MIN = 33;    // 至少这么长的数组是池：翻译器（Program.cs）把回退数组按池长出（纹理 2^20、采样器 2^12），贴图缓冲 / 图像与统一缓冲句柄数组仍是 32 项
         internal const int POOL_HEAD = 16;   // = nvn_refl.h DMSH_POOL_HEAD：池表头 = 上界 n（uint）、4 字节空、已读位图的 GPU 地址（ulong）；元素 0 从这里起，每项 8 字节资源号
         internal const string POOL_MARK = "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)\n{\n"
-            + "    device atomic_uint* w = reinterpret_cast<device atomic_uint*>(p->seen) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
-            + "    if (!(atomic_load_explicit(w, memory_order_relaxed) & b)) atomic_fetch_or_explicit(w, b, memory_order_relaxed);\n    return i;\n}\n\n";
+            + "    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);\n    uint b = 1u << (i & 31u);\n"
+            + "    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n    return i;\n}\n\n";
         static readonly Regex s_poolArr = new(@"^(\s*)array<(.+), (\d+)> (\w+) \[\[\s*id\(", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolMember = new(@"^(\s*)(.+?)\s+(\w+)\s*\[\[\s*id\((\d+)\)\s*((?:,[^\]]*)?)\]\];", RegexOptions.Multiline | RegexOptions.CultureInvariant);
         static readonly Regex s_poolOwnSide = new(@"\bdiscard_fragment\b|\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*stencil\s*\]\]|\.write\(|\batomic_\w+_explicit\b|^\s*device\s", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+        /// <summary>存储缓冲逐字读合并（照 nxnative dm/gfx/tools/dmsh_wide.py，MIT；改成适配本链加固后的写法）。
+        /// Ampere 一次读 64 / 128 位存储缓冲（LDG.E.64 / .128），翻译器拆成 32 位逐字读，SPIRV-Cross 再给每个字各写一个下标，加固（gal_spvx.c spv_bounds，#1204 T1）
+        /// 又给每个字各钳一次末项：
+        ///     uint _1613 = uint(int(uint(_77 + 220) >> uint(2)));
+        ///     float _103 = as_type&lt;float&gt;((*spvDescriptorSet0.vp_s2)._m0[min(_1613, _1580)]);
+        /// Metal 的前端认不出这些字是相邻的，每个字一次读、各带一套地址运算。Switch 2 的着色器大量这样读（随机抽 120 个批库：设备读 75% 是同一基址上的连续字）。
+        /// 这里把同一只读（const device）缓冲、同一根值、字节偏移 k, k+4, …（一段直线代码里、末项表达式相同）的相邻字改成一次 packed_uint2/3/4 读：
+        ///     uint wb = min(i0, max(L, N-1) - (N-1)); packed_uintN w = *(const device packed_uintN*)&amp;buf._m0[wb];   第 k 个字 = w[min(i_k, L) - wb]
+        /// 不越界时一次读 N 个字，各字的值与改前逐位相同（(x + 4k) >> 2 = (x >> 2) + k）。越界时整块往回挪到缓冲末尾，各字仍按原逐字钳位 min(i_k, L) 取同一个字
+        /// （11-14 改：原先越界时直接取第 k 个分量，和逐字钳位不是同一个字，游戏读到的值变了）。
+        /// 缓冲不足 N 个字（L &lt; N-1）时从 0 起读 N 个字，会读出绑定范围最多 N-1 个字（仍在游戏的内存池里）；N 个字以内的存储缓冲没见过。
+        /// 不用「越界就逐字照原样」的三目写法：M5 Max 上微基准（2^20 线程 × 64 次循环 × 20 个字）改前 0.71 ms，三目写法 1.50 ms（反而慢一倍），本写法 0.34 ms（2.1 倍）、
+        /// 结果与改前逐位相同（不越界时）。
+        /// 一串从根值的 16 字节边界开始、最多 4 个字（同原来的宽读），最低的字要最先读；碰到可能写内存或改值的行（下标 / 指针存储、原子、屏障、图像写、给已有变量赋值）、
+        /// 花括号就断开，所以别的绑定对同一内存的写、或根值的改变，不会落在一串字中间：把后面的字提前读，读到的值相同。函数体按第 0 列的 '{' / '}' 分段，各段各自建表</summary>
+        static readonly Regex s_wAdd = R(@"^\s*int (_\w+) = (_\w+) \+ \(?(-?\d+)\)?;\s*$");
+        static readonly Regex s_wIdx = R(@"^\s*uint (_\w+) = uint\(int\(uint\((_\w+)(?: \+ \(?(-?\d+)\)?)?\) >> uint\(2\)\)\);\s*$");
+        static readonly Regex s_wLoad = R(@"\(\*spvDescriptorSet0\.([a-z]p_s\d+)\)\._m0\[min\((_\w+), ((?:[^\[\]()]|\([^()]*\))+)\)\]");
+        static readonly Regex s_wRo = new(@"^\s*const device _\w+\* ([a-z]p_s\d+) \[\[id\(\d+\)\]\];", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+        const string WOP = @"(?:[-+*/%|&^]|<<|>>)?=(?!=)";
+        static readonly Regex s_wWrite = R(@"atomic_|_barrier\(|\.write\(|\]\s*" + WOP + @"|^\s*\*|^\s*_\w+\s*" + WOP);
+        internal static string WideLoads(string msl)
+        {
+            if (!msl.Contains(" >> uint(2)", StringComparison.Ordinal) || !msl.Contains("._m0[min(", StringComparison.Ordinal)) return msl;
+            var ro = new HashSet<string>(); foreach (Match m in s_wRo.Matches(msl)) ro.Add(m.Groups[1].Value);
+            if (ro.Count == 0) return msl;
+            string[] lines = msl.Split('\n');
+            var edits = new SortedDictionary<int, List<(int S, int E, string Rep, string Decl)>>(); int n = 0;
+            var segs = new List<(int A, int B)>(); int open = -1;
+            for (int i = 0; i < lines.Length; i++) { if (lines[i] == "{") open = i; else if (lines[i] == "}" && open >= 0) { segs.Add((open, i)); open = -1; } }
+            string[] lane = { "x", "y", "z", "w" };
+            foreach (var (a, b) in segs)
+            {
+                var adds = new Dictionary<string, (string V, long K)>(); var idx = new Dictionary<string, (string V, long K)>();
+                for (int i = a; i < b; i++)
+                {
+                    var ma = s_wAdd.Match(lines[i]); if (ma.Success) { adds[ma.Groups[1].Value] = (ma.Groups[2].Value, long.Parse(ma.Groups[3].Value)); continue; }
+                    var mi = s_wIdx.Match(lines[i]); if (mi.Success) idx[mi.Groups[1].Value] = (mi.Groups[2].Value, mi.Groups[3].Success ? long.Parse(mi.Groups[3].Value) : 0);
+                }
+                var words = new Dictionary<(int Block, string Buf, string Root, string Last), SortedDictionary<long, (int Line, Match M)>>(); int block = 0;
+                var order = new List<(int, string, string, string)>();
+                for (int i = a + 1; i < b; i++)
+                {
+                    string ln = lines[i];
+                    if (ln.Contains('{') || ln.Contains('}') || s_wWrite.IsMatch(ln)) { block++; continue; }
+                    var ms = s_wLoad.Matches(ln); if (ms.Count != 1) continue;
+                    var m = ms[0]; string buf = m.Groups[1].Value, iv = m.Groups[2].Value;
+                    if (!ro.Contains(buf) || !idx.TryGetValue(iv, out var ix)) continue;
+                    string v = ix.V; long off = ix.K;
+                    for (int g = 0; g < 64 && adds.TryGetValue(v, out var ad); g++) { v = ad.V; off += ad.K; }
+                    if (off % 4 != 0) continue;
+                    var key = (block, buf, v, m.Groups[3].Value);
+                    if (!words.TryGetValue(key, out var by)) { words[key] = by = new SortedDictionary<long, (int, Match)>(); order.Add(key); }
+                    by.TryAdd(off, (i, m));
+                }
+                foreach (var key in order)
+                {
+                    var by = words[key];
+                    var bases = new SortedSet<long>(); foreach (long o in by.Keys) bases.Add(o - ((o % 16) + 16) % 16);
+                    foreach (long bs in bases)
+                    {
+                        var run = new List<(int Line, Match M)>();
+                        while (run.Count < 4 && by.TryGetValue(bs + 4 * run.Count, out var w)) run.Add(w);
+                        if (run.Count < 2 || run.Exists(w => w.Line < run[0].Line)) continue;
+                        int N = run.Count; string name = "_dmw" + n++, vec = "packed_uint" + N, i0 = run[0].M.Groups[2].Value, last = key.Item4;
+                        string bb = $"(*spvDescriptorSet0.{key.Item2})._m0";
+                        // 基址 b = min(i0, max(L, N-1) - (N-1))：不越界时 b = i0，一次读 i0..i0+N-1；越界时整块挪到缓冲末尾。
+                        //   每个字仍按原逐字钳位取值：第 w 个字 = 块里第 min(i_w, L) - b 个分量（不越界时恰是 w；越界时与原 min(i_w, L) 读到同一个字）。
+                        //   11-14 改：原先越界时直接取第 w 个分量，读到的是末尾往回第 N-1-w 个字，和逐字钳位不是同一个字——某款游戏卡在第 1390 帧（游戏线程等一个值、GPU 空闲）的头号嫌疑
+                        string decl = $"uint {name}b = min({i0}, max({last}, {N - 1}u) - {N - 1}u); {vec} {name} = *(const device {vec}*)&{bb}[{name}b];";
+                        for (int w = 0; w < N; w++)
+                        {
+                            var (li, mm) = run[w];
+                            if (!edits.TryGetValue(li, out var el)) edits[li] = el = new List<(int, int, string, string)>();
+                            el.Add((mm.Index, mm.Index + mm.Length, $"{name}[min({mm.Groups[2].Value}, {last}) - {name}b]", w == 0 ? decl : null));
+                        }
+                    }
+                }
+            }
+            if (edits.Count == 0) return msl;
+            foreach (var (li, el) in edits)
+            {
+                string ln = lines[li]; var pre = new List<string>();
+                el.Sort((x, y) => y.S.CompareTo(x.S));
+                foreach (var (s0, e0, rep, decl) in el) { ln = ln[..s0] + rep + ln[e0..]; if (decl != null) pre.Add(decl); }
+                string ind = lines[li][..(lines[li].Length - lines[li].TrimStart().Length)];
+                lines[li] = string.Concat(pre.ConvertAll(d => ind + d + "\n")) + ln;
+            }
+            return string.Join('\n', lines);
+        }
         /// <summary>Ryujinx 给追不到槽的句柄的回退数组（&lt;阶段&gt;_&lt;t|s&gt;_cb0_40000000，按句柄的纹理 / 采样器号下标，长度 = 整段编号，Program.cs）→ 指向宿主按元素类型建的池表
         /// （nvn_mtl.m pool_gpu）：struct spvPool_&lt;名&gt; { uint n; ulong seen; array&lt;元素, 1&gt; e; }，读成 (&amp;e[0])[min(下标, n)]，n = 宿主填到的最大编号。
         /// 贴图池的读还在 seen 处的位图里置这个编号的位（dm_pool_mark）：着色器读哪些编号只有 GPU 知道，宿主据此只建被读过的贴图，而不是池里全部（11-06 时之笛登记约 3.3 万、读约 300）。
-        /// 先读字再原子或：一个位只置一次，几乎每次读只多一次读。结构体只声明 1 个元素：Metal 的参数编码器会逐个走声明的数组元素（2^20 个时每个编码器 57 ms、66 MB，上游实测），
+        /// 先用普通读测位、没置才原子或：一个位只置一次，几乎每次读只多一次读。测位不用原子读（照 nxnative 04811a63，MIT）：原子读即使 relaxed 也走 GPU 共享缓存，一遍里的像素只读少数几个编号、挤在同一个位图字上排队（M6 上 1536x864 一遍每像素 16 次置位 2.60 → 0.34 ms，iPad Pro M5 上 0400486024DEC000 的颜色遍约 13.0 → 9.2 ms）；读到旧的 0 只多做一次不改值的或，位在一次提交内只会 0 → 1。结构体只声明 1 个元素：Metal 的参数编码器会逐个走声明的数组元素（2^20 个时每个编码器 57 ms、66 MB，上游实测），
         /// 元素是 8 字节资源号、经指针读到其余。参数号随后按成员次序重排（指针占 1 个、其余数组占其长度），同宿主排参数块的方式。
         /// 贴图池的置位是写内存，Metal 会把这支片元改成着色后再测深度（失去隐藏面剔除，且与预深度遍差一个 ulp 时 EQUAL 沿轮廓失败，上游实测）：置位是宿主自己加的，
         /// 不该改测试时机，所以改成早测——除非着色器自己丢弃 / 写深度 / 写样本掩码或模板 / 写内存（那时早测会错，保持晚测，只多付着色）。
         /// 改写覆盖不到的用法（整个数组当参数传）抛 DshError</summary>
+        // 名字是不是这种回退数组：贴图 / 采样器以 _cb0_40000000 收尾；图像在句柄后面还拼着格式后缀（compat ResourceManager：<前缀>_cb<槽>_<句柄>_<格式>，
+        //   格式认不出时是空串，名字以「_」收尾，如 cp_ib_cb0_40000000_；格式本身可带下划线，如 rgb10_a2）。11-22 #2051 0100AD80208A8000：8 支计算着色器的图像缓冲池
+        //   cp_ib_cb0_40000000_ / _r32ui 原先只按 _cb0_40000000 收尾判，没改成池指针，反射成没有槽号的 img，宿主「has no resolved slot number」整支拒载
+        static readonly Regex s_poolImgName = new(@"^[a-z]+_i\w*?_cb0_40000000_[a-z0-9_]*$", RegexOptions.CultureInvariant);
+        internal static bool IsPoolName(string name) => name.EndsWith("_cb0_40000000", StringComparison.Ordinal) || s_poolImgName.IsMatch(name);
         internal static string PoolArrays(string src)
         {
             var body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
@@ -782,7 +996,7 @@ namespace S2A.Dsh
             var pools = new List<(string Name, string Elem)>();
             string members = s_poolArr.Replace(body.Groups[1].Value, m =>
             {
-                if (Int(m.Groups[3].Value) < POOL_MIN || !m.Groups[4].Value.EndsWith("_cb0_40000000", StringComparison.Ordinal)) return m.Value;
+                if (Int(m.Groups[3].Value) < POOL_MIN || !IsPoolName(m.Groups[4].Value)) return m.Value;
                 pools.Add((m.Groups[4].Value, m.Groups[2].Value));
                 return m.Groups[1].Value + "constant spvPool_" + m.Groups[4].Value + "* " + m.Groups[4].Value + " [[id(";
             });
@@ -829,6 +1043,22 @@ namespace S2A.Dsh
 
         internal static string Precise(string msl) => s_fast.Replace(msl, m => "precise::" + m.Groups[1].Value + "(");
 
+        // 宽乘法（OpUMulExtended / OpSMulExtended）：SPIRV-Cross 写成一个 [[clang::optnone]] 模板 spvMulExtended（它的注释：Metal 编译器内联 mulhi 可能出内部错误），
+        // 每个乘积都是一次不优化的函数调用，常数除法（Switch 2 着色器用乘积高字做 / 16 之类）折不掉。在模板后面补标量 uint / int 两个重载：总内联、取 64 位乘积的高低半，
+        // 不用 mulhi；重载决议优先选它们，标量调用全部离开 optnone、常数折掉（2 的幂变移位），向量调用仍走原模板。模板原文不是 SPIRV-Cross 那样就原样返回。
+        // 照 nxnative dmsh_rewrite.py mul_extended（MIT）；它的读数：时之笛 M4 Pro 森林路线 GPU 每帧 15.55 → 14.76 ms、54.0 → 59.1 帧
+        const string MULEXT = "template<typename T, typename U> static inline __attribute__((always_inline)) T spvMulExtended(uint l, uint r) { ulong p = ulong(l) * ulong(r); return T{U(p), U(p >> 32)}; }\n"
+                            + "template<typename T, typename U> static inline __attribute__((always_inline)) T spvMulExtended(int l, int r) { long p = long(l) * long(r); return T{U(p), U(p >> 32)}; }\n";
+        static readonly Regex s_mulExt = new(@"template<typename T, typename U, typename V>\s*\[\[clang::optnone\]\] T spvMulExtended\(V l, V r\)\s*\{\s*return T\{U\(l \* r\), U\(mulhi\(l, r\)\)\};\s*\}\n", RegexOptions.CultureInvariant);
+        internal static string MulExtended(string msl)
+        {
+            if (!msl.Contains("spvMulExtended", StringComparison.Ordinal) || msl.Contains("spvMulExtended(uint l, uint r)", StringComparison.Ordinal)) return msl;
+            var found = s_mulExt.Matches(msl);
+            if (found.Count != 1) return msl;
+            int at = found[0].Index + found[0].Length;
+            return msl[..at] + MULEXT + msl[at..];
+        }
+
         // 四偏移 gather（SPIR-V ConstOffsets，GL textureGatherOffsets）：SPIRV-Cross 的 spvGatherConstOffsets / spvGatherCompareConstOffsets 在循环里把 coffsets[i] 传给 gather()，
         // Metal 的 gather 偏移只认常量表达式，编译不报错，偏移成了运行时值（AIR 里 load <2 x i32> 再交 air.gather_texture_2d）。时之笛 NDSR 放大器 b106afba1a18faa9 的 9 处 gather 同形，
         // 上游参考实现（MIT）记的症状是同一输入每次跑出的画面不同。每次调用改成四次单偏移 gather、偏移写成常量，各取足迹左上纹素（.w，gather 次序 i0j1, i1j1, i1j0, i0j0），
@@ -837,6 +1067,31 @@ namespace S2A.Dsh
         static readonly Regex s_gatherCall = new(@"\bspvGather(Compare)?ConstOffsets\(", RegexOptions.CultureInvariant);
         static readonly Regex s_gatherArr = new(@"\bconstant spvUnsafeArray<int2, 4> (\w+) = spvUnsafeArray<int2, 4>\(\{ (.*?) \}\);", RegexOptions.CultureInvariant);
         static readonly Regex s_int2 = new(@"int2\([^()]*\)", RegexOptions.CultureInvariant);
+
+        // 四个偏移恰好是 2x2 方块（b、b+(1,0)、b+(0,1)、b+(1,1)，次序不限）：改成在 b 处一次 gather 再换序（照 nxnative 0c8a3ac0，MIT）。每个偏移取的是自己足迹的
+        // (i0, j0) 角，整数偏移下这四个角正好是 b 处足迹的四个纹素，各自按包裹方式取，两种写法同值。Metal 的次序：x (i0, j1)、y (i1, j1)、z (i1, j0)、w (i0, j0)。
+        // agl 的 NDSR 放大网络用这种方块拼输入块（0400486024DEC000 的 32 支带偏移 gather 的着色器里 27 支，每支 3–15 处）；nxnative 读数：M4 Pro 最大一次分派 845 → 779 us
+        static readonly Regex s_int2Lit = new(@"\Aint2\(\s*(-?\d+)\s*(?:,\s*(-?\d+)\s*)?\)\z", RegexOptions.CultureInvariant);
+        internal static (string Corner, string Swz)? GatherQuad(List<string> off)
+        {
+            var xy = new List<(int X, int Y)>();
+            foreach (var o in off)
+            {
+                var m = s_int2Lit.Match(o); if (!m.Success) return null;
+                int x = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                xy.Add((x, m.Groups[2].Success ? int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) : x));
+            }
+            int bx = xy.Min(p => p.X), by = xy.Min(p => p.Y);
+            var swz = new StringBuilder(); var seen = new HashSet<(int, int)>();
+            foreach (var (x, y) in xy)
+            {
+                (int, int) r = (x - bx, y - by);
+                char c = r switch { (0, 0) => 'w', (1, 0) => 'z', (0, 1) => 'x', (1, 1) => 'y', _ => '?' };
+                if (c == '?' || !seen.Add(r)) return null;
+                swz.Append(c);
+            }
+            return ($"int2({bx}, {by})", swz.ToString());
+        }
 
         internal static string GatherOffsets(string msl)
         {
@@ -867,11 +1122,14 @@ namespace S2A.Dsh
                 if (args.Count <= rest0 || !arrays.TryGetValue(args[2], out var offs))
                     throw new DshError("gather offsets rewrite failed", Sl("offsets not a constant int2 array: " + msl[m.Index..j], 0, 160));
                 string rest = string.Join(", ", args.Skip(rest0)), tail = cmp ? "" : ", " + args[3], fn = cmp ? "gather_compare" : "gather";
-                sb.Append(msl, pos, m.Index - pos).Append("s2a_gather4(").Append(string.Join(", ", offs.Select(o => $"{args[0]}.{fn}({args[1]}, {rest}, {o}{tail}).w"))).Append(')');
+                var quad = GatherQuad(offs);
+                if (quad != null) sb.Append(msl, pos, m.Index - pos).Append($"({args[0]}.{fn}({args[1]}, {rest}, {quad.Value.Corner}{tail}).{quad.Value.Swz})");
+                else sb.Append(msl, pos, m.Index - pos).Append("s2a_gather4(").Append(string.Join(", ", offs.Select(o => $"{args[0]}.{fn}({args[1]}, {rest}, {o}{tail}).w"))).Append(')');
                 pos = j;
             }
             sb.Append(msl, pos, msl.Length - pos);
             string s = sb.ToString();
+            if (!s.Contains("s2a_gather4(", StringComparison.Ordinal)) return s;
             int at = s.IndexOf("using namespace metal;", StringComparison.Ordinal);
             if (at < 0) throw new DshError("gather offsets rewrite failed", "no using namespace metal;");
             at = s.IndexOf('\n', at) + 1;
@@ -930,9 +1188,14 @@ namespace S2A.Dsh
         const int RED_SLOT = 26;   // 它的 Metal 缓冲槽（片元与计算同号，nvn_mtl.m RED_SLOT）
         const string LB = "s2a_lb";   // 偏置表：参数块成员，每个采样器成员一个 float，按该成员的 [[id]] 取（= dmsh_red.py LB）
         const long LB_MAXID = 191;   // = dmsh_red.py LB_MAXID（NVN_REFL_MAXARG - 1）
+        // #529 定点深度比较：同一张 s2a_lb 表的后半段 [LB_DC + 成员 id] = 1 → 该采样器成员这次配的贴图客体是定点深度（D16 / D24 / D24S8，宿主 nvn_mtl.m lb_fill 按客体格式写），
+        //   sample_compare 的参考值先 saturate 到 [0,1] 再比（NVN 定点深度格式的比较语义；Metal 用 Depth32Float 承载它们、不会自己限制）；浮点深度（D32F 系）写 0、参考值原样
+        internal const long LB_DC = LB_MAXID + 1;
         internal const string RED_BEGIN = "// s2a:samp-emu 4 (S2A.Dsh FsRd)\n";   // 变体格式版本 4（11-03 加折行贴图 s2a_fx：超 Metal 2D 上限的高线性贴图）；3（11-01 表项改 S2ASe、加任意边界色 / 全过滤组合归约），宿主 nvn_mtl.m SE_VERSION 认它：旧版 2 的兜底文件重出
         static readonly Regex s_redCall = R(@"spvDescriptorSet0\.(\w+)\.sample\(");
-        static readonly Regex s_lbCall = R(@"spvDescriptorSet0\.(\w+)\.(?:sample|sample_compare)\(");   // FsLb：比较采样同样加偏置（缺口族 31）
+        // FsLb：比较采样同样加偏置（缺口族 31）。#529 营地阴影：深度贴图按 texture2d 声明时 SPIRV-Cross 写成 spvDepthCast(spvDescriptorSet0.X).sample_compare(...)，
+        //   原先只认直接调用，这一形态的定点深度比较标志、偏置都没加上（玩家同存档实测：左下地面平均亮度 26.22 → 44.71）。贴图成员名在第 1 或第 2 组（Tx）
+        static readonly Regex s_lbCall = R(@"(?:spvDepthCast\(spvDescriptorSet0\.(\w+)\)|spvDescriptorSet0\.(\w+))\.(?:sample|sample_compare)\(");
         static readonly Regex s_redEntry = R(@"^((?:\[\[[^\]]*\]\]\s*)*)(fragment|kernel) (\S+) main0\((.*)\)\n\{\n", RegexOptions.Multiline);
         // 成员的 [[id(N)]] 后面可以还有别的属性（[[id(4), raster_order_group(0)]]，SPIRV-Cross 给片元同步的资源这样写；马力欧派对 超级巨星 10-30）：
         //   三处成员正则与反射（Reflect）同一种写法，只认 [[id(N)]] 会漏掉它们——下一个 id 撞车、带第二属性的贴图不加偏置（审计 1101 18:00 P1-18）
@@ -965,11 +1228,39 @@ namespace S2A.Dsh
             foreach (Match m in All(@"^\s*sampler\s+(\w+)\s*" + IdAttr, body.Groups[1].Value, RegexOptions.Multiline)) smp[m.Groups[1].Value] = Int(m.Groups[2].Value);
             return (body, tex, smp);
         }
+        /// <summary>从后往前逐处改写的拼装（FsLb / FsRd / FsUvx）：原先每改一处就把整串重拼一次（main = main[..st] + 新 + main[i..]），一支着色器十来处采样就整段复制十来遍
+        /// （12-09 一款大型 3D 游戏 2 万支：FsLb 一步累计分配 52 GB，翻译段 GC 暂停占墙钟 66%）。这里改动先攒着、最后拼一次；解析从 st 读到 end（不含）：
+        /// end 不超过已攒改动里最左的起点（Bound）时，读到的字与逐处重拼的串逐字相同，直接用 Cur；越过了（外层调用的参数里套着已改的内层）先 Flush 落一次再解析，结果同原来</summary>
+        sealed class BackEdits
+        {
+            string cur; readonly List<(int St, int End, string Rep)> ed = new();   // 起点降序、互不重叠
+            public BackEdits(string s) { cur = s; }
+            public string Cur => cur;
+            public bool Pending => ed.Count > 0;
+            public int Bound => ed.Count == 0 ? int.MaxValue : ed[^1].St;
+            public void Put(int st, int end, string rep) => ed.Add((st, end, rep));
+            public void Flush() { if (ed.Count > 0) { cur = Text(); ed.Clear(); } }
+            public string Text()
+            {
+                if (ed.Count == 0) return cur;
+                int len = cur.Length; foreach (var (a, b, r) in ed) len += r.Length - (b - a);
+                var sb = new StringBuilder(len); int p = 0;
+                for (int k = ed.Count - 1; k >= 0; k--) { var (a, b, r) = ed[k]; sb.Append(cur, p, a - p).Append(r); p = b; }
+                return sb.Append(cur, p, cur.Length - p).ToString();
+            }
+        }
+        /// <summary>CallAt 在 be 上：解析读到了已攒改动（或没闭合、一路读到串尾）时先落一次再解析</summary>
+        static (int End, List<string> Args, string T)? CallAt(BackEdits be, int st, Regex call = null)
+        {
+            var ca = CallAt(be.Cur, st, call);
+            if (be.Pending && (ca == null || ca.Value.End > be.Bound)) { be.Flush(); ca = CallAt(be.Cur, st, call); }
+            return ca;
+        }
         /// <summary>= starts：main0 函数体里经贴图成员的采样从后往前的起点（内层先改，外层按改过的串重新解析）</summary>
         static List<int> Starts(string body, Dictionary<string, (string Kind, string Elem)> tex, Regex call = null)
         {
             var l = new List<int>();
-            foreach (Match m in (call ?? s_redCall).Matches(body)) if (tex.ContainsKey(m.Groups[1].Value)) l.Add(m.Index);
+            foreach (Match m in (call ?? s_redCall).Matches(body)) if (tex.ContainsKey(Tx(m))) l.Add(m.Index);
             l.Reverse(); return l;
         }
         /// <summary>= call_at：st 起的采样调用 → (结尾, 参数, 贴图成员)；括号不闭合返回 null</summary>
@@ -984,11 +1275,61 @@ namespace S2A.Dsh
                 if ((c == ',' && depth == 1) || depth == 0) { args.Add(body[a0..i].Trim()); a0 = i + 1; }
                 i++;
             }
-            return depth != 0 ? null : (i, args, m.Groups[1].Value);
+            return depth != 0 ? null : (i, args, Tx(m));
         }
+        /// <summary>采样调用匹配里的贴图成员名：第一个匹配上的捕获组（s_lbCall 的两种形态各一组；别的调用正则只有第 1 组）</summary>
+        static string Tx(Match m) { for (int g = 1; g < m.Groups.Count; g++) if (m.Groups[g].Success) return m.Groups[g].Value; return ""; }
+        static readonly Regex s_atlasCoord = R(@"^    float (\w+) = fma\((\w+), ([0-9.]+), -\((\w+)\.([xy]) \* \(\*spvDescriptorSet0\.\w+\)\._m0\[\d+\]\.[xyzw]\)\);$", RegexOptions.Multiline);
+        static readonly Regex s_atlasSample = R(
+            @"^ {8,}float2 (?<coord>\w+) = float2\((?<u>\w+), (?<v>\w+)\);\n"
+            + @" {8,}float(?:2)? \w+ = \(&spvDescriptorSet0\.\w+_t2d_\w+->e\[0\]\)\[[^\n;]+\]\.sample"
+            + @"\([^;\n]+, select\(\k<coord>, float2\(0\.0\), isnan\(\k<coord>\)\)(?<end>\))\.x(?:y)?;$",
+            RegexOptions.Multiline);
+
+        // 图集的过渡遮罩：登记过的片元才改。块原点来自图集页表采样，跨块时跳变；
+        // 在入口直线段对缩放后的连续坐标求导，采样位置继续用原来的块内坐标（#1956）。
+        internal static string AtlasMaskGradients(string src, int expected)
+        {
+            if (expected <= 0 || src.Contains("s2a_atlas_dx", StringComparison.Ordinal)) return src;
+            var entry = s_redEntry.Match(src);
+            if (!entry.Success || entry.Groups[2].Value != "fragment") return src;
+            int start = entry.Index + entry.Length;
+            int end = src.IndexOf("\n}\n", start - 1, StringComparison.Ordinal);
+            if (end < 0) return src;
+            string body = src[start..end];
+            int branch = body.IndexOf("\n    if (", StringComparison.Ordinal);
+            if (branch < 0) return src;
+            string prefix = body[..branch];
+            var matches = s_atlasSample.Matches(body).Cast<Match>().Where(m => m.Index > branch).ToArray();
+            var coords = s_atlasCoord.Matches(prefix).Cast<Match>().ToDictionary(m => m.Groups[1].Value);
+            foreach (var group in matches.GroupBy(m =>
+            {
+                string u = m.Groups["u"].Value, v = m.Groups["v"].Value;
+                return string.CompareOrdinal(u, v) <= 0 ? (u, v) : (v, u);
+            }))
+            {
+                if (group.Count() != expected || !coords.TryGetValue(group.Key.Item1, out var x) ||
+                    !coords.TryGetValue(group.Key.Item2, out var y)) continue;
+                if (x.Groups[5].Value == "y") (x, y) = (y, x);
+                if (x.Groups[5].Value != "x" || y.Groups[5].Value != "y" ||
+                    x.Groups[3].Value != y.Groups[3].Value || x.Groups[4].Value != y.Groups[4].Value) continue;
+                string origin = Regex.Escape(x.Groups[4].Value);
+                if (!Search(@"^    float2 " + origin + @" = [^;\n]*\.sample\(", prefix, RegexOptions.Multiline).Success) continue;
+
+                var edited = new StringBuilder(body);
+                foreach (var sample in group.Reverse())
+                    edited.Insert(sample.Groups["end"].Index, ", gradient2d(s2a_atlas_dx, s2a_atlas_dy)");
+                string uv = $"float2({x.Groups[2].Value}, {y.Groups[2].Value}) * {x.Groups[3].Value}";
+                edited.Insert(branch, $"\n    float2 s2a_atlas_dx = dfdx({uv});\n    float2 s2a_atlas_dy = dfdy({uv});");
+                return src[..start] + edited.ToString() + src[end..];
+            }
+            return src;
+        }
+
         /// <summary>= fs_lb：片元 / 计算着色器 main0 里经单个采样器成员的每次采样加该采样器的偏置 b = spvDescriptorSet0.s2a_lb[成员 id]：level(l) → level((l) + b)、bias(x) → bias((x) + b)、
         /// gradient → 两个导数 × precise::exp2(b)、没写 LOD → 片元插 bias(b) / 计算插 level(b)（计算只带 min_lod_clamp(m) 的 → level(max(b, m))）；参数块末尾加 constant float* s2a_lb。没有可改的采样原样返回。
-        /// 深度比较采样 sample_compare 同样改（缺口族 31：本机不吃采样器偏置时比较采样的偏置原来丢掉），LOD 参数排在参考值之后</summary>
+        /// 深度比较采样 sample_compare 同样改（缺口族 31：本机不吃采样器偏置时比较采样的偏置原来丢掉），LOD 参数排在参考值之后；
+        /// 它的参考值另按表后半段 s2a_lb[LB_DC + 成员 id] 决定要不要 saturate 到 [0,1]（#529 定点深度比较语义）</summary>
         internal static string FsLb(string src)
         {
             var ms = Members(src); var ent = s_redEntry.Match(src);
@@ -1000,13 +1341,14 @@ namespace S2A.Dsh
             bool frag = ent.Groups[2].Value == "fragment";
             int b0 = ent.Index + ent.Length, b1 = src.IndexOf("\n}\n", b0 - 1, StringComparison.Ordinal);
             if (b1 < 0) return src;
-            string main = src[b0..(b1 + 1)]; int n = 0;
+            string main = src[b0..(b1 + 1)]; int n = 0; var be = new BackEdits(main);
             foreach (int st in Starts(main, tex, s_lbCall))
             {
-                var ca = CallAt(main, st, s_lbCall);
+                var ca = CallAt(be, st, s_lbCall);
                 if (ca == null) continue;
                 var (i, args, t) = ca.Value;
-                bool cmp = string.CompareOrdinal(main, st + "spvDescriptorSet0.".Length + t.Length, ".sample_compare(", 0, ".sample_compare(".Length) == 0;
+                string head = s_lbCall.Match(be.Cur, st).Value;   // 调用头原样（含 spvDepthCast( … ) 包法与方法名、左括号）：改写时照抄
+                bool cmp = head.EndsWith(".sample_compare(", StringComparison.Ordinal);
                 string kind = tex[t].Kind; int k = (kind.EndsWith("_array", StringComparison.Ordinal) ? 3 : 2) + (cmp ? 1 : 0);   // 比较采样：参考值在 LOD 之前
                 var sm = args.Count > 0 ? Full(@"spvDescriptorSet0\.(\w+)", args[0]) : null;
                 if (sm == null || !sm.Success || !smp.ContainsKey(sm.Groups[1].Value) || args.Count < k) continue;
@@ -1016,6 +1358,7 @@ namespace S2A.Dsh
                 if (lods.Any(x => !Balanced(x.M.Groups[2].Value))) continue;
                 var lod = lods.Where(x => x.M.Groups[1].Value != "min_lod_clamp").ToList();
                 var na = new List<string>(args);
+                if (cmp) na[k - 1] = "(spvDescriptorSet0." + LB + "[" + (LB_DC + smp[sm.Groups[1].Value]) + "] != 0.0 ? saturate(" + na[k - 1] + ") : (" + na[k - 1] + "))";   // #529
                 if (lod.Count > 0)
                 {
                     var (j, lm) = lod[0]; string nm = lm.Groups[1].Value, inner = lm.Groups[2].Value;
@@ -1029,10 +1372,10 @@ namespace S2A.Dsh
                 }
                 else if (!frag && lods.Count > 0) { var (j, lm) = lods[0]; na[j] = "level(max(" + b + ", " + lm.Groups[2].Value + "))"; }   // 计算、只带 min_lod_clamp(m)：level(max(b, m))
                 else na.Insert(k, frag ? "bias(" + b + ")" : "level(" + b + ")");
-                main = main[..st] + "spvDescriptorSet0." + t + (cmp ? ".sample_compare(" : ".sample(") + string.Join(", ", na) + ")" + main[i..]; n++;
+                be.Put(st, i, head + string.Join(", ", na) + ")"); n++;
             }
             if (n == 0) return src;
-            src = src[..b0] + main + src[(b1 + 1)..];
+            src = src[..b0] + be.Text() + src[(b1 + 1)..];
             var nb = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);   // 结构体在 main0 之前：位置没动
             int e = nb.Groups[1].Index + nb.Groups[1].Length;
             return src[..e] + "    constant float* " + LB + " [[id(" + nid + ")]];\n" + src[e..];
@@ -1049,25 +1392,37 @@ namespace S2A.Dsh
         /// <summary>= fs_rd：采样模拟变体（缺口族 31）。main0 里经单个采样器成员采浮点贴图的每次 sample 改成 s2a_bs(贴图, 采样器, s2a_red[id], 其余参数…)：表项 m.w ≠ 0 时用表里两个采样器
         /// （透明黑 / 不透明白边界）各采一次按边界色混合（任意边界色），否则原样采。其中显式 LOD 采 2D / 2D 数组的再包成「(s2a_red[id].m.x != 0.0 ? (s2a_rs(...)) : (s2a_bs(...)))」（min / max 归约），
         /// LOD 取 FsLb 留下的 level((l) + b) 里的 l（或原样 level(l)）；FsLb 给隐式采样插的 level(b) / level(max(b, m)) 不归约。版本行 + RED_HELP + main0 末尾加表参数；没有可改的原样返回</summary>
-        internal static string FsRd(string src)
+        internal static string FsRd(string src) => Rd(src, false);
+        /// <summary>采样模拟并进主入口（12-10 段 7 提速）：同 FsRd 的改写，每处采样经函数常量 S2A_SE（bool，105）开关——宿主给了才走模拟（s2a_bsg / s2a_rs），
+        /// 不给 = 编译期整段剔除、与原样采样同码。原先 _se 是整份另编一遍的变体库（手机冷出 14679 支、段 7 的 41%）；现在 main0 特化一下就是它，支数不变。
+        /// 归约分支 s2a_rs 照生成（不按出包机定，主库源码与目标机无关；宿主在原生归约的机器上不写 m.x、走不到）。辅助声明（RedHelp + s2a_bsg + 折行标记核）夹在 SE_HELP_BEGIN / SE_HELP_END 之间，
+        /// 成批合编整块提到批顶只编一次（Unity.Src；_se 变体合编时它在各键命名空间里每键一份，单支声明头约 160 ms·路）。声明行 SE_DECL 单独一行，同 FC_DECL 由 Unity.UG 提到批顶</summary>
+        internal static string FsSe(string src) => Rd(src, true);
+        internal const string SE_MARK = "constant bool S2A_SE [[function_constant(105)]];";
+        internal const string SE_DECL = SE_MARK + " constant bool S2A_SE_ON = is_function_constant_defined(S2A_SE) && S2A_SE;";
+        internal const string SE_HELP_BEGIN = "// s2a:samp-emu-help 4 begin (S2A.Dsh FsSe)\n", SE_HELP_END = "// s2a:samp-emu-help end\n";
+        internal static readonly string SeHelp = SE_HELP_BEGIN + RedHelp
+            + "template<typename T, typename... A> static inline auto s2a_bsg(bool on, T t, sampler s, constant S2ASe& q, A... a) -> decltype(t.sample(s, a...)) { return on ? s2a_bs(t, s, q, a...) : t.sample(s, a...); }\n"
+            + SE_HELP_END;
+        static string Rd(string src, bool guarded)
         {
             var ms = Members(src); var ent = s_redEntry.Match(src);
-            if (ms == null || !ent.Success || Has(src, RED_BEGIN)) return src;
+            if (ms == null || !ent.Success || Has(src, RED_BEGIN) || Has(src, SE_MARK)) return src;
             var (_, tex, smp) = ms.Value;
             if (tex.Count == 0 || smp.Count == 0 || Has(ent.Groups[4].Value, $"[[buffer({RED_SLOT})]]")) return src;
             int b0 = ent.Index + ent.Length, b1 = src.IndexOf("\n}\n", b0 - 1, StringComparison.Ordinal);
             if (b1 < 0) return src;
-            string main = src[b0..(b1 + 1)]; int n = 0;
+            string main = src[b0..(b1 + 1)]; int n = 0; var be = new BackEdits(main);
             foreach (int st in Starts(main, tex))
             {
-                var ca = CallAt(main, st);
+                var ca = CallAt(be, st);
                 if (ca == null) continue;
                 var (i, args, t) = ca.Value;
                 var (kind, elem) = tex[t]; bool arr = kind.EndsWith("_array", StringComparison.Ordinal); int k = arr ? 3 : 2;
                 var sm = args.Count > 0 ? Full(@"spvDescriptorSet0\.(\w+)", args[0]) : null;
                 if (sm == null || !sm.Success || !smp.ContainsKey(sm.Groups[1].Value) || args.Count < 2 || elem != "float") continue;
                 long sid = smp[sm.Groups[1].Value]; string q = RED + "[" + sid + "]";
-                string bs = "s2a_bs(spvDescriptorSet0." + t + ", " + string.Join(", ", args.Take(1).Append(q).Concat(args.Skip(1))) + ")";
+                string bs = (guarded ? "s2a_bsg(S2A_SE_ON, spvDescriptorSet0." : "s2a_bs(spvDescriptorSet0.") + t + ", " + string.Join(", ", args.Take(1).Append(q).Concat(args.Skip(1))) + ")";
                 string lv = null;
                 if ((args.Count == k + 1 || args.Count == k + 2) && (kind == "texture2d" || kind == "texture2d_array"))
                 {
@@ -1083,13 +1438,13 @@ namespace S2A.Dsh
                 if (lv != null)
                 {
                     string rs = "s2a_rs(spvDescriptorSet0." + t + ", " + args[1] + ", " + (arr ? args[2] : "0u") + ", " + lv + ", " + (args.Count > k + 1 ? args[k + 1] : "int2(0)") + ", " + q + ")";
-                    rw = "(" + q + ".m.x != 0.0 ? (" + rs + ") : (" + bs + "))";
+                    rw = "(" + (guarded ? "S2A_SE_ON && " : "") + q + ".m.x != 0.0 ? (" + rs + ") : (" + bs + "))";   // 常量关时短路，不读表
                 }
-                main = main[..st] + rw + main[i..]; n++;
+                be.Put(st, i, rw); n++;
             }
             if (n == 0) return src;
-            int p1 = b0 - ")\n{\n".Length;
-            return RED_BEGIN + src[..ent.Index] + RedHelp + "\n" + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
+            main = be.Text(); int p1 = b0 - ")\n{\n".Length;
+            return (guarded ? "" : RED_BEGIN) + src[..ent.Index] + (guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n") + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
         }
         // 变体的辅助：表项 S2ASe（= nvn_red.h nvn_se_ent）、寻址折回 s2a_rw、取纹素 s2a_rt、边界色混合 s2a_bmix / s2a_bs、足迹归约 s2a_rs
         //   s2a_rs：采样器 LOD = clamp(lod + 偏置, 夹取)，> 0 用缩小过滤、否则放大过滤（l.z：缩小线性 1 + 放大线性 2 + mip 方式 × 4）；mip 无 → 第 0 级、最近 → ceil(l − 0.5) 一级、线性 → 小数时两级；
@@ -1181,6 +1536,59 @@ namespace S2A.Dsh
             return outp[..u2] + "\n" + FC_DECL + "\n" + outp[u2..];
         }
 
+        // ---- 片元输出类型由函数常量选（#427，11-19）：主入口 main0 再带两个可选常量，宿主建管线时按画布格式特化（nvn_mtl.m fs_atms_fn） ----
+        //   S2A_FU（uint，102）位 n = color(n) 的画布是无符号整数、S2A_FS（uint，103）位 n = 有符号整数；S2A_FS 位 8 = 画布 0 用第二源混合（宿主 PSO_FOUT_DUAL >> 8，同 FsTyped）。
+        //   原先这些靠另外的入口：整数位刚好等于 u_mask 的用 main0_u（FsUint，整份函数体复制一遍），别的掩码靠出包按种子表预编的 _ft，种子表里没有的在设备提交线程上
+        //   从源码现编（#427 空之轨迹 the 1st：G-buffer 三张整数目标、掩码 0xe，一局 7 次各 90–157 ms）。常量版：每个浮点颜色输出旁加同位置的 uint / int 成员（各由一个
+        //   派生常量开关，三者互斥），返回前按位原样取（as_type，同 FsRetyped：硬件往整数画布写的就是输出寄存器的位）；函数体不动、不复制。宿主不给常量 = 全浮点 = 原样。
+        //   声明接在 FC_DECL 那一行末尾（成批合编按整行提到批顶只出一次，Unity.cs UG）；FsAlphaMs 没加声明的（不是片元主入口、早测池读）原样返回，宿主照旧走旧路
+        internal const string FOUT_MARK = "constant uint S2A_FU [[function_constant(102)]];";
+        internal static readonly string FOUT_DECL = " " + FOUT_MARK + " constant uint S2A_FS [[function_constant(103)]]; "
+            + "constant uint S2A_FU_V = is_function_constant_defined(S2A_FU) ? S2A_FU : 0u; constant uint S2A_FS_V = is_function_constant_defined(S2A_FS) ? S2A_FS : 0u; "
+            + "constant bool S2A_DUAL = (S2A_FS_V & 0x100u) != 0u;"
+            + string.Concat(Enumerable.Range(0, 8).Select(n => { string d = n == 1 ? "!S2A_DUAL && " : ""; uint b = 1u << n;   // 双源时输出 1 改去 [[color(0), index(1)]]
+                return $" constant bool S2A_U{n} = {d}(S2A_FU_V & {b}u) != 0u; constant bool S2A_I{n} = {d}!S2A_U{n} && (S2A_FS_V & {b}u) != 0u; constant bool S2A_F{n} = {d}!S2A_U{n} && !S2A_I{n};"; }));
+        // 没有深度 / 模板附件的遍里不写深度 / 模板（12-05）：片元写深度（[[depth(..)]]）或模板（[[stencil]]）、这一遍没有那种附件时，Metal 在 Mac 上建不出管线（那笔绘制被跳过）、
+        //   在 iPhone 上建得出但二进制归档拒收（每局重编），报错「depthAttachmentPixelFormat is not valid and shader writes to depth」。Switch 上没有深度缓冲时写的深度本来就被丢弃。
+        //   这两种成员挂上派生常量开关，宿主建管线时按附件实际有无给 S2A_ND（uint，104）：位 0 = 没有深度附件、位 1 = 没有模板附件；不给 = 照写（同改前）。
+        //   声明单独一行（ND_MARK 开头，各键逐字相同），成批合编按整行提到批顶只出一次（Unity.cs UG）；只有写了深度 / 模板的片元引用它，宿主据 functionConstantsDictionary 认
+        internal const string ND_MARK = "constant uint S2A_ND [[function_constant(104)]];";
+        internal const string ND_DECL = ND_MARK + " constant bool S2A_DEPTH_ON = !(is_function_constant_defined(S2A_ND) && (S2A_ND & 1u) != 0u);"
+            + " constant bool S2A_STENCIL_ON = !(is_function_constant_defined(S2A_ND) && (S2A_ND & 2u) != 0u);";
+        internal static string FsFout(string src)
+        {
+            int dl = src.IndexOf("constant int S2A_AT [[function_constant(100)]];", StringComparison.Ordinal);
+            if (dl < 0 || src.Contains(FOUT_MARK, StringComparison.Ordinal)) return src;
+            var sig = Search(@"^(?:\[\[[^\]]*\]\]\s*)*fragment main0_out main0\(.*\)\n\{\n", src, RegexOptions.Multiline);
+            var st = Search(@"\nstruct main0_out\n\{\n(.*?)\n\};", src, RegexOptions.Singleline);
+            if (!sig.Success || !st.Success) return src;
+            int open = sig.Index + sig.Length, close = -1, depth = 1;   // main0 的函数体（同 FsAlphaMs 按花括号配对）
+            for (int i = open; i < src.Length; i++) { if (src[i] == '{') depth++; else if (src[i] == '}' && --depth == 0) { close = i; break; } }
+            if (close < 0) return src;
+            var cols = All(@"^    (float\d?) (\w+) \[\[color\(([0-7])\)\]\];$", st.Groups[1].Value, RegexOptions.Multiline)
+                .Select(m => (Ty: m.Groups[1].Value, Nm: m.Groups[2].Value, N: int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture))).ToList();
+            var mem = new StringBuilder(); var conv = new StringBuilder();
+            foreach (var (ty, nm, n) in cols)
+            {
+                string uty = ty.Replace("float", "uint"), ity = ty.Replace("float", "int");
+                mem.Append($"\n    {uty} {nm}_s2u [[color({n}), function_constant(S2A_U{n})]];\n    {ity} {nm}_s2i [[color({n}), function_constant(S2A_I{n})]];");
+                conv.Append($"if (S2A_U{n}) out.{nm}_s2u = as_type<{uty}>(out.{nm}); if (S2A_I{n}) out.{nm}_s2i = as_type<{ity}>(out.{nm}); ");
+                if (n == 1) { mem.Append($"\n    {ty} {nm}_s2d [[color(0), index(1), function_constant(S2A_DUAL)]];"); conv.Append($"if (S2A_DUAL) out.{nm}_s2d = out.{nm}; "); }
+            }
+            var c0 = cols.FirstOrDefault(c => c.N == 0);
+            if (c0.Nm != null && !cols.Any(c => c.N == 1))   // 不写输出 1 的：第二源恒 0（同 FsTyped / Ryujinx 开双源时先把输出 1 置 0）
+            { mem.Append($"\n    {c0.Ty} s2a_src1 [[color(0), index(1), function_constant(S2A_DUAL)]];"); conv.Append($"if (S2A_DUAL) out.s2a_src1 = {c0.Ty}(0); "); }
+            var g = st.Groups[1]; int eol = src.IndexOf('\n', dl);
+            if (!(eol < g.Index && g.Index + g.Length < open)) return src;   // 声明行、结构体、main0 依次在前（SPIRV-Cross 的次序）；不是就不动
+            string members = R(@"^    (float\d?) (\w+) \[\[color\(([0-7])\)\]\];$", RegexOptions.Multiline)
+                .Replace(g.Value, m => $"    {m.Groups[1].Value} {m.Groups[2].Value} [[color({m.Groups[3].Value}), function_constant(S2A_F{m.Groups[3].Value})]];") + mem;
+            int nd = 0;   // 深度 / 模板成员挂开关（见 ND_DECL）
+            members = R(@"^    float (\w+) \[\[depth\((\w+)\)\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    float {m.Groups[1].Value} [[depth({m.Groups[2].Value}), function_constant(S2A_DEPTH_ON)]];"; });
+            members = R(@"^    (uint|int) (\w+) \[\[stencil\]\];$", RegexOptions.Multiline).Replace(members, m => { nd++; return $"    {m.Groups[1].Value} {m.Groups[2].Value} [[stencil, function_constant(S2A_STENCIL_ON)]];"; });
+            string body = src[open..close].Replace("return out;", conv + "return out;");
+            return src[..eol] + FOUT_DECL + (nd > 0 ? "\n" + ND_DECL : "") + src[eol..g.Index] + members + src[(g.Index + g.Length)..open] + body + src[close..];
+        }
+
         internal static string FsUvx(string src)
         {
             var body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
@@ -1191,23 +1599,33 @@ namespace S2A.Dsh
             var starts = new List<int>();
             foreach (Match m in s_uvxCall.Matches(src)) if (tex.ContainsKey(m.Groups[1].Value)) starts.Add(m.Index);
             starts.Reverse();   // 从后往前：外层坐标里套着的内层访问先改
-            int n = 0;
-            foreach (int st in starts)
+            int n = 0; var be = new BackEdits(src);   // 改动攒着、最后拼一次（同 FsLb；原先每处整篇重拼）
+            // st 起的访问 → (结尾, 各参数区间, 贴图名)；读到串尾没闭合也照原来给出（参数不足 2 个，调用方跳过）
+            static (int End, List<(int A, int B)> Args, string T)? Parse(string s, int st)
             {
-                var m = s_uvxCall.Match(src, st);
-                if (!m.Success || m.Index != st) continue;
+                var m = s_uvxCall.Match(s, st);
+                if (!m.Success || m.Index != st) return null;
                 int i = m.Index + m.Length, a0 = i, depth = 1; var args = new List<(int A, int B)>();
-                while (depth > 0 && i < src.Length)
+                while (depth > 0 && i < s.Length)
                 {
-                    char c = src[i]; depth += c == '(' || c == '[' ? 1 : 0; depth -= c == ')' || c == ']' ? 1 : 0;
+                    char c = s[i]; depth += c == '(' || c == '[' ? 1 : 0; depth -= c == ')' || c == ']' ? 1 : 0;
                     if ((c == ',' && depth == 1) || depth == 0) { args.Add((a0, i)); a0 = i + 1; }
                     i++;
                 }
+                return (depth > 0 ? int.MaxValue : i, args, m.Groups[1].Value);   // 没闭合：结尾记作串尾之外，有攒着的改动就先落
+            }
+            foreach (int st in starts)
+            {
+                var pa = Parse(be.Cur, st);
+                if (be.Pending && (pa == null || pa.Value.End > be.Bound)) { be.Flush(); pa = Parse(be.Cur, st); }
+                if (pa == null) continue;
+                var (_, args, t) = pa.Value;
                 if (args.Count < 2) continue;
-                var (a, b) = args[1]; string arg = src[a..b]; int lead = arg.Length - arg.TrimStart().Length;
-                src = src[..(a + lead)] + "s2a_uv(" + src[(a + lead)..b].Trim() + ", spvDescriptorSet0." + UVX + "[" + tex[m.Groups[1].Value] + "])" + src[b..]; n++;
+                string cur = be.Cur; var (a, b) = args[1]; int lead = 0; while (a + lead < b && char.IsWhiteSpace(cur[a + lead])) lead++;
+                be.Put(a + lead, b, "s2a_uv(" + cur[(a + lead)..b].Trim() + ", spvDescriptorSet0." + UVX + "[" + tex[t] + "])"); n++;
             }
             if (n == 0) return src;
+            src = be.Text();
             body = Search(@"struct spvDescriptorSetBuffer0\s*\{(.*?)\};", src, RegexOptions.Singleline);
             long nid = NextId(body.Groups[1].Value) - 1;   // 同 FsLb：数组成员占 n 个 id、带第二属性的成员也算（原先取最大 id：数组排在最后时新成员撞它的第 2 个元素；审计 1101 18:00 P1-18 同族）
             int e1 = body.Groups[1].Index + body.Groups[1].Length, e2 = body.Index + body.Length;
@@ -1270,8 +1688,13 @@ namespace S2A.Dsh
         // 11-07 卡顿线：原先按文本模板认（P.* 必须是单个临时量、_a = _b * 0.5、_b = _c + _d 逐层），关 DebugMode 后表达式内联成 (_237 + _239) * 0.5，
         //   旷野之息 819 支顶点着色器识别全落空。改成形态无关：各分量右边解析成线性式（原子 → 系数 + 常数），只代回「顶层单次定义、块里没再赋值」的临时量，
         //   非线性片段（函数调用、两个非常量相乘）按文本当原子；判定 = 线性式相等。两种写法、任意内联程度结论相同
-        internal static List<object> ScrUvLocns(string src)
+        internal static List<object> ScrUvLocns(string src) => ScrLocns(src).Uv;
+        // #1152：插值量 locn L 是不是「本顶点裁剪坐标本身」（.x = P.x、.y = P.y、.w = P.w，main0 与 main0_z 都成立）：片元自己做 (x / w) * 0.5 + 0.5、
+        //   (y / w) * -0.5 + 0.5（异度之刃 3 / DE 的 G-buffer 贴花、灯光），算出来就是本像素的屏幕坐标，与 scr_uv 同一件事换个地方算。返回升序 locn 列表
+        internal static List<object> ScrPosLocns(string src) => ScrLocns(src).Pos;
+        internal static (List<object> Uv, List<object> Pos) ScrLocns(string src)
         {
+            var none = (new List<object>(), new List<object>());
             static (string Top, List<string> Blocks) SplitDepth(string body)
             {
                 var top = new StringBuilder(); var blocks = new List<string>(); var cur = new StringBuilder(); int d = 0;
@@ -1290,17 +1713,17 @@ namespace S2A.Dsh
                 if (seen.ContainsKey(m.Groups[1].Value)) locn[seen[m.Groups[1].Value]] = (m.Groups[1].Value, Int(m.Groups[2].Value));   // dict 同键后写覆盖、位置不变
                 else { seen[m.Groups[1].Value] = locn.Count; locn.Add((m.Groups[1].Value, Int(m.Groups[2].Value))); }
             }
-            SortedSet<int> res = null;
+            SortedSet<int> res = null, resP = null;
             foreach (string entry in new[] { "main0", "main0_z" })
             {
                 string body = FnBody(src, entry);
-                if (body == null) { if (entry == "main0") return new List<object>(); continue; }
+                if (body == null) { if (entry == "main0") return none; continue; }
                 var (top, blocks) = SplitDepth(body);
                 var notDef = new HashSet<string>();   // 块里又赋过值的临时量：值随路径变，不能代回
                 foreach (string blk in blocks)
                 {
                     if (Has(blk, "s2a_push")) continue;
-                    if (Search(@"out\.(gl_Position|m_\d+)\.?[xyzw]?\s*=[^=]", blk).Success) return new List<object>();
+                    if (Search(@"out\.(gl_Position|m_\d+)\.?[xyzw]?\s*=[^=]", blk).Success) return none;
                     foreach (Match m in All(@"(?<![\w.])(_\d+)\s*=(?!=)", blk)) notDef.Add(m.Groups[1].Value);
                 }
                 var defs = new Dictionary<string, string>();
@@ -1313,20 +1736,22 @@ namespace S2A.Dsh
                 string Last(string lhs) { string v = null; foreach (Match m in All(Esc(lhs) + @"\s*=(?!=)\s*([^;]+);", top)) v = m.Groups[1].Value.Trim(); return v; }
                 var lin = new LinForm(defs);
                 string px = Last("out.gl_Position.x"), py = Last("out.gl_Position.y"), pw = Last("out.gl_Position.w");
-                if (px == null || py == null || pw == null) return new List<object>();
+                if (px == null || py == null || pw == null) return none;
                 var lx = lin.Of(px); var ly = lin.Of(py); var lw = lin.Of(pw);
-                if (lx == null || ly == null || lw == null || lx.IsConst || ly.IsConst || lw.IsConst) return new List<object>();
+                if (lx == null || ly == null || lw == null || lx.IsConst || ly.IsConst || lw.IsConst) return none;
                 var wantX = lx.Scale(0.5).Plus(lw.Scale(0.5)); var wantY = ly.Scale(-0.5).Plus(lw.Scale(0.5));
-                var ok = new SortedSet<int>();
+                var ok = new SortedSet<int>(); var okP = new SortedSet<int>();
                 foreach (var (mem, k) in locn)
                 {
                     string vx = Last("out." + mem + ".x"), vy = Last("out." + mem + ".y"), vw = Last("out." + mem + ".w");
                     if (vx == null || vy == null || vw == null) continue;
                     if (lw.Same(lin.Of(vw)) && wantX.Same(lin.Of(vx)) && wantY.Same(lin.Of(vy))) ok.Add(k);
+                    if (lw.Same(lin.Of(vw)) && lx.Same(lin.Of(vx)) && ly.Same(lin.Of(vy))) okP.Add(k);
                 }
                 if (res == null) res = ok; else res.IntersectWith(ok);
+                if (resP == null) resP = okP; else resP.IntersectWith(okP);
             }
-            return (res ?? new SortedSet<int>()).Select(x => (object)(long)x).ToList();
+            return ((res ?? new SortedSet<int>()).Select(x => (object)(long)x).ToList(), (resP ?? new SortedSet<int>()).Select(x => (object)(long)x).ToList());
         }
 
         /// <summary>MSL 标量表达式的线性式（ScrUvLocns 用）：Σ 系数·原子 + 常数。+、−（二元 / 一元）、乘除常数、括号逐层解析；临时量 _N 在 defs 里就代回其定义
@@ -1421,6 +1846,8 @@ namespace S2A.Dsh
             }
         }
 
+        // 片元着色器读不读 gl_FragCoord.z：SPIRV-Cross 的 MSL 里片元坐标就叫 gl_FragCoord（入口参数和传进辅助函数的形参同名），按分量访问；带 z 的分量 / 混洗（.z、.zw、.xyz）算读
+        internal static bool FragZ(string src) => Search(@"\bgl_FragCoord\.[xyzw]*z", src).Success;
         internal static PyDict RasterFacts(string stage, string src)
         {
             if (stage == "ps")
@@ -1430,9 +1857,9 @@ namespace S2A.Dsh
                 return new PyDict { ["discard"] = (long)(Has(src, "discard_fragment") ? 1 : 0), ["sample_mask"] = (long)(Has(og, "sample_mask") ? 1 : 0), ["colors"] = cols.Select(x => (object)(long)x).ToList() };
             }
             if (stage != "vs") return new PyDict();
-            var scr = ScrUvLocns(src);   // 10-30：屏幕坐标插值量（与下面的整片覆盖证明无关，带分支的顶点着色器也照判；同 dmsh_build.py）
+            var (scr, scrPos) = ScrLocns(src);   // 10-30：屏幕坐标插值量（与下面的整片覆盖证明无关，带分支的顶点着色器也照判；同 dmsh_build.py）
             var body = Search(@"\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$", src, RegexOptions.Singleline);
-            var neg = new PyDict { ["pos_attr"] = -1L, ["scr_uv"] = scr };
+            var neg = new PyDict { ["pos_attr"] = -1L, ["scr_uv"] = scr, ["scr_pos"] = scrPos };
             if (!body.Success || Search(@"\b(if|for|while|switch|do)\b|clip_distance|ClipDistance", body.Groups[1].Value).Success) return neg;
             string b = body.Groups[1].Value;
             var attr = new Dictionary<string, int>(); foreach (Match m in All(@"(\w+)\s+(\w+)\s*\[\[attribute\((\d+)\)\]\]", src)) attr[m.Groups[2].Value] = Int(m.Groups[3].Value);
@@ -1468,7 +1895,7 @@ namespace S2A.Dsh
                     && new[] { (long)fx.Value.A[0], (long)fx.Value.B[0], (long)fy.Value.A[0], (long)fy.Value.B[0] }.Min() >= 0)
                     aff[k.ToString()] = new PyDict { ["attr"] = (long)attr[fx.Value.V.Item1], ["sx"] = fx.Value.A, ["ox"] = fx.Value.B, ["sy"] = fy.Value.A, ["oy"] = fy.Value.B };
             }
-            return new PyDict { ["pos_attr"] = (long)attr[m0.Value.Item1], ["pos_w"] = wv, ["uv_from_attr"] = uv, ["uv_affine"] = aff, ["scr_uv"] = scr };
+            return new PyDict { ["pos_attr"] = (long)attr[m0.Value.Item1], ["pos_w"] = wv, ["uv_from_attr"] = uv, ["uv_affine"] = aff, ["scr_uv"] = scr, ["scr_pos"] = scrPos };
         }
 
         // 同 dmsh_build.py resolution_scale_contract；现编直接编入正式 Program，
@@ -1567,6 +1994,14 @@ namespace S2A.Dsh
             if (ty != 3) foreach (var x in words) if (x * 4 >= SAMP_BASE && Slot(x, SAMP_BASE, sb) != null) { s = Slot(x, SAMP_BASE, sb); break; }
             return (t, s, ty);
         }
+        // 绑定式纹理（tcb，c2）的单字组合句柄落在分离采样器表（SAMP_BASE 起 128 项、8 字节一项）：回那个字的字节偏移，否则 null
+        internal static long? SampTableTex(string name)
+        {
+            var m = MatchStart(@"[a-z]+_t\w*?_tcb_([0-9A-F]+)$", name);
+            if (!m.Success) return null;
+            long h = Hex(m.Groups[1].Value), w = (h & 0x3fff) * 4;
+            return h >> 14 == 0 && w >= SAMP_BASE && w < SAMP_BASE + 8 * 128 && (w - SAMP_BASE) % 8 == 0 ? w : null;
+        }
         internal static long? ConstSampler(string name)
         {
             var m = MatchStart(@"[a-z]+_t\w*?_(?:cb(\d+)|tcb)_([0-9A-F]+)", name);
@@ -1614,12 +2049,23 @@ namespace S2A.Dsh
             if ((slots >> 16) != 0 || !(3 <= tb && tb <= 16) || (h >> 28) != 0) return null;
             return (tb - 3, (h & 0x3fff) * 4);
         }
+        // 着色器按运行时下标取 c2 句柄表的数组（BindlessToArray）：返回贴图半边第 0 项的字节偏移（宿主 TEXA / SAMPA：第 k 项 = c2 字节 off + 8k 那一槽）。
+        //   组合句柄（类型 0）：贴图、采样器两个成员都按表取。分离句柄对（类型 ≠ 0，库号 PackSlots(2, 2) = cb196610 或 cb2）：一个字是运行时下标起点（贴图），
+        //   另一个是 c2 分离采样器表里的常量字（0x568 + 8r）：只贴图成员给 tex_c2a，采样器成员回落 DecodeTex 的单个 samp（宿主把数组每一项都填它）。
+        //   原先分离句柄对整组解不出槽（「fp_t2d_cb196610_… has no resolved slot number」，几款游戏各一支片元着色器整支不载）
         internal static long? C2Array(string name, string ty)
         {
-            var m = Full(@"[a-z]+_t\w*?_cb2_([0-9A-F]+)", name.EndsWith("Smplr", StringComparison.Ordinal) ? name[..^5] : name);
+            bool smp = name.EndsWith("Smplr", StringComparison.Ordinal);
+            var m = Full(@"[a-z]+_t\w*?_cb(\d+)_([0-9A-F]+)", smp ? name[..^5] : name);
             if (!m.Success || !ty.StartsWith("array<", StringComparison.Ordinal)) return null;
-            long h = Hex(m.Groups[1].Value);
-            return h >> 28 == 0 ? (h & 0x3fff) * 4 : null;
+            long slots = long.Parse(m.Groups[1].Value), h = Hex(m.Groups[2].Value);
+            long tb = slots & 0xffff, sb = (slots >> 16) != 0 ? (slots >> 16) - 1 : tb;
+            if (tb != 2 || sb != 2) return null;
+            if (h >> 28 == 0) return (h & 0x3fff) * 4;
+            if (smp || (h >> 28) is not (1 or 2)) return null;   // 类型 3（常量采样器）的采样器半边是 samp_id，宿主不给它填数组：照旧不接
+            long o0 = h & 0x3fff, o1 = (h >> 14) & 0x3fff;
+            static bool SampWord(long w) => w * 4 >= 0x568 && w * 4 < 0x568 + 8 * 128 && (w * 4 - 0x568) % 8 == 0;
+            return SampWord(o1) && !SampWord(o0) ? o0 * 4 : SampWord(o0) && !SampWord(o1) ? o1 * 4 : null;
         }
         static readonly Dictionary<string, long> HELPERS = new() { ["vertex_output"] = 0, ["geometry_vb_output"] = 1, ["geometry_ib_output"] = 2, ["vb_info"] = 3, ["trb_data"] = 4, ["vb_input"] = 1 };
 
@@ -1646,6 +2092,7 @@ namespace S2A.Dsh
                 else if (nm == UVX) e.Set("kind", "uvx");   // 宽屏 16:9 采样换算（FsUvx）
                 else if (nm == LB) e.Set("kind", "lb");   // #800 采样器偏置表（FsLb）
                 else if (nm == "gal_ubo_len") e.Set("kind", "ubolen");   // #1204 T1 常量缓冲界长表（gal_spvx.m 直连口径：uint[NVN 统一缓冲槽] = 绑定的 vec4 个数，宿主按当前绑定填）
+                else if (nm.StartsWith("gal_tbl_", StringComparison.Ordinal)) e.Set("kind", "tblead").Set("for", nm["gal_tbl_".Length..]);   // #798 纹素缓冲前导元素数（gal_spvx.c spv_tbias：for = 那个纹素缓冲的成员名；宿主指向常量表里值为前导数的一格）
                 else if (nm == "spvBufferSizeConstants") e.Set("kind", "sbsize");   // SPIRV-Cross 存储缓冲字节数表（uint[存储缓冲的 [[id]]]，加固取运行时数组长度用；宿主按当前绑定填）
                 else if ((mm = Full(@"[a-z]+_c(\d+)", nm)).Success)
                 {
@@ -1668,6 +2115,9 @@ namespace S2A.Dsh
                     e.Set("kind", "samp_ubo").Set("reg", us.Reg).Set("off", us.Off);
                     if (us.Sid) e["sid"] = true;
                 }
+                // 绑定式取样（句柄是指令里的立即数）读到 c2 分离采样器表里的字（D-8B28：一款 Unity 游戏 30 支片元着色器读 0x568 / 0x570 / 0x578 / 0x5b8，原先无槽号整支拒载）：
+                //   硬件把那一个字当组合句柄（低 20 位纹理号、高 12 位采样器号），宿主按 c2 字节偏移取同一个字（TEXA / SAMPA，c2_handle），出单元素 tex_c2a / samp_c2a
+                else if (SampTableTex(nm.EndsWith("Smplr", StringComparison.Ordinal) ? nm[..^5] : nm) is long c2s) e.Set("kind", nm.EndsWith("Smplr", StringComparison.Ordinal) ? "samp_c2a" : "tex_c2a").Set("off", c2s);
                 else if (nm.EndsWith("Smplr", StringComparison.Ordinal))
                 {
                     var d = DecodeTex(nm[..^5]) ?? throw new DshError("reflect failed", "cannot unpack the handle of " + nm);   // 离线链此处 TypeError
@@ -1705,8 +2155,29 @@ namespace S2A.Dsh
             //   它的每处匹配都以「. atomic_xxx (」结尾，即都含 atomicCalls 的一处匹配：atomicCalls 为 0（绝大多数着色器）时它必为空，不跑
             IList<Match> atomics = atomicCalls.Count == 0 ? Array.Empty<Match>()
                 : All(@"(?<receiver>[A-Za-z_]\w*(?:(?:\s*\.\s*[A-Za-z_]\w*)|(?:\s*\[[^\]\r\n]*\]))*)\s*\.\s*atomic_[A-Za-z_]\w*\s*\(", code);
-            if (atomics.Count != atomicCalls.Count)
-                throw new DshError("reflect failed", $"could not parse every native texture atomic receiver ({atomics.Count} of {atomicCalls.Count})");
+            // 池元素上的原子（PoolArrays 改写后的接收者 (&spvDescriptorSet0.<名>->e[0])[下标]，上面那条式子不收它）：追不到槽的图像句柄按运行时下标取池元素再做原子
+            //   （D-GMKW / D-F6ZC 计算着色器 ffeb5f2b8abc6dc3：cp_ib_cb0_40000000_r32ui[int(_1875)].atomic_*，原先整支反射失败，用它的计算落空）。
+            //   只放读写的 R32 整数图像缓冲池：宿主建这种缓冲贴图时就带原子用途（nvn_mtl.m 缓冲贴图建法「R32 整数的可写缓冲贴图建时就带原子」），池表 pool_fit 原样放它；
+            //   别的池（2D 图像等）的贴图不保证带原子用途，照旧拒、点名池与元素类型
+            int poolAtomics = 0;
+            foreach (Match c in atomicCalls)
+            {
+                int j = c.Index - 1; while (j >= 0 && char.IsWhiteSpace(code[j])) j--;
+                if (j < 0 || code[j] != ']') continue;
+                int k = j, depth = 0;
+                for (; k >= 0; k--) { if (code[k] == ']') depth++; else if (code[k] == '[' && --depth == 0) break; }
+                if (k < 0) continue;
+                Match pm = Search(@"\(&\s*spvDescriptorSet0\s*\.\s*([A-Za-z_]\w*)\s*->\s*e\[0\]\s*\)\s*\z", code[Math.Max(0, k - 256)..k]);
+                if (!pm.Success) continue;
+                string pn = pm.Groups[1].Value;
+                string pel = byName.TryGetValue(pn, out var pe) && (string)pe["kind"] == "tex_pool" ? pe["elem"] as string : null;
+                if (pel == null || !Regex.IsMatch(pel, @"\Atexture_buffer<u?int, access::read_write>\z", RegexOptions.CultureInvariant)
+                    || !(pn.EndsWith("_r32ui", StringComparison.Ordinal) || pn.EndsWith("_r32i", StringComparison.Ordinal)))
+                    throw new DshError("reflect failed", "native texture atomic on a pool element is supported only for read_write R32 integer buffer images: " + pn + " (" + (pel ?? "not a texture pool") + ")");
+                poolAtomics++;
+            }
+            if (atomics.Count + poolAtomics != atomicCalls.Count)
+                throw new DshError("reflect failed", $"could not parse every native texture atomic receiver ({atomics.Count + poolAtomics} of {atomicCalls.Count})");
             foreach (Match call in atomics)
             {
                 string receiver = call.Groups["receiver"].Value;
@@ -1745,6 +2216,9 @@ namespace S2A.Dsh
                     continue;
                 }
                 if (stage == "cs" && off != null && 0x210 <= off && off < 0x310 && (off - 0x210) % 16 == 0) e.Set("kind", "ubo_ptr").Set("reg", (off - 0x210) / 16);
+                // 地址在 NVN2 推常量槽里（c[24 + k]：计算阶段推常量块 1 映射到 c[25]，图形阶段 i 自己的缓冲库 c[25 + i]）：宿主从推常量槽读地址（nvn_refl.h SBUFQ）。
+                //   原先落进下一支成 sbuf_ubo reg 21..28，宿主按 uniform 槽读不到 → 哑缓冲
+                else if (b != null && b.Count > 0 && (long)b["cb_slot"] >= 24 && (long)b["cb_slot"] < 32) e.Set("kind", "sbuf_push").Set("reg", (long)b["cb_slot"] - 24).Set("off", (long)b["cb_offset"] * 4);
                 else if (b != null && b.Count > 0 && (long)b["cb_slot"] >= 3) e.Set("kind", "sbuf_ubo").Set("reg", (long)b["cb_slot"] - 3).Set("off", (long)b["cb_offset"] * 4);
                 else e["reg"] = off != null && bs != null && 0 <= off - bs && off - bs < 0x100 && (off - bs) % 16 == 0 ? (off - bs) / 16 : null;
                 e["rw"] = b != null && b.Count > 0 && ((long)b["flags"] & 1) != 0;   // BufferUsageFlags.Write = bit 0（同 dmsh_build.py）
@@ -1780,7 +2254,9 @@ namespace S2A.Dsh
             foreach (var kv in dr)
             {
                 var d = (PyDict)kv.Value;
-                if ((bool)d["dynamic"]) bad.Add($"c{kv.Key} dynamic index");
+                // c2 按运行时下标读：宿主 DRV2 每次把整段的四张句柄表（贴图 / 图像 / 分离贴图 / 分离采样器）全部填好、其余字节 0（nvn_mtl.m encode_args），
+                //   与静态读哪几格无关，下标落在表里就读到绑定的句柄。原先一律判填不了、整支拒载（几款游戏的片元着色器按同一下标既取 c2 贴图数组、又把句柄字当数据读）
+                if ((bool)d["dynamic"] && kv.Key != "2") bad.Add($"c{kv.Key} dynamic index");
                 foreach (long o in ((List<object>)d["vec4_offsets"]).Cast<long>())
                     if (!DRV_FILL[int.Parse(kv.Key)].Concat(kv.Key == "0" ? own : Array.Empty<(long, long)>()).Any(r => o < r.Item2 && r.Item1 < o + 16)) bad.Add($"c{kv.Key}+0x{o:x}");
             }

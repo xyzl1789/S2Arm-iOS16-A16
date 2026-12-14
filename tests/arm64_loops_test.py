@@ -225,7 +225,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(bad.stdout, b"")
             fifo = Path(d) / "fifo"
             os.mkfifo(fifo)
-            bad = subprocess.run(cmd[:-1] + [str(fifo)], capture_output=True, timeout=5)
+            bad = subprocess.run(cmd[:-1] + [str(fifo)], capture_output=True, timeout=30)
             self.assertEqual(bad.returncode, 2)
 
 

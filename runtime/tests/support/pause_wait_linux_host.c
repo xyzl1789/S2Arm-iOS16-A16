@@ -19,12 +19,15 @@
 #include <unistd.h>
 #define R_TIMEOUT 0xEA01u
 #define R_BAD_STATE 0xFA01u
+#define R_CANCELLED 0xEC01u
 typedef struct thr {
     pthread_t pt;
     pthread_cond_t cv;
     _Atomic int pause, paused_ack, held_core, in_svc;
     _Atomic unsigned vm_ack;
-    int vm_wait_safe, pmach, exited, wkind, woke;
+    int vm_wait_safe, pmach, exited, wkind, woke, pwait;
+    unsigned nsig;
+    uint64_t *svc_regs;   /* fields the production functions now touch (thread.c thr_t); unused by the fixture */
     int64_t wres;
     uint64_t trace_pause, wseq, wait_t0, nblk;
     unsigned trace_pause_conditions;
@@ -32,14 +35,15 @@ typedef struct thr {
 } thr_t;
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pause_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int g_frz;
+static _Atomic int g_frz, g_session_stop;
 static _Atomic unsigned android_vm_epoch;
 static _Atomic(thr_t *) android_vm_owner;
+static _Atomic int android_vm_current_serial_only;   /* 生产停车函数读它；本夹具只发全体停稳 epoch，恒 0 */
 static pthread_once_t android_wait_pause_once = PTHREAD_ONCE_INIT;
 static int android_wait_pause_enabled;
 static thr_t *g_wait;
 static uint64_t g_wseq, g_pd_current;
-static _Atomic int checks, failures, target_acks, deadlines, notifications;
+static _Atomic int checks, failures, target_acks, deadlines, notifications, after_resume, sleeps_after_resume;
 static _Thread_local thr_t *self;
 static _Thread_local int have_deadline;
 static _Thread_local struct timespec first_deadline;
@@ -80,12 +84,21 @@ static int observed_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const str
     ++deadlines;
     return pthread_cond_timedwait(cv, mu, d);
 }
+/* Sleeps the target starts after the last resume. An expired deadline must not
+ * be restarted: the target returns without sleeping again. Counted, not timed:
+ * the old "< 100 ms after resume" bound turned red whenever the host stalled. */
+static int observed_nanosleep(const struct timespec *req, struct timespec *rem) {
+    if (atomic_load(&after_resume)) ++sleeps_after_resume;
+    return nanosleep(req, rem);
+}
 static void sleep_wait_boundary(thr_t *);
 #define pthread_cond_signal observed_signal
 #define pthread_cond_timedwait observed_timedwait
+#define nanosleep observed_nanosleep
 #include "production.inc"
 #undef pthread_cond_signal
 #undef pthread_cond_timedwait
+#undef nanosleep
 
 struct job { thr_t thread; _Atomic int done, ready; int sleep, masked; int64_t ns, result; uint64_t elapsed; };
 static void interrupt_wait(int signal) { (void)signal; } /* real kernel EINTR, no synthetic ack */
@@ -171,7 +184,7 @@ int main(int argc, char **argv) {
         vm_end();
     }
     if (expired) usleep(450000); else if (timed) usleep(100000);
-    uint64_t resumed = now_ns();
+    atomic_store(&after_resume, 1);
     resume_target(&j);
     if (timed && !sleeping) {
         for (int i = 0; i < 4; ++i) { usleep(10000); glock(); pthread_cond_signal(&j.thread.cv); pthread_mutex_unlock(&G); }
@@ -180,7 +193,9 @@ int main(int argc, char **argv) {
     if (!sleeping) check(j.result == (timed || expired ? R_TIMEOUT : 0xEC01), "original Result preserved");
     if (sleeping || timed || expired) {
         check(j.elapsed >= 380000000, "original duration not shortened");
-        if (expired) check(now_ns() - resumed < 100000000, "expired deadline not restarted on resume");
+        /* Sleeping: no new sleep after resume. Blocking: the retry keeps the absolute
+         * deadline (observed_timedwait), and an expired one returns R_TIMEOUT above. */
+        if (expired && sleeping) check(atomic_load(&sleeps_after_resume) == 0, "expired deadline not restarted on resume");
         if (timed && !sleeping) check(atomic_load(&deadlines) >= 4, "same operation actually retries deadline");
     }
     if (!sleeping && !vm_first) check(atomic_load(&notifications) > 0, "pause sends real condition notification");

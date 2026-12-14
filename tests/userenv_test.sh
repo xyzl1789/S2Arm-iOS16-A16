@@ -3,7 +3,8 @@
 #   私有目录 ~/Library/Application Support 带空格；维护机有 Homebrew、路径不带空格，门禁全绿、用户机挂）：bash tests/userenv_test.sh（约 15 秒）
 # 期望（按规则手写）：
 #   ① 出包链脚本（pack、services、graphics/tools、graphics/nvn/tools）里 command -v 声明要的每个命令，用户机都有：App 运行环境自带
-#      （launchers/macos/bundle_runtime.py 的 TOOLS：拷进 Runtime/bin 的那张表，加 Runtime/python/bin 的 python3、作业指定的 .NET SDK dotnet），或系统自带（/usr/bin、/bin、/usr/sbin、/sbin）
+#      （launchers/macos/bundle_runtime.py 的 TOOLS：拷进 Runtime/bin 的那张表，加 Runtime/python/bin 的 python3；脚本里剩下的 dotnet 只在源码树现编分支——
+#       App 分支的 C# 工具全为引擎预编原生单文件、运行不要 .NET），或系统自带（/usr/bin、/bin、/usr/sbin、/sbin）
 #   ② 运行环境表里有 bash，按启动器作业的 PATH（pack/jobs/core.py：Runtime/python/bin、Runtime/bin、/usr/bin、/bin…）找到的 bash 是 5 以上
 #   ③ 引擎、输出、Runtime 全在「带 空格 中文」目录，env -i 只给启动器作业那套 PATH：一键出包（播种 / 刷新 / 出包换成桩）rc=0、出了 IPA，
 #      输出里没有「command not found」「unbound variable」
@@ -53,14 +54,18 @@ ck "② 运行环境表有 bash、作业 PATH 找到的 bash：${bv}" '[[ " $SHI
 R="$B/引擎 树"; mkdir -p "$R/pack/oneclick" "$R/tools" "$R/x/exefs" "$B/字体"
 cp "$H/pack/oneclick/oneclick.sh" "$H/pack/oneclick/cachehits.py" "$H/pack/oneclick/titles.tsv" "$H/pack/oneclick/ipa_mode.py" "$H/pack/oneclick/deliver_pack.py" "$R/pack/oneclick/"
 cp "$H/pack/direct_profile_input.py" "$R/pack/"   # 一键出包写直连版本旁注调它
+cp "$H/pack/multi_program.py" "$R/pack/"   # 一键出包刷新后调它补多程序合集子程序（#2243；单程序直接返回）
+mkdir -p "$R/pack/jobs" "$R/compat/tree"; cp "$H"/pack/jobs/*.py "$R/pack/jobs/"; cp "$H/compat/tree/global.json" "$R/compat/tree/"   # 一键出包判 .NET SDK 调 pack/jobs/ipa.py dotnet_sdk()（版本按 global.json，全仓一处判法）
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$R/pack/"
+mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
 for f in cores.sh progress.sh machine.sh nospace.sh; do cp "$H/tools/$f" "$R/tools/"; done
 mkdir -p "$R/graphics/nvn/tools"; cp "$H/graphics/nvn/tools/romfs_list.py" "$R/graphics/nvn/tools/"   # --from-extract 播种键盘点 romfs/ aoc/（审计 #1534 P1-54）
-printf '#!/bin/bash\nr=$S2A_ROOTS/$1@$2; mkdir -p "$r" && cp -R "$3/exefs" "$r/" && cp "$3"/*.tsv "$r/" 2> /dev/null; ln -sfn "$1@$2" "$S2A_ROOTS/$1@现行"; echo "🟢 播种桩 $r"\n' > "$R/pack/seed_root.sh"
+mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$R/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
+printf '#!/bin/bash\nr=$S2A_ROOTS/$1@$2; mkdir -p "$r" && cp -R "$3/exefs" "$r/" && cp "$3"/*.tsv "$r/" 2> /dev/null; echo "$1@$2" > "$S2A_ROOTS/$1@现行"; echo "🟢 播种桩 $r"\n' > "$R/pack/seed_root.sh"
 printf '#!/bin/bash\necho "🟢 刷新桩"\n' > "$R/pack/refresh.sh"
 cat > "$R/pack/ipa.sh" <<'EOF'
 #!/bin/bash
-c=$(cd -P "$S2A_ROOTS/$1@现行" && pwd); mkdir -p "$c/pkg/pack"; python3 -c "import plistlib,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('Payload/S2Arm.app/Info.plist', plistlib.dumps({'S2AGraphicsMode': 'direct', 'S2AGraphicsModeReason': ''})); z.close()" "$c/pkg/$1.ipa"; echo "{}" > "$c/pkg/pack/manifest.json"; : > "$c/pkg/pack/index.tsv"; echo "🟢 出包桩"
+c=$(cd -P "$S2A_ROOTS/$(cat "$S2A_ROOTS/$1@现行")" && pwd); mkdir -p "$c/pkg/pack"; python3 -c "import plistlib,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('Payload/S2Arm.app/Info.plist', plistlib.dumps({'S2AGraphicsMode': 'direct', 'S2AGraphicsModeReason': ''})); z.close()" "$c/pkg/$1.ipa"; echo "{}" > "$c/pkg/pack/manifest.json"; : > "$c/pkg/pack/index.tsv"; echo "🟢 出包桩"
 EOF
 chmod +x "$R"/pack/*.sh
 { head -c 64 /dev/zero; printf 'BUILDIDBUILDID01'; head -c 32 /dev/zero; } > "$R/x/exefs/main"
@@ -78,7 +83,8 @@ ck "③ 带空格目录 + 启动器作业 PATH 一键出包：rc=${r3}、IPA $([
 # ⑤ ⑥：Runtime 仿 App 自带 C 改写器（维护机按本树源码编一份，同 bundle_runtime.py：拷进 Runtime/bin、旁边 .source 记源码指纹），作业环境取自 core.py
 CB=$(S2A_REWRITER=c "$PY" "$H/pack/rewriter.py" c-path 2> "$T/cbuild.log") && cp "$CB" "$RT/bin/s2a-rewrite" \
   && "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import rewriter; print(rewriter.source_digest())' "$H/pack" > "$RT/bin/s2a-rewrite.source"
-printf '{"runtimeSchema": 4}\n' > "$RT/versions.json"; mkdir -p "$T/空家"
+printf '{"runtimeSchema": 5}\n' >"$RT/versions.json"
+mkdir -p "$T/空家"
 RW() { "$PY" - "$H" "$B" "$T" "$1" <<'PY'
 import os, subprocess, sys
 h, b, t, keep = sys.argv[1:]

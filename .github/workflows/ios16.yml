@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: Apache-2.0
+name: iOS 16 兼容性检查
+on:
+  push:
+    branches:
+      - ios16-a16
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios16.yml'
+      - 'Makefile'
+      - 'tools/toolchain.env'
+      - 'tools/pathfix.mk'
+      - 'ios/compat16/**'
+      - 'ios/widget/**'
+      - 'shell/Sources/S2ArmShellHost/WidgetFeed.swift'
+      - 'graphics/**'
+      - 'runtime/include/**'
+      - 'runtime/src/**'
+      - 'translator/**'
+      - 'compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures/**'
+      - 'tests/ios16_offline_test.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios16-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checker:
+    name: 检查壳与兼容性回归
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 编译 iOS 16.3 检查壳
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          make ios16
+      - name: 核对应用清单与二进制最低版本
+        run: |
+          app=build/ios16/S2ArmCheck.app
+          /usr/bin/plutil -lint "$app/Info.plist"
+          test "$(/usr/bin/plutil -extract MinimumOSVersion raw -o - "$app/Info.plist")" = 16.3
+          xcrun lipo "$app/S2ArmCheck" -verify_arch arm64
+          xcrun vtool -show-build "$app/S2ArmCheck" | tee "$RUNNER_TEMP/checker.txt"
+          grep -Eq 'platform +IOS$' "$RUNNER_TEMP/checker.txt"
+          grep -Eq 'minos +16\.3(\.0)?$' "$RUNNER_TEMP/checker.txt"
+      - name: 编译并链接四个 iOS 16.3 Metal 测试程序
+        run: |
+          for src in graphics/nvn/tests/t_nvn_legacy.m graphics/nvn/tests/t_nvn_legacy_upload.m \
+                     graphics/nvn/tests/t_nvn_texture.m graphics/metal/tests/t_legacy_resources.m; do
+            echo "$src"
+            xcrun --sdk iphoneos clang -target arm64-apple-ios16.3 -fobjc-arc -fblocks \
+              -O2 -Wall -Wextra -Werror -Wunguarded-availability "$src" \
+              -framework Foundation -framework Metal -framework QuartzCore -o "$RUNNER_TEMP/$(basename "$src" .m)"
+          done
+      - name: 离线着色器参数回归（模拟外部编译器）
+        run: python3 tests/ios16_offline_test.py
+      - name: 在 Mac 上运行跨文件条件变量回归
+        run: |
+          xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -pthread -DS2A_TEST_PTHREAD_WAIT=1 \
+            -DS2A_TEST_CROSS_FILE=1 graphics/nvn/tests/t_addr_compat.c \
+            graphics/nvn/tests/addr_compat/waker.c -o "$RUNNER_TEMP/addr-compat"
+          "$RUNNER_TEMP/addr-compat"
+      - name: 编译 iOS 16.3 小组件扩展
+        run: |
+          xcrun --sdk iphoneos swiftc -target arm64-apple-ios16.3 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -O -wmo -parse-as-library -application-extension -module-name S2ArmWidget \
+            ios/widget/S2ArmWidget.swift shell/Sources/S2ArmShellHost/WidgetFeed.swift \
+            -Xlinker -e -Xlinker _NSExtensionMain -o "$RUNNER_TEMP/S2ArmWidget"
+
+  renderer:
+    name: 编译 iOS 16.3 静态库 ${{ matrix.library }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [NVN, GAL]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 确认 SDK 包含 Metal 4 接口
+        run: |
+          xcodebuild -version
+          version=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK $version"
+          if (( ${version%%.*} < 26 )); then
+            echo '::error title=SDK 版本过低::编译新系统分支至少需要 iPhoneOS 26 SDK'
+            exit 1
+          fi
+      - name: 编译 NVN 并确认包含生产渲染文件
+        if: matrix.library == 'NVN'
+        run: |
+          make -C graphics/nvn ios IPHONEOS_DEPLOYMENT_TARGET=16.3 OUT="$PWD/build/nvn/ios16"
+          lib=build/nvn/ios16/ios/libnvn.a
+          xcrun lipo "$lib" -verify_arch arm64
+          ar t "$lib" | grep -E '(^|_)nvn_mtl\.m\.o$'
+      - name: 编译 GAL 并确认包含出图文件
+        if: matrix.library == 'GAL'
+        run: |
+          lib="$PWD/build/gal/ios16/libnxgal.a"
+          make -C graphics/metal S2A_IOS_COMPAT_MIN=16.3 DEVELOPER_DIR="$(xcode-select -p)" "$lib"
+          xcrun lipo "$lib" -verify_arch arm64
+          ar t "$lib" | grep -E '(^|_)gal_present\.o$'
+      - name: 归档本轮静态库
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios16-${{ matrix.library }}
+          path: ${{ matrix.library == 'NVN' && 'build/nvn/ios16/ios/libnvn.a' || 'build/gal/ios16/libnxgal.a' }}
+          if-no-files-found: error
+          retention-days: 7
+
+  libraries:
+    name: 发行实验性静态库
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ios16-a16' && vars.IOS16_LIBRARY_RELEASE == 'true'
+    needs: [checker, renderer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          pattern: ios16-*
+          merge-multiple: true
+          path: libraries
+      - name: 附加本轮已编译的静态库及校验值
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd libraries
+          sha256sum libnvn.a libnxgal.a > SHA256SUMS
+          gh release create "ios16-libs-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "iOS 16 实验性静态库 #$GITHUB_RUN_NUMBER" \
+            --notes '仅含 arm64 兼容性编译结果。完整宿主仍需 iOS 18。' libnvn.a libnxgal.a SHA256SUMS

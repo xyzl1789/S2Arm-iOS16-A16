@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Windows 签装交给玩家自装的 Impactor（pack/jobs/impactor.py + impactor_guide.json）单测。
-期望按规则写：报错原文取自 11-04 Windows 出包机实测与上游报告的原句；实测版本 2.7.2；引导两种语言齐全、引用的码全在共用表。"""
+期望按规则写：报错原文取自 11-04 Windows 出包机实测与上游报告的原句；实测版本 2.7.3；引导两种语言齐全、引用的码全在共用表。"""
 import json, os, sys, tempfile, unittest
+from pathlib import Path
 from unittest import mock
 
 H = os.path.dirname(os.path.abspath(__file__)); J = os.path.dirname(H)
@@ -21,7 +22,20 @@ class Explain(unittest.TestCase):
                 ('The name for this app is invalid.', 'ipa_needs_repack'),   # AltServer 中文显示名（11-04）
                 ('You have reached the maximum number of apps', 'free_app_limit'),
                 ('Application verification failed: This device has reached the maximum number of installed apps using a free developer profile', 'free_app_limit'),   # 11-06 Windows 出包机 plumesign 原文（测试设备2 iOS 27）
+                ('Your maximum App ID limit has been reached. You may create up to 10 App IDs every 7 days.', 'free_appid_limit'),   # Apple 9120 的 Xcode 原文措辞
+                ('Developer services error 9120: Your maximum App ID limit has been reached.', 'free_appid_limit'),   # 带 Apple 错误码的转述形态
+                ("Developer API error 9401 (HTTP Some(200)): An App ID with Identifier 'io.s2arm.games.abcde12345' is not available. Please enter a different string.", 'app_id_taken'),   # #408 Windows plumesign 原文
                 ('Developer Mode is disabled', 'developer_mode_required'),
+                ('    unexpected response from device: missing PairRecordData in pair record response', 'device_pairing_required'),   # #1198 Windows plumesign 原文
+                ('Error: HTTP request error 503 attempting to connect to https://gsa.apple.com/grandslam/GsService2', 'apple_login_refused'),   # D-KF34 / #1798 / D-6NB2 Mac plumesign 登录原文：苹果拒收（11-20 起 macOS;），不是网络
+                ('Error: error sending request for url (https://gsa.apple.com/grandslam/GsService2)\n\nCaused by:\n    dns error', 'apple_server_unreachable'),   # 真连不上照旧叫查网络
+                ('[2026-11-20T14:20:23Z INFO  plumesign::commands::account] Restoring session for a@b.c...\nError: IO error: not a terminal\n', 'apple_team_not_chosen'),   # D-G8Z8 / D-QH77：多个团队时旧 plumesign 弹选单，不是登录过期；D-G8Z8 Mac 装机签名原文
+                ('Error: S2A_TEAM_NOT_CHOSEN: this Apple ID is in 2 teams and none is chosen: A (AAAAAAAAAA); B (BBBBBBBBBB)', 'apple_team_not_chosen'),   # 补丁 0007
+                ('Error: IO error: not a terminal', 'signing_tool_prompted'),   # 没有「恢复会话」在前的不认成多团队，也不叫玩家检查设备连接
+                ('HTTP request error 503 attempting to connect to https://example.org/x', 'device_install_failed'),   # 负对照：不是苹果的服务器
+                ('Error: Idevice error: device does not have pairing file\n  /lib/sl/b-8967bb05a539/092fae66d35d311c_b.json', 'device_pairing_required'),   # D-EH49：十六进制里的 2fa 不算两步验证
+                ('2FA code was rejected', 'two_factor_wrong'),   # 整词 2FA 照认
+                ('Error: Idevice error: Application verification failed: Failed to verify code signature of /var/installd/Library/Caches/com.apple.mobile.installd.staging/temp.lPRCKA/extracted/S2Arm.app : 0xe8008018 (The identity used to sign the executable is no longer valid.)', 'signing_identity_invalid'),   # D-7VBE Windows plumesign 装机原文：手机不认签名证书
                 ('完全看不懂的报错', 'device_install_failed')):
             with self.subTest(text=text): self.assertEqual(impactor.explain(text), code)
 
@@ -40,26 +54,26 @@ class Status(unittest.TestCase):
             return impactor.status()
 
     def test_tested_version_ok(self):
-        r = self.run_with(('plumeimpactor', '2.7.2'))
-        self.assertEqual((r['verdict'], r['code'], r['version']), ('ok', None, '2.7.2'))
+        r = self.run_with(('plumeimpactor', '2.7.3'))
+        self.assertEqual((r['verdict'], r['code'], r['version']), ('ok', None, '2.7.3'))
 
     def test_other_version_untested(self):
         r = self.run_with(('plumeimpactor', '2.8.0'))
         self.assertEqual((r['verdict'], r['code']), ('untested', 'impactor_version_untested'))
-        self.assertIn('2.7.2', r['next'])
+        self.assertIn('2.7.3', r['next'])
 
     def test_missing_and_wrong_product(self):
-        for found in ((None, None), ('someotherapp', '2.7.2')):
+        for found in ((None, None), ('someotherapp', '2.7.3')):
             with self.subTest(found=found):
                 r = self.run_with(found)
                 self.assertEqual((r['verdict'], r['code']), ('missing', 'impactor_missing'))
-                self.assertTrue(r['download'].startswith('https://github.com/claration/impactor/releases/tag/v2.7.2'))
+                self.assertTrue(r['download'].startswith('https://github.com/claration/impactor/releases/tag/v2.7.3'))
 
 
 class StatusContract(unittest.TestCase):   # 启动器（两个前端）靠这一行 JSON 判：字段名与 verdict 取值钉死，改了要同笔改前端（满屏补丁线 11-04）
     def test_fields_and_verdicts(self):
         seen = set()
-        for found in (('plumeimpactor', '2.7.2'), ('plumeimpactor', '9.9.9'), (None, None)):
+        for found in (('plumeimpactor', '2.7.3'), ('plumeimpactor', '9.9.9'), (None, None)):
             with mock.patch.object(impactor, 'candidates', return_value=['x.exe']), mock.patch.object(impactor, 'exe_version', return_value=found):
                 r = json.loads(json.dumps(impactor.status()))
             base = {'tested', 'download', 'path', 'version', 'verdict', 'code'}
@@ -103,3 +117,91 @@ class Guide(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SelectedTeamTests(unittest.TestCase):
+    """账号存档（%APPDATA%\\PlumeImpactor\\accounts.json）里当前选中账号的团队号：给 Windows 装机定包名用（9401）"""
+    def test_selected_account_team(self):
+        import json, tempfile
+        import impactor
+        with tempfile.TemporaryDirectory() as d:
+            store = Path(d) / "PlumeImpactor"; store.mkdir()
+            (store / "accounts.json").write_text(json.dumps({"selected_account": "b@x", "accounts": {
+                "a@x": {"team_id": "FGHIJ67890"}, "b@x": {"team_id": "ABCDE12345"}}}))
+            self.assertEqual(impactor.selected_team(d), "ABCDE12345")
+            (store / "accounts.json").write_text(json.dumps({"selected_account": "c@x", "accounts": {"a@x": {"team_id": "FGHIJ67890"}}}))
+            self.assertIsNone(impactor.selected_team(d))
+            (store / "accounts.json").write_text("{broken")
+            self.assertIsNone(impactor.selected_team(d))
+        self.assertIsNone(impactor.selected_team("/nonexistent-dir"))
+
+
+class UnselectedAccountTests(unittest.TestCase):
+    """D-ZM37：账号存档存了 Apple ID 却没选中（同版 v2.7.3 plume_store：删掉选中的那个只把 selected_account 置空），plumesign 报
+    「No account selected」。只存一个 → 用官方 plumesign account switch 选上；存多个 → 不替玩家挑"""
+    def setUp(self):
+        self.d = tempfile.mkdtemp(); self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+        self.f = Path(self.d) / "PlumeImpactor" / "accounts.json"; self.f.parent.mkdir()
+
+    def put(self, selected, emails):
+        self.f.write_text(json.dumps({"selected_account": selected, "accounts": {e: {"team_id": "ABCDE12345"} for e in emails}}))
+
+    def test_unselected(self):
+        for selected, emails, want in ((None, ["a@x"], ["a@x"]), ("gone@x", ["b@x", "a@x"], ["a@x", "b@x"]),
+                                       ("a@x", ["a@x", "b@x"], []), (None, [], [])):
+            with self.subTest(selected=selected, emails=emails):
+                self.put(selected, emails); self.assertEqual(impactor.unselected_accounts(self.d), want)
+        self.f.write_text("{broken"); self.assertEqual(impactor.unselected_accounts(self.d), [])
+
+    def test_single_account_switched_by_plumesign(self):
+        self.put(None, ["a@x"]); calls = []
+        def fake_run(cmd, **kw):   # 官方 plumesign account switch 的效果：选中那个邮箱
+            calls.append(cmd); self.put(cmd[-1], ["a@x"]); return mock.Mock(returncode=0)
+        with mock.patch.object(impactor.subprocess, "run", fake_run):
+            self.assertEqual(impactor.select_only_account("plumesign.exe", self.d), "a@x")
+        self.assertEqual(calls, [["plumesign.exe", "account", "switch", "a@x"]])
+        self.assertEqual(impactor.selected_team(self.d), "ABCDE12345")
+
+    def test_many_or_selected_not_touched(self):
+        for selected, emails in ((None, ["a@x", "b@x"]), ("a@x", ["a@x"])):
+            with self.subTest(selected=selected, emails=emails), mock.patch.object(impactor.subprocess, "run") as run:
+                self.put(selected, emails)
+                self.assertIsNone(impactor.select_only_account("plumesign.exe", self.d)); run.assert_not_called()
+
+    def test_switch_failed_is_none(self):
+        self.put(None, ["a@x"])
+        with mock.patch.object(impactor.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            self.assertIsNone(impactor.select_only_account("plumesign.exe", self.d))
+
+    def test_no_account_selected_text(self):   # D-ZM37 原文
+        self.assertEqual(impactor.explain("Error: No account selected. Please login first using 'plumesign account login'"), "apple_not_signed_in")   # #edc5f5：从没登录 / 没选中不再说成「登录已过期」
+
+
+class Bundled(unittest.TestCase):
+    """随包目录认哪一套：Windows 两份 / Linux 只有 plumesign（登录、签名走命令行，不打开 Impactor 的窗口）/ Mac 只有 plumesign。
+    按目录里实际有的认，不按运行平台分——单测在 Linux 上模拟 Windows 的包也能认（test_win_jobs / bundle_win 的夹具就是）。"""
+
+    def test_linux_bundle_needs_only_plumesign(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / impactor.BUNDLE_DIR; d.mkdir(parents=True)
+            (d / impactor.PLUMESIGN_LINUX).write_bytes(b"x")
+            self.assertEqual(set(impactor.bundled(t)), {"plumesign"})
+            st = impactor.status(resources=t)
+            self.assertTrue(st["bundled"])
+            self.assertEqual(st["verdict"], "ok")
+            self.assertEqual(st["path"], str(d / impactor.PLUMESIGN_LINUX))   # 没有 AppImage 也报 ok：签名工具就是它
+
+    def test_windows_bundle_names_still_win(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / impactor.BUNDLE_DIR; d.mkdir(parents=True)
+            for name in impactor.BUNDLED:
+                (d / name).write_bytes(b"x")
+            self.assertEqual(set(impactor.bundled(t)), {"impactor", "plumesign"})
+            self.assertEqual(impactor.status(resources=t)["path"], str(d / impactor.IMPACTOR_EXE))
+
+    def test_linux_bundle_with_appimage(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / impactor.BUNDLE_DIR; d.mkdir(parents=True)
+            (d / impactor.PLUMESIGN_LINUX).write_bytes(b"x")
+            (d / impactor.IMPACTOR_LINUX).write_bytes(b"x")
+            self.assertEqual(set(impactor.bundled(t)), {"impactor", "plumesign"})

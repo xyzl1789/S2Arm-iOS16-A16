@@ -148,6 +148,15 @@ internal static unsafe class Program
             Console.WriteLine($"hostui-nohook: {_checks} assertions passed（不应到达：挂点断言应先红）");
             return;
         }
+#if !FULL_RUNTIME
+        if (args.Length == 2 && args[0] == "game-language-boot")
+        {
+            // 独立进程：真跑 Host.Boot 到语言挂点（VirtualFileSystem 一个进程只能建一次，不和主夹具混）
+            GameLanguageBootTests.Run(Check, args[1]);
+            Console.WriteLine($"Android game language boot {args[1]}: {_checks} assertions passed; actual Host.BootCore up to the language hooks, stops before Switch/Horizon");
+            return;
+        }
+#endif
 #if FULL_RUNTIME
         if (args.Length != 0)
         {
@@ -388,6 +397,24 @@ internal static unsafe class Program
                 Check(!Error().StartsWith("Native provider self-check failed:", StringComparison.Ordinal), "dangling target cannot pass validation");
                 File.Delete(control); File.WriteAllBytes(control, new byte[0x4000]);
                 Check(Error().StartsWith("Native provider self-check failed:", StringComparison.Ordinal), "ordinary NACP still accepted");
+                // RomFS 镜像形态（出包缺省，安卓包带 romfs.std、没有 romfs/）：照样过数据校验；目录、镜像都没有 → 报缺 RomFS
+                Directory.Delete(Path.Combine(game, "romfs"));
+                File.WriteAllBytes(Path.Combine(game, "romfs.std"), new byte[64]);
+                Check(Error().StartsWith("Native provider self-check failed:", StringComparison.Ordinal), "romfs.std image passes actual validation");
+                File.Delete(Path.Combine(game, "romfs.std"));
+                // 两件套：单一 IMG game.img（安卓版本目录里是指向媒体目录的链接）照样过数据校验；链接悬空 → 报缺 RomFS
+                File.WriteAllBytes(Path.Combine(game, "game.img"), new byte[64]);
+                Check(Error().StartsWith("Native provider self-check failed:", StringComparison.Ordinal), "game.img passes actual validation");
+                File.Delete(Path.Combine(game, "game.img"));
+                string media = Path.Combine(root, "media-game.img");
+                File.WriteAllBytes(media, new byte[64]);
+                File.CreateSymbolicLink(Path.Combine(game, "game.img"), media);
+                Check(Error().StartsWith("Native provider self-check failed:", StringComparison.Ordinal), "game.img link to media passes actual validation");
+                File.Delete(media);
+                Check(Error().Contains("requires NPDM, complete NACP and RomFS", StringComparison.Ordinal), "dangling game.img link is rejected");
+                File.Delete(Path.Combine(game, "game.img"));
+                Check(Error().Contains("requires NPDM, complete NACP and RomFS", StringComparison.Ordinal), "no romfs/ and no romfs.std is rejected");
+                Directory.CreateDirectory(Path.Combine(game, "romfs"));
                 return;
             }
             Check(scenario == "resource-romfs", "known resource scenario");

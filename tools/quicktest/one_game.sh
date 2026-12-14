@@ -6,15 +6,16 @@
 #   ① 解包（pack/stages/unpack.sh extract，用你自己的 prod.keys）→ ② 出包（oneclick --from-extract --target mac：改写 / 系统数据 / 追加内容 / RomFS 索引 /
 #   直连配置推导 / 抽取 / 直连库，不给玩家出包）→ ③ Mac 零配置直连局（不设 S2A_GFX，自动玩家开）≤ QT_RUN_S 秒，崩了同一产物根自动补一局
 #   → ④ tools/quicktest/verdict.py 定性 → 往 <输出目录>/结果.tsv 追加一行，并打一行摘要。
-#   Mac 局走 tools/entry_check.sh（与能力关 / 开对照局 tools/ab_pair.sh 同一入口：同存档 / 进局路线挑选、独占局槽、宿主局外先编），
+#   Mac 局走 维护方 entry_check.sh（${S2A_PRIVATE_TOOLS}）（与能力关 / 开对照局 tools/ab_pair.sh 同一入口：同存档 / 进局路线挑选、独占局槽、宿主局外先编），
 #   末列「进局」= 自动玩家到 MARK（游戏场景里可操作）。只有直连（11-07 拆通用模式：精简档 --lite、QT_DUAL=0 通用局两条一并删）：
 #   根里没出成本链直连库就记直连失败。
-# 输出目录缺省 ./build/quicktest；每款工作目录 <输出目录>/work/<名>，跑完删掉（QT_KEEP=1 留下，之后可拿产物根 roots/*@现行 直接起局复现、不用再出包）；
+# 输出目录缺省 ./build/quicktest；每款工作目录 <输出目录>/work/<名>，跑完删掉（QT_KEEP=1 留下，之后可拿产物根 roots/ 里指针文件 <款>@现行 记的版本目录直接起局复现、不用再出包）；
 #   日志精简留在 <输出目录>/logs/<名>/（unpack / oneclick / refresh 的红黄行、host.log（超 2 MB 留头尾 + 中间判据关键行，tools/quicktest/keep_log.sh）、ap_mark / ap_mid / ap_end、最后一张视觉截图 last_vision.png）。
 # 环境：QT_RUN_S 局秒数（缺省 100）；QT_RUN_EXTEND 局时顺延上限（缺省 300 秒：自动玩家等视觉模型的秒数不算局时，宿主到点按它顺延，局墙钟同步加）；QT_KEYS prod.keys（缺省 ~/.switch/prod.keys）；QT_MEM_MB 宿主常驻上限（缺省 7680 MB = 目标机 17 Pro Max 单进程上限 8191 MB − 0.5 GB 余量；来源：11-06 测试设备1 六局真机 host.log「进程足迹 + 系统给本进程剩余」恒 8191 MB；旧 5120 无依据作废，维护者 11-06 定）；QT_KEEP=1 留产物；
 #   QT_TITLE_ID=<16 位程序号>：文件夹里不止一个本体（游戏 + 同系列小工具）时指定测哪一款（缺省按大小自动认主游戏，判不出就报红，10-26 #456）；
 #   S2A_SLOT_RUN（只在我方机器上设）：② 出包段前加「$S2A_SLOT_RUN <QT_SLOT 前缀，缺省 quicktest>-<名> --」取本机机器槽；没设就直接跑；
 #   QT_UNPACK_S=<秒>：源是解包目录时，结果里记的解包秒（普查本机解包、远端接着出包时由 census.sh 带来）；
+#   QT_PATCHES=0：出包不取社区补丁与云端管线种子（缺省取，同玩家出包）；
 #   QT_NAME=<名> 工作 / 日志目录名（缺省取源文件夹名）；QT_UNPACK_ONLY=1 只做 ① 解包：失败照常记一行、退出 1，成功不记行、
 #   留下 <输出目录>/work/<名>/extract、退出 0（解包失败的归类只在这里一处）。
 #   QT_PACK_ONLY=1 做完 ① ② 就停：失败照常记一行、退出 1；成功不记行、删中间的 extract、在 <输出目录>/work/<名> 写 .qt_packed
@@ -53,16 +54,19 @@ fi
 US=${US0:-$(( $(date +%s) - t0 ))}; prc=$urc
 [ "${QT_UNPACK_ONLY:-0}" = 1 ] && [ $urc = 0 ] && { echo "$US" > "$KL/unpack_s"; echo "快测 ${N}：解包好 ${US}s → $X"; exit 0; }
 # ② 出包（Mac 目标；只跑局时跳过）
+# 社区补丁与云端管线种子同玩家出包（启动器作业层 pack/jobs/build.py → patches.prepare 交 S2A_PSO_SOURCES_EXTRA）：缺省带 --patches，
+#   否则随包种子只剩本机 pso_seed、首局现编条数比玩家多（12-10 01007B5017A12000：随包种子空、首局现编 363 条）；QT_PATCHES=0 关
+PATCH_ARG=; [ "${QT_PATCHES:-1}" = 1 ] && PATCH_ARG=--patches
 if [ $urc = 0 ] && [ -z "$PK" ]; then
   t0=$(date +%s); : > "$KL/.pack_start"   # 出包开始的标记：比它新的直连编不过清单才是这次的
-  ${S2A_SLOT_RUN:+$S2A_SLOT_RUN "${QT_SLOT:-quicktest}-$N" --} bash pack/oneclick/oneclick.sh --from-extract "$X" --target mac --out "$O" > "$KL/oneclick.log" 2>&1; prc=$?
+  ${S2A_SLOT_RUN:+$S2A_SLOT_RUN "${QT_SLOT:-quicktest}-$N" --} bash pack/oneclick/oneclick.sh --from-extract "$X" --target mac --out "$O" ${PATCH_ARG} > "$KL/oneclick.log" 2>&1; prc=$?
   PS=$(( $(date +%s) - t0 ))
   for f in refresh.log unpack.log seed.log; do [ -f "$O/logs/$f" ] && grep -a -E "【红】|【黄】|🔴" "$O/logs/$f" | head -40 > "$KL/$f.red"; done
   cp "$O/logs/timing.tsv" "$KL/" 2> /dev/null
   G=$(grep -a -o -m1 "款 [A-Za-z0-9_-]*" "$KL/oneclick.log" | cut -d' ' -f2); G=${G:--}
   PID=$(grep -a -m1 "① 认出" "$KL/oneclick.log" | grep -o "程序号 [0-9A-Fa-f]\{16\}" | cut -d' ' -f2); PID=${PID:--}
-  # 直连编不过的键清单（direct_lib.sh 写进直连缓存 logs/）：拷进局日志，普查总表「直连编不过」列读它；这次出包之前写的旧清单不拷
-  DCL=${S2A_DIRECT_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/direct/$(echo "${PID:-}" | tr a-z A-Z)}/logs/direct_fail.log
+  # 直连编不过的键清单（direct_lib.py 写进直连缓存 logs/）：拷进局日志，普查总表「直连编不过」列读它；这次出包之前写的旧清单不拷
+  DCL=${S2A_DIRECT_CACHE:-${S2A_DIRECT_CACHE_ROOT:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/direct}/$(echo "${PID:-}" | tr a-z A-Z)}/logs/direct_fail.log
   [ -f "$DCL" ] && [ "$DCL" -nt "$KL/.pack_start" ] && cp "$DCL" "$KL/direct_fail.tsv"   # -nt 是 bash 内建，Linux 同样可用（不用 macOS 的 stat -f）
   # 出库日志（汇总行：着色器缓存命中、#1429 验收的「ast mem order kept」等）：同样只拷这次出包写的；直连缓存可被淘汰、远端缓存不拉回，局日志里这份才留得住
   DBL=$(dirname "$DCL")/build.log; [ -f "$DBL" ] && [ "$DBL" -nt "$KL/.pack_start" ] && cp "$DBL" "$KL/direct_build.log"
@@ -95,10 +99,10 @@ else
   # 动作环拉到局时长（S2A_AP_LOOP_S）：到 MARK 后接着玩到 RUN_S 才收局，局内 0 崩照局时长判（缺省动作环 60 秒跑完就收局）
   # 进局档位（10-30 维护者 S 级 ①）：docs/名单_进局档位.tsv 登记过主机档（docked）的款直接主机档起局，其余掌机档；不全局切
   DOCK=handheld; [ "$PID" != - ] && awk -F'\t' -v p="$PID" '$1 == p && $2 == "docked" {f = 1} END {exit !f}' docs/名单_进局档位.tsv 2> /dev/null && DOCK=docked
-  mac_once() {   # mac_once <局目录> <日志后缀> [<档位>]：tools/entry_check.sh 起局，局本身秒数记进 MS；直连单轨（10-30 维护者）：根里没有本链直连库（退出 5）记直连失败、不补跑通用局
+  mac_once() {   # mac_once <局目录> <日志后缀> [<档位>]：维护方 entry_check.sh（${S2A_PRIVATE_TOOLS}） 起局，局本身秒数记进 MS；直连单轨（10-30 维护者）：根里没有本链直连库（退出 5）记直连失败、不补跑通用局
     local t1 erc; t1=$(date +%s)
     env -u S2A_GFX ${MENV[@]+"${MENV[@]}"} S2A_ROOTS="$O/roots" S2A_LOOP_SEC="$RUN_S" S2A_RUN_EXTEND_MAX=${QT_RUN_EXTEND:-300} S2A_LOOP_CAP=$((RUN_S + 35 + ${QT_RUN_EXTEND:-300})) S2A_AP_LOOP_S="$RUN_S" S2A_MEM_MB=${QT_MEM_MB:-7680} \
-      bash tools/entry_check.sh "$G" "${3:-$DOCK}" "$1" > "$KL/entry$2.out" 2>&1; erc=$?
+      bash "${S2A_PRIVATE_TOOLS:?Mac 局要设 S2A_PRIVATE_TOOLS（entry_check.sh 是维护方工具）}/entry_check.sh" "$G" "${3:-$DOCK}" "$1" > "$KL/entry$2.out" 2>&1; erc=$?
     [ $erc = 5 ] && { cp "$KL/entry$2.out" "$KL/entry$2.direct_missing"; echo "【红】$G 直连局起不来：根里没有本链直连库（只有直连）" >> "$KL/entry$2.out"; }
     MS=$(( $(date +%s) - t1 ))
     cp "$1/run.out" "$KL/run_mac$2.out" 2> /dev/null

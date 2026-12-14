@@ -1,0 +1,71 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+index 5b50e140e9d4e26627e1b15123e53401c53982f9..9cdc3dde650bd56507f1a445b6c52cb5aeece25d 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+@@ -58,6 +58,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 : Const(-gpuAccessor.QueryHostStorageBufferOffsetAlignment());
+ 
+         private const int DriverReservedCb = 0;
++        private const int AmpereOwnConstantCb = 1;   // NVN2: the shader's own constant segment (nvn_refl NVN_RB_C1)
+ 
+         enum LsMemoryType
+         {
+@@ -1961,7 +1962,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             if (globalAddress.Type == OperandType.ConstantBuffer)
+             {
+-                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0);
++                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0, gtsContext.Ampere);
+             }
+ 
+             Operation operation = globalAddress.AsgOp as Operation;
+@@ -1993,7 +1994,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                     offset = src1;
+                 }
+ 
+-                SearchResult result = GetBaseAddressCbWithOffset(baseAddr, offset, 0);
++                SearchResult result = GetBaseAddressCbWithOffset(baseAddr, offset, 0, gtsContext.Ampere);
+                 if (result.Found)
+                 {
+                     return result;
+@@ -2025,17 +2026,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             if (gtsContext.Ampere && src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer &&
+                 src1.GetCbufSlot() == DriverReservedCb && src2.GetCbufSlot() != DriverReservedCb)
+             {
+-                return GetBaseAddressCbWithOffset(src1, src2, constOffset);
++                return GetBaseAddressCbWithOffset(src1, src2, constOffset, gtsContext.Ampere);
+             }
+ 
+             if (src1.Type != OperandType.ConstantBuffer ||
+                 (src1.Type == OperandType.ConstantBuffer && src2.Type == OperandType.ConstantBuffer) ||
+                 (src2.Type == OperandType.ConstantBuffer && src2.GetCbufSlot() == DriverReservedCb))
+             {
+-                return GetBaseAddressCbWithOffset(src2, src1, constOffset);
++                return GetBaseAddressCbWithOffset(src2, src1, constOffset, gtsContext.Ampere);
+             }
+ 
+-            return GetBaseAddressCbWithOffset(src1, src2, constOffset);
++            return GetBaseAddressCbWithOffset(src1, src2, constOffset, gtsContext.Ampere);
+         }
+ 
+         private static SearchResult FindBaseAddressCbFromMemory(GtsContext gtsContext, Operation operation, int constOffset, bool needsOffset)
+@@ -2062,8 +2063,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             return SearchResult.NotFound;
+         }
+ 
+-        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset)
++        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool ampere)
+         {
++            // Ampere (NVN2): c1 is the shader's own constant segment, compiled into the program, so it never holds a GPU address; a value read from it is
++            //   an offset added to a base held elsewhere (D-94H2: pointer register + c1 0x70 taken as a storage buffer at c1:0, which the host has no slot for).
++            //   Take the other operand when it is a constant buffer, else leave the access to the raw memory path.
++            if (ampere && baseAddress.Type == OperandType.ConstantBuffer && baseAddress.GetCbufSlot() == AmpereOwnConstantCb)
++            {
++                return offset.Type == OperandType.ConstantBuffer && offset.GetCbufSlot() != AmpereOwnConstantCb
++                    ? GetBaseAddressCbWithOffset(offset, baseAddress, constOffset, ampere)
++                    : SearchResult.NotFound;
++            }
++
+             if (baseAddress.Type == OperandType.ConstantBuffer)
+             {
+                 int sbCbSlot = baseAddress.GetCbufSlot();

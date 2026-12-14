@@ -80,8 +80,12 @@ class ComputeProgram(unittest.TestCase):
         bad('missing_support_binding',lambda c:(c.update(supportReads=[[192,4]]),c['bindings'].pop(0)))
         # NVN cbuf 语义：0 = c0/support、1 = c1 常量段、2 = 纹理句柄表（未实现）、3..18 = 用户 uniform。
         obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':1,'count':1});cases.append(('uniform_c1',obj,0))
-        obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':2,'count':1});cases.append(('uniform_c2_texture_bank',obj,1))
+        obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':2,'count':1});cases.append(('uniform_c2_texture_bank',obj,0))   # 驱动句柄表 c2 当常量缓冲读：同图形接成 NVN_RB_DRV2（回放填完整驱动表）
         obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':19,'count':1});cases.append(('uniform_slot19',obj,1))
+        # NVN2 推常量槽 k = c[24 + k]（24..31，nvn2_cmd.h NVN2_PUSH_BANK）：计算推常量区由 Ampere 前端映到 c[24]，收下（layout_ent 映 NVN_RB_PUSH）；32 起照旧拒
+        obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':24,'count':1});cases.append(('uniform_push_slot0',obj,0))
+        obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':31,'count':1});cases.append(('uniform_push_slot7',obj,0))
+        obj=fixture();obj['content']['bindings'].append({'stage':'cs','kind':'uniform','set':0,'binding':3,'slot':32,'count':1});cases.append(('uniform_slot32',obj,1))
         bad('graphics_kind',lambda c:c.update(kind='graphics'))
         bad('graphics_stage',lambda c:c['stages'][0].update(stage='fs'))
         bad('two_stages',lambda c:c['stages'].append(copy.deepcopy(c['stages'][0])))
@@ -94,21 +98,22 @@ class ComputeProgram(unittest.TestCase):
             obj=fixture();obj['content']['bindings'][1]={'stage':'cs','kind':'texture','set':2,'binding':3,'slot':8,'count':1};change(obj['content']);cases.append((label,obj,1))
         texgood('texture_binding')
         texbad('texture_odd_handle',lambda c:c['bindings'][1].update(slot=9))
-        texbad('texture_handle_out_of_range',lambda c:c['bindings'][1].update(slot=72))
+        texbad('texture_handle_out_of_range',lambda c:c['bindings'][1].update(slot=88))   # 72..86 是 c2 图像表的字（贴图槽 32 + k，见下）；88 在图像表之后、分离贴图表之前
+        obj=fixture();obj['content']['bindings'][1]={'stage':'cs','kind':'texture','set':2,'binding':3,'slot':72,'count':1};cases.append(('texture_image_table_word',obj,0))
         texbad('texture_missing_slot',lambda c:c['bindings'][1].pop('slot'))
         texbad('texture_with_storage_fields',lambda c:c['bindings'][1].update(nvnSlot=7))
-        obj=fixture();obj['content']['bindings'][1]={'stage':'cs','kind':'image','set':3,'binding':0,'slot':72,'count':1};cases.append(('unsupported_image',obj,1))
+        obj=fixture();obj['content']['bindings'][1]={'stage':'cs','kind':'image','set':3,'binding':0,'slot':88,'count':1};cases.append(('image_slot_out_of_range',obj,1))   # 72..86 偶数是 c2 图像槽（已接），88 越界照拒
         bad('unknown_kind',lambda c:c['bindings'][1].update(kind='future'))
         bad('wrong_binding_stage',lambda c:c['bindings'][1].update(stage='vs'))
         bad('duplicate_binding',lambda c:c['bindings'][1].update(set=0))
-        # FD_MAX_BINDINGS 按 producer 合同推导：1 + 2×(18 uniform + 16 storage + 64 texture + 16 image)
-        # = 229（图形程序固定 vs+fs 两阶段，再加 1 条全程序共享 support；compute 只 cs 一阶段
-        # 1+18+16=35，被同一上限覆盖）。17 条是 TOTK 实测的下限证据，不是上限；65/229 必须接受，
-        # 230 越过合同才准确失败——与 nvn_vk_program_binding_cap_test.c 的 cap=229 断言同源。
+        # FD_MAX_BINDINGS 按 producer 合同推导：1 + 3×(18 uniform + 16 storage + 64 texture + 16 image)
+        # = 343（图形程序固定 vs+fs+gs 三阶段，再加 1 条全程序共享 support；compute 只 cs 一阶段
+        # 1+18+16=35，被同一上限覆盖）。17 条是 0100F2C0115B6000 实测的下限证据，不是上限；65/343 必须接受，
+        # 344 越过合同才准确失败——与 nvn_vk_program_binding_cap_test.c 的 cap=343 断言同源。
         obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(17)];cases.append(('seventeen_bindings',obj,0))
         obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(65)];cases.append(('sixty_five_bindings',obj,0))
-        obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(229)];cases.append(('contract_max_bindings',obj,0))
-        obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(230)];cases.append(('over_contract_bindings',obj,1))
+        obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(343)];cases.append(('contract_max_bindings',obj,0))
+        obj=fixture();obj['content']['bindings']=[{'stage':'program','kind':'support','set':0,'binding':i,'count':1} for i in range(344)];cases.append(('over_contract_bindings',obj,1))
         bad('missing_mapping',lambda c:c['bindings'][1].pop('nvnSlot'))
         bad('wrong_guest_slot',lambda c:c['bindings'][1].update(nvnSlot=16))
         bad('legacy_translator_slot',lambda c:c['bindings'][1].update(slot=7))
@@ -123,8 +128,16 @@ class ComputeProgram(unittest.TestCase):
         for label, fields in [('nvn0',dict(cbSlot=0,cbOffset=0x310,nvnSlot=0)),
             ('nvn1',dict(cbSlot=0,cbOffset=0x320,nvnSlot=1)),
             ('uboPtr1',dict(cbSlot=0,cbOffset=0x220,uboPtr=1)),
-            ('sbufUbo',dict(cbSlot=3,cbOffset=0x38,uboSlot=0,uboOffset=0x38))]:
+            ('sbufUbo',dict(cbSlot=3,cbOffset=0x38,uboSlot=0,uboOffset=0x38)),
+            ('sbufPush',dict(cbSlot=25,cbOffset=0x10,pushSlot=1,pushOffset=0x10))]:   # NVN2 推常量槽 1（c[25]）内 0x10 处的 {地址, 大小}：映射 4 = NVK_STORAGE_PUSH
             obj=fixture();obj['content']['bindings'][1].pop('nvnSlot');obj['content']['bindings'][1].update(fields);cases.append((label,obj,0))
+        # 推常量来源各项必须对得上：槽号与 cbSlot − 24 不符 / 偏移与 cbOffset 不符 / 地址 8 字节伸出 256 字节槽 / 槽 8 / 缺一半，一律拒
+        for label, fields in [('push_slot_mismatch',dict(cbSlot=26,cbOffset=0x10,pushSlot=1,pushOffset=0x10)),
+            ('push_offset_mismatch',dict(cbSlot=25,cbOffset=0x14,pushSlot=1,pushOffset=0x10)),
+            ('push_offset_past_slot',dict(cbSlot=25,cbOffset=0xfc,pushSlot=1,pushOffset=0xfc)),
+            ('push_slot8',dict(cbSlot=32,cbOffset=0x10,pushSlot=8,pushOffset=0x10)),
+            ('push_half',dict(cbSlot=25,cbOffset=0x10,pushSlot=1))]:
+            obj=fixture();obj['content']['bindings'][1].pop('nvnSlot');obj['content']['bindings'][1].update(fields);cases.append((label,obj,1))
         bad('mapping_mismatch',lambda c:c['bindings'][1].update(nvnSlot=0))
         bad('unaligned_source',lambda c:c['bindings'][1].update(cbOffset=0x381))
         bad('two_mappings',lambda c:c['bindings'][1].update(uboPtr=7))
@@ -140,24 +153,28 @@ class ComputeProgram(unittest.TestCase):
             td=Path(directory);h=td/'h.c';h.write_text(HARNESS)
             source=(NATIVE/'nvn/nvn_vk_program_result.c').read_text()
             variants={'positive':source,
-                'negative_accept_image':source.replace('if (dst->kind == 3) {', 'if (0) {'),
+                'negative_image_range':source.replace('dst->slot < 72 || dst->slot >= 88 || (dst->slot & 1)', '0'),
                 'negative_texture_range':source.replace('dst->slot < 8 || dst->slot >= 72 || (dst->slot & 1)', '0'),
                 'negative_texture_storage_fields':source.replace('if (dst->kind != 1) {', 'if (0) {'),
                 'negative_support_padding':source.replace('r->size <= scale->element_bytes - delta % scale->stride','r->size <= scale->stride - delta % scale->stride'),
-                'negative_support_required':source.replace('CS_FAIL("compute support reads missing");','reads=(struct jv){"[]",2};'),
+                'negative_support_required':source.replace('CS_FAIL("compute support reads missing");','reads=(struct s2a_jv){"[]",2};'),
                 'negative_c0_boundary':source.replace('r->size > 12 - (r->offset - begin)', '0'),
-                'negative_c0_required':source.replace('CS_FAIL("compute c0 reads are missing");', 'reads=(struct jv){"[]",2};'),
-                'negative_rw_required':source.replace('if (obj_find(b, "rw", &v)) return -1;', 'if (obj_find(b, "rw", &v)) v=(struct jv){"true",4};'),
-                'negative_alignment_required':source.replace('CS_FAIL("compute storage alignment fact missing");','alignment=(struct jv){"false",5};'),
+                'negative_c0_required':source.replace('CS_FAIL("compute c0 reads are missing");', 'reads=(struct s2a_jv){"[]",2};'),
+                'negative_rw_required':source.replace('if (s2a_jv_obj_find(b, "rw", &v)) return -1;', 'if (s2a_jv_obj_find(b, "rw", &v)) v=(struct s2a_jv){"true",4};'),
+                'negative_alignment_required':source.replace('CS_FAIL("compute storage alignment fact missing");','alignment=(struct s2a_jv){"false",5};'),
                 'negative_stage_check':source.replace('!compute_string_is(st, "stage", "cs")','0'),
                 'negative_unknown_kind':source.replace('else CS_FAIL("unknown compute binding kind");','else dst->kind = 1;'),
-                'negative_c1_slot':source.replace('if (dst->slot != 0 && dst->slot != 1 && (dst->slot < 3 || dst->slot > 18))','if ((dst->slot != 0 && dst->slot < 3) || dst->slot > 18)'),
+                'negative_c1_slot':source.replace('if (dst->slot != 0 && dst->slot != 1 && dst->slot != 2 && (dst->slot < 3 || dst->slot > 18) && (dst->slot < 24 || dst->slot > 31))','if ((dst->slot != 0 && dst->slot < 3) || dst->slot > 18)'),
+                'negative_push_storage_rejected':source.replace('if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256)','if (0)'),
+                'negative_push_storage_unchecked':source.replace('if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256)','if (hq)'),
+                'negative_push_bank_rejected':source.replace(' && (dst->slot < 24 || dst->slot > 31)',''),
+                'negative_c2_bank_rejected':source.replace('dst->slot != 1 && dst->slot != 2 && (dst->slot < 3','dst->slot != 1 && (dst->slot < 3'),
                 'negative_duplicate_binding':source.replace('CS_FAIL("duplicate compute binding");','(void)0;'),
                 'negative_source_mapping':source.replace('nvn == (s->cb_offset - 0x310) / 16u', 'nvn < 16')}
             for label,code in variants.items():
                 if label!='positive':self.assertNotEqual(code,source)
                 c=td/(label+'.c');c.write_text(code);exe=td/label
-                subprocess.run([os.environ.get('CC','cc'),'-std=c11','-I'+str(NATIVE),'-I'+str(NATIVE/'nvn'),str(h),str(c),str(NATIVE/'direct/json.c'),'-lm','-o',str(exe)],check=True)
+                subprocess.run([os.environ.get('CC','cc'),'-std=c11','-I'+str(NATIVE),'-I'+str(NATIVE/'nvn'),str(h),str(c),str(NATIVE/'direct/jv.c'),str(NATIVE/'direct/json.c'),'-lm','-o',str(exe)],check=True)
                 mismatches=[]
                 for name,obj,expected in cases:
                     f=td/'input.json';f.write_text(obj if isinstance(obj,str) else json.dumps(obj,separators=(',',':')))
@@ -167,13 +184,11 @@ class ComputeProgram(unittest.TestCase):
                         self.assertEqual(run.stdout.strip(),'1 20 2608 2 | 0,0,0,-1,-1,-1,-1 | 1,0,1,-1,5,-1,-1 / 0,896,1,7,0')
                     if label=='positive' and name=='uniform_slot19':
                         self.assertIn('compute uniform slot 19 outside NVN cbuf range (set=0 binding=3)',run.stdout)
-                    if label=='positive' and name=='uniform_c2_texture_bank':
-                        self.assertIn('compute c2 texture-handle bank used as a uniform buffer is not implemented: set=0 binding=3',run.stdout)
                     if label=='positive' and name=='over_contract_bindings':
-                        # 230 条必须准确报“超出上限”，不是静默截断到 229（与 cap 测试同一判据）。
+                        # 344 条必须准确报“超出上限”，不是静默截断到 343（与 cap 测试同一判据）。
                         self.assertIn('compute binding count exceeds limit',run.stdout)
-                    if label=='positive' and name in ('nvn0','nvn1','uboPtr1','sbufUbo'):
-                        self.assertEqual(run.stdout.strip().split(' / ')[1], {'nvn0':'0,784,1,0,0','nvn1':'0,800,1,1,0','uboPtr1':'0,544,2,1,0','sbufUbo':'3,56,3,0,56'}[name])
+                    if label=='positive' and name in ('nvn0','nvn1','uboPtr1','sbufUbo','sbufPush'):
+                        self.assertEqual(run.stdout.strip().split(' / ')[1], {'nvn0':'0,784,1,0,0','nvn1':'0,800,1,1,0','uboPtr1':'0,544,2,1,0','sbufUbo':'3,56,3,0,56','sbufPush':'25,16,4,1,16'}[name])
                 if label=='positive':self.assertEqual(mismatches,[])
                 else:self.assertTrue(mismatches,'mutation unexpectedly passed')
                 print(label,len(cases),'cases', 'mismatches',mismatches)

@@ -1,5 +1,6 @@
 using Ryujinx.Audio.Backends.Common;
 using Ryujinx.Audio.Common;
+using Ryujinx.Audio.Integration;
 using Ryujinx.Memory;
 using System;
 using System.Threading;
@@ -16,7 +17,7 @@ namespace S2A.Audio.AAudio
     // The feeder sleeps until the callback reports that the head buffer finished (the frame
     // position it arms), like the Apple session's per-buffer hand-back: while paused or with
     // nothing queued it does not wake, except for an idle timeout.
-    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase
+    public sealed unsafe class AAudioHardwareDeviceSession : HardwareDeviceSessionOutputBase, IS2AOutputDepth
     {
         // More than everything a game keeps queued (witcher3: about 85 ms; the Apple pool takes 32 x 50 ms).
         private const int RingMilliseconds = 1000;
@@ -42,6 +43,7 @@ namespace S2A.Audio.AAudio
         private long _wakeups;
         private ulong _framesAccounted;
         private ulong _playedSampleCount;
+        private long _fedFrames;   // frames put into the native ring (S2ABufferedFrames in-flight side)
         private bool _started;
         private float _volume = 1f;
 
@@ -88,6 +90,63 @@ namespace S2A.Audio.AAudio
             return stats;
         }
 
+        // S2Arm (11-13 断音): what the renderer paces by (AudioProcessor.S2ADepthWait): queued in _samples
+        // plus fed into the native ring and not yet credited as played. Without this the session reported
+        // no depth and the renderer ran on the wall clock, dropping whole periods after a stall (audible
+        // gaps under load, e.g. video-decode-heavy cutscenes). -1 while not playing (pre-roll / stopped):
+        // the wall clock fills the prime floor then, as on the Apple session.
+        public long S2ABufferedFrames
+        {
+            get
+            {
+                if (!_started || _closing || _sink == 0)
+                {
+                    return -1;
+                }
+
+                long queued = _samples.Length / _bytesPerFrame;
+                long inFlight = Interlocked.Read(ref _fedFrames) - (long)Interlocked.Read(ref _playedSampleCount);
+
+                return queued + Math.Max(0, inFlight);
+            }
+        }
+
+        // S2Arm (#2505): a backlog queued while the output could not drain. Drop the oldest queued
+        // (not yet fed) samples beyond the keep depth and credit them as played, so their buffers are
+        // released in order; samples already in the ring stay (they are at most the ring's own depth and
+        // the AAudio buffer plays them out in order). Returns frames dropped.
+        public long S2ADropQueuedBeyond(long keepFrames)
+        {
+            if (!_started || _closing || _sink == 0)
+            {
+                return 0;
+            }
+
+            long excess = S2ABufferedFrames - keepFrames;
+            if (excess <= 0)
+            {
+                return 0;
+            }
+
+            long dropBytes = Math.Min(excess * _bytesPerFrame, _samples.Length);
+            dropBytes -= dropBytes % _bytesPerFrame;
+            if (dropBytes <= 0)
+            {
+                return 0;
+            }
+
+            long dropped = _samples.Skip(dropBytes);
+            if (dropped > 0)
+            {
+                // 丢掉的样本从排队里出去、又按已播记账：同时记成「已入环」，在途（入环 − 已播）不变，深度只少这一次。
+                //   不记的话深度被减两遍（丢 51067 帧后深度 28933 而不是保留量 80000，单测 audio-focus-managed）。先加入环再记已播：读者最多短暂多看到一点深度，不会少看
+                Interlocked.Add(ref _fedFrames, dropped / _bytesPerFrame);
+                ProcessPlayedSamples((ulong)dropped);
+            }
+
+            return dropped / _bytesPerFrame;
+        }
+
         private void FeedLoop()
         {
             while (!_closing)
@@ -109,7 +168,6 @@ namespace S2A.Audio.AAudio
                     }
 
                     AAudioSink.s2a_aaudio_service(_sink);
-                    AAudioSink.s2a_aaudio_set_volume(_sink, Math.Clamp(_volume * _driver.Volume, 0f, 1f));
                     FeedLocked();
                     AAudioSink.Stats stats;
                     AAudioSink.s2a_aaudio_stats(_sink, &stats);
@@ -158,9 +216,40 @@ namespace S2A.Audio.AAudio
             }
         }
 
+        // The ring applies its volume when the callback reads (native/pcm_ring.c), so it is set before
+        // every write: samples a game queues go out at the volume chosen when they were queued.
+        // Game volume (S2Arm, per game, as on iOS): runtime/src/game_volume.c holds 0-100, set from
+        // S2A_AUDIO_VOLUME at start and by S2A_AudioSetVolume from the in-game menu. 100 is a factor of
+        // exactly 1, and the ring skips scaling at 1, so the output is unchanged when it was never set.
+        private void ApplyVolumeLocked()
+        {
+            AAudioSink.s2a_aaudio_set_volume(_sink, Math.Clamp(_volume * _driver.Volume * GameVolume(), 0f, 1f));
+        }
+
+        private static bool _gameVolumeMissing;
+
+        private static float GameVolume()
+        {
+            if (_gameVolumeMissing)
+            {
+                return 1f;
+            }
+
+            try
+            {
+                return Math.Clamp(AAudioSink.s2a_audio_volume(), 0, 100) / 100f;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _gameVolumeMissing = true;   // a host library without game_volume.c (the single library links it)
+                return 1f;
+            }
+        }
+
         // Move queued samples into the ring while it has room (whole frames only).
         private void FeedLocked()
         {
+            ApplyVolumeLocked();
             Span<byte> chunk = stackalloc byte[4096];
             while (true)
             {
@@ -179,7 +268,8 @@ namespace S2A.Audio.AAudio
 
                 fixed (byte* p = chunk)
                 {
-                    AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                    uint written = AAudioSink.s2a_aaudio_write(_sink, p, (uint)read);
+                    Interlocked.Add(ref _fedFrames, written / _bytesPerFrame);
                 }
             }
         }
@@ -219,7 +309,9 @@ namespace S2A.Audio.AAudio
 
         public override void QueueBuffer(AudioBuffer buffer)
         {
-            _samples.Enqueue(buffer);
+            // Register before the samples become visible to the feeder: once they are in _samples another
+            // thread can push them into the ring, and a played-bytes callback that finds no record would drop
+            // that accounting and never release the buffer (same order as the Apple and OpenHarmony sessions).
             ulong sampleCount = GetSampleCount(buffer);
             bool wasEmpty;
 
@@ -241,6 +333,8 @@ namespace S2A.Audio.AAudio
                 _queued[(_queuedHead + _queuedCount) % _queued.Length] = (buffer.DataPointer, sampleCount);
                 _queuedCount++;
             }
+
+            _samples.Enqueue(buffer);
 
             if (_started)
             {

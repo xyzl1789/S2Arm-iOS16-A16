@@ -6,7 +6,7 @@
 set -u -o pipefail
 O=${1:?输出目录}; S=${S2A_RUN:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm}; H=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$O/out" || exit 1
-B=$O/build; timeout 300 dotnet build -c Release --artifacts-path "$B" "$H/galcount.csproj" > "$O/build.log" 2>&1 || { echo "【红】galcount 编译失败，见 $O/build.log"; exit 1; }
+B=$O/build; env S2A_DOTNET_TIMEOUT_S=300 dotnet build -c Release --artifacts-path "$B" "$H/galcount.csproj" > "$O/build.log" 2>&1 || { echo "【红】galcount 编译失败，见 $O/build.log"; exit 1; }
 X=$(ls "$B"/bin/galcount/release*/galcount 2> /dev/null | head -1); [ -x "$X" ] || { echo "【红】找不到 galcount 可执行文件（${B}）"; exit 1; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 n=0; red=0; t0=$SECONDS

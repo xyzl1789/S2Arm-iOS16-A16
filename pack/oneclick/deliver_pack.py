@@ -6,9 +6,12 @@
 现在按两份 index.tsv 比：路径 / 字节数 / SHA-256 都相同且目标里大小对得上的文件不动，其余克隆（APFS clonefile，同 pack.py），
 新版没有的删掉；先删目标清单、最后写清单，中途失败留下的是「没有清单 = 不完整」的目录，下次照样按索引补齐。
 目标没有 index.tsv 或 manifest.json（第一次交付 / 上次中途失败前的旧格式）→ 整份重做。
+单文件镜像（#329）：源里没有 <前缀>romfs.img、只有 <前缀>romfs.files/（镜像各文件的硬链接，pack/romfs_image.py v2）时，交付这棵目录
+（逐文件克隆，同一克隆族不另占盘），镜像行没变且目标那棵在就不动；目标里旧格式留下的 romfs.img 删掉（库里只留一份）。
+RomFS 不落散文件（源里是 <前缀>romfs.std 标准 RomFS 镜像、没有 romfs.files/）：交付克隆这一个文件，镜像行没变且目标那份在就不动；两种库内形态互斥，换形态时删掉目标里的另一种。
 输出一行：<文件数>\t<总字节>\t<克隆数>\t<删除数>\t<模式>
 """
-import ctypes, os, shutil, sys
+import ctypes, os, shutil, struct, sys
 # 不 import pack/pack.py：一键出包在启动器作业 / 用户机布局里只带 pack/oneclick 这几样（tests/userenv_test.sh ③），交付不该多依赖出包模块
 if sys.platform == 'darwin':
     libc = ctypes.CDLL('libc.dylib', use_errno=True); libc.clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
@@ -21,6 +24,30 @@ def clone(src, dst):   # macOS APFS 克隆（不占新空间）；跨卷 / 不�
     if sys.platform == 'darwin' and ctypes.get_errno() not in (18, 45, 1):
         e = ctypes.get_errno(); raise OSError(e, os.strerror(e), dst)
     shutil.copy2(src, dst)
+
+
+def link_image(src, dst):   # 标准 RomFS 镜像 romfs.std：生成后不再改写（同 pack/romfs_image.py link 硬链进产物根）。macOS 照旧克隆；
+    #   别的系统先硬链（同卷不另占盘），不行再拷——原先 Windows 整份真拷，镜像在盘上占两份，大游戏交付时写满盘（诊断 #9ac7f7，WinError 112）
+    if sys.platform == 'darwin':
+        return clone(src, dst)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst): os.remove(dst)
+    try: os.link(os.path.realpath(src), dst)
+    except OSError as e:   # 不静默：整份多占一遍盘，点名哪份、为什么（失败不许悄悄退回整拷）
+        print(f'【黄】{os.path.basename(src)} 建不了硬链接（{e.strerror or e}），整份复制一份（{os.path.getsize(src) / 1e9:.2f} GB）', file=sys.stderr, flush=True)
+        shutil.copy2(src, dst)
+
+
+def image_files(d, prefix):
+    """镜像里的文件（相对 romfs.files/）：<前缀>romfs.s2aidx 的文件表里，<前缀>romfs.imgmap 偏移 ≥ 0 的那些（-1 = 界面覆盖层，不在镜像里）。
+    格式同 pack/romfs_image.py（本模块不 import 出包模块）"""
+    b = open(os.path.join(d, prefix + 'romfs.s2aidx'), 'rb').read()
+    if b[:8] != b'S2ARFS01': sys.exit(f'【红】{prefix}romfs.s2aidx 格式不对')
+    nf = struct.unpack_from('<i', b, 16)[0]; rows = [struct.unpack_from('<qqii', b, 20 + 24 * i) for i in range(nf)]; base = 20 + 24 * nf + 4
+    m = open(os.path.join(d, prefix + 'romfs.imgmap'), 'rb').read()
+    if m[:8] != b'S2ARIM01' or struct.unpack_from('<i', m, 16)[0] != nf: sys.exit(f'【红】{prefix}romfs.imgmap 与索引对不上')
+    offs = struct.unpack_from(f'<{nf}q', m, 20)
+    return [b[base + po:base + po + pl].decode('utf-8') for (_, _, po, pl), o in zip(rows, offs) if o >= 0]
 
 
 def read_index(d):
@@ -50,6 +77,27 @@ def main():
     cloned = 0
     for p, (size, sha) in new.items():
         q = os.path.join(dst, p)
+        files = os.path.join(src, p[:-len('romfs.img')] + 'romfs.files') if p.endswith('romfs.img') else None
+        std = os.path.join(src, p[:-len('romfs.img')] + 'romfs.std') if p.endswith('romfs.img') else None
+        if std and not os.path.lexists(os.path.join(src, p)) and not os.path.isdir(files) and os.path.isfile(std):
+            # RomFS 不落散文件：库内形态是一份标准 RomFS 镜像 <前缀>romfs.std（pack/romfs_image.py 硬链进来的，不进 index.tsv），交付克隆这一个文件
+            qs = os.path.join(dst, p[:-len('romfs.img')] + 'romfs.std')
+            qf = os.path.join(dst, p[:-len('romfs.img')] + 'romfs.files')
+            if os.path.lexists(q): os.remove(q); removed += 1   # 旧格式交付的真镜像
+            if os.path.lexists(qf): shutil.rmtree(qf)   # 上一次交付的逐文件形态：库里只留一份
+            if old.get(p) == (size, sha) and os.path.isfile(qs): continue
+            link_image(std, qs); cloned += 1
+            continue
+        if files and not os.path.lexists(os.path.join(src, p)) and os.path.isdir(files):
+            qf = os.path.join(dst, p[:-len('romfs.img')] + 'romfs.files')
+            if os.path.lexists(q): os.remove(q); removed += 1   # 旧格式交付的真镜像
+            qs = os.path.join(dst, p[:-len('romfs.img')] + 'romfs.std')
+            if os.path.lexists(qs): os.remove(qs)   # 上一次交付的镜像形态：库里只留一份
+            if old.get(p) == (size, sha) and os.path.isdir(qf): continue
+            if os.path.lexists(qf): shutil.rmtree(qf)
+            for rel in image_files(src, p[:-len('romfs.img')]):   # 清单来自索引 + 偏移表，不遍历 RomFS 目录（tools/romfs_walk_lint.py）
+                clone(os.path.join(files, rel), os.path.join(qf, rel)); cloned += 1
+            continue
         if old.get(p) == (size, sha):
             try:
                 if os.stat(q).st_size == size: continue

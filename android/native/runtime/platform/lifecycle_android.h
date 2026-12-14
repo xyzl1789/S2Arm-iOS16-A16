@@ -11,6 +11,10 @@ int s2a_android_guest_writers_begin(void);
 void s2a_android_guest_host_wait_begin(void);
 void s2a_android_guest_host_wait_end(void);
 int s2a_android_runtime_shutdown_result(void);
+#ifdef S2A_ANDROID_PGO_GEN
+// 只在正常停局线程调用。客体访存与 GPU 回放须已停稳。
+void s2a_android_pgo_write(void);
+#endif
 // 拆线程开着（托管运行时经 s2a_android_host_set_threaded 设）：收局诊断按拆线程的位置 / 限时走；单线程保持基线
 int s2a_android_shutdown_threaded(void);
 // 收局地址余量（s2a_vm_low("收局")）放到独立线程里有界地跑：等 SHUTDOWN_VM_LOW_MS，超时只打一行黄、不等（读 /proc/self/maps 可能被 mmap_lock 卡住）
@@ -20,3 +24,8 @@ void s2a_android_guest_writers_describe(char *out, size_t cap);
 
 // Terminal-only writer acquisition; requires the SVC stop gate already closed.
 int s2a_android_guest_shutdown_writers_begin(void);
+
+// #528 第 15 项：会话标记 <files>/s2a_session.mark（外壳 LastSession.java 写）。只删内容恰好是 "end\n" 的标记
+//   （Java 在玩家 / 游戏自己结束这一局时写）：1 = 删了；0 = 没有标记 / 不是 end / 读不到读不全，留着
+//   （库页照样提示「上一局异常结束」，宁可多问一次）；-1 = 目录不对或删不掉。
+int s2a_android_sesmark_clear(const char *files_dir);

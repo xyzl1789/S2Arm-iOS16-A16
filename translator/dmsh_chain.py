@@ -19,7 +19,10 @@
 #       dmsh_chain.py --check-tools   verify that the actual tools match the lock file; on mismatch print [RED] lines and exit 1
 #       dmsh_chain.py --xfp           print the translation fingerprint xlate_fp() computed from this tree's sources
 #       dmsh_chain.py --check-stamp D verify that library D's stamp names this tree's translator (tree_xfp) and tool lock; on mismatch print [RED] and exit 1
-#       dmsh_chain.py --update-lock   rewrite the lock file from the actual tools (run after changing Ryujinx / spirv-cross / Xcode; committed to the repo)
+#       dmsh_chain.py --update-lock   rewrite the translator lines of the lock file (translator dlls + source fingerprint) from this tree's build; the tool lines are kept
+#                                     (run after rebuilding dmsh_xlate; committed to the repo)
+#       dmsh_chain.py --update-tools  rewrite the tool lines (spirv-cross, metal_macosx, metal_iphoneos) from this Mac's tools; refuses a tool it cannot identify
+#                                     (run on the gate machine after changing spirv-cross / Xcode; committed to the repo)
 # Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default gs,cs / 1 since 11-07 (DebugMode on for geometry and compute only; debug was 1 before); non-default options yield a different V, which the host will not load)
 import shutil, os, re, sys, json, hashlib, subprocess
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
@@ -29,7 +32,7 @@ DSH_PROJ = os.path.join(ROOT, 'graphics/tools/direct/dsh/S2A.Dsh.csproj')
 # 翻译器指纹输入只有一份：S2A.Dsh.csproj 的 DshXfpInput（11-02 维护者 / 出包线）。生产的翻译缓存键（dsh_batch ToolFingerprint 里的 DshChain.Xfp）由它在编译期算；
 #   这里用 dotnet msbuild -getItem 取 MSBuild 自己展开的同一份清单、按同一算法（「仓库相对路径 \t sha256 \n」按路径排序拼起来再 sha256 取前 16 位）算，两边相等
 #   （tests/xfp_single_source_test.sh）。改清单外的文件（dsh/batch/Build.cs 等编排、本文件、libnxgal / spirv-cross 源码）不改这个指纹：
-#   库的内容另由 ToolFingerprint 的 LibFp（--dsx / --spvc 动态库各节内容）进键。11-02 前这里是一份手写的 FILES，收了 batch/*.cs 等，却不进任何生产键，
+#   库的内容另由 ToolFingerprint 的 ToolLib.Fp（--dsx / --spvc 动态库各节内容）进键。11-02 前这里是一份手写的 FILES，收了 batch/*.cs 等，却不进任何生产键，
 #   冷改动核查据它报「翻译指纹变」是虚报（docs/坑记录.md）
 _XFP_FILES = None
 def xfp_files():   # → 翻译器指纹输入的仓库相对路径（排好序）
@@ -39,12 +42,14 @@ def xfp_files():   # → 翻译器指纹输入的仓库相对路径（排好序�
         if not os.access(dn, os.X_OK): dn = shutil.which('dotnet') or 'dotnet'
         r = subprocess.run([dn, 'msbuild', DSH_PROJ, '-getItem:DshXfpInput'], capture_output=True, text=True, cwd=os.path.dirname(DSH_PROJ))
         if r.returncode != 0: sys.exit(f'[RED] dotnet msbuild -getItem:DshXfpInput failed: {(r.stdout + r.stderr).strip()[-300:]}')
-        full = sorted({os.path.normpath(i['FullPath']) for i in json.loads(r.stdout)['Items']['DshXfpInput']})
-        bad = [f for f in full if os.path.relpath(f, ROOT).startswith('..')]
+        root = os.path.realpath(ROOT).rstrip(os.sep) + os.sep
+        full = sorted({os.path.realpath(i['FullPath']) for i in json.loads(r.stdout)['Items']['DshXfpInput']})
+        bad = [f for f in full if not f.startswith(root)]
         if bad: sys.exit(f'[RED] translation fingerprint inputs outside the repository: {bad[:3]}')
-        _XFP_FILES = sorted(os.path.relpath(f, ROOT).replace(os.sep, '/') for f in full)
+        _XFP_FILES = sorted(f[len(root):].replace(os.sep, '/') for f in full)
     return _XFP_FILES
 INPUT_TABLES = ['shader_facts.tsv', 'shader_map.tsv', 'shader_map.tsv.conflicts.tsv', 'shader_pairs.tsv', 'bf_want.tsv', 'fout_want.tsv', 'se_want.tsv']   # in the game profile folder
+TOOL_KEYS = ('spirv-cross', 'metal_macosx', 'metal_iphoneos')   # 锁里的工具行（环境事实，--update-tools 才改）
 LOCK = os.path.join(HERE, 'dmsh_chain.lock'); HEADER = os.path.join(GFX, 'nvn/dmsh_chain.h')
 STAMP = 'inputs.tsv'   # in the library directory b-<V>/
 # the translator defaults to the in-repo build that matches the lock file (a rebuilt dll has different fingerprints)
@@ -94,7 +99,13 @@ def lock_fp(): return hashlib.sha256(open(LOCK, 'rb').read()).hexdigest()[:16]  
 def tree_xfp():   # 本树的翻译器指纹：启动器内置 dsh_batch 在用时取发版按同一份 App 内源码算好的记录（dsh_batch.prebuilt_xfp；玩家机没有 .NET SDK，xlate_fp 的
     #   dotnet msbuild 展不开清单），否则现算 xlate_fp()。两条路都是「本树源码的指纹」，不取出库程序自报的
     sys.path.insert(0, HERE); import dsh_batch
-    return dsh_batch.prebuilt_xfp() or xlate_fp()
+    x = dsh_batch.prebuilt_xfp()
+    if x:
+        return x
+    if inproc_phone():   # 手机没有 .NET：不退回 xlate_fp 去起 dotnet。预编件「不在 / 不符」整单开头已由 shader_build.preflight_prebuilt 具名报红，走到这里说明没经过那道预检
+        sys.exit('[RED] 手机出包：预编件翻译器指纹取不到（S2A_PREBUILT_TOOLS=%s）——这条路径没经过整单开头的预检（pack/onphone/shader_build.py preflight_prebuilt）'
+                 % (os.environ.get('S2A_PREBUILT_TOOLS') or '未设'))
+    return xlate_fp()
 
 def stamp_mismatch(lib, tree=None):   # 库印章里的翻译器指纹 / 锁摘要与本树（tree = (xfp, lock)，缺省 tree_xfp() / lock_fp()）不同 → 说明文字；相同 → ''
     #   11-06 时之笛第 49 版：出库命令经 DSH_BATCH_CMD 换成Windows 出包机上按旧树编的程序，键里的翻译器指纹是旧的，全命中旧缓存，翻译器改动没进包而出库报绿；只核产物才不靠调用链每层守规矩
@@ -124,23 +135,83 @@ def spirv_cross_identity(path):
     m = re.search(r'/Cellar/spirv-cross/([^/]+)/bin/spirv-cross$', real)
     return m.group(1) if m else 'unknown: ' + real
 
+def inproc_phone():   # 手机（App 内出包）：不能起子进程、没有 .NET / xcrun / which，工具身份全取随件记录（S2A_PREBUILT_TOOLS 那套）
+    #   不设 = Mac / Windows / 鸿蒙照旧现问。任何一项取不到都照现有逻辑报红并点名（不兜底成空值放行）
+    return os.environ.get("S2A_ONPHONE_INPROC") == "1"
+
+
 def tools_now():
     """Actual tool fingerprints: translator dll (including the Ryujinx shader library), spirv-cross, metal compiler (macOS / iOS)"""
     t = {}
-    for dll in ('dmsh_xlate.dll', 'Ryujinx.Graphics.Shader.dll', 'Ryujinx.Common.dll', 'S2Arm.Gfx.Widen.Shader.dll'): t[dll] = sha16(os.path.join(XLATE_DIR, dll))   # the last: graphics/widen/shader analyses
-    # 经 dotnet 跑托管的 dmsh_xlate.dll，不执行同目录只有 arm64 的启动壳 dmsh_xlate（11-01：Intel Mac 命令行出 iPhone 包在 README 支持范围内，启动壳在 Intel 上 Bad CPU type）
-    dn = os.environ.get('DOTNET') or (os.path.expanduser('~/.dotnet/dotnet') if os.path.exists(os.path.expanduser('~/.dotnet/dotnet')) else shutil.which('dotnet'))
-    t['xlate_source'] = subprocess.run([dn or 'dotnet', os.path.join(XLATE_DIR, 'dmsh_xlate.dll'), '--source-sha'], capture_output=True, text=True).stdout.strip()
-    sc = shutil.which('spirv-cross') or ''   # 不调 which 命令：Windows 没有（#1100 W6）
-    t['spirv-cross'] = spirv_cross_identity(sc)   # its release version (see spirv_cross_identity)
+    phone = inproc_phone()
+    for dll in (
+        "dmsh_xlate.dll",
+        "Ryujinx.Graphics.Shader.dll",
+        "Ryujinx.Common.dll",
+        "S2Arm.Gfx.Widen.Shader.dll",
+    ):
+        p = os.path.join(XLATE_DIR, dll)
+        if phone and not os.path.isfile(p):
+            t[dll] = "missing"   # 手机随件里没有这份 → check_tools 报「lock … / actual missing」，点名不靠异常栈
+        else:
+            t[dll] = sha16(p)  # the last: graphics/widen/shader analyses
+    if phone:
+        # 手机没有 .NET：读 dmsh_xlate 随件写的 .source_sha（同 S2A_PREBUILT_TOOLS 支），读不出留 missing 点名
+        try:
+            t["xlate_source"] = open(os.path.join(XLATE_DIR, ".source_sha")).read().strip() or "missing (empty .source_sha)"
+        except OSError:
+            t["xlate_source"] = "missing (no .source_sha beside the translator)"
+    elif os.environ.get("S2A_PREBUILT_TOOLS"):
+        # App 出包作业里没有 .NET 运行时（工具全为预编原生件），执行不了 dll --source-sha：读 publish.sh 随二进制写的 .source_sha（值 = 仓库源码算出的 xlate_source_sha，
+        #   发布侧与 tests/dmsh_lock_consistency_test.sh 核；读不出留空 → 对不上照常报红）
+        try:
+            t["xlate_source"] = open(os.path.join(XLATE_DIR, ".source_sha")).read().strip()
+        except OSError:
+            t["xlate_source"] = ""
+    else:
+        # 经 dotnet 跑托管的 dmsh_xlate.dll，不执行同目录只有 arm64 的启动壳 dmsh_xlate（11-01：Intel Mac 命令行出 iPhone 包在 README 支持范围内，启动壳在 Intel 上 Bad CPU type）
+        dn = os.environ.get("DOTNET") or (
+            os.path.expanduser("~/.dotnet/dotnet")
+            if os.path.exists(os.path.expanduser("~/.dotnet/dotnet"))
+            else shutil.which("dotnet")
+        )
+        t["xlate_source"] = subprocess.run(
+            [dn or "dotnet", os.path.join(XLATE_DIR, "dmsh_xlate.dll"), "--source-sha"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    if phone:
+        # 手机用进程内 spvc 库：身份是它的发布版本号（源码包 = vulkan-sdk-<版本> 标签），与锁里那一行对，不同照停（不同版本写的 MSL 不同）
+        try:
+            sys.path.insert(0, HERE); import spvc_inproc
+            t["spirv-cross"] = spvc_inproc.release()
+        except (ImportError, OSError):
+            t["spirv-cross"] = "missing (no spvc_inproc.release in this App)"
+    else:
+        sc = shutil.which("spirv-cross") or ""  # 不调 which 命令：Windows 没有（#1100 W6）
+        t["spirv-cross"] = spirv_cross_identity(sc)  # its release version (see spirv_cross_identity)
     # Windows（#1100 W6）：没有 xcrun，读苹果官方 Metal Developer Tools for Windows 的 metal.exe（同 Build.cs Metal.WinBin：S2A_METAL_BIN，缺省 Program Files 下）；
     #   版本与锁（Mac 的 Xcode）不同时由 own_compilers 打 note 放行，与换 Xcode 同一口径（维护者 11-03 #788：编译器版本只 note、不进链号）
-    win = os.environ.get('S2A_METAL_BIN') or r'C:\Program Files\Metal Developer Tools\bin' if os.name == 'nt' else None
-    for sdk in ('macosx', 'iphoneos'):
-        cmd = [os.path.join(win, 'metal.exe'), '--version'] if win else ['xcrun', '-sdk', sdk, 'metal', '--version']
-        try: out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[0:1]
-        except OSError: out = []
-        t['metal_' + sdk] = (out or ['missing'])[0]
+    if phone:
+        # 手机的真实编译器是设备 Metal，经宿主回调叫（MetalBackend.cs CallbackMetal：dshb-d 1 / <RID>，由 shader_build 从 dsh 库问出来放进环境）。
+        #   两个 SDK 记同一个值：App 只出 iOS 库，macOS 那行没有独立编译器；与锁不同由 own_compilers 照现有正则打 note 放行（放行范围不改，missing 照停）
+        ident = os.environ.get("S2A_METAL_IDENT") or "missing (the host did not report S2A_METAL_IDENT: the dsh library is not loaded)"
+        for sdk in ('macosx', 'iphoneos'):
+            t['metal_' + sdk] = ident
+    else:
+        win = os.environ.get('S2A_METAL_BIN') or r'C:\Program Files\Metal Developer Tools\bin' if os.name == 'nt' else None
+        for sdk in ('macosx', 'iphoneos'):
+            cmd = [os.path.join(win, 'metal.exe'), '--version'] if win else ['xcrun', '-sdk', sdk, 'metal', '--version']
+            # 读不到版本时分清是哪种（D-TYCN，Windows 0.6.3：编着色器库报「actual missing」，分不清没装 / 被拦 / 起来就失败）：都以 missing 开头（own_compilers 照停），
+            #   文件不在 → missing；起进程被拒（安全软件 / 应用控制）→ missing (start blocked: …)；起来了没打版本（缺运行库等）→ missing (no version output: …)
+            why = None
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True); out = r.stdout.splitlines()[0:1]
+                if not out: why = f'no version output: exit code {r.returncode:#x}' + (f'; stderr {r.stderr.strip()[-160:]}' if (r.stderr or '').strip() else '')
+            except OSError as e:
+                out = []
+                if not (isinstance(e, FileNotFoundError) or (win and not os.path.isfile(cmd[0]))): why = f'start blocked: {e}'
+            t['metal_' + sdk] = (out or ['missing' + (f' ({why})' if why else '')])[0]
     return t
 
 XLATE_SOURCES = ('Program.cs', 'dmsh_xlate.csproj', '../../graphics/widen/SpirvCbufUseText.cs')   # = the csproj's src0..src2
@@ -178,7 +249,7 @@ def check_tools():
 def own_compilers(bad):
     """check_tools 的不符项 → (放行的, 照停的)：只有 Metal 编译器（macOS / iOS）版本与锁不同才放行（Metal 编译缓存按编译器身份分键，换 Xcode 只是重编，
     不会复用别的编译器编的库，见 t_unity.py ⑦）；编译器缺失、翻译器 / spirv-cross / 翻译器源码不符照停"""
-    own = [b for b in bad if re.match(r'(metal_macosx|metal_iphoneos): lock .* / actual (?!missing$)', b)]
+    own = [b for b in bad if re.match(r'(metal_macosx|metal_iphoneos): lock .* / actual (?!missing\b)', b)]   # missing 及 missing (原因) 都照停
     return own, [b for b in bad if b not in own]
 
 def header_text(v):
@@ -188,11 +259,23 @@ def header_text(v):
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if a == ['--update-lock']:
+    if a in (['--update-lock'], ['--update-tools']):
+        # 工具版本是环境事实、不是源码（11-23 维护者定）：--update-lock 只改翻译器那几行（dll 指纹、源码指纹），工具三行照锁里原样留；工具三行只有 --update-tools 改，
+        #   认不出的工具（unknown: …）一律拒写。#2134 外部贡献者在自己机器上 --update-lock，spirv-cross 记成「unknown: /usr/local/bin/spirv-cross」、metal 记成他的
+        #   Xcode，门禁机 --build-env 核工具对不上就拒，main 直连钩子连红
         t = tools_now()
         if t['xlate_source'] != xlate_source_sha(): sys.exit(f'[RED] the translator was not built from the in-repo source (embedded {t["xlate_source"]} / in repo {xlate_source_sha()}): rebuild dmsh_xlate first')
-        open(LOCK, 'w').write('# Translation chain tool fingerprints (written by dmsh_chain.py --update-lock; regenerate after changing tools and commit it)\n' + ''.join(f'{k}\t{v}\n' for k, v in t.items()))
-        print('wrote', LOCK)
+        old_lock = dict(l.rstrip('\n').split('\t', 1) for l in open(LOCK) if '\t' in l and not l.startswith('#')) if os.path.exists(LOCK) else {}
+        tools = a == ['--update-tools']
+        if tools:
+            bad = [f'{k}: {t[k]}' for k in TOOL_KEYS if t.get(k, '').startswith('unknown') or t.get(k, '').startswith('missing')]
+            if bad: sys.exit('[RED] refusing to write tool lines this Mac cannot identify: ' + '; '.join(bad))
+        else:
+            miss = [k for k in TOOL_KEYS if k not in old_lock]
+            if miss: sys.exit('[RED] the lock has no tool lines for ' + ', '.join(miss) + ': run dmsh_chain.py --update-tools on the gate machine first')
+            for k in TOOL_KEYS: t[k] = old_lock[k]
+        open(LOCK, 'w').write('# Translation chain tool fingerprints (translator lines: dmsh_chain.py --update-lock; tool lines: --update-tools on the gate machine; commit it)\n' + ''.join(f'{k}\t{v}\n' for k, v in t.items()))
+        print('wrote', LOCK, '(tool lines rewritten)' if tools else '(translator lines; tool lines kept)')
     elif a == ['--check-tools']:
         bad = check_tools()
         for b in bad: print('[RED] translation chain tools do not match the lock file: ' + b)
@@ -212,7 +295,7 @@ if __name__ == '__main__':
         g = load_game()
         if not g.table('shader_facts.tsv').exists(): sys.exit(f'[RED] no answer table {g.table("shader_facts.tsv")} (it comes with the game profile; an empty table = every query answered with defaults)')
         open(a[1], 'wb').write(profile_rows(g)); print(f'{v}\t{g.id}\t{inputs(g)}')
-    elif len(a) == 2 and a[0] == '--check-stamp':   # 出库后核库印章（Build.cs WriteStamp 记的 xfp / lock）与本树的翻译器指纹 / 锁文件摘要相同：不同或没记报红退 1（direct_lib.sh 出库后调）
+    elif len(a) == 2 and a[0] == '--check-stamp':   # 出库后核库印章（Build.cs WriteStamp 记的 xfp / lock）与本树的翻译器指纹 / 锁文件摘要相同：不同或没记报红退 1（direct_lib.py 出库后调）
         bad = stamp_mismatch(a[1])
         if bad: sys.exit('[RED] ' + bad)
     elif a == ['--xfp']: print(xlate_fp())   # 按本树源码现算的翻译器指纹（发版 bundle_engine.py 写内置件 .xfp 用）

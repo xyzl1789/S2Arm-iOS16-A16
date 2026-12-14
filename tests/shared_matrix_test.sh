@@ -125,6 +125,34 @@ o=$(run --check); r=$?
 ck "新缺口登记例外后 → 绿（rc=${r}）" '[ $r = 0 ]'
 sed_edit '/^runtime\/src\/late.c/d' "$R/docs/安卓接入矩阵_例外.tsv"
 
+# 服务层 C# 只靠导出名对外（[UnmanagedCallersOnly(EntryPoint = "…")]）、由共用 C 代码按名字 dlsym 取：没人取 → 红；
+#   安卓链上的 C 文件 dlsym(RTLD_DEFAULT, "那个名字") → 算接线、绿（11-14：EntryPoint 导出名原先从去了字符串的源里取，永远取不到；dlsym 取的也不认）
+cat > "$R/services/S2A.Services/Exported.cs" <<'EOF2'
+using System.Runtime.InteropServices;
+static class Exported { [UnmanagedCallersOnly(EntryPoint = "S2A_TestExportOpen")] static uint Open() => 1; }
+EOF2
+o=$(run --check); r=$?
+ck "服务层只有导出名、没人取 → 红（rc=${r}）" '[ $r != 0 ] && echo "$o" | grep -q "【红】新增共用模块 services/S2A.Services/Exported.cs"'
+echo 'int y(void){ unsigned (*f)(void) = (unsigned (*)(void))dlsym(RTLD_DEFAULT, "S2A_TestExportOpen"); return f ? (int)f() : 0; }' >> "$R/android/native/caller.c"
+o=$(run --check); r=$?
+ck "安卓链上的 C 代码 dlsym 取导出名 → 算接线、不再红（前一场景的 late.c 还在，只看 Exported）" '! echo "$o" | grep "【红】" | grep -q Exported'
+sed_edit '/S2A_TestExportOpen/d' "$R/android/native/caller.c"
+# 同库链接期弱引用（安卓服务层静态并入、dlsym 取不到隐藏导出时的正确写法）→ 同样算接线
+echo 'extern unsigned S2A_TestExportOpen(void) __attribute__((weak)); int z(void){ return S2A_TestExportOpen ? (int)S2A_TestExportOpen() : 0; }' >> "$R/android/native/caller.c"
+o=$(run --check); r=$?
+ck "安卓链上的 C 代码链接期弱引用导出名 → 算接线、不红" '! echo "$o" | grep "【红】" | grep -q Exported'
+sed_edit '/S2A_TestExportOpen/d' "$R/android/native/caller.c"
+# 负对照：同样的弱引用调用只在苹果编的分支里 → 安卓侧不算，仍红
+printf '%s\n' '#if defined(__APPLE__)' 'extern unsigned S2A_TestExportOpen(void) __attribute__((weak));' 'int z(void){ return S2A_TestExportOpen ? (int)S2A_TestExportOpen() : 0; }' '#endif' >> "$R/android/native/caller.c"
+o=$(run --check); r=$?
+ck "负对照：弱引用调用只在苹果分支里 → 安卓仍红（rc=${r}）" '[ $r != 0 ] && echo "$o" | grep "【红】" | grep -q Exported'
+sed_edit '/S2A_TestExportOpen/d' "$R/android/native/caller.c"; sed_edit '/^#if defined(__APPLE__)$/d' "$R/android/native/caller.c"; sed_edit '/^#endif$/d' "$R/android/native/caller.c"
+# 不带弱引用声明、直接调导出（强引用，如 lifecycle.c 安卓下调 S2A_CancelWaits()）→ 也算接线
+printf '%s\n' 'extern unsigned S2A_TestExportOpen(void);' 'int z(void){ return (int)S2A_TestExportOpen(); }' >> "$R/android/native/caller.c"
+o=$(run --check); r=$?
+ck "安卓链上的 C 代码直接调导出（强引用）→ 算接线、不再红" '! echo "$o" | grep "【红】" | grep -q Exported'
+rm "$R/services/S2A.Services/Exported.cs"; sed_edit '/S2A_TestExportOpen/d' "$R/android/native/caller.c"
+
 # 把 oldgap 接上：进 core 名单 + 安卓调用方 → 缺口收窄 → 基线条目变旧 → 【黄】但绿
 sed_edit 's/set(core alpha)/set(core alpha oldgap)/' "$R/android/CMakeLists.txt"
 echo 'extern int s2a_oldgap_kick(void); int a(void){ return s2a_oldgap_kick(); }' > "$R/android/native/oldgap_use.c"
@@ -144,8 +172,59 @@ PYEOF
 o=$(cd "$R" && PYTHONPATH="$H/tools" python3 "$T/shared_matrix_mut.py" --root "$R" --check 2>&1); r=$?
 ck "负对照：阉割 gap() 后 --check 应变绿（rc=${r}）" '[ $r = 0 ]'
 
+# 只认提交内容（11-14：门禁机检出目录复用，未跟踪的生成文件曾让真仓 --check 时红时绿）：合成仓提交成 git 仓，
+#   再丢一份未跟踪的生成 cmake（把 newmod 接进安卓）→ --check 输出必须与丢之前逐字相同
+(cd "$R" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm base) > /dev/null 2>&1
+o1=$(run --check); mkdir -p "$R/android/.cxx"
+printf 'set(core alpha oldgap newmod)\nforeach(x IN LISTS core)\n  list(APPEND SRCS runtime/src/${x}.c)\nendforeach()\n' > "$R/android/.cxx/gen.cmake"
+echo 'extern int s2a_newmod_ping(void); int g(void){ return s2a_newmod_ping(); }' > "$R/android/native/gen_use.c"
+o2=$(run --check)
+ck "未跟踪的生成文件不改变 --check 结果" '[ "$o1" = "$o2" ]'
+
 # ---------- 真仓门禁 ----------
 o=$(cd "$H" && python3 tools/shared_matrix.py --check 2>&1); r=$?
 ck "真仓 --check 与已提交基线一致（rc=${r}）" '[ $r = 0 ]'
+# 红了把 --check 的【红】行原样打出来（11-14：只打「不通」一句，红行里没有肇事模块的路径，列车按单测读到的文件弱证据点名、点错了同批无关的支）
+[ $r = 0 ] || grep '【红】' <<< "$o"
+
+# ---------- 清单驱动的刷新阶段（12-04：安卓刷新阶段只在 pack/targets/android/target.json「refresh」定义一处，refresh.sh 不写阶段名） ----------
+# 期望（手算）：清单里 bash 端的阶段算安卓接线；只 windows 的不算；苹果段 for 循环变量在后文重用时，前面的调用仍按前面那次 for 的取值算
+P=$T/plan; mkdir -p "$P/pack/targets/android"
+cat > "$P/pack/refresh.sh" <<'EOF'
+if [ "${S2A_PACK_PLAT:-ios}" = android ]; then
+  AP=$(python3 "$H/targets/android/package.py" --refresh-plan bash)
+  while IFS=$'\t' read -r _ s f ch; do bash "$H/stage_$s.sh" "$G"; done <<< "$AP"
+  exit 0
+fi
+for s in rewrite aoc; do bash "$H/stage_$s.sh" "$G"; done
+for s in rewrite; do echo "$s"; done
+EOF
+echo '{"refresh":{"stages":[{"id":"aoc","group":1,"fail":"red"},{"id":"nacp","group":2,"fail":"red","platforms":["windows"]}]}}' > "$P/pack/targets/android/target.json"
+PYTHONPATH="$H/tools" python3 - "$P" <<'PYEOF'
+import sys, shared_matrix as m
+w = m.refresh_wiring(sys.argv[1])
+assert 'android' in w.get('aoc', {}), w
+assert 'android' not in w.get('nacp', {}), w
+assert 'apple' in w.get('aoc', {}), w
+assert 'android' not in w.get('rewrite', {}), w
+PYEOF
+ck "清单驱动：target.json refresh 里 bash 端阶段算安卓接线、只 windows 的不算、苹果循环变量重用不串" '[ $? = 0 ]'
+echo "【负对照开始】真仓 target.json「refresh」删掉 aoc 一段 → --check 必须红、红行点名 pack/stage_aoc.sh"
+o=$(cd "$H" && python3 - <<'PYEOF' 2>&1
+import json, sys
+sys.path.insert(0, 'tools'); import shared_matrix as m
+orig = m.read
+def read(p):
+    t = orig(p)
+    if str(p).endswith('pack/targets/android/target.json'):
+        d = json.loads(t); d['refresh']['stages'] = [e for e in d['refresh']['stages'] if e['id'] != 'aoc']; t = json.dumps(d)
+    return t
+m.read = read
+sys.exit(m.main(['shared_matrix.py', '--check']))
+PYEOF
+); r=$?
+echo "$o" | grep '【红】'
+echo "【负对照结束】"
+ck "负对照：清单删掉 aoc → 真仓 --check 红且点名 stage_aoc.sh（rc=${r}）" '[ $r = 1 ] && grep -q "pack/stage_aoc.sh 安卓缺口变宽" <<< "$o"'
 
 exit $bad

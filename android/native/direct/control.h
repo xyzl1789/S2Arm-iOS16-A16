@@ -1,6 +1,7 @@
 // C2/C3：共享 NVN 控制段（控制内存）的 compute 元数据解析。
 // 与 graphics/tools/direct/merge_extract.py:cs_facts（以及上游 shader_split.py）同口径：
 //   +0x748 三个 uint32 = local size XYZ；+0x754 uint32 = shared 字节数；shared 按 16 向上取整。
+//   Switch 2 的 NVN2 控制段（0xd8 / 0xe0 字节）在 +0x58 / +0x64（graphics/nvn/gfx/nvn/nvn_ctl.h nvn_ctl_cs）；S2A_CONTROL_CS_MIN_BYTES 只是 NVN1 的下限。
 // 读不到 / 越界返回明确错误；绝不回填 1x1x1 或猜测共享内存。
 #pragma once
 #include <stddef.h>

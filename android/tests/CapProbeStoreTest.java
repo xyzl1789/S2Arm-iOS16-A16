@@ -186,6 +186,17 @@ public final class CapProbeStoreTest {
               "runtime-lost writeback rewrites the same fingerprint file");
         check(after.tessOcclusion == CapProbeVerdict.Verdict.SUPPORTED,
               "runtime-lost keeps the unrelated tess verdict");
+        FakeRunner reprobe = new FakeRunner();
+        reprobe.lines.putAll(wb.lines);
+        FakePublisher republished = new FakePublisher();
+        CapProbe.ensure(dirLostWb, "", "1.1", reprobe, republished);
+        CapProbe.Result refreshed = CapProbe.readResult(supportedFile);
+        check(reprobe.armRuns() == CapProbeVerdict.ARMS_IN_ORDER.length
+              && supportedFile.getAbsolutePath().equals(republished.path)
+              && refreshed != null && refreshed.gsOcclusion == CapProbeVerdict.Verdict.SUPPORTED
+              && "probe".equals(refreshed.source),
+              "legacy runtime-lost verdict must be re-probed: arms=" + reprobe.armRuns()
+              + " source=" + (refreshed == null ? "missing" : refreshed.source));
 
         /* 9. retention: beyond RETAIN only the newest files stay */
         File dirMany = tempDir("retain");
@@ -239,11 +250,11 @@ public final class CapProbeStoreTest {
         slow.armOutcomes("nogsocc", "ok", "noq", "ok", "occ", "ok",
                          "occimp", "ok", "tessocc", "ok");
         FakePublisher pubB = new FakePublisher();
-        long bt0 = System.nanoTime();
+        /* Respecting the budget is judged by what ensure did, not by wall
+         * time: no new arm starts once the budget is spent (armRuns), and
+         * the verdict is inconclusive. The former "elapsed < 2500 ms"
+         * false-failed whenever the JVM was paused for two seconds. */
         CapProbe.ensure(dirBudget, "", "1.0", slow, pubB, 500);
-        long bElapsed = (System.nanoTime() - bt0) / 1_000_000;
-        check(bElapsed < 500 + 2000,
-              "ensure respects the total budget (elapsed " + bElapsed + "ms)");
         check(slow.armRuns() <= 2,
               "budget stops launching new arms (ran " + slow.armRuns() + ")");
         CapProbe.Result rb = CapProbe.readResult(new File(pubB.path));

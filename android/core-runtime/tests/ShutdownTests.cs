@@ -72,7 +72,7 @@ internal static unsafe class ShutdownTests
             using var release = new ManualResetEventSlim();
             var parkedThread = new Thread(() => { parked.Set(); release.Wait(); }) { IsBackground = true };
             parkedThread.Start();
-            check(parked.Wait(3000), "controlled park boundary entered");
+            check(parked.Wait(60000), "controlled park boundary entered");   // waits here are hang guards (run_shutdown_thread.sh also caps the run), not timing checks
             check(stop(7, &status) == 0 && status.State == 4, "stop requested before shutdown");
             nint entry = (nint)shutdown;
             bool unregistered = false, returned = false;
@@ -85,7 +85,7 @@ internal static unsafe class ShutdownTests
             try
             {
                 caller.Start();
-                bool joined = caller.Join(5000);
+                bool joined = caller.Join(60000);
                 check(joined && returned && unregistered, "actual Android shutdown returns on fresh unregistered thread");
                 check((bool)cleanupDone.GetValue(null) && state.Snapshot().State == 5, "actual Cleanup completed before Stopped");
                 check(owner.Calls == 1, "actual Cleanup disposed registered audio owner exactly once");

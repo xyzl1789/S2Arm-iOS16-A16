@@ -44,7 +44,7 @@ put_cache() { if [ -n "$CF" ] && [ -s "$OUT" ]; then mkdir -p "${CF%/*}" && cp -
 #   临时件放 PSO_W（产物目录下的 work/，出包前整个删掉）：本进程被外面杀掉时残件也进不了包
 TMP=$PSO_W/pso_$TAG.$$.bin
 fail_chunk() { rm -f "$TMP"; touch "$PSO_W/pso_$TAG.fail"; exit 0; }
-take_chunk() { mv "$TMP" "$OUT" || fail_chunk; }   # 编译退出 0 却没有输出也按失败（mv 找不到临时件）
+take_chunk() { [ -s "$TMP" ] && mv "$TMP" "$OUT" || fail_chunk; }   # 编译退出 0 却没产出非空归档也按失败
 case $MODE in
   --hit) exit 3;;
   --put) [ -s "${2:-}" ] && cp "$2" "$OUT.$$.tmp" && mv "$OUT.$$.tmp" "$OUT" || exit 1; put_cache; exit 0;;

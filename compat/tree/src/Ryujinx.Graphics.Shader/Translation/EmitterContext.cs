@@ -93,6 +93,18 @@ namespace Ryujinx.Graphics.Shader.Translation
                 this.Store(StorageKind.Output, IoVariable.PointSize, null, pointSize);
             }
 
+            // S2A：折掉选层几何后的片元——层号（上一阶段输出 location / 分量，平插）不等于当前层（特化常量 1026）就丢弃（TranslatorContext.S2ASetLayerSelect）
+            if (TranslatorContext.Definitions.Stage == ShaderStage.Fragment && TranslatorContext.Definitions.S2ALayerSelLocation >= 0 && !IsNonMain)
+            {
+                Operand layer = this.Load(StorageKind.Input, IoVariable.UserDefined, null,
+                    Const(TranslatorContext.Definitions.S2ALayerSelLocation), Const(TranslatorContext.Definitions.S2ALayerSelComponent));
+                Operand current = this.Load(StorageKind.Input, IoVariable.S2ALayerSel);
+                Operand lblKeep = Label();
+                this.BranchIfFalse(lblKeep, this.ICompareNotEqual(layer, current));
+                this.Discard();
+                this.MarkLabel(lblKeep);
+            }
+
             if (VertexAsCompute)
             {
                 int vertexInfoCbBinding = ResourceManager.Reservations.VertexInfoConstantBufferBinding;

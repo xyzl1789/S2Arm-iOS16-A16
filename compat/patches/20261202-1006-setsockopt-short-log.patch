@@ -1,0 +1,14 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/Impl/ManagedSocket.cs b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/Impl/ManagedSocket.cs
+index ec3c5e2113ce298f760d39217e53d5295e5e8c95..5ece35e9e92ff6eb6dfa324a4d4e7615a5e338f9 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/Impl/ManagedSocket.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/Impl/ManagedSocket.cs
+@@ -445,6 +445,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd.Impl
+                 // S2Arm: a value shorter than the option is EINVAL, as on the console (it used to throw out of the service command for a 0-byte value)
+                 if (optionValue.Length < WinSockHelper.SetSocketOptionMinLength(option, level))
+                 {
++                    // S2Arm: say which option and how long the value was (D-5AGM: a game asserted right after a setsockopt with no line in the log to tell which)
++                    Logger.Warning?.Print(LogClass.ServiceBsd, $"SetSockOpt value too short: Option {option} Level {level}, {optionValue.Length} bytes (needs {WinSockHelper.SetSocketOptionMinLength(option, level)}): EINVAL");
++
+                     return LinuxError.EINVAL;
+                 }
+ 

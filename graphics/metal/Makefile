@@ -4,12 +4,15 @@
 # tests/<名>_stubs.m 存在时一并链入该单测（块合入前的临时桩，强定义盖过 gal_weak.m 的弱缺省）。
 # ROOT 可由调用方在命令行给无空格别名（tools/nospace.sh；10-25 路径带空格）：下面所有绝对路径都从 ROOT 拼，不再用 abspath / CURDIR（会解析回带空格的真路径）
 ROOT  := $(abspath ../..)
-# Xcode 按用户机器（10-25，不写死版本）：指定 S2A_DEVELOPER_DIR > 环境里的 DEVELOPER_DIR（tools/toolchain.sh 解析后导出）> xcode-select；
+# Xcode 按用户机器（10-25，不写死版本）：指定 S2A_DEVELOPER_DIR > 环境里的 DEVELOPER_DIR（tools/toolchain.sh 解析后导出）> tools/toolchain.sh 当场解析（缺省装着的最新 Xcode，同根 Makefile）> xcode-select；
+#   11-14：原先单独 make -C graphics/metal 时跳过 toolchain.sh 直接退到 xcode-select（本机指 Xcode 26.6），metal-tt 出的 Metal 3 归档 macOS 27 运行时认不得（test-m3 / test-m3archive 全未命中）
 #   先在 include 之前记下环境值——toolchain.env 里那行不当缺省（make 里文件内赋值会盖过环境变量）。赋值行不带行尾注释：注释前的空格会进值
 _S2A_ENV_DD := $(DEVELOPER_DIR)
+# toolchain.env 也声明兼容版下限，只有调用方显式指定才启用。
+_IOS_COMPAT_REQUEST := $(S2A_IOS_COMPAT_MIN)
 include $(ROOT)/tools/toolchain.env
 # 前端 / 玩家机器用 S2A_DEVELOPER_DIR 指自己的 Xcode（同 tools/toolchain.sh，#49）：不设 = toolchain.env 那套（10-23 Spare-host 全新机器实测：Makefile 不认，没装 27.1 的机器着色器键算不出）
-DEVELOPER_DIR := $(or $(S2A_DEVELOPER_DIR),$(_S2A_ENV_DD),$(shell xcode-select -p 2>/dev/null))
+DEVELOPER_DIR := $(or $(_S2A_ENV_DD),$(S2A_DEVELOPER_DIR),$(shell S2A_TC_QUIET=1 bash -c '. "$$1" > /dev/null && printf %s "$$DEVELOPER_DIR"' _ $(ROOT)/tools/toolchain.sh 2>/dev/null),$(shell xcode-select -p 2>/dev/null))
 export DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET   # iOS 下限只在 IOS_FLAGS 里显式用（见 tools/toolchain.sh）
 OUT   := $(ROOT)/build/gal
 # 配方失败就删掉它已写出的目标（10-25 门禁「首跑红、重跑绿」：t_fbrp_lib.sh 先写出 fbr.tsv、后面的合编核对才失败，
@@ -21,7 +24,8 @@ SRCS  := $(sort $(wildcard gal_*.m))
 HDRS  := $(wildcard *.h)
 # 源码绝对路径（__FILE__ / 调试信息目录）映射成仓库相对路径：发布出去的库与工具不带出包机的用户目录（10-23 beta.2 前）
 # 单独加在各编译行、不进 OBJCFLAGS：翻译键（graphics/tools/shbake/xc_key.sh）哈希 OBJCFLAGS，进去就带上仓库绝对路径、换目录键就变
-PFX   := -ffile-prefix-map=$(ROOT)=.
+include $(ROOT)/tools/pathfix.mk
+PFX   := $(call s2a_pathfix,$(ROOT))
 # macOS 宿主编译固定用所选 Xcode 的 macOS SDK（10-26 22:4x：不给 -isysroot 时 clang 按各机默认挑 SDK——本机落到 CommandLineTools 的 MacOSX26.4、gate-host 落到
 #   Xcode-27.1 的 MacOSX.sdk，同一提交编出的 gal_xc 不同，远端出包的着色器产物不能复用）。和 PFX 一样单独加在编译行、不进 OBJCFLAGS（不让 SDK 路径进翻译键）
 MAC_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk macosx --show-sdk-path 2>/dev/null)
@@ -76,15 +80,32 @@ FORCE:
 # iOS 版：全部 gal_*.m 编成静态库（出包线链进 NativeAOT 主程序；iOS 首遇现编要的 SPIRV-Cross 与翻译段在 build/dsx/ios/libdsx.a，链接方另链）
 IOS_SDK := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
 IOS_FLAGS := -arch arm64 -isysroot $(IOS_SDK) -mios-version-min=$(IPHONEOS_DEPLOYMENT_TARGET)
-ios: $(OUT)/ios/libnxgal.a $(OUT)/ios/gal_helpers/.stamp
-# iOS 版离线辅助库（10-23）：源码与平台无关（Mac 版 gal_xc 导出，源码哈希两边相同），用 iOS SDK 编；pack/ipa.sh 签名前拷进 App 的 gal_helpers/
-$(OUT)/ios/gal_helpers/.stamp: $(OUT)/gal_xc
-	rm -rf $(OUT)/ios/gal_helpers && mkdir -p $(OUT)/ios/gal_helpers/src && $(OUT)/gal_xc --helpers $(OUT)/ios/gal_helpers/src
-	for f in $(OUT)/ios/gal_helpers/src/*.metal; do xcrun -sdk iphoneos metal -std=metal4.0 -mios-version-min=$(IPHONEOS_DEPLOYMENT_TARGET) -o $(OUT)/ios/gal_helpers/$$(basename $$f .metal).metallib $$f || exit 1; done
-	mkdir -p $(OUT)/ios/gal_helpers/m3 && for f in $(OUT)/ios/gal_helpers/src/*.metal; do xcrun -sdk iphoneos metal -std=metal3.2 -mios-version-min=18.0 -o $(OUT)/ios/gal_helpers/m3/$$(basename $$f .metal).metallib $$f || exit 1; done
+# 离线辅助库的 Metal 编译 SDK 与系统下限（Apple TV 由顶层 graphics/build.mk 从命令行换成 appletvos / -mtvos-version-min；Metal 3 那份 iOS 固定 18.0）
+METAL_SDK ?= iphoneos
+METAL_MIN ?= -mios-version-min=$(IPHONEOS_DEPLOYMENT_TARGET)
+METAL_MIN3 = $(if $(filter iphoneos,$(METAL_SDK)),-mios-version-min=18.0,$(METAL_MIN))
+# Mac 端导出同一份源码。只构建离线辅助库可用 make -C graphics/metal ios-helpers S2A_IOS_COMPAT_MIN=16.3。
+# 兼容静态库和辅助库同目录。外层链接时 NXGAL_IOS_A 也应指向 build/gal/ios16/libnxgal.a。
+IOS_DIR := $(OUT)/ios
+ifeq ($(METAL_SDK):$(_IOS_COMPAT_REQUEST):$(or $(S2A_APPLE_OS),ios):$(or $(S2A_PACK_PLAT),ios),iphoneos:16.3:ios:ios)
+IOS_DIR := $(OUT)/ios16
+IOS_FLAGS := -arch arm64 -isysroot $(IOS_SDK) -mios-version-min=16.3
+endif
+IOS_HELPERS := $(IOS_DIR)/gal_helpers
+.PHONY: ios ios-helpers
+ios: $(IOS_DIR)/libnxgal.a ios-helpers
+ios-helpers: $(IOS_HELPERS)/.stamp
+$(IOS_HELPERS)/.stamp: $(OUT)/gal_xc Makefile $(ROOT)/tools/toolchain.env
+	@test -n "$(OUT)" && rm -rf "$(IOS_HELPERS)" && mkdir -p "$(IOS_HELPERS)/src" "$(IOS_HELPERS)/m3" && $(OUT)/gal_xc --helpers "$(IOS_HELPERS)/src"
+ifeq ($(IOS_HELPERS),$(OUT)/ios16/gal_helpers)
+	for f in $(IOS_HELPERS)/src/*.metal; do lib="$(IOS_HELPERS)/$$(basename "$$f" .metal).metallib"; xcrun -sdk iphoneos metal -std=metal3.0 -mios-version-min=16.3 -o "$$lib" "$$f" && cp "$$lib" "$(IOS_HELPERS)/m3/" || exit 1; done
+else
+	for f in $(IOS_HELPERS)/src/*.metal; do xcrun -sdk $(METAL_SDK) metal -std=metal4.0 $(METAL_MIN) -o $(IOS_HELPERS)/$$(basename $$f .metal).metallib $$f || exit 1; done
+	for f in $(IOS_HELPERS)/src/*.metal; do xcrun -sdk $(METAL_SDK) metal -std=metal3.2 $(METAL_MIN3) -o $(IOS_HELPERS)/m3/$$(basename $$f .metal).metallib $$f || exit 1; done
+endif
 	touch $@
-$(OUT)/ios/libnxgal.a: $(SRCS) $(HDRS) $(GENH)
-	@mkdir -p $(OUT)/ios
+$(IOS_DIR)/libnxgal.a: $(SRCS) $(HDRS) $(GENH) Makefile $(ROOT)/tools/toolchain.env
+	@mkdir -p $(IOS_DIR)
 	d=$$(mktemp -d $@.o.XXXXXX) && trap 'rm -rf "$$d" "$@.$$$$"' EXIT \
 	  && (cd "$$d" && for f in $(addprefix $(ROOT)/graphics/metal/,$(SRCS)); do clang $(PFX) -O2 -fobjc-arc -fvisibility=hidden $(IOS_FLAGS) -I$(SPVC_DIR) -I$(OUT)/gen -Wno-unguarded-availability-new -c $$f || exit 1; done) \
 	  && libtool -static -o $@.$$$$ "$$d"/*.o && { $(LIBCHK); } && mv -f $@.$$$$ $@
@@ -125,15 +146,29 @@ $(HELPERS): $(OUT)/gal_xc
 	mkdir -p $(OUT)/gal_helpers/m3 && for f in $(OUT)/gal_helpers/src/*.metal; do xcrun -sdk macosx metal -std=metal3.2 -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET) -o $(OUT)/gal_helpers/m3/$$(basename $$f .metal).metallib $$f || exit 1; done
 	touch $@
 # 单测：.c 按 C 编，.m 按 Objective-C（ARC）编；都直接连源码。都依赖离线辅助库（单测断言渲染器启动到首帧不现编）
+#   EXTRA_FLAGS / EXTRA_SRCS：目标各自的追加旗标 / 追加源码（缺省空——其余单测命令行一字不变）
 $(OUT)/t_%: tests/t_%.* $(SRCS) $(HDRS) $(wildcard tests/*.h) $(DSX_MAC_A) $(GENH) | $(HELPERS)
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(SRCS) $(LIBS) $(SPVC)
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(EXTRA_FLAGS) $(OBJCFLAGS) -o $@ $(firstword $(wildcard tests/t_$*.c tests/t_$*.m)) $(wildcard tests/t_$*_stubs.m) $(EXTRA_SRCS) $(SRCS) $(LIBS) $(SPVC)
+
+# t_dsh_phone_fallback（P2-a D 路兜底单测）：额外链 ios/onphone_pack_shader.m，需要 libcompression
+$(OUT)/t_dsh_phone_fallback: EXTRA_SRCS := $(ROOT)/ios/onphone_pack_shader.m
+$(OUT)/t_dsh_phone_fallback: EXTRA_FLAGS := -DS2A_MPP_STANDALONE -lcompression
+$(OUT)/t_dsh_phone_fallback: $(ROOT)/ios/onphone_pack_shader.m $(ROOT)/ios/onphone_pack_shader.h
+
+# t_present_hdr（PR7 gal HDR 闭环，评审稿 v3 §4 PR7）：链生产策略存储 graphics/nvn/gfx/nvn/nvn2.c（纯 C）——
+#   gal 经 dlsym 接缝（RTLD_DEFAULT，同 gal_present.m ap_direct 先例）消费策略入口：宿主里由直连图形层给，
+#   本单测里命中可执行文件自身的生产强定义。nvn2.c 的 dm_opmode 由测试文件替身给（同 graphics/nvn/tests/t_nvn2.c 文案）；
+#   其 dm.h（替身头）引 native.h 的生成头按 -Iruntime/include 取（同 runtime/build.mk NATIVE_INC）
+$(OUT)/t_present_hdr: EXTRA_SRCS := ../nvn/gfx/nvn/nvn2.c
+$(OUT)/t_present_hdr: EXTRA_FLAGS := -I$(ROOT)/runtime/include
+$(OUT)/t_present_hdr: ../nvn/gfx/nvn/nvn2.c
 
 # GPU 挂死看门狗单测（T10 / #635）：只链 gal_gpuwd.m + 自己，不链整套源码 —— 它不碰 Metal、不碰 gal_core，
 #   全程不提交任何命令缓冲（用「登记了栅栏但从不推进完成号」造挂死，主线程用 read 空管道冒充 waitUntilCompleted）
 $(OUT)/t_gpuwd: tests/t_gpuwd.c gal_gpuwd.h gal_gpuwd.m
 	@mkdir -p $(OUT)
-	clang $(PFX) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
+	clang $(PFX) $(S2A_TESTLINK) $(MACSYS) $(OBJCFLAGS) -o $@ tests/t_gpuwd.c gal_gpuwd.m -framework Foundation
 
 # t_pso_registry 的着色器离线编成 metallib 放在可执行文件旁（10-23：单测不再现场编 MSL / 建归档，归档夹具按工具链指纹缓存，见 tests/fixture.h）
 $(OUT)/t_pso_registry_in/registry.metallib: tests/t_pso_registry.metal
@@ -213,7 +248,7 @@ $(OUT)/t_prog_fin/%.spv: tests/t_prog_%.spvasm
 	@mkdir -p $(OUT)/t_prog_fin
 	spirv-as --target-env vulkan1.0 $< -o $@ && spirv-val --target-env vulkan1.0 $@
 T_FIN := $(OUT)/t_prog_fin/fs32r4.spv $(OUT)/t_prog_fin/fs32r32.spv
-T_SPV := $(OUT)/t_prog_in/vs.spv $(OUT)/t_prog_in/fs.spv $(OUT)/t_prog_in/cs.spv $(OUT)/t_prog_in/vsl.spv $(OUT)/t_prog_in/cso.spv $(OUT)/t_prog_in/csspill.spv $(OUT)/t_prog_in/csl.spv $(OUT)/t_prog_in/csw.spv
+T_SPV := $(OUT)/t_prog_in/vs.spv $(OUT)/t_prog_in/fs.spv $(OUT)/t_prog_in/cs.spv $(OUT)/t_prog_in/vsl.spv $(OUT)/t_prog_in/cso.spv $(OUT)/t_prog_in/csspill.spv $(OUT)/t_prog_in/csl.spv $(OUT)/t_prog_in/csw.spv $(OUT)/t_prog_in/csx.spv
 $(OUT)/t_prog_in/lib/gal.shards: $(T_SPV) $(OUT)/gal_xc tools/gal_offline.py
 	GAL_SHARD_MB=0.001 python3 tools/gal_offline.py $(OUT)/t_prog_in $(OUT)/t_prog_in/lib macos   # 每片约 1 KB：每支各一片，单测走多片按键取片
 # 语料（acnh 467 支着色器，约 2 分钟）：只在 make test-corpus 时生成；CORPUS_SRC 缺省取旧库只读产物，新库出包产物到位后改指新根

@@ -76,29 +76,68 @@ static void on_error(AAudioStream *stream, void *user, aaudio_result_t error) {
     wake(user);
 }
 
-static int open_stream_impl(void *arg) {
-    struct s2a_aaudio *a = arg;
-    AAudioStreamBuilder *b;
+static aaudio_result_t open_candidate(struct s2a_aaudio *a, int requested_format, int power_save, AAudioStream **out) {
+    *out = NULL;
+    AAudioStreamBuilder *b = NULL;
     aaudio_result_t r = AAudio_createStreamBuilder(&b);
     if (r != AAUDIO_OK) return r;
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
-    const int requested_format = a->format == S2A_PCM_I16 ? AAUDIO_FORMAT_PCM_I16 : AAUDIO_FORMAT_PCM_FLOAT;
     AAudioStreamBuilder_setFormat(b, requested_format);
     AAudioStreamBuilder_setSampleRate(b, a->sample_rate);
     AAudioStreamBuilder_setChannelCount(b, a->channels);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_EXCLUSIVE);   // AAudio falls back to shared
+    AAudioStreamBuilder_setPerformanceMode(
+        b, power_save ? AAUDIO_PERFORMANCE_MODE_POWER_SAVING : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(
+        b, power_save ? AAUDIO_SHARING_MODE_SHARED : AAUDIO_SHARING_MODE_EXCLUSIVE);   // AAudio falls back to shared
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
     AAudioStreamBuilder_setDataCallback(b, on_data, a);
     AAudioStreamBuilder_setErrorCallback(b, on_error, a);
-    r = AAudioStreamBuilder_openStream(b, &a->stream);
+    r = AAudioStreamBuilder_openStream(b, out);
     AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK) *out = NULL;
+    return r;
+}
+
+static int32_t aaudio_target_buffer_frames(int32_t burst, int32_t cap, int power_save) {
+    if (burst <= 0) return 0;
+    int32_t target = 2 * burst;
+    if (power_save && target < 960) {
+        int32_t mult = (960 + burst - 1) / burst;
+        target = mult * burst;
+    }
+    if (cap > 0 && target > cap) target = cap;
+    return target;
+}
+
+static int open_stream_impl(void *arg) {
+    struct s2a_aaudio *a = arg;
+    const int requested_format = a->format == S2A_PCM_I16 ? AAUDIO_FORMAT_PCM_I16 : AAUDIO_FORMAT_PCM_FLOAT;
+    // 先按低延迟打开（独占、FastMixer 路线）；设备拒绝时再退省电模式。省电模式走 deep_buffer，系统侧轨道延迟
+    // 约 250 ms，声音明显落后画面，不能当首选。
+    int power_save = 0;
+    aaudio_result_t r = open_candidate(a, requested_format, power_save, &a->stream);
+    if (r != AAUDIO_OK) {
+        power_save = 1;
+        r = open_candidate(a, requested_format, 1, &a->stream);
+    }
     if (r != AAUDIO_OK) { a->stream = NULL; return r; }
+    // Two bursts of device buffering; in power-save mode floor at >= 960 frames (~20 ms at 48 kHz) clamped to capacity.
+    const int32_t burst = AAudioStream_getFramesPerBurst(a->stream);
+    const int32_t cap = AAudioStream_getBufferCapacityInFrames(a->stream);
+    const int32_t target_buf = aaudio_target_buffer_frames(burst, cap, power_save);
+    if (target_buf > 0) AAudioStream_setBufferSizeInFrames(a->stream, target_buf);
+    // 真机量延迟用：实际拿到的性能 / 共享模式、burst、缓冲与容量，以及是否回退；格式不符也先留这一行再关流。
     __android_log_print(ANDROID_LOG_INFO, "S2Arm",
-        "AAudio open requested_format=%d actual_format=%d requested_rate=%d actual_rate=%d requested_channels=%d actual_channels=%d",
-        requested_format,
-        AAudioStream_getFormat(a->stream), a->sample_rate, AAudioStream_getSampleRate(a->stream),
+        "AAudio open fallback=%d req_perf=%d act_perf=%d req_sharing=%d act_sharing=%d burst=%d buf=%d cap=%d "
+        "requested_format=%d actual_format=%d requested_rate=%d actual_rate=%d requested_channels=%d actual_channels=%d",
+        power_save,
+        power_save ? AAUDIO_PERFORMANCE_MODE_POWER_SAVING : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        (int)AAudioStream_getPerformanceMode(a->stream),
+        power_save ? AAUDIO_SHARING_MODE_SHARED : AAUDIO_SHARING_MODE_EXCLUSIVE,
+        (int)AAudioStream_getSharingMode(a->stream),
+        burst, AAudioStream_getBufferSizeInFrames(a->stream), cap,
+        requested_format, AAudioStream_getFormat(a->stream), a->sample_rate, AAudioStream_getSampleRate(a->stream),
         a->channels, AAudioStream_getChannelCount(a->stream));
     // Rate / format / channels are what we asked for or the open fails; AAudio resamples.
     if (AAudioStream_getFormat(a->stream) != requested_format ||
@@ -107,8 +146,6 @@ static int open_stream_impl(void *arg) {
         a->stream = NULL;
         return AAUDIO_ERROR_INVALID_FORMAT;
     }
-    // Two bursts of device buffering: low latency, the ring absorbs managed-side stalls.
-    AAudioStream_setBufferSizeInFrames(a->stream, 2 * AAudioStream_getFramesPerBurst(a->stream));
     return AAUDIO_OK;
 }
 
@@ -142,21 +179,24 @@ int s2a_aaudio_open(int format, int sample_rate, int channels, int ring_ms, s2a_
     return AAUDIO_OK;
 }
 
+static aaudio_result_t request_output(s2a_aaudio *a, int start) {
+    aaudio_result_t r = start ? AAudioStream_requestStart(a->stream) : AAudioStream_requestPause(a->stream);
+    if (r == AAUDIO_OK) a->output_started = start;
+    else if (start || r == AAUDIO_ERROR_DISCONNECTED) atomic_store(&a->disconnected, 1);
+    return r;
+}
+
 int s2a_aaudio_start(s2a_aaudio *a) {
     a->running = 1;
     if (!a->stream) return AAUDIO_ERROR_DISCONNECTED;
     if (!atomic_load(&app_foreground)) return AAUDIO_OK; /* deferred until foreground */
-    int r = AAudioStream_requestStart(a->stream);
-    if (r == AAUDIO_OK) a->output_started = 1;
-    return r;
+    return request_output(a, 1);
 }
 
 int s2a_aaudio_pause(s2a_aaudio *a) {
     a->running = 0;
     if (!a->stream || !a->output_started) return AAUDIO_OK;
-    int r = AAudioStream_requestPause(a->stream);
-    if (r == AAUDIO_OK) a->output_started = 0;
-    return r;
+    return request_output(a, 0);
 }
 
 void s2a_aaudio_service(s2a_aaudio *a) {
@@ -171,9 +211,8 @@ void s2a_aaudio_service(s2a_aaudio *a) {
     }
     const int want = a->running && atomic_load(&app_foreground);
     if (want != a->output_started) {
-        int r = want ? AAudioStream_requestStart(a->stream) : AAudioStream_requestPause(a->stream);
-        if (r == AAUDIO_OK) a->output_started = want;
-        else __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "AAudio focus transition failed: %d", r);
+        int r = request_output(a, want);
+        if (r != AAUDIO_OK) __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "AAudio focus transition failed: %d", r);
     }
 }
 

@@ -445,6 +445,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd.Impl
                 // S2Arm: a value shorter than the option is EINVAL, as on the console (it used to throw out of the service command for a 0-byte value)
                 if (optionValue.Length < WinSockHelper.SetSocketOptionMinLength(option, level))
                 {
+                    // S2Arm: say which option and how long the value was (D-5AGM: a game asserted right after a setsockopt with no line in the log to tell which)
+                    Logger.Warning?.Print(LogClass.ServiceBsd, $"SetSockOpt value too short: Option {option} Level {level}, {optionValue.Length} bytes (needs {WinSockHelper.SetSocketOptionMinLength(option, level)}): EINVAL");
+
                     return LinuxError.EINVAL;
                 }
 

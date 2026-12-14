@@ -23,7 +23,7 @@ struct s2a_loader_source {
     void (*release)(void *context, struct s2a_loader_blob *blob);
 };
 
-// Android APK 输入：只借用 source 到函数返回，不保存 AAsset 或缓冲指针。
+// Android APK 输入：source 须进程期有效（loader 存下它：nn::ro 运行中装 NRO 时经它读 nro/…，bridge.cpp 的 g_game_host 不释放）；不保存 AAsset 或缓冲指针，每次 read 用完即 release。
 // 模块映射属于进程生命周期；与 load_modules 一样只允许冷启动调用一次。
 // 宽屏表经同一认证源读取并在 release 前复制或消费；NPDM 仍由启动组合层提供。
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int n);

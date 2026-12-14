@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "../src/native.h"
 S2A_TEST_MOD_TABLE(64); int g_nmod;
 static char g_tmd[600];   // 模块目录（loader.c s2a_module_dir 的桩）：宽屏已验证名单的标记 widen_verified.tsv 在这里找
@@ -15,12 +16,16 @@ const char *s2a_module_dir(void) { return g_tmd; }
 const char *s2a_main_build_id(void) { return ""; }   // loader.c 的桩：补丁按构建号对号（patch.c / widen.c patch_enable）
 module_t *module_of(const void *p) { (void)p; return &g_mod[0]; }
 void s2a_host_write_hook(uint64_t a, uint64_t n) { (void)a; (void)n; }
-static int g_known, g_ios_w = 1920, g_ios_h = 1080;   // s2a_ios_screen_*（ios/app.m）的桩
+static int g_known, g_ios_w = 1920, g_ios_h = 1080, g_split, g_hinge;   // iOS 宿主发布的屏幕与实际分屏状态（g_hinge：按折痕分屏，Duo 半折）
+int s2a_ios_split_active(void) { return g_split; }
+int s2a_ios_split_hinge(void) { return g_split && g_hinge; }
 int s2a_ios_screen_known(void) { return g_known; }
 int s2a_ios_screen_w(void) { return g_ios_w; }
 int s2a_ios_screen_h(void) { return g_ios_h; }
 int s2a_screen_w(void);
 int s2a_screen_h(void);
+static double g_cp_A = -1; void s2a_cpatch_aspect(double A) { g_cp_A = A; }   // 记下 widen.c 交给自适应画幅补丁的画幅（压过 widen.c 的弱定义）
+int s2a_screen_reaspect(void);
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { printf("✗ " __VA_ARGS__); printf("\n"); bad++; } } while (0)
 static int run_child(void (*fn)(void)) { pid_t c = fork(); if (c == 0) { fn(); _exit(0); } int st = 0; waitpid(c, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : -1; }
@@ -69,6 +74,68 @@ static void c12(void) { char path[] = "/tmp/s2a_t_wis_log_XXXXXX"; int fd = mkst
 static void c11(void) { char d[600]; snprintf(d, sizeof d, "%s", g_tmd); g_tmd[0] = 0; g_known = 1; g_ios_w = 2346; g_ios_h = 1080; unsetenv("S2A_WIDEN_NARROW");
     int a = s2a_screen_w_after_load(); int narrow = getenv("S2A_WIDEN_NARROW") != NULL; snprintf(g_tmd, sizeof g_tmd, "%s", d); int b = s2a_screen_w_after_load(), c = s2a_screen_w();
     _exit((a == 0 && !narrow ? 0 : 1) | (b == 2346 && c == 2346 ? 0 : 2)); }
+// 分屏改变目标区域时，装载期已写入宽屏点的游戏仍使用原始画布/投影，不能只热切第三层。
+void s2a_widen_load(module_t *m, const char *dir);
+static void load_patch(int aspect_only) {
+    char p[700]; snprintf(p,sizeof p,"%s/main.widen.tsv",g_tmd); FILE *f=fopen(p,"w"); if (!f) _exit(8);
+    fprintf(f,"0\t0x10\t%s\t%x\n",aspect_only?"aspdiv":"movz",aspect_only?0x1e201820u:0x52800000u|(1280u<<5)); fclose(f);
+    snprintf(p,sizeof p,"%s/widen_enable.handheld.tsv",g_tmd); f=fopen(p,"w"); if (!f) _exit(8);
+    fprintf(f,"main\t0x10\t%s\t1\n",aspect_only?"aspdiv":"movz"); fclose(f);
+    module_t *m=&g_mod[0]; snprintf(m->name,sizeof m->name,"main"); m->key_page_size=16384;
+    m->base=mmap(NULL,16384,PROT_READ,MAP_ANON|MAP_PRIVATE,-1,0); s2a_widen_load(m,g_tmd);
+}
+static void fixed_patch(int aspect_only) {
+    g_known=1; g_ios_w=2346; g_ios_h=1080; s2a_screen_w(); s2a_screen_h(); load_patch(aspect_only);
+    g_split=1; g_ios_w=2880;
+    _exit(s2a_screen_reaspect()==0 && s2a_screen_reaspect()==0 && s2a_screen_w()==2346 ? 0 : 1);
+}
+static void c13(void) { fixed_patch(0); }
+static void c14(void) { fixed_patch(1); }
+static void c15(void) {
+    g_known=1; g_ios_w=2346; g_ios_h=1080; s2a_screen_w(); s2a_screen_h();
+    g_split=1; g_ios_w=1920; g_ios_h=1280;
+    _exit(s2a_screen_reaspect()==1 && s2a_screen_w()==1920 && s2a_screen_h()==1280 ? 0 : 1);
+}
+// 普通合上 / 展开：分屏模式没有变化，固定尺寸与仅投影补丁均须继续跟真屏。
+static void folded_screen(int aspect_only) {
+    g_known=1; g_ios_w=1920; g_ios_h=1350; s2a_screen_w(); s2a_screen_h(); load_patch(aspect_only);
+    unsigned gen=s2a_screen_gen(); g_ios_h=1318;
+    int a=s2a_screen_reaspect(), h=s2a_screen_h(); g_ios_h=1350;
+    _exit(a==1 && h==1318 && s2a_screen_reaspect()==1 && s2a_screen_h()==1350 && s2a_screen_gen()==gen+2 ? 0 : 1);
+}
+static void c16(void) { folded_screen(0); }
+static void c17(void) { folded_screen(1); }
+// 起局已分屏：同模式仍跟屏；退出分屏时保持当前比例，重复布局回调不能绕过；回到起局模式后恢复跟屏。
+static void started_split(int aspect_only) {
+    g_known=1; g_split=1; g_hinge=1; g_ios_w=1920; g_ios_h=1350; s2a_screen_w(); s2a_screen_h(); load_patch(aspect_only);   // Duo 半折：按折痕分屏
+    g_ios_h=1318; int a=s2a_screen_reaspect(), h=s2a_screen_h();
+    g_split=0; g_ios_h=1440; int b=s2a_screen_reaspect(), c=s2a_screen_reaspect(), held=s2a_screen_h();
+    g_split=1;
+    _exit(a==1 && h==1318 && b==0 && c==0 && held==1318 && s2a_screen_reaspect()==1 && s2a_screen_h()==1440 ? 0 : 1);
+}
+static void c18(void) { started_split(0); }
+static void c19(void) { started_split(1); }
+static void returned_split(int aspect_only) {
+    g_known=1; g_ios_w=1920; g_ios_h=1350; s2a_screen_w(); s2a_screen_h(); load_patch(aspect_only);
+    g_split=1; g_ios_h=1280; int held=s2a_screen_reaspect();
+    g_split=0; g_ios_h=1318;
+    _exit(held==0 && s2a_screen_reaspect()==1 && s2a_screen_h()==1318 ? 0 : 1);
+}
+static void c20(void) { returned_split(0); }
+static void c21(void) { returned_split(1); }
+// ㉑ 自适应画幅补丁拿到的画幅 = 真屏宽高比（11-13 Duo 实测：窄屏把「1080 高的宽」除以「1920 宽的高」得 1534 ÷ 1350 = 1.136）。
+//    期望手算：Duo 内屏（宿主发布 宽 1534、高 1350）→ 1920 ÷ 1350 = 1.4222；iPhone 宽屏（2346、1080）→ 2346 ÷ 1080 = 2.1722
+static void c20a(void) {
+    g_known = 1; g_ios_w = 1534; g_ios_h = 1350; s2a_screen_reaspect(); double a = g_cp_A;
+    g_ios_w = 2346; g_ios_h = 1080; s2a_screen_reaspect(); double b = g_cp_A;
+    double s2a_ios_screen_aspect(void); double c = s2a_ios_screen_aspect();   // 装载时 cpatch.c 取的同一个函数（宽屏状态下）
+    _exit((a > 1.4212 && a < 1.4232 ? 0 : 1) | (b > 2.1712 && b < 2.1732 ? 0 : 2) | (c > 2.1712 && c < 2.1732 ? 0 : 4));
+}
+// ㉒ 普通 iPhone 竖屏分屏起局（没有折痕；上半区 402×375 点 → 宿主发布宽 1920、高 1790）：我方通用满屏不放，期望 1920×1080（16:9）。
+//    跨分屏不重算，按 1790 定死的话转横屏后一直是竖屏比例（D-6NJ9）。撤掉这条规则 → 高 1790，红
+static void c22(void) { g_known=1; g_split=1; g_hinge=0; g_ios_w=1920; g_ios_h=1790; int w=s2a_screen_w(), h=s2a_screen_h(); _exit(w==1920 && h==1080 ? 0 : 1); }
+// ㉓ 横着起局（不分屏），iPhone 宽屏 2346×1080、名单标记在：我方通用满屏铺满，期望 2346。加回旧的 S2A_CAPS_OWN 门 → 1920，红
+static void c23(void) { g_known=1; g_split=0; g_ios_w=2346; g_ios_h=1080; _exit(s2a_screen_w()==2346 && s2a_screen_h()==1080 ? 0 : 1); }
 int main(void) {
     char T[] = "/tmp/s2a_t_widen_ios_screen_XXXXXX"; if (!mkdtemp(T)) return 1;
     snprintf(g_tmd, sizeof g_tmd, "%s", T);
@@ -94,8 +161,19 @@ int main(void) {
     e = run_child(c8); CHECK(e == 0, "⑧ 预热期先读屏幕宽、之后设置关才进环境：期望预热 1920、装载后仍 1920（修前 2346；退出位 %d：1 预热 / 2 装载后）", e);
     e = run_child(c12); CHECK(e == 0, "⑫ 装载前问游戏画布：期望 1280×720、不出宽图、不打装载前红行（退出位 %d：1 取值 / 2 读了屏幕）", e);
     e = run_child(c11); CHECK(e == 0, "⑪ 装载后的屏幕宽：期望装载前 0 且不过名单门、装载后 2346（退出位 %d：1 装载前 / 2 装载后）", e);
+    e = run_child(c13); CHECK(e == 0, "⑬ 已改渲染尺寸的补丁不随分屏单独热切比例（退出 %d）", e);
+    e = run_child(c14); CHECK(e == 0, "⑭ 只改投影比例的补丁也不单独热切第三层（退出 %d）", e);
+    e = run_child(c15); CHECK(e == 0, "⑮ 没有装载期补丁的路径仍能从宽屏切到上区 3:2（退出 %d）", e);
+    e = run_child(c16); CHECK(e == 0, "⑯ 尺寸补丁、不分屏合上 / 展开：1350 → 1318 → 1350（退出 %d）", e);
+    e = run_child(c17); CHECK(e == 0, "⑰ 投影补丁、不分屏合上 / 展开：1350 → 1318 → 1350（退出 %d）", e);
+    e = run_child(c18); CHECK(e == 0, "⑱ 尺寸补丁、起局已分屏：同模式跟屏、退出保持、回来恢复（退出 %d）", e);
+    e = run_child(c19); CHECK(e == 0, "⑲ 投影补丁、起局已分屏：同模式跟屏、退出保持、回来恢复（退出 %d）", e);
+    e = run_child(c20); CHECK(e == 0, "⑳ 尺寸补丁、切回起局不分屏模式后恢复跟屏（退出 %d）", e);
+    e = run_child(c21); CHECK(e == 0, "㉑ 投影补丁、切回起局不分屏模式后恢复跟屏（退出 %d）", e);
+    e = run_child(c22); CHECK(e == 0, "㉒ 竖屏分屏（没有折痕）起局：期望我方满屏不放、1920×1080（退出 %d）", e);
+    e = run_child(c23); CHECK(e == 0, "㉓ 横着起局：期望我方满屏铺满 2346（退出 %d）", e);
     char c[700]; snprintf(c, sizeof c, "rm -rf %s", T); (void)!system(c);
     if (bad) { printf("✗ t_widen_ios_screen：%d 项红\n", bad); return 1; }
-    printf("✓ t_widen_ios_screen：15 条断言全过——装载前问画布不读屏幕 1 条（⑫）+ 装载后的屏幕宽装载前不读 1 条（⑪）+ 按窗口像素跟屏 2 条（⑨⑩）+ 预热期读屏幕宽不吞设置关 1 条（⑧）+ 运行中退回原生 16:9 钉住与撤钉 2 条（⑥⑦）+ 屏幕宽 unknown 时只读不缓存 3 条（首次 2340 照常返回、连上后 1920、unknown 时读 1920 随后仍得 2340）+ 已知时照旧缓存 1 条 + 窄屏暂不加高 2 条 + 模拟窄屏照旧加高 1 条\n");
+    printf("✓ t_widen_ios_screen：26 条断言全过（缓存、原生比例、普通合上展开跟屏、分屏模式切换保护与恢复、竖屏分屏起局不放我方满屏）\n");
     return 0;
 }

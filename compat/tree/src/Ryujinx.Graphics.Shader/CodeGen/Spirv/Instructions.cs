@@ -346,7 +346,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateClamp(CodeGenContext context, AstOperation operation)
         {
-            return GenerateTernary(context, operation, context.Delegates.GlslFClamp, context.Delegates.GlslSClamp);
+            // Maxwell FMNMX returns the operand that is a number when the other is NaN, and saturate turns NaN into 0 (IEEE minNum / maxNum).
+            // GLSL.std.450 FMin / FMax / FClamp leave a NaN operand undefined and Adreno passes the NaN on; the N forms give Maxwell's results.
+            return GenerateTernary(context, operation, context.Delegates.GlslNClamp, context.Delegates.GlslSClamp);
         }
 
         private static OperationResult GenerateClampU32(CodeGenContext context, AstOperation operation)
@@ -992,7 +994,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateMaximum(CodeGenContext context, AstOperation operation)
         {
-            return GenerateBinary(context, operation, context.Delegates.GlslFMax, context.Delegates.GlslSMax);
+            // Maxwell FMNMX returns the operand that is a number when the other is NaN, and saturate turns NaN into 0 (IEEE minNum / maxNum).
+            // GLSL.std.450 FMin / FMax / FClamp leave a NaN operand undefined and Adreno passes the NaN on; the N forms give Maxwell's results.
+            return GenerateBinary(context, operation, context.Delegates.GlslNMax, context.Delegates.GlslSMax);
         }
 
         private static OperationResult GenerateMaximumU32(CodeGenContext context, AstOperation operation)
@@ -1008,7 +1012,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateMinimum(CodeGenContext context, AstOperation operation)
         {
-            return GenerateBinary(context, operation, context.Delegates.GlslFMin, context.Delegates.GlslSMin);
+            // Maxwell FMNMX returns the operand that is a number when the other is NaN, and saturate turns NaN into 0 (IEEE minNum / maxNum).
+            // GLSL.std.450 FMin / FMax / FClamp leave a NaN operand undefined and Adreno passes the NaN on; the N forms give Maxwell's results.
+            return GenerateBinary(context, operation, context.Delegates.GlslNMin, context.Delegates.GlslSMin);
         }
 
         private static OperationResult GenerateMinimumU32(CodeGenContext context, AstOperation operation)
@@ -1807,6 +1813,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         private static OperationResult GenerateLoadOrStore(CodeGenContext context, AstOperation operation, bool isStore)
         {
+            if (operation.StorageKind == StorageKind.Input && operation.GetSource(0) is AstOperand s2aLayer &&
+                s2aLayer.Type == OperandType.Constant && (IoVariable)s2aLayer.Value == IoVariable.S2ALayerSel)
+            {
+                // S2A：折掉选层几何后片元的「当前层」= 32 位无符号特化常量 1026（缺省 0）；只读
+                if (isStore)
+                {
+                    throw new InvalidOperationException("S2ALayerSel is read-only.");
+                }
+
+                return new OperationResult(AggregateType.U32, context.S2ALayerSel());
+            }
+
             if (!isStore && operation.StorageKind == StorageKind.Input && operation.GetSource(0) is AstOperand io0 &&
                 io0.Type == OperandType.Constant && LaneIdEmulated(context, (IoVariable)io0.Value))
             {

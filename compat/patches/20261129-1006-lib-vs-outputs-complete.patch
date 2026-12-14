@@ -1,0 +1,45 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/AttributeUsage.cs b/src/Ryujinx.Graphics.Shader/Translation/AttributeUsage.cs
+index e2864938b9d8d7e0042d4b4f753cd840330e9250..a523d9d1528d7f7c886f7ab6739e1d8500dcadf2 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/AttributeUsage.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/AttributeUsage.cs
+@@ -271,6 +271,20 @@ namespace Ryujinx.Graphics.Shader.Translation
+             MergeOutputUserAttributes(gpPassthrough, -1, Array.Empty<int>());
+         }
+ 
++        /// <summary>S2A：单独翻译、不知道下一阶段读哪些分量时，当作下一阶段读本阶段写到的每个输出位置的全部 4 个分量——
++        /// 只写了部分分量的位置，其余分量按 Maxwell 缺省 (0, 0, 0, 1) 补写（EmitOutputsInitialization）。位置集合不变（不加 varying）；
++        /// 配上片元后读到的值与按实际片元链接翻译（SetNextStage）逐分量相同</summary>
++        public void S2ANextReadsOwnOutputs()
++        {
++            UInt128 mask = UInt128.Zero;
++            for (int used = UsedOutputAttributes; used != 0; used &= used - 1)
++            {
++                mask |= (UInt128)0xF << (BitOperations.TrailingZeroCount(used) * 4);
++            }
++
++            NextInputAttributesComponents |= mask;
++        }
++
+         private void MergeOutputUserAttributes(bool gpPassthrough, int mask, IEnumerable<int> perPatch)
+         {
+             _nextUsedInputAttributes = mask;
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index 050fdce917626d40f754e1d1873276dfc1e4e4e9..f97e953787ecbc4bedfeb3cffad1a9905212de14 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -226,6 +226,15 @@ namespace Ryujinx.Graphics.Shader.Translation
+         /// 非直通型（异度神剑3 131 支里 129 支）只记它自己写的输出，片元可能读、它没写的 32 个通用输出由读取变体按缺省值 (0, 0, 0, 1) 直接给（S2AReaderDefaultsUnwritten）：
+         /// 补进记录的话每个发射顶点要多存 128 字常数（95bfab6122539993 记录步长 5 → 133），场景帧几千笔几何绘制、每帧 GPU 1.5–3.3 秒、帧临时缓冲攒爆（10-31）。
+         /// 直通型照旧按「片元读全部 32 个」转发（转发的是输入的值，只能进记录）</summary>
++        /// <summary>S2A：离线库单独翻译顶点 / 曲面细分求值阶段（不配片元）：本阶段写到的输出位置一律写满 4 个分量（AttributeUsage.S2ANextReadsOwnOutputs）。
++        /// 不补就留给驱动的未定义值：片元读到没写的分量时与按实际片元链接的现编不同（0100F2C0115B6000 开场洞穴，片元读位置 0 的 w，
++        /// 现编补 1、库件未定义，雾密度整张算错、画面变亮）</summary>
++        public void S2ASetStandaloneCompleteOutputs()
++        {
++            if (AttributeUsage.RequiresLinkedVaryingInterface) return;
++            if (Definitions.Stage == ShaderStage.Vertex || Definitions.Stage == ShaderStage.TessellationEvaluation) AttributeUsage.S2ANextReadsOwnOutputs();
++        }
++
+         public void S2ASetStandaloneGeometryNextFragment()
+         {
+             if (Definitions.Stage != ShaderStage.Geometry) return;

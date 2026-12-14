@@ -7,5 +7,5 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -pthread \
   -I "$android/native" -I "$android/native/nvn" -I "$android/native/direct" \
-  -o "$tmp/t" "$android/tests/nvn_vk_frame_log_test.c" "$android/native/direct/sha256.c"
+  -o "$tmp/t" "$android/tests/nvn_vk_frame_log_test.c" "$android/../runtime/src/s2a_sha256.c"
 "$tmp/t"

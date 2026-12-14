@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "nvn_obj.h"
+#include "nvn2.h"   // nvn2_stage_host
 
 // OP_PUSH_CONST_PTR（11-04）：Push{Graphics,Compute}ConstantsDeferred——数据指针录下、回放时才读（见下「推常量」）。新操作码一律接在 OP_NVN2_END_ 前，回放 rec_bad 的上限跟着走
 // OP_MULTI_DRAW（11-06）：间接计数多绘超过 1,024 条时整段一条记录（见下「间接计数多绘」；补齐上游参考实现（MIT）c7ba23df，上游放在 nvn_obj.h，这里同理接在 OP_COUNT_ 之后）
@@ -156,7 +157,6 @@ typedef struct { ms_st s; uint8_t cov_trunc; } ms2;                             
 //   间接版 count = first = 0、ind = GPU 写的 {u32 工作组数, u32 起始号} 的地址（回放 nvn_geometry.inc mesh_tasks_draw）。用 OP_DRAW 而不另起操作码：
 //   前瞻（存取索引 sdx_walk、推迟 / 合并判定）把它当一笔画到当前目标的绘制看待，这正是它在渲染遍里的效果。参照上游参考实现（MIT） 1d4b8e82b / #1312（MIT，只取做法）
 enum { DM_PRIM_MESH_TASKS = 0x40 };
-// NVN2 的任务 / 网格阶段（NVNshaderStage 6 / 7）放在宿主曲面细分两阶段的位置 3 / 4：一个程序要么有曲面要么有网格（硬件两条管线互斥），回放的绑定状态保持 6 个阶段
-static inline int nvn2_stage_host(int st) { return st == 6 ? 3 : st == 7 ? 4 : st; }
+// NVN2 的任务 / 网格阶段（NVNshaderStage 6 / 7）放在宿主曲面细分两阶段的位置 3 / 4：nvn2.h nvn2_stage_host（控制段定阶段 nvn_ctl.h 也用它）
 // BindProgram 的阶段位：任务 0x40 → 0x08、网格 0x80 → 0x10（同上）
 static inline int nvn2_stage_bits(int bits) { return (bits & 0x3f) | (bits & 0x40 ? 0x08 : 0) | (bits & 0x80 ? 0x10 : 0); }

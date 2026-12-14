@@ -168,7 +168,10 @@ namespace Ryujinx.HLE.HOS.Services.Ro
             // the game keeps the buffer, which on hardware becomes the NRO's code mapping)
             if (S2AHooks.GuestView?.Invoke(nroAddress, (int)nroSize) is System.Memory<byte> nroView)
             {
-                nroHash = SHA256.HashData(nroView.Span);
+                // S2Arm: snapshot replay gives the hash the saved run computed: the request log keeps only the NRO's header and hash for NROs in the
+                //   package (they are mapped from the rewritten image by hash), not the whole file
+                nroHash = S2AHooks.SnapNroHash ?? SHA256.HashData(nroView.Span);
+                S2AHooks.SnapNroHash = null;
 
                 if (!IsNroHashPresent(nroHash))
                 {
@@ -195,7 +198,8 @@ namespace Ryujinx.HLE.HOS.Services.Ro
 
                 MemoryStream stream = new(nroData);
 
-                nroHash = SHA256.HashData(stream);
+                nroHash = S2AHooks.SnapNroHash ?? SHA256.HashData(stream);   // S2Arm: snapshot replay (see above)
+                S2AHooks.SnapNroHash = null;
 
                 if (!IsNroHashPresent(nroHash))
                 {
@@ -307,6 +311,24 @@ namespace Ryujinx.HLE.HOS.Services.Ro
             }
 
             nroMappedAddress = mapped;
+
+            // S2Arm: not in the package (#8be819: a game keeps its NRO inside its own encrypted archive, which packing cannot read). The game has just
+            // unpacked it into memory: the native layer keeps that file so the next preparation of the game rewrites it. Android rewrites it on the
+            // spot instead and answers 3: map again, the native layer now has its image (android/native/nro_rewrite.c)
+            if (rc == 1 && S2AHooks.NroKeep != null && S2AHooks.GuestView?.Invoke(info.NroAddress, (int)info.NroSize) is System.Memory<byte> nroView
+                && System.Security.Cryptography.SHA256.HashData(nroView.Span).AsSpan().SequenceEqual(info.Hash))
+            {
+                using System.Buffers.MemoryHandle pin = nroView.Pin();
+
+                fixed (byte* hash = info.Hash)
+                {
+                    if (S2AHooks.NroKeep(hash, (byte*)pin.Pointer, info.NroSize) == 3)
+                    {
+                        rc = S2AHooks.NroMap(hash, info.NroSize, info.BssSize, &mapped);
+                        nroMappedAddress = mapped;
+                    }
+                }
+            }
 
             switch (rc)
             {
@@ -601,9 +623,18 @@ namespace Ryujinx.HLE.HOS.Services.Ro
             ulong nrrAddress = context.RequestData.ReadUInt64();
             ulong nrrSize = context.RequestData.ReadUInt64();
 
+            // S2Arm：即时存档重放时消息里的地址是暂存区里那份拷贝，登记要按存档时游戏给的地址（游戏之后按它 UnloadNrr），见 S2AHooks.SnapNrrAddress
+            ulong snapAddress = S2AHooks.SnapNrrAddress;
+            S2AHooks.SnapNrrAddress = 0;
+
             if (result == ResultCode.Success)
             {
                 result = ParseNrr(out NrrInfo info, context, nrrAddress, nrrSize);
+
+                if (result == ResultCode.Success && snapAddress != 0)
+                {
+                    info = new NrrInfo(snapAddress, info.Header, info.Hashes);
+                }
 
                 if (result == ResultCode.Success)
                 {

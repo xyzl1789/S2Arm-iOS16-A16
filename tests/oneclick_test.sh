@@ -2,10 +2,10 @@
 # 一键出包单测（pack/oneclick/oneclick.sh 认游戏一步 + pack/oneclick/adhoc_sign.sh，约 5 秒，不碰游戏 / 密钥 / 真机）：bash tests/oneclick_test.sh
 # 假 nx_unpack（S2A_NX_UNPACK）按文件名吐 --inspect 清单、解包一律失败——脚本走完认游戏就停在解包。期望按规则手写：
 #   ① 一个本体 + 更新 + DLC + 别的游戏的 DLC → 认出本体程序号、显示版本取最高更新、只取本游戏的 4 个包、点名不取的别家程序号；titles.tsv 里的款用已知款名
-#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「只跑 AArch64」；④ 没有本体 → 红「实际 0 款」；⑤ 新款没在表里 → 款名 t<程序号小写>
+#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「只跑 AArch64」；④ 没有本体 → 红「实际 0 款」；④b 内容清单读不出 → 黄字带 nx_unpack 的 stderr 末几行；⑤ 新款没在表里 → 款名 t<程序号小写>
 #   ⑭ 原件挪走、原位置留软链（10-26 维护者把 Downloads 原件挪外置盘）：本体是指向别处文件的软链、两份更新在软链目录里 → 认出结果同 ①（3 个包）；
 #      pack/srcs.sh 的 src_ids 也列出这 3 个，大小取目标的（2048 字节），不是软链本身
-#   ⑥ 自签：现编的小 App + 内嵌库 → 签名里的权限恰好只有提高内存上限、内嵌库也签上、codesign 严格校验过
+#   ⑥ 自签：现编的小 App + 内嵌库 → 签名里的权限恰好只有提高内存上限、内嵌库也签上、codesign 严格校验过；⑥c 孤儿 ._ 附属文件签名前删掉
 #   ⑰ 目标设备架构（10-27 R13 坑 1）：一键出包与启动器打 iPhone 包（pack/jobs/ipa.py → target.py）同口径，按目标设备设 S2A_PSO_ARCHS。
 #      离线夹具：假 CoreDevice（devicectl 列一台 iPhone16,1）+ 假 Xcode 设备特征库（iPhone16,1 → applegpu_g16p，与真库一致）。
 #      期望：没给 --device 认连着那台、--device 指 UDID/设备名都认、显式 S2A_PSO_ARCHS 不覆盖、认不出按缺省并打一行提示
@@ -29,6 +29,7 @@ case $(basename "$3") in
   big.nsp) echo '{"schema":1,"packages":[{"titleId":"01006F8002326000","baseId":"01006F8002326000","version":0,"type":"base","name":"Island","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":8000000000}]}';;
   tool.nsp) echo '{"schema":1,"packages":[{"titleId":"0100F9C00EB8C000","baseId":"0100F9C00EB8C000","version":0,"type":"base","name":"Island Transfer Tool","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":2000000}]}';;
   new.nsp) echo '{"schema":1,"packages":[{"titleId":"0100ABCDEF012000","baseId":"0100ABCDEF012000","version":0,"type":"base","name":"New One","display":"2.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
+  badkey.nsp) echo "进度：读包头" >&2; echo "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）" >&2; exit 1;;
   *) exit 3;;
 esac
 X
@@ -52,6 +53,9 @@ mk g3 g3/a32.nsp; o=$(OC "$T/g3"); ck "③ 32 位程序 → 红" 'grep -q "只�
 mk g3u g3u/a32.nsp g3u/a32upd.nsp; o=$(OC "$T/g3u"); ck "③b 本体 32 位 + 更新 64 位 → 不拒（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-120 | tr '\n' ' ')）" '! grep -q "只跑 AArch64" <<< "$o" && grep -q "认出：Old" <<< "$o"'
 mk g3k g3k/a32.nsp g3k/a32unk.nsp; o=$(OC "$T/g3k"); ck "③c 本体 32 位 + 更新指令集不明 → 按本体拒" 'grep -q "只跑 AArch64" <<< "$o"'
 mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红 0 款" 'grep -q "实际 0 款" <<< "$o"'
+# ④b 内容清单读不出（#2790）：黄字带上 nx_unpack 的 stderr 末几行（期望手写：假工具吐的两行原样出现在同一行黄字里）
+mk g4b g4b/badkey.nsp; o=$(OC "$T/g4b"); ck "④b 读不出内容清单 → 黄字带 nx_unpack 原因（实得：$(grep "读不出内容清单" <<< "$o" | cut -c1-200)）" \
+  'grep "读不出内容清单，跳过" <<< "$o" | grep -q "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）"'
 mk g5 g5/new.nsp; o=$(OC "$T/g5"); ck "⑤ 表外新款 → 款名 t0100abcdef012000" 'grep -q "款 t0100abcdef012000" <<< "$o"'
 # 直连缺省（维护者 10-24 / 10-25 零配置）：有没有直连配置档（graphics/nvn/games/<程序号>/game.tsv，动森有、八方 2 / 表外新款没有）都出直连包；11-07 兼容模式 S2A_DUAL=0 已删
 ck "⑤b 没有手写配置档（八方 2 / 表外新款）→ 照样直连（10-25 直连优先、零配置）" 'grep -q "① 画面：直连" <<< "$(OC "$T/g1")" && grep -q "① 画面：直连" <<< "$o"'
@@ -65,11 +69,11 @@ o=$(OCA); ck "⑤e Android 直连单轨" 'grep -q "① 画面：直连单轨" <<
 mkdir -p "$T/real/subreal" "$T/g7"; head -c 2048 /dev/zero > "$T/real/base.nsp"; head -c 2048 /dev/zero > "$T/real/subreal/upd1.nsp"; head -c 2048 /dev/zero > "$T/real/subreal/upd2.nsp"
 ln -s "$T/real/base.nsp" "$T/g7/base.nsp"; ln -s "$T/real/subreal" "$T/g7/sub"; o=$(OC "$T/g7")
 ck "⑭ 软链原件：认出 Game A（1.1.1）、用 3 个包（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-160 | tr '\n' ' ')）" 'grep -q "认出：Game A（1.1.1，程序号 0100A3501946E000" <<< "$o" && grep -q "用 3 个包" <<< "$o"'
-s7=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids7.tsv S2A_GAME_SRC=$T/g7 bash -c "source '$H/pack/srcs.sh'; src_ids" | awk -F'\t' '{print $2}' | sort | uniq -c | awk '{print $1 "x" $2}')
+s7=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids7.tsv S2A_GAME_SRC=$T/g7 bash -c "source '$H/pack/srcs.sh'; src_ids" | awk -F'\t' '{print $2}' | LC_ALL=C sort | uniq -c | awk '{print $1 "x" $2}')
 ck "⑭ src_ids 列出软链原件：「${s7}」（3 个、每个 2048 字节）" '[ "$s7" = 3x2048 ]'
 # ⑭b 系统 / 隐藏目录里的 .xci / .nsp 不当原件（11-02：回收站 $RECYCLE.BIN 的 $I*.xci 被探测）：源目录里另放回收站、System Volume Information、.Trashes 各一个，src_ids 仍只列那 3 个
 mkdir -p "$T/g7/\$RECYCLE.BIN" "$T/g7/System Volume Information" "$T/g7/.Trashes"; for d in '$RECYCLE.BIN' 'System Volume Information' '.Trashes'; do head -c 1024 /dev/zero > "$T/g7/$d/\$IJUNK.xci"; done
-s7b=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids7b.tsv S2A_GAME_SRC=$T/g7 bash -c "source '$H/pack/srcs.sh'; src_ids" | awk -F'\t' '{print $2}' | sort | uniq -c | awk '{print $1 "x" $2}')
+s7b=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids7b.tsv S2A_GAME_SRC=$T/g7 bash -c "source '$H/pack/srcs.sh'; src_ids" | awk -F'\t' '{print $2}' | LC_ALL=C sort | uniq -c | awk '{print $1 "x" $2}')
 ck "⑭b src_ids 跳过回收站 / 系统 / 隐藏目录：「${s7b}」（仍是 3 个、每个 2048 字节）" '[ "$s7b" = 3x2048 ]'
 # ⑥ 自签
 mkdir -p "$T/A.app/Frameworks"; printf 'int main(void){return 0;}\n' > "$T/m.c"; printf 'int f(void){return 1;}\n' > "$T/l.c"
@@ -78,6 +82,17 @@ printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>
 o=$(bash "$H/pack/oneclick/adhoc_sign.sh" "$T/A.app" "$H/pack/app.entitlements" 2>&1); r=$?
 keys=$(codesign -d --entitlements - --xml "$T/A.app" 2> /dev/null | plutil -convert json -o - - 2> /dev/null | python3 -c 'import json,sys; print(" ".join(sorted(json.load(sys.stdin))))' 2> /dev/null)
 ck "⑥ 自签 rc=${r}、权限恰好 1 项（${keys}）、内嵌库已签、严格校验过" '[ $r = 0 ] && [ "$keys" = com.apple.developer.kernel.increased-memory-limit ] && codesign -v "$T/A.app/Frameworks/libx.dylib" 2> /dev/null && codesign -v --strict "$T/A.app" 2> /dev/null'
+# ⑥b 内嵌库带扩展属性（Finder 信息：iCloud 同步的桌面 / 文稿里会被挂上，#1138）：codesign 原样会拒签「detritus not allowed」，自签先清掉照样签过
+mkdir -p "$T/B.app/Frameworks/X.framework"; cp "$T/A.app/Info.plist" "$T/B.app/"; xcrun clang -o "$T/B.app/S2Arm" "$T/m.c" 2> /dev/null
+xcrun clang -dynamiclib -o "$T/B.app/Frameworks/X.framework/X" "$T/l.c" 2> /dev/null
+xattr -wx com.apple.FinderInfo 0000000000000000000400000000000000000000000000000000000000000000 "$T/B.app/Frameworks/X.framework/X"
+o=$(bash "$H/pack/oneclick/adhoc_sign.sh" "$T/B.app" "$H/pack/app.entitlements" 2>&1); r=$?
+ck "⑥b 内嵌库带 Finder 信息也签得过（rc=${r}：$(tail -1 <<< "$o")）、内嵌库校验过" '[ $r = 0 ] && codesign -v "$T/B.app/Frameworks/X.framework" 2> /dev/null'
+# ⑥c App 里有孤儿 AppleDouble 附属文件 ._X.framework（exFAT 盘上被当普通文件拷进来的，#1529 玩家原句「自签内嵌库失败：Frameworks/._NS2Pro.framework（Operation not permitted）」）：
+#   签名前删掉，照样签过、App 里一个 ._ 都不剩、严格校验过
+printf '\x00\x05\x16\x07junk' > "$T/B.app/Frameworks/._X.framework"
+o=$(bash "$H/pack/oneclick/adhoc_sign.sh" "$T/B.app" "$H/pack/app.entitlements" 2>&1); r=$?
+ck "⑥c 孤儿 ._X.framework：rc=${r}（$(tail -1 <<< "$o")）、剩 $(find "$T/B.app" -name '._*' | wc -l | tr -d ' ') 个 ._" '[ $r = 0 ] && [ -z "$(find "$T/B.app" -name "._*")" ] && codesign -v --strict "$T/B.app" 2> /dev/null'
 # ⑦ pack/ipa.sh 共享根只出正式包（测试出包线 10-23）：共享根（S2A_ROOTS = S2A_ROOTS_SHARED）上给 S2A_SIGN=adhoc / S2A_BUNDLE_ID / S2A_DISPLAY_SUFFIX 各报红退出，在刷新产物根之前（产物根不动）；
 #   已停用的 S2A_DISPLAY_NAME（11-04：显示名只取游戏自带 nacp 标题，pack/display_name.py）任何根上都报红
 mkdir -p "$T/shr"; for kv in S2A_SIGN=adhoc S2A_BUNDLE_ID=x.y S2A_DISPLAY_SUFFIX=z; do
@@ -115,7 +130,7 @@ ck "⑨ 反证：旧判法在同一夹具上误标「${old}」" '[ "$old" = 有�
 # ⑫ 一键流程 refresh 只跑一次（10-25：外层 refresh 和 ipa.sh 里的 refresh 各算一遍，工具链不一致时直连库整份出两遍）：
 #   oneclick 刷完把现行产物根名交给 ipa.sh（S2A_REFRESHED）。私有临时根故意缺 ctl/control.nacp（真刷新必红「刷不到本树的阶段键」）、
 #   缺改写产物（跳过刷新后在「没有改写产物」停下，不往下编包）。期望：不给 → 照刷；给了且等于现行 → 不刷；给了但现行已变 → 照刷
-mkdir -p $T/rr/acnh@v1/exefs; ln -s acnh@v1 $T/rr/acnh@现行
+mkdir -p $T/rr/acnh@v1/exefs; printf '%s\n' acnh@v1 > $T/rr/acnh@现行
 IP() { env S2A_ROOTS=$T/rr S2A_ROOTS_SHARED=$T/shr2 S2A_PACK_LOCKS=$T/locks2 S2A_PACK_PAUSE=$T/pause S2A_DISK_FREE_G=999 S2A_WIDEN_AUTO_RUN=0 S2A_SIGN=adhoc "$@" bash "$H/pack/ipa.sh" acnh 2>&1; }
 o1=$(IP); o2=$(IP S2A_REFRESHED=acnh@v1); o3=$(IP S2A_REFRESHED=acnh@旧)
 ck "⑫ 不给 S2A_REFRESHED → ipa.sh 照刷新（报刷不到阶段键）" '[[ "$o1" == *刷不到本树的阶段键* ]] && [[ "$o1" != *调用方刚刷过* ]]'
@@ -158,6 +173,7 @@ ck "⑩ oneclick 日志里的 refresh.log 末行（含 ⏱ 分阶段用时）不
 #   缺省覆盖不到的机型装箱后才在 link_glue 报「no stub archive」。这里验它与 pack/jobs/ipa.py 同口径认设备，
 #   且只在设备架构**不在**我方真机集合（pack/our_devices.tsv）内时才 export 单架构；S2A_PSO_ARCHS_ALL=1 不被降级。
 #   夹具全离线：假 CoreDevice（devicectl 输出 JSON）+ 假 Xcode 设备特征库（真库同一套 JOIN：iPhone16,1 → applegpu_g16p）
+printf 'A1\t甲\tapplegpu_g18p\tios\t27\t是\t-\nA2\t乙\tapplegpu_g19p\tios\t27\t是\t-\n' > "$T/our_devices.tsv"; export S2A_OUR_DEVICES=$T/our_devices.tsv   # 真清单是维护方私有文件
 D=$T/devdb; mkdir -p "$D/cd/Resources/bin" "$D/xc/Platforms/iPhoneOS.platform/usr/standalone"
 cat > "$D/cd/Resources/bin/devicectl" <<'X'
 #!/bin/bash

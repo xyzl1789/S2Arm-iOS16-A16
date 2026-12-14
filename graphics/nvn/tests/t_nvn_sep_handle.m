@@ -12,7 +12,7 @@
 //   ④ 缓冲纹理（tbuf_ubo，同名同布局）：槽 13 字节 16 = 11（B：元素 i = 2i）→ read(2) = 4.0（旧代码：贴图号 0，读 0.0）
 //   ⑤ 对照：组合句柄名 fp_t_cb15_0（类型 0，一个字）→ 不配另一半；槽 12 字节 0 = 9 | 0x102 << 20 → 读 A = 7.0（新旧都对）
 // 反证：把 ubo_packed 里 OR 另一半那行删掉 → ② ③ ④ 红
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)
@@ -92,7 +92,7 @@ int main(void) { @autoreleasepool {
            "① 反射另一半：贴图项 pair %u 槽 %u 字节 %u（期望 1 / 13 / 16），采样器项 pair %u 槽 %u 字节 %u（期望 1 / 12 / 0）",
            rb[0].pair, rb[0].pair_reg, rb[0].pair_off, rb[1].pair, rb[1].pair_reg, rb[1].pair_off);
     VERIFY(v == 7.0f, "② 贴图号在槽 13、采样器句柄在槽 12 → 读到 A = %.1f（期望 7.0；只读槽 12 是贴图号 0、读 0.0）", v);
-    pthread_mutex_lock(&g_rmu); int sid = bind_sid(&rb[1], 5); pthread_mutex_unlock(&g_rmu);
+    os_unfair_lock_lock(&g_rmu); int sid = bind_sid(&rb[1], 5); os_unfair_lock_unlock(&g_rmu);
     VERIFY(sid == 0x102, "③ 同一句柄的采样器号 = %#x（期望 0x102 = (9 | 0x10200000) >> 20；只读槽 13 是 0）", sid);
 
     // 缓冲纹理，同名同布局：槽 13 字节 16 = 贴图号 11

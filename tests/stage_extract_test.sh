@@ -1,21 +1,26 @@
 #!/bin/bash
-# 抽取阶段单测（pack/stage_extract.sh + 真的 graphics/tools/direct/extract.sh、pack/ue_pak.py；两个抽取器换成记账的假脚本，临时产物根，约 3 秒）：bash tests/stage_extract_test.sh
+# 抽取阶段单测（pack/stage_extract.sh + 真的 graphics/tools/direct/extract.py、pack/ue_pak.py；两个抽取器换成记账的假脚本，临时产物根，约 3 秒）：bash tests/stage_extract_test.sh
 # 期望按规则手写：首次 → 提交、extract/ok 与两份抽取在、记键、两个抽取器各跑 1 次且拿到 J 与配置档（DM_GAME）；同键 → 跳过、不再抽；
 #   游戏输入变（romfs 加文件）/ 配置档内容键变 → 键变、重抽；romfs 有 .pak → 先跑 ue_pak（这个 .pak 不是 Unreal pak → 0 个存档），shader_split 拿到 DM_UE_SHADERS；
-#   直连抽取失败 → 照常提交、退出 0、extract/direct_gap.txt 写「直连库失败：<原因>」、打黄（11-05 运行时现编兜底，原先退 3 整款出不了包）；S2Arm 抽取失败 → 退出 1；都现行不动、日志副本在 .failed/；Vulkan 款 → 跳过、不抽；
+#   直连抽取失败 → 照常提交、退出 0、extract/direct_gap.txt 写「直连库失败：<原因>」、打黄（11-05 运行时现编兜底，原先退 3 整款出不了包）；S2Arm 抽取失败 → v0.3.1 起也照常提交、退出 0、只用直连抽取的结果、degrade.extract.tsv 记 s2x_failed（原先退 1 整款停，#711）；日志副本在 .failed/；Vulkan 款 → 跳过、不抽；
 #   两边抽取合起来 0 支（10-29 神之天平 外传：运行时 GLSLC 款）→ 退出 3、红行「直连库失败：直连抽取 0 支着色器（缺口：<切分器的红行>」（原先退 0，出库到最后「一个键都没出」整包停住）；
 #   GLSLC 离线编出了 .glslc → shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture、要编时先编宿主；离线编失败 → 退出 3、红行带原因
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 export S2A_JOBS=6
+# 被测阶段只为 prog_id 才 source pack/srcs.sh，而 srcs.sh 一 source 就按 pack/nx_unpack 源码哈希定 nx_unpack、没编过就 dotnet build。
+#   假仓库没有 nx_unpack 源码：每次调阶段都对空工程 dotnet build 一次（本单测 60 多次；门禁里 dotnet 还要排同树 C# 编译锁），与判据无关。
+#   本单测不解包，按 srcs.sh 的接口给 S2A_NX_UNPACK（从不执行）
+export S2A_NX_UNPACK=$T/nx_unpack-unused
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/repo/tools $T/repo/graphics/tools/direct $T/repo/graphics/tools/shbake $T/repo/translator $T/repo/graphics/nvn/games $T/repo/graphics/nvn/tools $T/roots
 cp "$H/pack/resource_input_key.py" $T/repo/pack/; cp "$H/pack/stage_keyfiles.sh" $T/repo/pack/; cp "$H/tools/stage_deps.py" $T/repo/tools/; cp -R "$H/tools/stage_deps_hook" $T/repo/tools/   # 各阶段实际读入进键（pack/stage_keyfiles.sh，10-30）
-cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" $T/repo/pack/; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/nospace.sh" $T/repo/tools/
-cp "$H/graphics/tools/direct/extract.sh" $T/repo/graphics/tools/direct/; cp "$H/graphics/tools/shbake/pak_crypto.py" "$H/graphics/tools/shbake/unreal_pak.py" "$H/graphics/tools/shbake/zstd_lib.py" $T/repo/graphics/tools/shbake/
+cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" "$H/pack/decoder_need.sh" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/progress.py" "$H/tools/nospace.sh" $T/repo/tools/
+cp "$H/graphics/tools/direct/extract.py" $T/repo/graphics/tools/direct/; cp "$H/graphics/tools/shbake/pak_crypto.py" "$H/graphics/tools/shbake/unreal_pak.py" "$H/graphics/tools/shbake/zstd_lib.py" $T/repo/graphics/tools/shbake/
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
+mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/
-for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
+for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/nso_image.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
 # 假抽取器：记一行「工具 J DM_GAME DM_UE_SHADERS」（另记一行「splitcap DM_GLSLC_CAPTURE」），出最小产物；FAKE_FAIL=split 时 shader_split 失败；
 #   FAKE_FAIL=zero：shader_split 照常退 0、打运行时 GLSLC 的红行、表里 0 行，S2Arm 抽取 rows.tsv 只有表头（两边都 0 支）
 cat > $T/repo/translator/shader_split.py <<'EOF'
@@ -54,15 +59,15 @@ print(json.dumps({"profile": os.path.dirname(__file__) + "/profile/0100", "profi
 EOF
 # 抽取代码键按声明表算（pack/stage_keyfiles.sh + pack/stage_inputs/extract.tsv，10-26 键收窄）：假仓库只列它有的抽取器
 cp "$H/pack/stage_keyfiles.sh" $T/repo/pack/; mkdir -p $T/repo/pack/stage_inputs
-printf '入\t%s\n' pack/stage_extract.sh graphics/tools/direct/extract.sh translator/shader_split.py translator/glslc_offline.py graphics/tools/shbake/nxsh_extract.py > $T/repo/pack/stage_inputs/extract.tsv
+printf '入\t%s\n' pack/stage_extract.sh graphics/tools/direct/extract.py translator/shader_split.py translator/glslc_offline.py graphics/tools/shbake/nxsh_extract.py > $T/repo/pack/stage_inputs/extract.tsv
 # 假 Makefile：stage_extract.sh 在 romfs 有 .pak 或要离线编 GLSLC 时会 make -C "$R" -s host；stub repo 没真工具链，给一个记账的目标
 printf '.PHONY: host\nhost:\n\t@echo host >> $(FAKE_CALLS)\n' > $T/repo/Makefile
 (cd $T/repo && git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm x)
 export S2A_ROOTS=$T/roots S2A_ROOTS_SHARED=$T/shared FAKE_CALLS=$T/calls
 mkdir -p $T/roots/acnh@s0/romfs $T/roots/acnh@s0/exefs $T/roots/acnh@s0/aoc/1; echo r > $T/roots/acnh@s0/romfs/f; echo main > $T/roots/acnh@s0/exefs/main; echo d > $T/roots/acnh@s0/aoc/1/f
-printf 'title_id\t0100aaaa00000000\n' > $T/roots/acnh@s0/unpack.tsv; ln -s acnh@s0 $T/roots/acnh@现行
+printf 'title_id\t0100aaaa00000000\n' > $T/roots/acnh@s0/unpack.tsv; printf '%s\n' acnh@s0 > $T/roots/acnh@现行
 S() { bash $T/repo/pack/stage_extract.sh acnh; }
-cur() { cd -P $T/roots/acnh@现行 && pwd; }
+cur() { cd -P $T/roots/$(cat $T/roots/acnh@现行) && pwd; }
 n() { grep -c "^$1 " $T/calls 2>/dev/null || echo 0; }
 # 现行的 RomFS 是只读共享存储（pack/roots.sh，11-03），已提交的版本不许改：「游戏输入变」按真实流程做——
 #   开一个自持 RomFS 的阶段（ROOT_OWN_ROMFS=1，同界面布局阶段），在它的工作根里改，提交成新现行。文件从只读存储克隆来，原地改的先 chmod u+w
@@ -83,17 +88,25 @@ ck "romfs 有 .pak → 先跑 ue_pak（$(tail -1 $c/extract/ue_pak.log 2>/dev/nu
 rin 'echo r3 > romfs/h'; b=$(cur); o=$(FAKE_FAIL=split S 2>&1); r=$?
 # 10-26 空洞骑士：只给直连用的直连抽取抽不出 → 退出 3（refresh 据此只出通用包），红行「直连库失败：」带切分器的原因
 ck "直连抽取失败 → 照常提交（11-05 运行时现编兜底）：退出 0（rc=${r}）、现行换新、extract/direct_gap.txt 带原因、【黄】抽取缺口、日志副本在 .failed/（$(echo "$o" | grep -a 抽取缺口 | cut -c1-90)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取失败（Data/x: Unity serialized fi" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取失败"* ]] && [ -f $T/roots/.failed/acnh_extract.log ]'
+ck "直连抽取失败：degrade.extract.tsv 记 offline_zero 1、带玩家提示（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f1-4 | tr '\n\t' '; ' | cut -c1-80)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
+ck "12-10 直连抽取进程出错（extract.py 退 4）→ 另留 extract/direct_gap.tool 标记（安卓直连库阶段据此报红）" '[ -e "$(cur)/extract/direct_gap.tool" ]'
 rin 'echo r3b > romfs/h2'; b=$(cur); o=$(FAKE_FAIL=s2x S 2>&1); r=$?   # 上一条照常提交了：换输入让这条真去重抽
-ck "S2Arm 抽取失败（通用也要用）→ 照旧退出 1（rc=${r}）、现行不动、【红】抽取失败" '[ $r = 1 ] && [ "$(cur)" = "$b" ] && [[ "$o" == *"【红】acnh 抽取失败"* ]]'
-ck "S2Arm 抽取失败：各步日志留进 .failed/acnh_extract.d/（s2x.log 带失败原因，临时根删掉也看得到；实得 $(cd $T/roots/.failed/acnh_extract.d 2> /dev/null && find . -name '*.log' | tr '\n' ' ')）" 'grep -rq "fake s2x fail" $T/roots/.failed/acnh_extract.d/ 2> /dev/null'
+c=$(cur)
+ck "S2Arm 抽取失败 → 降级继续（v0.3.1）：退出 0（rc=${r}）、现行换新、extract/s2x/rows.tsv 只有表头、extract.log 有🟡" '[ $r = 0 ] && [ "$c" != "$b" ] && [ "$(grep -cv "^#" $c/extract/s2x/rows.tsv)" = 0 ] && grep -q "🟡 S2Arm 抽取没跑成" $c/extract.log'
+ck "S2Arm 抽取失败：degrade.extract.tsv 记 partial 1 + s2x_failed 1，原因带 s2x.log 原文（实得 $(grep -v '^#' $c/degrade.extract.tsv 2> /dev/null | cut -f1-3 | tr '\n\t' '; ')）" '[ "$(grep -v "^#" $c/degrade.extract.tsv | cut -f1-3 | tr "\n\t" "; ")" = "extract partial 1;extract s2x_failed 1;" ] && grep -q "fake s2x fail" $c/degrade.extract.tsv'
 # 10-29 神之天平 外传：运行时 GLSLC 款两边都抽到 0 支 → 与直连抽取失败同一口径（退 3、红行写缺口类别、通用照出），不再一路出库到「一个键都没出」整包停住
 rin 'rm -f romfs/x.pak'; b=$(cur); h0=$(grep -c ^host $T/calls); o=$(FAKE_FAIL=zero S 2>&1); r=$?
 ck "两边抽取 0 支 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「直连抽取 0 支着色器」带切分器红行（$(cat "$(cur)/extract/direct_gap.txt" 2> /dev/null | cut -c1-120)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取 0 支着色器（缺口：" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取 0 支着色器"* ]]'
+ck "12-10 两边抽取 0 支是合法缺口 → 不留 direct_gap.tool" '[ ! -e "$(cur)/extract/direct_gap.tool" ]'
 ck "没有 .pak、不需要离线编（--need no）→ 不编宿主、shader_split 不带 DM_GLSLC_CAPTURE（编宿主 $h0 → $(grep -c ^host $T/calls) 次、$(grep ^splitcap $T/calls | tail -1)）" '[ "$(grep -c ^host $T/calls)" = "$h0" ] && [ "$(grep ^splitcap $T/calls | tail -1)" = "splitcap -" ]'
 rin 'echo r4 > romfs/i'; o=$(FAKE_GLSLC=1 S 2>&1); r=$?; c=$(cur)
-ck "要离线编 → 先编宿主、glslc_offline 拿到 J（与 S2Arm 抽取并行时分到 6 − 3 = 3）与产物根、shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture（rc=${r}，$(grep ^splitcap $T/calls | tail -1)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = $((h0 + 1)) ] && grep "^glslc" $T/calls | tail -1 | grep -q "^glslc 3 " && grep ^splitcap $T/calls | tail -1 | grep -q "/extract/glslc_capture$" && [ -f $c/extract/glslc_capture/glslc_0.glslc ]'
+ck "要离线编 → 先编宿主、glslc_offline 拿到 J（与 S2Arm 抽取并行时分到 6 − 3 = 3）与产物根、shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture（rc=${r}，$(grep ^splitcap $T/calls | tail -1)；输出末尾 $(printf '%s' "$o" | tail -2 | tr '\n' ' ' | cut -c1-200)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = $((h0 + 1)) ] && grep "^glslc" $T/calls | tail -1 | grep -q "^glslc 3 " && grep ^splitcap $T/calls | tail -1 | grep -q "/extract/glslc_capture$" && [ -f $c/extract/glslc_capture/glslc_0.glslc ]'
 rin 'echo r5 > romfs/j'; b=$(cur); o=$(FAKE_GLSLC=1 FAKE_FAIL=glslc S 2>&1); r=$?
-ck "离线编失败 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「GLSLC 离线编失败」" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：GLSLC 离线编失败（GLSLC 工具模式失败（1/1 路）：宿主退出 134；" "$(cur)/extract/direct_gap.txt"'
+ck "离线编失败 → 照常提交：退出 0（rc=${r}；输出末尾 $(printf '%s' "$o" | tail -2 | tr '\n' ' ' | cut -c1-200)）、现行换新、direct_gap.txt 写「GLSLC 离线编失败」" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：GLSLC 离线编失败（GLSLC 工具模式失败（1/1 路）：宿主退出 134；" "$(cur)/extract/direct_gap.txt"'
+# 内置宿主：发版 App 自带已编好的宿主（pack/jobs/core.py 设 S2A_BUNDLED_HOST）→ 不编宿主（issue #8 根因修复）
+rin 'echo r6 > romfs/k'; h1=$(grep -c ^host $T/calls); touch $T/fake_host; o=$(FAKE_GLSLC=1 S2A_BUNDLED_HOST=$T/fake_host S 2>&1); r=$?
+ck "有内置宿主（S2A_BUNDLED_HOST）→ 不编宿主、跳过 host_build（编宿主 $h1 → $(grep -c ^host $T/calls) 次，$(echo "$o" | grep -a '使用发版' | cut -c1-60)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = "$h1" ] && [[ "$o" == *"使用发版 App 内置 Mac 宿主"* ]]'
+# P2-53 合成输入基线提交：回到原来的测试位置
 # #1233 P2-53：同路径同长度变内容，两个真实阶段必须各自失效并调用后端；不改原断言。
 mkdir -p "$(cur)/aoc/1"
 rin "printf 'a\\n' > romfs/p253-small.bin"; printf 'd\n' > "$(cur)/aoc/1/p253-small.bin"
@@ -121,17 +134,18 @@ n0=$(n split); o=$(S 2>&1); r=$?
 ck "Vulkan 款 → 跳过、不抽（split $n0 → $(n split) 次）" '[ $r = 0 ] && [ "$(n split)" = "$n0" ] && [[ "$o" == *跳过* ]]'
 # 10-31 Mac 游戏库在 ~/Library/Application Support/ 下：DM_UE_SHADERS=$X/... 没加引号被拆词，env 把「Support/.../ue_shaders」当命令跑，直连抽取全挂
 SP="$T/Application Support"; mkdir -p "$SP/r/romfs" "$SP/r/exefs"; echo r > "$SP/r/romfs/f"; echo main > "$SP/r/exefs/main"
-o=$(bash $T/repo/graphics/tools/direct/extract.sh "$SP/r" "$SP/x" 2>&1); r=$?
+o=$(python3 $T/repo/graphics/tools/direct/extract.py "$SP/r" "$SP/x" 2>&1); r=$?
 ck "产物根 / 输出目录带空格 → 直连抽取照常、shader_split 拿到完整 DM_UE_SHADERS（rc=${r}，$(grep "^split " $T/calls | tail -1 | cut -d" " -f4-)）" '[ $r = 0 ] && [ "$(grep "^split " $T/calls | tail -1 | cut -d" " -f4-)" = "$SP/x/ue_shaders" ]'
 
 # 本轮上下文：运行两份完整阶段；计算入口与克隆交接分开计数，NVN/VK/GL均覆盖。
 cp "$H/pack/stage_direct.sh" $T/repo/pack/; cp "$H"/graphics/tools/direct/{run_knowledge,fout_want,pso_layout,run_pairs,se_want}.py "$H"/graphics/tools/direct/pso_layout.json $T/repo/graphics/tools/direct/   # stage_direct.sh 现出跑局知识快照（审计 #1534 P1-54）
 cp "$H/tools/toolchain.sh" "$H/tools/toolchain.env" $T/repo/tools/
 printf 'def version(): return "fixture1"\n' > $T/repo/translator/dmsh_chain.py
-printf '入\t%s\n' pack/stage_direct.sh graphics/tools/direct/direct_lib.sh > $T/repo/pack/stage_inputs/direct.tsv
-cat > $T/repo/graphics/tools/direct/direct_lib.sh <<'ONCE_LIB'
-mkdir -p "$2/b-fixture"; echo k > "$2/keys.tsv"; echo x > "$2/b-fixture/x.metallib"
-echo '[直连库] fixture'
+printf '入\t%s\n' pack/stage_direct.sh graphics/tools/direct/direct_lib.py > $T/repo/pack/stage_inputs/direct.tsv
+cat > $T/repo/graphics/tools/direct/direct_lib.py <<'ONCE_LIB'
+import os, sys
+os.makedirs(sys.argv[2] + '/b-fixture', exist_ok=True); open(sys.argv[2] + '/keys.tsv', 'w').write('k\n'); open(sys.argv[2] + '/b-fixture/x.metallib', 'w').write('x\n')
+print('[直连库] fixture')
 ONCE_LIB
 mkdir -p "$T/bin"; P253_ORIGINAL_PATH=$PATH; export PATH="$T/bin:$PATH"
 cat > $T/bin/xcrun <<'ONCE_XCRUN'
@@ -141,6 +155,8 @@ cat > $T/bin/xcrun <<'ONCE_XCRUN'
 exit 1
 ONCE_XCRUN
 chmod +x $T/bin/xcrun
+# 假 Xcode 目录（tools/toolchain.sh 先要选中一个存在的 Xcode 目录，再经上面的 xcrun 替身问 SDK / Metal 版本）：不依赖本机装没装 Xcode，Linux 主机同样走通
+mkdir -p $T/Xcode.app/Contents/Developer; export S2A_DEVELOPER_DIR=$T/Xcode.app/Contents/Developer
 cp $T/repo/pack/resource_input_key.py $T/repo/pack/resource_input_key_impl.py
 cat > $T/repo/pack/resource_input_key.py <<'ONCE_WRAPPER'
 import os, pathlib, runpy, sys
@@ -170,11 +186,11 @@ for api in nvn vulkan gl; do
   (cd $T/repo && git add -A && git -c user.email=t@t -c user.name=t commit -qm "once-$api")
   g=once_$api; mkdir -p "$T/roots/$g@s0/romfs" "$T/roots/$g@s0/exefs"
   echo original > "$T/roots/$g@s0/romfs/f"; echo main > "$T/roots/$g@s0/exefs/main"
-  printf 'title_id\t0100aaaa00000000\n' > "$T/roots/$g@s0/unpack.tsv"; ln -s "$g@s0" "$T/roots/$g@现行"
+  printf 'title_id\t0100aaaa00000000\n' > "$T/roots/$g@s0/unpack.tsv"; printf '%s\n' "$g@s0" > "$T/roots/$g@现行"
   export ONCE_CALLS=$T/count-$api; : > "$ONCE_CALLS"
   o=$(S2A_RESOURCE_KEY_ONCE_FILE="$T/run-$api" bash $T/repo/pack/stage_extract.sh "$g" 2>&1); xrc=$?
   o2=$(S2A_RESOURCE_KEY_ONCE_FILE="$T/run-$api" DSX_LIB="$T/not-built" bash $T/repo/pack/stage_direct.sh "$g" 2>&1); drc=$?
-  c2=$(cd -P "$T/roots/$g@现行" && pwd)
+  c2=$(cd -P "$T/roots/$(cat "$T/roots/$g@现行")" && pwd)
   ck "once $api 两阶段成功、KR计算入口1次（extract=$xrc direct=$drc calc=$(grep -c '^KR$' "$ONCE_CALLS") clone=$(grep -c '^clone$' "$ONCE_CALLS");$(echo "$o $o2" | tail -1 | cut -c1-90)）" '[ $xrc = 0 ] && [ $drc = 0 ] && [ "$(grep -c "^KR$" "$ONCE_CALLS")" = 1 ] && [ -f "$c2/shaders/direct/keys.tsv" ]'
   # 真实roots协议的后续阶段桩：输入不动，只提交一份guest映射，再开始下一轮刷新。
   : > "$ONCE_CALLS.extra.bytes"
@@ -192,10 +208,10 @@ for api in nvn vulkan gl; do
   new_input_key=$(cut -f3 "$T/input-$api"); changed_bytes=$(awk '{s+=$1} END {print s+0}' "$input_calls.bytes")
   ck "clone $api 后续阶段改main：只重读5字节且KR变化（rc=$irc0/$irc1/$irc2 bytes=${changed_bytes}）" '[ $irc0 = 0 ] && [ $irc1 = 0 ] && [ $irc2 = 0 ] && [ "$changed_bytes" = 5 ] && [ "$new_input_key" != "$old_input_key" ]'
   # 新增刷新单列账本，原下面的计数和断言不变。
-  c2=$(cd -P "$T/roots/$g@现行" && pwd)
+  c2=$(cd -P "$T/roots/$(cat "$T/roots/$g@现行")" && pwd)
   # 新根未经过资源clone交接，不能盲复用同轮旧字符串。
   fresh=$T/roots/$g@foreign; python3 "$H/tools/clonedir.py" "$c2" "$fresh"; echo changed > "$fresh/romfs/f"
-  ln -sfn "$g@foreign" "$T/roots/$g@现行"
+  printf '%s\n' "$g@foreign" > "$T/roots/$g@现行"
   o3=$(S2A_RESOURCE_KEY_ONCE_FILE="$T/run-$api" DSX_LIB="$T/not-built" bash $T/repo/pack/stage_direct.sh "$g" 2>&1); frc=$?
   ck "once $api 未认证新根重新核算（rc=$frc calc=$(grep -c '^KR$' "$ONCE_CALLS")）" '[ $frc = 0 ] && [ "$(grep -c "^KR$" "$ONCE_CALLS")" = 2 ]'
   printf 'truncated\n' > "$T/run-$api"
@@ -207,7 +223,7 @@ export PATH=$P253_ORIGINAL_PATH; unset P253_ORIGINAL_PATH
 
 # P2-53 摘要memo：真实输入读取计数、保留mtime的同长写、真实root_begin克隆交接。
 "${S2A_PYTHON:-${S2A_PY:-python3}}" - "$H" <<'P253_MEMO_TESTS'
-import importlib.util, os, shutil, subprocess, tempfile, unittest
+import importlib.util, os, shutil, stat, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 import sys
@@ -215,6 +231,14 @@ REPO=Path(sys.argv[1]);spec=importlib.util.spec_from_file_location('resource_key
 class ResourceMemo(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory(prefix='resource-key-memo-');self.addCleanup(self.tmp.cleanup);self.base=Path(self.tmp.name).resolve();self.root=self.base/'roots/fixture@seed';(self.root/'exefs').mkdir(parents=True);(self.root/'romfs/sub').mkdir(parents=True);(self.root/'aoc/1').mkdir(parents=True);(self.root/'exefs/main').write_bytes(b'main-input');(self.root/'romfs/a').write_bytes(b'AA');(self.root/'romfs/sub/large').write_bytes(b'L'*196608);(self.root/'aoc/1/zero').write_bytes(b'');self.addCleanup(patch.stopall);patch.dict(os.environ,{'S2A_JOBS':'1'}).start()
+ def ctime_moved(self,p,st):
+  # 缓存靠 ctime 认出「同长度改写又把 mtime 改回去」（pack/resource_input_key.py signature）。Linux 的 ext4 等按内核粗粒度时钟记 ctime（约 4 ms 一跳），
+  #   紧接着上一次读取的改写可能与改写前同值，用例的前提（ctime 已变）就没成立、偶发红：没变就等一跳再 chmod 一次（只动 ctime，不动内容与 mtime）
+  while p.stat().st_ctime_ns==st.st_ctime_ns:time.sleep(0.005);os.chmod(p,stat.S_IMODE(p.stat().st_mode))
+ def ctime_after(self,p,ref_ns):
+  # 交接判据「文件 ctime > 交接时刻（.root_pid 的 mtime）」（pack/resource_input_key.py inherit_cache）用严格大于：克隆出的文件本身 ctime 可能与交接同一跳，>= 会误拒。
+  #   Linux 粗粒度时钟（约 4 ms 一跳）下「克隆 → 写 .root_pid → 改写」可能落在同一跳、改写的 ctime 不大于交接时刻，用例的前提没成立（Linux 主机上红过）：等到确实晚于再继续
+  while p.stat().st_ctime_ns<=ref_ns:time.sleep(0.005);os.chmod(p,stat.S_IMODE(p.stat().st_mode))
  def measured(self):
   real=Path.open;counter={'opens':0,'bytes':0,'key_assemblies':0};root=self.root
   class Reader:
@@ -234,20 +258,20 @@ class ResourceMemo(unittest.TestCase):
   with patch.object(Path,'open',opening),patch.object(mod.hashlib,'sha256',hashing):key=mod.resource_key(root)
   return key,counter
  def clone(self):
-  env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');(self.root.parent/'fixture@现行').symlink_to(self.root.name)
+  env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');(self.root.parent/'fixture@现行').write_text(self.root.name + '\n')
   out=subprocess.check_output(['bash','-c','source "$1"; ROOT_OWN_ROMFS=1 root_begin fixture next','test',str(REPO/'pack/roots.sh')],env=env,text=True);return Path(out.strip())
  def test_warm_reads_no_input_bytes(self):
   k,c=self.measured();self.assertEqual(c['bytes'],len(b'main-input')+2+131072);k2,c2=self.measured();self.assertEqual(k,k2);self.assertEqual(c2,{'opens':0,'bytes':0,'key_assemblies':0})
  def test_same_length_write_preserving_mtime_only_rereads_changed(self):
-  old,_=self.measured();p=self.root/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));new,c=self.measured();self.assertNotEqual(old,new);self.assertEqual(c,{'opens':1,'bytes':2,'key_assemblies':1})
+  old,_=self.measured();p=self.root/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.ctime_moved(p,st);new,c=self.measured();self.assertNotEqual(old,new);self.assertEqual(c,{'opens':1,'bytes':2,'key_assemblies':1})
  def test_membership_and_rename(self):
   old,_=self.measured();p=self.root/'romfs/a';p.rename(self.root/'romfs/renamed');new,c=self.measured();self.assertNotEqual(old,new);self.assertEqual(c['bytes'],2);(self.root/'romfs/empty').write_bytes(b'');added,c=self.measured();self.assertNotEqual(new,added);self.assertEqual(c['bytes'],0);(self.root/'romfs/empty').unlink();self.assertEqual(self.measured()[0],new)
  def test_mtime_only_rereads_but_keeps_key(self):
   old,_=self.measured();p=self.root/'romfs/a';st=p.stat();os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns+1000000000));new,c=self.measured();self.assertEqual(old,new);self.assertEqual(c['bytes'],2)
  def test_true_clone_inherit_and_rename(self):
-  key,_=self.measured();source=self.root;target=self.clone();mod.inherit_cache(source,target);self.root=target;other,c=self.measured();self.assertEqual(key,other);self.assertEqual(c['bytes'],0);renamed=target.with_suffix('');target.rename(renamed);self.root=renamed;self.assertEqual(self.measured()[1]['bytes'],0);p=renamed/'romfs/a';p.write_bytes(b'CC');new,c=self.measured();self.assertNotEqual(key,new);self.assertEqual(c['bytes'],2)
+  key,_=self.measured();source=self.root;target=self.clone();mod.inherit_cache(source,target);self.root=target;other,c=self.measured();self.assertEqual(key,other);self.assertEqual(c['bytes'],0);renamed=target.with_suffix('');target.rename(renamed);self.root=renamed;self.assertEqual(self.measured()[1]['bytes'],0);p=renamed/'romfs/a';st=p.stat();p.write_bytes(b'CC');self.ctime_moved(p,st);new,c=self.measured();self.assertNotEqual(key,new);self.assertEqual(c['bytes'],2)
  def test_source_change_rejects_clone_inheritance(self):
-  self.measured();source=self.root;target=self.clone();p=source/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.assertRaises((ValueError,OSError),mod.inherit_cache,source,target)
+  self.measured();source=self.root;target=self.clone();p=source/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.ctime_moved(p,st);self.assertRaises((ValueError,OSError),mod.inherit_cache,source,target)
  def test_unrelated_clone_marker_rejected(self):
   self.measured();target=self.clone();(target/'.root_base').write_text('unrelated');self.assertRaises((ValueError,OSError),mod.inherit_cache,self.root,target)
  def test_corrupt_cache_recomputed(self):
@@ -261,13 +285,13 @@ class ResourceMemo(unittest.TestCase):
   with patch.dict(os.environ,{'S2A_JOBS':'8'}),patch.object(mod,'ThreadPoolExecutor',pool):self.measured()
   self.assertEqual(seen,[8])
  def test_main_same_length_change_is_full_rehashed(self):
-  old,_=self.measured();p=self.root/'exefs/main';st=p.stat();p.write_bytes(b'MAIN-input');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));new,c=self.measured();self.assertNotEqual(old,new);self.assertEqual(c,{'opens':1,'bytes':10,'key_assemblies':1})
+  old,_=self.measured();p=self.root/'exefs/main';st=p.stat();p.write_bytes(b'MAIN-input');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.ctime_moved(p,st);new,c=self.measured();self.assertNotEqual(old,new);self.assertEqual(c,{'opens':1,'bytes':10,'key_assemblies':1})
  def test_target_write_before_handoff_rejected(self):
-  key,_=self.measured();target=self.clone();p=target/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.assertRaises((ValueError,OSError),mod.inherit_cache,self.root,target,key)
+  key,_=self.measured();target=self.clone();p=target/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.ctime_moved(p,st);self.ctime_after(p,(target/'.root_pid').stat().st_mtime_ns);self.assertRaises((ValueError,OSError),mod.inherit_cache,self.root,target,key)
  def test_new_source_memo_cannot_replace_fixed_snapshot(self):
-  key,_=self.measured();target=self.clone();p=self.root/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.measured();self.assertRaises((ValueError,OSError),mod.inherit_cache,self.root,target,key)
+  key,_=self.measured();target=self.clone();p=self.root/'romfs/a';st=p.stat();p.write_bytes(b'BB');os.utime(p,ns=(st.st_atime_ns,st.st_mtime_ns));self.ctime_moved(p,st);self.measured();self.assertRaises((ValueError,OSError),mod.inherit_cache,self.root,target,key)
  def test_read_failure_does_not_publish_new_key(self):
-  self.measured();p=self.root/'romfs/a';p.write_bytes(b'BB');real=Path.open
+  self.measured();p=self.root/'romfs/a';st=p.stat();p.write_bytes(b'BB');self.ctime_moved(p,st);real=Path.open
   def failure(path,*args,**kwargs):
    if path==p:raise OSError('original simulated read failure')
    return real(path,*args,**kwargs)
@@ -301,8 +325,8 @@ class ResourceMemo(unittest.TestCase):
  def test_real_replay_changed_input_only_rehashes_changed_file(self):
   key,c=self.replay_result('romfs/a',b'BB');self.assertEqual(c['bytes'],2);self.assertEqual(c['key_assemblies'],1)
  def test_optional_clone_cache_failure_does_not_abort_root(self):
-  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();shutil.copy(REPO/'pack/roots.sh',repo/'pack/roots.sh');shutil.copy(REPO/'tools/clonedir.py',repo/'tools/clonedir.py');shutil.copy(REPO/'tools/plock.sh',repo/'tools');shutil.copy(REPO/'tools/flock_hold.py',repo/'tools');(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n')
-  (self.root.parent/'fixture@现行').symlink_to(self.root.name);env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');out=subprocess.check_output(['bash','-c','source "$1"; W=$(root_begin fixture fallback) || exit; test -f "$W/.root_pid" || exit; root_commit fixture fallback || exit; root_cur fixture','test',str(repo/'pack/roots.sh')],env=env,text=True);self.assertTrue((Path(out.strip())/'romfs/a').is_file())
+  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();shutil.copy(REPO/'pack/roots.sh',repo/'pack/roots.sh');(repo/'pack/orch').mkdir();shutil.copy(REPO/'pack/orch/current.py',repo/'pack/orch/current.py');shutil.copy(REPO/'tools/clonedir.py',repo/'tools/clonedir.py');shutil.copy(REPO/'tools/plock.sh',repo/'tools');shutil.copy(REPO/'tools/flock_hold.py',repo/'tools');(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n')
+  (self.root.parent/'fixture@现行').write_text(self.root.name + '\n');env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');out=subprocess.check_output(['bash','-c','source "$1"; W=$(root_begin fixture fallback) || exit; test -f "$W/.root_pid" || exit; root_commit fixture fallback || exit; root_cur fixture','test',str(repo/'pack/roots.sh')],env=env,text=True);self.assertTrue((Path(out.strip())/'romfs/a').is_file())
 if __name__=='__main__':unittest.main(argv=['resource-memo'],verbosity=2)
 
 P253_MEMO_TESTS

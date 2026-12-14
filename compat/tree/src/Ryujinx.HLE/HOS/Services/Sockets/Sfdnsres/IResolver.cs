@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -244,6 +245,97 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
             return GetAddrInfoRequestImpl(context, outputBufferPosition, outputBufferSize, true, optionsBufferPosition, optionsBufferSize);
         }
 
+        [CommandCmif(13)] // 5.0.0+
+        // GetNameInfoRequestWithOptions(u32 flags, ..., u64 pid_placeholder, pid, buffer<sockaddr, 5> address, buffer<i8, 6> host, buffer<i8, 6> service, buffer<options, 0x21>)
+        //   -> (i32 gai_error, i32 host_error, i32 errno)
+        // S2Arm: the getnameinfo of the resolver (address -> host name and port text). Wire shape from the 23.0.1 system interface dump: in-data 0x18, out-data 0xC,
+        //   buffers [A in, B out, B out, 0x21 in], pid; the out order follows the SDK proxy's (ai error, host error, errno). Only the flags word at in-data 0 is used
+        //   (the same place as in command 7, GetNameInfoRequest, 0x10 bytes); the rest of the in-data and the options are not needed to answer.
+        //   Only IPv4 (sockaddr_in: len, family 2, port big-endian, address) is understood, like the other requests here; another family gets EAI_FAMILY.
+        //   Service is always the port number (the console's resolver has no services database a game can rely on). Host: the numeric address when asked for it
+        //   (NI_NUMERICHOST) or when internet access is off, otherwise the reverse lookup with the numeric address as the fallback (EAI_NONAME under NI_NAMEREQD).
+        public ResultCode GetNameInfoRequestWithOptions(ServiceCtx context)
+        {
+            const uint NiNumericHost = 0x2, NiNameReqd = 0x4;
+
+            uint flags = context.RequestData.ReadUInt32();
+
+            ulong addressPosition = context.Request.SendBuff[0].Position;
+            ulong addressSize = context.Request.SendBuff[0].Size;
+            (ulong hostPosition, ulong hostSize) = (context.Request.ReceiveBuff[0].Position, context.Request.ReceiveBuff[0].Size);
+            (ulong servicePosition, ulong serviceSize) = (context.Request.ReceiveBuff[1].Position, context.Request.ReceiveBuff[1].Size);
+
+            byte[] sockaddr = new byte[Math.Min(addressSize, 0x80)];
+            context.Memory.Read(addressPosition, sockaddr);
+
+            GaiError gaiError = GaiError.Success;
+            NetDbError netDbError = NetDbError.Success;
+
+            if (sockaddr.Length < 8 || sockaddr[1] != (byte)AddressFamily.InterNetwork)
+            {
+                gaiError = GaiError.Family;
+            }
+            else
+            {
+                ushort port = BinaryPrimitives.ReadUInt16BigEndian(sockaddr.AsSpan(2));
+                IPAddress address = new(sockaddr.AsSpan(4, 4));
+                string host = address.ToString();
+
+                if ((flags & NiNumericHost) == 0 && context.Device.Configuration.EnableInternetAccess)
+                {
+                    try
+                    {
+                        host = Dns.GetHostEntry(address).HostName;
+                    }
+                    catch (SocketException exception)
+                    {
+                        if ((flags & NiNameReqd) != 0)
+                        {
+                            netDbError = ConvertSocketErrorCodeToNetDbError(exception.ErrorCode);
+                            gaiError = GaiError.NoName;
+                        }
+                    }
+                }
+                else if ((flags & NiNumericHost) == 0 && (flags & NiNameReqd) != 0)
+                {
+                    netDbError = NetDbError.HostNotFound;
+                    gaiError = GaiError.NoName;
+                }
+
+                if (gaiError == GaiError.Success && (!WriteNameInfoString(context, hostPosition, hostSize, host) ||
+                                                     !WriteNameInfoString(context, servicePosition, serviceSize, port.ToString())))
+                {
+                    gaiError = GaiError.Overflow;
+                }
+            }
+
+            context.ResponseData.Write((int)gaiError);
+            context.ResponseData.Write((int)netDbError);
+            context.ResponseData.Write(0);   // errno
+
+            return ResultCode.Success;
+        }
+
+        // A NUL-terminated string into an output buffer; a zero-size buffer means the caller did not ask for it (host or service NULL)
+        private static bool WriteNameInfoString(ServiceCtx context, ulong position, ulong size, string text)
+        {
+            if (size == 0)
+            {
+                return true;
+            }
+
+            byte[] bytes = Encoding.ASCII.GetBytes(text + '\0');
+
+            if ((ulong)bytes.Length > size)
+            {
+                return false;
+            }
+
+            context.Memory.Write(position, bytes);
+
+            return true;
+        }
+
         [CommandCmif(14)] // 5.0.0+
         // ResolverSetOptionRequest(buffer<unknown, 5, 0>, u64 unknown, u64 pid_placeholder, pid) -> (i32 ret, u32 bsd_errno)
         public ResultCode ResolverSetOptionRequest(ServiceCtx context)
@@ -284,6 +376,24 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
         // "localhost" from its hosts table (127.0.0.1) and numeric address literals, which gethostbyname (inet_aton) and
         // getaddrinfo (numeric host) parse before any query — a game binding its own local server to "0.0.0.0" resolves it offline.
         // Null: the name needs a DNS query, which fails offline.
+        // S2Arm: getaddrinfo with no host (node NULL or "") names no host and needs no DNS: AI_PASSIVE (1) in the hints → the wildcard address, to bind a local
+        // server, otherwise the loopback (POSIX getaddrinfo; the console's resolver is the BSD one). Offline it was blocked as a DNS query and failed: 0100D58012E12000
+        // then unmounted a name it never mounted (nn::fs::Unmount(nullptr) → 2002-6063 → Abort, 0.1 s after "DNS Blocked: " with the empty name). The hints are read
+        // here from their header: DeserializeAddrInfos drops an entry with no address, which hints always are
+        private static IPHostEntry NoHostEntry(ServiceCtx context)
+        {
+            bool passive = false;
+
+            if (context.Request.SendBuff.Count > 2 && context.Request.SendBuff[2].Size >= (ulong)Unsafe.SizeOf<AddrInfoSerializedHeader>())
+            {
+                AddrInfoSerializedHeader hints = context.Memory.Read<AddrInfoSerializedHeader>(context.Request.SendBuff[2].Position);
+                hints.ToHostOrder();
+                passive = hints.Magic == SfdnsresContants.AddrInfoMagic && (hints.Flags & 1) != 0;
+            }
+
+            return new IPHostEntry { HostName = "", AddressList = [passive ? IPAddress.Any : IPAddress.Loopback], Aliases = [] };
+        }
+
         private static IPHostEntry OfflineHostEntry(string host)
         {
             if (host == "localhost")
@@ -537,8 +647,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
             string service = MemoryHelper.ReadAsciiString(context.Memory, context.Request.SendBuff[1].Position, (long)context.Request.SendBuff[1].Size);
 
             bool offline = !context.Device.Configuration.EnableInternetAccess;
+            IPHostEntry offlineEntry = offline ? (host.Length == 0 ? NoHostEntry(context) : OfflineHostEntry(host)) : null;
 
-            if (offline && OfflineHostEntry(host) == null)
+            if (offline && offlineEntry == null)
             {
                 Logger.Info?.Print(LogClass.ServiceSfdnsres, $"Guest network access disabled, DNS Blocked: {host}");
 
@@ -597,7 +708,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
                     {
                         // S2Arm: offline, names that need no DNS server are answered here, not by the host's resolver (OfflineHostEntry)
                         hostEntry = offline
-                            ? OfflineHostEntry(targetHost) ?? throw new SocketException((int)SocketError.HostNotFound)
+                            ? offlineEntry ?? throw new SocketException((int)SocketError.HostNotFound)
                             : DnsMitmResolver.Instance.ResolveAddress(targetHost);
                     }
                     catch (SocketException exception)
@@ -617,7 +728,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
                 if (int.TryParse(service, out int port) || string.IsNullOrEmpty(service))
                 {
                     errno = GaiError.Success;
-                    serializedSize = SerializeAddrInfos(context, responseBufferPosition, responseBufferSize, hostEntry, port);
+                    serializedSize = SerializeAddrInfos(context, responseBufferPosition, responseBufferSize, hostEntry, port, AddrInfoKinds(context));
                 }
                 else
                 {
@@ -651,7 +762,44 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
             return result;
         }
 
-        private static int SerializeAddrInfos(ServiceCtx context, ulong responseBufferPosition, ulong responseBufferSize, IPHostEntry hostEntry, int port)
+        // S2Arm: the socket type / protocol each returned addrinfo carries (11-21 D-TVB8, 0100D58012E12000 offline): every entry used to say type 0 / protocol 0
+        //   ("0 = Any"), the game passed that straight to Socket (type 0x10000000 = non-blocking flag over base type 0), the BSD service refused it
+        //   (ESOCKTNOSUPPORT, as the console's FreeBSD stack would) and the game read through the socket it never got. Like the console's getaddrinfo:
+        //   the hints' type (and protocol, or the type's own: stream → TCP, datagram → UDP); hints naming only a protocol → that protocol's type;
+        //   no type and no protocol → one datagram / UDP and one stream / TCP entry per address, in FreeBSD's order. Hints are read from their header
+        //   (DeserializeAddrInfos drops an entry with no address, which hints always are)
+        private static (int Type, int Protocol)[] AddrInfoKinds(ServiceCtx context)
+        {
+            int type = 0, protocol = 0;
+
+            if (context.Request.SendBuff.Count > 2 && context.Request.SendBuff[2].Size >= (ulong)Unsafe.SizeOf<AddrInfoSerializedHeader>())
+            {
+                AddrInfoSerializedHeader hints = context.Memory.Read<AddrInfoSerializedHeader>(context.Request.SendBuff[2].Position);
+                hints.ToHostOrder();
+
+                if (hints.Magic == SfdnsresContants.AddrInfoMagic)
+                {
+                    type = hints.SocketType & 0x0FFFFFFF;
+                    protocol = hints.Protocol;
+                }
+            }
+
+            const int Stream = 1, Dgram = 2, Tcp = 6, Udp = 17;
+
+            if (type != 0)
+            {
+                return [(type, protocol != 0 ? protocol : type == Stream ? Tcp : type == Dgram ? Udp : 0)];
+            }
+
+            return protocol switch
+            {
+                Tcp => [(Stream, Tcp)],
+                Udp => [(Dgram, Udp)],
+                _ => [(Dgram, Udp), (Stream, Tcp)],
+            };
+        }
+
+        private static int SerializeAddrInfos(ServiceCtx context, ulong responseBufferPosition, ulong responseBufferSize, IPHostEntry hostEntry, int port, (int Type, int Protocol)[] kinds)
         {
             ulong originalBufferPosition = responseBufferPosition;
 #pragma warning disable IDE0059 // Remove unnecessary value assignment
@@ -673,12 +821,14 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Sfdnsres
                     continue;
                 }
 
-                // NOTE: 0 = Any
-                AddrInfoSerializedHeader header = new(ip, 0);
-                AddrInfo4 addr = new(ip, (short)port);
-                AddrInfoSerialized info = new(header, addr, null, hostEntry.HostName);
+                foreach ((int type, int protocol) in kinds)
+                {
+                    AddrInfoSerializedHeader header = new(ip, (SocketType)type) { Protocol = protocol };
+                    AddrInfo4 addr = new(ip, (short)port);
+                    AddrInfoSerialized info = new(header, addr, null, hostEntry.HostName);
 
-                data = info.Write(data);
+                    data = info.Write(data);
+                }
             }
 
             uint sentinel = 0;

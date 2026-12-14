@@ -30,14 +30,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && apt-get update --snapshot "$APT_SNAPSHOT" \
  && apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" \
-      openjdk-17-jdk-headless python3 curl unzip build-essential \
+      openjdk-17-jdk-headless python3 curl unzip build-essential meson ninja-build xz-utils \
  && rm -rf /var/lib/apt/lists/*
 
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
     ANDROID_HOME=/opt/android-sdk \
     ANDROID_SDK_ROOT=/opt/android-sdk
 
-RUN curl -fsSL -o /tmp/clt.zip \
+RUN curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors -o /tmp/clt.zip \
       "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip" \
  && echo "${CMDLINE_TOOLS_SHA1}  /tmp/clt.zip" | sha1sum -c - \
  && mkdir -p "$ANDROID_HOME/cmdline-tools" \
@@ -52,7 +52,7 @@ RUN yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/
  && chmod -R a+rX "$ANDROID_HOME" \
  && rm -rf /root/.android /root/.cache
 
-RUN curl -fsSL -o /tmp/gradle.zip \
+RUN curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors -o /tmp/gradle.zip \
       "https://services.gradle.org/distributions/gradle-${GRADLE}-bin.zip" \
  && echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c - \
  && unzip -q /tmp/gradle.zip -d /opt \

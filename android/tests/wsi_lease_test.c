@@ -20,11 +20,13 @@ static long long now_ms(void) {
     return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
-struct revoke_call { s2a_wsi_lease *lease; int timeout_ms, rc; long long ms; };
+struct revoke_call { s2a_wsi_lease *lease; int timeout_ms, rc; long long ms; int acked_before_return; };
+static atomic_int acked;   // 渲染线程那一侧确认（s2a_wsi_released）之前置 1：revoke 返回时必须已经看得到它
 static void *revoke_thread(void *p) {
     struct revoke_call *c = p;
     long long start = now_ms();
     c->rc = s2a_wsi_revoke(c->lease, c->timeout_ms);
+    c->acked_before_return = atomic_load(&acked);
     c->ms = now_ms() - start;
     return NULL;
 }
@@ -76,8 +78,11 @@ int main(void) {
     CHECK(s.generation == 1 && s.revision == 1 && s.width == 2400 && s.transform == 2 && s.insets[1] == 80 && s.refresh_hz == 120.0f);
     s2a_wsi_release_window(l, s.window);   // the taker's second reference
 
-    // Revoke waits for the render thread's release acknowledgement.
-    struct revoke_call c = {l, 1000, -1, 0};
+    // Revoke waits for the render thread's release acknowledgement. Judged by order, not wall time: revoke returns 0 only
+    // after the acknowledgement. Its timeout is a 60 s hang guard (longer than ctest's 30 s), so a revoke that is not woken
+    // by the acknowledgement hangs and goes red instead of being rescued by its own timeout; the former "< 1000 ms" check
+    // false-failed whenever the process was paused for a second.
+    struct revoke_call c = {l, 60000, -1, 0, 0};
     pthread_t t;
     pthread_create(&t, NULL, revoke_thread, &c);
     usleep(60 * 1000);
@@ -85,9 +90,10 @@ int main(void) {
     CHECK(s.window == NULL && s.generation == 1);   // revoked: nothing more is handed out
     CHECK(s2a_wsi_refresh_hz(l) == 0);
     s2a_wsi_release_window(l, &w1);   // the render thread drops its first reference ...
+    atomic_store(&acked, 1);
     s2a_wsi_released(l, 1);   // ... and acknowledges
     pthread_join(t, NULL);
-    CHECK(c.rc == 0 && c.ms >= 50 && c.ms < 1000);
+    CHECK(c.rc == 0 && c.acked_before_return && c.ms >= 50);
 
     // A revoked generation stays revoked; the same pointer offered again is a new generation.
     s2a_wsi_update(l, 1080, 2400, 0, insets, 60.0f);

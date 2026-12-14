@@ -45,10 +45,18 @@ static int rt_writeb(const char *path, const void *b, size_t n) {   // 二进制
     int ok = fwrite(b, 1, n, f) == n; ok &= fclose(f) == 0;
     if (ok) ok = rename(t, path) == 0; if (!ok) unlink(t); return ok;
 }
+#import "../../../metal/msl_compat.h"
 static id<MTLFunction> rt_fn(const char *src, const char *name, char *why, size_t cap) {
-    MTLCompileOptions *o = [MTLCompileOptions new]; o.languageVersion = MTLLanguageVersion3_1;   // 同翻译口径 MSL 3.1（gal_vkx.m，审计 #1534 P1-66）
+    // 翻译器输出 MSL 3.1，不能用降低版本号伪装成 3.0 源码。
+    MTLCompileOptions *o = [MTLCompileOptions new];
+    if (@available(macOS 14.0, iOS 17.0, *)) {
+        o.languageVersion = MTLLanguageVersion3_1;
+    } else {
+        snprintf(why, cap, "当前系统不支持 Vulkan 翻译所需的 Metal 3.1");
+        return nil;
+    }
 #if TARGET_OS_IPHONE
-    o.mathMode = MTLMathModeRelaxed;   // 同出包工具的 iPhone 库（-fmetal-math-mode=relaxed：不许编译器假设没有 NaN，precise:: 的 NaN 口径才保得住）
+    s2a_msl_math(o);
 #endif
     NSError *e = nil; id<MTLLibrary> l = [g_dev newLibraryWithSource:@(src) options:o error:&e];
     id<MTLFunction> fn = l ? [l newFunctionWithName:@(name)] : nil;

@@ -54,7 +54,9 @@ python3 "$repo/graphics/tools/direct/compiler/closure.py" --audit --root "$repo"
     --cover "$repo/compat/tree/src/Spv.Generator" \
     --cover "$repo/graphics/tools/direct/compiler" \
     --cover "$repo/graphics/vulkan/cache" \
-    --cover "$repo/graphics/widen/shader/SpirvCbufUse.cs"
+    --cover "$repo/graphics/widen/shader/SpirvCbufUse.cs" \
+    --cover "$repo/graphics/nvn/advblend/S2AAdvancedBlend.cs" \
+    --cover "$repo/graphics/tools/direct/nvn2"
 
 echo "== enabled profile composition (device caps -> profile) =="
 (cd "$tests" && dotnet run -c Release -- --emit-caps "$out/caps")
@@ -96,6 +98,11 @@ fi
 echo "offline CLI: bad request rejected, no output directory"
 
 if command -v spirv-val >/dev/null 2>&1; then
+    (cd "$tests" && dotnet run -c Release -- --emit-gs "$out/geometry")
+    for stage in vs gs fs gs-Points gs-Lines gs-Triangles; do
+        spirv-val --target-env vulkan1.1 "$out/geometry/$stage.spv"
+    done
+    echo "spirv-val: v2 VS/GS/FS and GS input topologies 6/6"
     python3 - "$out/first/program.json" "$out" <<'PY'
 import base64, json, subprocess, sys
 document = json.load(open(sys.argv[1], encoding='utf-8'))

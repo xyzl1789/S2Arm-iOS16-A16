@@ -64,7 +64,7 @@ import AppKit
         XCTAssertEqual(task.milestones?.map(\.source),["history","default"])
         XCTAssertEqual(task.milestones?.first?.samples,3)
         store.persistTask(task)
-        let restored=try JSONDecoder().decode(TaskRecord.self,from:Data(contentsOf:root.appendingPathComponent("jobs/fixture.json")))
+        let restored=try JSONDecoder().decode(TaskRecord.self,from:Data(contentsOf:root.appendingPathComponent("logs/jobs/fixture.json")))
         XCTAssertEqual(restored.space,task.space)
         XCTAssertEqual(restored.milestones,task.milestones)
         XCTAssertEqual(restored.state,"failed")
@@ -94,7 +94,7 @@ import AppKit
         XCTAssertEqual(milestone.estimateSource,L("估时来源未知"))
     }
 
-    func testRealWorkerDiskRefusalAndCatalogueReloadKeepBudget() async throws {
+    func testRealWorkerSpaceWarningAndCatalogueReloadKeepBudget() async throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:root)}
         let library=root.appendingPathComponent("library"), privateRoot=root.appendingPathComponent("private")
@@ -110,12 +110,18 @@ import AppKit
         let source=library.appendingPathComponent("sources/fixture.bin")
         try FileManager.default.createDirectory(at:source.deletingLastPathComponent(),withIntermediateDirectories:true)
         try Data("synthetic input; never unpacked".utf8).write(to:source)
+        // 加密原件出包开头要 prod.keys（作业层 library.require_game，v0.3.1）：玩家已导入
+        let keys=privateRoot.appendingPathComponent("keys/prod.keys")
+        try FileManager.default.createDirectory(at:keys.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data("header_key = 00\n".utf8).write(to:keys)
         let game:[String:Any] = ["id":gid,"name":"Synthetic budget fixture","display":"1.0","hidden":false,
             "packages":[["titleId":gid,"baseId":gid,"version":0,"type":"base","name":"Fixture","display":"1.0",
                          "path":"sources/fixture.bin","size":size,"sha256":String(repeating:"a",count:64),"builds":[:],"guestIsa":"aarch64"]]]
         try JSONSerialization.data(withJSONObject:["schema":1,"games":[game]]).write(to:library.appendingPathComponent("catalog.json"))
-        let id=store.worker("build",extra:["gameId":gid]) { _ in XCTFail("Disk refusal must not succeed") }
-        for _ in 0..<400 {
+        // 11-14 不许堵门：预估不够只记一条警告、照常开工（作业层 library.check_pack_space）；这份假原件开工后照样失败（解不开），用来看失败页口径
+        let id=store.worker("build",extra:["gameId":gid]) { _ in XCTFail("Synthetic fixture must not build") }
+        // 等真作业失败：上限 120 秒、到了就走（12-12 门禁机负载高时整例 43 秒，原先只等 10 秒、作业还在 running 就断言，时红时绿）
+        for _ in 0..<4800 {
             if store.tasks.first(where:{$0.id==id})?.state == "failed" { break }
             try await Task.sleep(for:.milliseconds(25))
         }
@@ -123,9 +129,9 @@ import AppKit
         XCTAssertEqual(task.state,"failed")
         XCTAssertEqual(task.space?.gameBytes,size)
         XCTAssertEqual(task.space?.volumes.first?.status,.insufficient)
-        XCTAssertEqual(task.diagnostics?.last?.code,"disk_full")
-        XCTAssertTrue(task.spacePreflightBlocked)   // 真 worker 的空间预检拦下：失败页给「仍然继续」
-        XCTAssertFalse(FileManager.default.fileExists(atPath:library.appendingPathComponent("cache/\(gid)").path))
+        XCTAssertTrue(task.diagnostics?.contains { $0.isWarning && $0.code == "disk_full" } ?? false)   // 预估不够：一条警告
+        XCTAssertNotEqual(task.diagnostics?.last(where:{ !$0.isWarning })?.code,"disk_full")   // 失败的是后面真出的错，不是预检
+        XCTAssertFalse(task.spacePreflightBlocked)   // 没被预检拦：失败页不给「仍然继续」
         // Reopen and read the actual worker catalogue, rather than reusing the live Store.
         store.savePreferences()
         let reopened=Store(privateRoot:privateRoot)

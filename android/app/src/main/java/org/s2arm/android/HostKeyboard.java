@@ -64,14 +64,15 @@ final class HostKeyboard {
             if (request.getInt("version") != 1 || !request.getString("type").equals("software-keyboard"))
                 throw new IllegalArgumentException("unsupported UI request");
             int mode = request.getInt("mode"), min = request.getInt("min"), max = request.getInt("max");
-            if (mode < 0 || (mode > 3 && mode != 5) || min < 0 || max < min || max > 1024)
+            if (min < 0 || max < min || max > 1024)   // 任何键盘模式都弹（数字 / ASCII 之外一律全键盘，同 iOS），只拒长度约束本身不成立的请求
                 throw new IllegalArgumentException("unsupported keyboard constraints");
             EditText input = new EditText(activity);
             input.setSingleLine(true);
             input.setInputType(mode == 1 ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
                 : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             // A language request is an IME hint, not a global keyboard/locale change.
-            if (mode == 5) input.setImeHintLocales(android.os.LocaleList.forLanguageTags("zh-Hans"));
+            String hint = mode == 5 ? "zh-Hans" : mode == 6 ? "zh-Hant" : mode == 7 ? "ko" : null;
+            if (hint != null) input.setImeHintLocales(android.os.LocaleList.forLanguageTags(hint));
             input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
             input.setHint(request.getString("guide"));
             input.setText(request.getString("initial"));
@@ -79,9 +80,9 @@ final class HostKeyboard {
             String title = request.getString("header"), subtitle = request.getString("subtitle");
             String submit = request.getString("submit");
             AlertDialog created = new AlertDialog.Builder(activity)
-                .setTitle(title.isEmpty() ? "输入文字" : title).setMessage(subtitle)
-                .setView(input).setPositiveButton(submit.isEmpty() ? "确定" : submit, null)
-                .setNegativeButton("取消", (which, button) -> complete.accept("cancel", null)).create();
+                .setTitle(title.isEmpty() ? activity.getString(R.string.keyboard_title) : title).setMessage(subtitle)
+                .setView(input).setPositiveButton(submit.isEmpty() ? activity.getString(R.string.keyboard_ok) : submit, null)
+                .setNegativeButton(activity.getString(R.string.keyboard_cancel), (which, button) -> complete.accept("cancel", null)).create();
             dialog = created;
             created.setCanceledOnTouchOutside(false);
             created.setOnCancelListener(which -> complete.accept("cancel", null));
@@ -89,7 +90,7 @@ final class HostKeyboard {
             created.setOnShowListener(which -> {
                 created.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
                     String text = input.getText().toString();
-                    if (!valid(text, min, max, mode)) { input.setError("请检查字数和允许输入的字符"); return; }
+                    if (!valid(text, min, max, mode)) { input.setError(activity.getString(R.string.keyboard_invalid)); return; }
                     complete.accept("ok", text);
                     created.dismiss();
                 });

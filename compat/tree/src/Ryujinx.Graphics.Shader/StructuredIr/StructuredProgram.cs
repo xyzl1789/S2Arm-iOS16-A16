@@ -43,7 +43,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     outArguments[i] = FuncParameterType;
                 }
 
-                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments);
+                context.EnterFunction(blocks.Length, function.Name, returnType, inArguments, outArguments, function.HmmaVectorScratch);
 
                 PhiFunctions.Remove(blocks);
 
@@ -73,6 +73,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 AstOptimizer.Optimize(context);
 
                 TailChainFlattening.Flatten(context);   // S2A：深尾嵌套选择链拉平（见 TailChainFlattening.cs）
+                OuterReroll.Reroll(context);            // S2A：顶层同构段收回运行时循环（见 OuterReroll.cs）
 
                 context.LeaveFunction();
             }
@@ -94,7 +95,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     int location = 0;
                     int component = 0;
 
-                    if (context.Definitions.HasPerLocationInputOrOutput(ioVariable, isOutput))
+                    if (ioVariable == IoVariable.S2ALayerSel)
+                    {
+                        // 特化常量，不是接口变量：不声明、不进接口预算（SPIR-V 生成时按需建 OpSpecConstant）
+                    }
+                    else if (context.Definitions.HasPerLocationInputOrOutput(ioVariable, isOutput))
                     {
                         location = operation.GetSource(1).Value;
 
@@ -106,7 +111,10 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         }
                     }
 
-                    context.Info.IoDefinitions.Add(new IoDefinition(storageKind, ioVariable, location, component));
+                    if (ioVariable != IoVariable.S2ALayerSel)
+                    {
+                        context.Info.IoDefinitions.Add(new IoDefinition(storageKind, ioVariable, location, component));
+                    }
                 }
                 else if (storageKind == StorageKind.ConstantBuffer && operation.GetSource(0).Type == OperandType.Constant)
                 {

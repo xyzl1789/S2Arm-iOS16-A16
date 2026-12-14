@@ -1,8 +1,5 @@
-// S2Arm 直连库打包容器的读法（10-25 合库，格式见共享笔记「画面着色器线_直连库合库草案_1025.md」§1，出库 graphics/tools/direct/lib_pack.py）。
-//   b-<链版本>/lib.idx：头 48 字节（偏移 0 "S2ALIB\0\0"、8 u32 ver = 1、12 u32 n、16 u32 nshard、20 u32 0、24 char chain[12]、36–47 为 0）+ nshard × 16 字节分片表（u64 size、u64 0）
-//   + n × 24 字节记录 {u64 key; u8 kind; u8 shard; u16 0; u32 len; u64 off;}，按 (key, kind) 升序；b-<链版本>/lib.NNN.pak：各段原样字节。
-//   kind：0 _b.metallib、1 _b.json、2 _bf.metallib、3 _bv.metallib、4+d _b_t<d>.metallib（曲面外壳的另外几种域，d = 0–2）、16+i _bg<i>.metallib、32+i _bg<i>.json、48 _bgv.metallib、49 _bgv.json、50 _ft.metallib（片元输出类型变体，入口 main0_t<u>_<s>）、
-//   64+i _bgs<i>.metallib、80+i _bgs<i>.json、96 _bgc.metallib、97 _bgc.json（直通几何快路，Dsh.cs GeometryFinish）。
+// S2Arm 直连库打包容器的 Apple 段读法（10-25 合库，格式见 lib_pack_core.inc 与共享笔记「画面着色器线_直连库合库草案_1025.md」§1，出库 graphics/tools/direct/lib_pack.py）。
+//   容器头/记录结构、lib.idx 打开核头、按键二分在 lib_pack_core.inc（#1434 拆出共用，安卓侧 POSIX 段在 android/native/direct/libpack_vk.c 复用同一份）。
 // 运行时：lib.idx 整份 mmap、二分查；一段 = 分片文件里这一段的只读文件映射（按页对齐只映射这一段，dispatch_data 放掉时 munmap），
 //   给 newLibraryWithData（库）或 NSJSONSerialization（json；dispatch_data 与 NSData 免费桥接）。
 //   分片不整片映射：10-26 巫师3 测试设备2 两局，整片映射且常驻，21 片 1343 MB 全落在低区（4 GB 到游戏窗口底，占满窗口的款只剩 1.1–1.4 GB），
@@ -15,55 +12,20 @@
 //   现在每段带地址提示映射进宿主高位区（runtime/src/vawin.c s2a_host_hi_range：窗口下方的宿主保留段，或窗口之上），核落点；放不下 / 没有高位区报红一次、退回 mmap(NULL)
 // 由 nvn_mtl.m 与单测各自 #include；包含方先定义 LP_LOG(fmt, ...)（一行日志，红行自带 【红】）与 LP_HI_RANGE(&lo, &hi)
 //   （1 = 宿主高位区 [lo, hi)；0 = 有原生层但没有高位区，报红一次、退回低区；-1 = 没链原生层（图形单测），照旧 mmap(NULL)、不报红）。线程：库在提交线程、预热线程、预载线程上都会取，每次取各开各读（无共享可变状态）
+#include "lib_pack_core.inc"
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <stdatomic.h>
 #include "../../runtime/include/s2a_qos.h"   // 线程调度档一张表（IO_BG）；要在第一次用 s2a_qos_global 之前（11-06 原放在第 112 行，t_lib_pack 编不过、gfx 钩子红）
 
-enum { LP_K_B = 0, LP_K_BJSON = 1, LP_K_BF = 2, LP_K_BV = 3, LP_K_BT = 4, LP_K_BG = 16, LP_K_BGJSON = 32, LP_K_BGV = 48, LP_K_BGVJSON = 49, LP_K_FT = 50, LP_K_SE = 51,
-       LP_K_BGS = 64, LP_K_BGSJSON = 80, LP_K_BGC = 96, LP_K_BGCJSON = 97, LP_SHARD_MAX = 256 };   // 64+i / 80+i / 96 / 97: the passthrough-geometry fast path's <key>_bgs<i> (side-effect-only kernel) and <key>_bgc (capture reader)   // 51: a shader's sampler-emulation variant <key>_se, precompiled by the package (nvn_mtl.m se_packed)
-typedef struct { uint64_t key; uint8_t kind, shard; uint16_t z; uint32_t len; uint64_t off; } lp_rec;
-_Static_assert(sizeof(lp_rec) == 24, "lib.idx record is 24 bytes");
-typedef struct {
-    const uint8_t *idx; size_t idx_len; uint32_t n, nshard; const lp_rec *rec; const uint64_t *ssize;
-    char dir[1024];
-} lp_pack;
-
-// 打开 <dir>/lib.idx 并核头：魔数、版本、链版本（chain 与 want_chain 同为 12 字符）、长度。成功返回 1；没有 lib.idx 返回 0（不报红，由调用方决定）；格式不对报红返回 -1
-static int lp_open(lp_pack *p, const char *dir, const char *want_chain) {
-    memset(p, 0, sizeof *p); strlcpy(p->dir, dir, sizeof p->dir);
-    char path[1100]; snprintf(path, sizeof path, "%s/lib.idx", dir);
-    int fd = open(path, O_RDONLY); if (fd < 0) return 0;
-    struct stat st; if (fstat(fd, &st) || st.st_size < 48) { close(fd); LP_LOG("【红】 direct library container: %s is %lld bytes, shorter than its 48-byte header", path, (long long)st.st_size); return -1; }
-    void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
-    if (m == MAP_FAILED) { LP_LOG("【红】 direct library container: cannot map %s", path); return -1; }
-    const uint8_t *h = m; uint32_t ver, n, ns; memcpy(&ver, h + 8, 4); memcpy(&n, h + 12, 4); memcpy(&ns, h + 16, 4);
-    char chain[13] = {0}; memcpy(chain, h + 24, 12);
-    const char *why = memcmp(h, "S2ALIB\0\0", 8) ? "magic is not S2ALIB" : ver != 1 ? "format version is not 1" : ns > LP_SHARD_MAX ? "too many shards"
-                    : (size_t)st.st_size != 48 + 16 * (size_t)ns + 24 * (size_t)n ? "length does not match the record count" : want_chain && strcmp(chain, want_chain) ? "translation chain differs" : NULL;
-    if (why) { LP_LOG("【红】 direct library container %s: %s (version %u, %u records, %u shards, chain %s, this host expects %s)", path, why, ver, n, ns, chain, want_chain ? want_chain : "-");
-               munmap(m, (size_t)st.st_size); return -1; }
-    p->idx = h; p->idx_len = (size_t)st.st_size; p->n = n; p->nshard = ns;
-    p->ssize = (const uint64_t *)(h + 48); p->rec = (const lp_rec *)(h + 48 + 16 * (size_t)ns);   // the header and the shard table are 16-byte multiples: records stay 8-byte aligned
-    return 1;
-}
-// 16 位十六进制键（库文件名的前 16 字符，比如 "0123456789abcdef_b"）→ 数值；不是就返回 0 并置 *ok = 0
+// 16 位十六进制键（库文件名的前 16 字符，比如 "0123456789abcdef_b"）→ 数值；不是就返回 0 并置 *ok = 0。
+//   Apple 段按文件名取段用；安卓段键是 8 字节控制键原件，不走文件名（libpack_vk.c lp_key8）。
 static uint64_t lp_key(const char *s, int *ok) {
     uint64_t k = 0; *ok = 1;
     for (int i = 0; i < 16; i++) { char c = s[i]; int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
         if (v < 0) { *ok = 0; return 0; } k = k << 4 | (uint64_t)v; }
     return k;
 }
-static const lp_rec *lp_find(const lp_pack *p, uint64_t key, unsigned kind) {
-    size_t lo = 0, hi = p->n;
-    while (lo < hi) { size_t mid = (lo + hi) / 2; const lp_rec *r = &p->rec[mid];
-        if (r->key < key || (r->key == key && r->kind < kind)) lo = mid + 1; else if (r->key == key && r->kind == kind) return r; else hi = mid; }
-    return NULL;
-}
+
 // 映射一段（只读文件页）：先带提示放宿主高位区，落点不在区里（区满：内核往上找到了区外）就放掉、报红一次、退回 mmap(NULL)。*hi = 1 放进了高位区。
 //   释放照旧 munmap（普通文件映射，不是自己占的保留）。读数：高位区段数 / 在用字节、退回低区的段数 / 字节（nvn_mtl.m shader_load_stats 打）
 static _Atomic uint64_t g_lp_hi_n, g_lp_hi_live, g_lp_low_n, g_lp_low_bytes;
@@ -88,12 +50,12 @@ static void *lp_map(size_t len, int fd, off_t at, int *hi) {
 static dispatch_data_t lp_get(lp_pack *p, const char *name, unsigned kind) {
     int ok; uint64_t key = lp_key(name, &ok); if (!ok || !p->idx) return NULL;
     const lp_rec *r = lp_find(p, key, kind); if (!r) return NULL;
-    if (r->shard >= p->nshard) { LP_LOG("【红】 direct library container: %.16s kind %u points at shard %u of %u", name, kind, r->shard, p->nshard); return NULL; }
-    if (r->off + r->len > p->ssize[2 * r->shard]) { LP_LOG("【红】 direct library container: %.16s kind %u runs past the end of shard %u", name, kind, r->shard); return NULL; }
-    char path[1100]; snprintf(path, sizeof path, "%s/lib.%03u.pak", p->dir, r->shard);
+    if (lp_shard(r) >= p->nshard) { LP_LOG("【红】 direct library container: %.16s kind %u points at shard %u of %u", name, kind, lp_shard(r), p->nshard); return NULL; }
+    if (r->off + r->len > p->ssize[2 * lp_shard(r)]) { LP_LOG("【红】 direct library container: %.16s kind %u runs past the end of shard %u", name, kind, lp_shard(r)); return NULL; }
+    char path[1100]; snprintf(path, sizeof path, "%s/lib.%03u.pak", p->dir, lp_shard(r));
     int fd = open(path, O_RDONLY); struct stat st;
-    if (fd < 0 || fstat(fd, &st) || (uint64_t)st.st_size != p->ssize[2 * r->shard]) {
-        LP_LOG("【红】 direct library container: shard %s is %s (index says %llu bytes)", path, fd < 0 ? "missing" : "the wrong size", (unsigned long long)p->ssize[2 * r->shard]);
+    if (fd < 0 || fstat(fd, &st) || (uint64_t)st.st_size != p->ssize[2 * lp_shard(r)]) {
+        LP_LOG("【红】 direct library container: shard %s is %s (index says %llu bytes)", path, fd < 0 ? "missing" : "the wrong size", (unsigned long long)p->ssize[2 * lp_shard(r)]);
         if (fd >= 0) close(fd); return NULL; }
     const uint64_t pg = (uint64_t)getpagesize(), at = r->off & ~(pg - 1), delta = r->off - at; const size_t mlen = (size_t)(delta + (r->len ? r->len : 1));
     int hi; void *m = lp_map(mlen, fd, (off_t)at, &hi); int e = errno;
@@ -109,21 +71,86 @@ static dispatch_data_t lp_get(lp_pack *p, const char *name, unsigned kind) {
 //   这里按段记活着的库（弱引用：库放掉就不再记，库的生命周期照旧由持有它的着色器决定），同段的键拿同一个库；段里有没有 render_target_array_index 随段记，
 //   不必每个键扫一遍整段。layer 可为 NULL。取不到返回 nil 并给 err（没有这一段：ENOENT「not in the library container」；映射失败 lp_get 已报红）
 #import <Metal/Metal.h>
+// 客体输入（种类 56；段与块的格式见 graphics/tools/direct/dsh/batch/LibPack.cs GuestBlocks）：按键取出这支着色器出包时交给翻译器的控制段 + 代码区。
+//   用处：库里的着色器在本机没翻过，游戏又已回收控制段时，设备侧现做补齐 / 采样模拟变体、宿主自跑任务阶段要先翻一份基础源码（graphics/nvn/host/dsh_miss.inc）。
+//   读法：这一段 pread 进来（压缩后几十 KB）、整块解压（Foundation 的 NSDataCompressionAlgorithmZlib 是裸 deflate：跳过 2 字节 zlib 头，尾部 Adler-32 自己核）、取一条、块放掉；
+//   用 Foundation 而不用 Compression 框架 / zlib 库：直连层静态库（libnvn.a）的各个链接方（宿主、App、十来个单测）都已链 Foundation，不给它们加链接库；
+//   一个键一局至多取一两次（变体做好就落兜底目录），不缓存块。st：要的阶段（dsh_stage 编号：0 顶点 1 片元 2 计算 4 任务 5 网格）。
+//   → 0 取到：*buf 是 malloc 的一块（控制段 *nctl 字节在前、代码区 *ncode 字节紧随），调用方 free；
+//     1 没有（容器里没有这个键的种类 56：旧包、翻译失败的键、不带的阶段；或块里记的阶段不是 st）：不报红，由调用方报；-1 段坏了（报红）
+__attribute__((unused)) static uint32_t lp_adler32(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    while (n) { size_t m = n < 5552 ? n : 5552; n -= m; while (m--) { a += *p++; b += a; } a %= 65521; b %= 65521; }
+    return b << 16 | a;
+}
+__attribute__((unused)) static int lp_guest_get(const lp_pack *p, uint64_t key, int st, uint8_t **buf, uint32_t *nctl, uint32_t *ncode) {
+    *buf = NULL; *nctl = *ncode = 0;
+    const lp_rec *r = p && p->idx ? lp_find(p, key, LP_K_GUEST) : NULL; if (!r) return 1;
+    enum { HEAD = 8, ZHEAD = 2, ZTAIL = 4, RAW_MAX = 64u << 20 };
+    const char *why = NULL; uint8_t *seg = NULL, *raw = NULL; uint32_t rawlen = 0; int rc = -1;
+    char path[1100]; snprintf(path, sizeof path, "%s/lib.%03u.pak", p->dir, lp_shard(r));
+    int fd = -1;
+    if (lp_shard(r) >= p->nshard || r->off + r->len > p->ssize[2 * lp_shard(r)]) why = "points past the end of its shard";
+    else if (r->len < HEAD + ZHEAD + ZTAIL) why = "is shorter than its header";
+    else if (!(seg = malloc(r->len))) why = "cannot be read (out of memory)";
+    else if ((fd = open(path, O_RDONLY)) < 0 || pread(fd, seg, r->len, (off_t)r->off) != (ssize_t)r->len) why = "cannot be read from its shard";
+    if (fd >= 0) close(fd);
+    if (!why) {
+        memcpy(&rawlen, seg, 4); uint8_t cmf = seg[HEAD], flg = seg[HEAD + 1];
+        if (rawlen < 8 || rawlen > RAW_MAX) why = "states an implausible inflated length";
+        else if ((cmf & 0x0f) != 8 || ((unsigned)cmf << 8 | flg) % 31 || (flg & 0x20)) why = "is not a zlib stream";
+        else @autoreleasepool {
+            NSData *z = [NSData dataWithBytesNoCopy:seg + HEAD + ZHEAD length:r->len - HEAD - ZHEAD - ZTAIL freeWhenDone:NO];
+            NSData *u = [z decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+            if (!u || u.length != rawlen) why = "does not inflate to its stated length";
+            else if (!(raw = malloc(rawlen))) why = "cannot be inflated (out of memory)";
+            else memcpy(raw, u.bytes, rawlen);
+        }
+        if (!why) { const uint8_t *t = seg + r->len - ZTAIL; uint32_t want = (uint32_t)t[0] << 24 | (uint32_t)t[1] << 16 | (uint32_t)t[2] << 8 | t[3];
+               if (lp_adler32(raw, rawlen) != want) why = "fails its Adler-32 check"; }
+    }
+    if (!why) {
+        uint32_t n; memcpy(&n, raw, 4);
+        if (!n || n > 16 || raw[5] != 1 || HEAD + 24ull * n > rawlen) why = "has a malformed block header";
+        else {
+            const uint8_t *e = NULL;
+            for (uint32_t i = 0; i < n; i++) { uint64_t k; memcpy(&k, raw + HEAD + 24 * i, 8); if (k == key) { e = raw + HEAD + 24 * i; break; } }
+            uint32_t at = 0, c = 0, d = 0; if (e) { memcpy(&at, e + 8, 4); memcpy(&c, e + 12, 4); memcpy(&d, e + 16, 4); }
+            if (!e) why = "points at a block that does not hold this key";
+            else if (at < HEAD + 24 * n || (uint64_t)at + c + d > rawlen) why = "has an entry running past its block";
+            else if (raw[4] != st) rc = 1;   // 块里是别的阶段：按没有（调用方报红）
+            else if (!(*buf = malloc((size_t)c + d + 1))) why = "cannot be copied out (out of memory)";
+            else { memcpy(*buf, raw + at, (size_t)c + d); *nctl = c; *ncode = d; rc = 0; }
+        }
+    }
+    if (why) LP_LOG("【红】 direct library container: the guest input (kind %u) of %016llx in %s at %#llx (%u bytes) %s", (unsigned)LP_K_GUEST, (unsigned long long)key, path, (unsigned long long)r->off, r->len, why);
+    free(seg); free(raw);
+    return rc;
+}
+
 #include <os/lock.h>
 static os_unfair_lock g_lp_lib_mu = OS_UNFAIR_LOCK_INIT;
 static NSMapTable<NSString *, id<MTLLibrary>> *g_lp_libs;    // "<容器>/<分片>/<偏移>" → 活着的库
 static NSMutableDictionary<NSString *, NSNumber *> *g_lp_layer;   // 同键 → 这一段用不用 render_target_array_index
 static _Atomic uint64_t g_lp_lib_built, g_lp_lib_shared;    // 建了几个库 / 几次取库直接拿到同段已建好的
+// 覆盖层（S 级升级补的可读瓦片版：<库目录>/bf/，同格式同链版本的小容器，只含补上的 <键>_bf 与带 fetch 的 <键>_b.json）：
+//   同键同种类覆盖层里有就取覆盖层，否则取主容器。主容器整份不动（玩家机上 1 GB 量级，只推这一小份）。over 没开（idx 空）= 只用主容器
+static lp_pack *lp_pick(lp_pack *main, lp_pack *over, const char *name, unsigned kind) {
+    if (over && over->idx) { int ok; uint64_t k = lp_key(name, &ok); if (ok && lp_find(over, k, kind)) return over; }
+    return main;
+}
 static id<MTLLibrary> lp_library(lp_pack *p, id<MTLDevice> dev, const char *name, unsigned kind, int *layer, NSError **err) {
     int ok; uint64_t key = lp_key(name, &ok); const lp_rec *r = ok && p->idx ? lp_find(p, key, kind) : NULL;
     if (!r) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%s is not in the library container", name]}];
               return nil; }
-    NSString *bk = [NSString stringWithFormat:@"%p/%u/%llx", (void *)p->idx, r->shard, (unsigned long long)r->off];
+    NSString *bk = [NSString stringWithFormat:@"%p/%u/%llx", (void *)p->idx, lp_shard(r), (unsigned long long)r->off];
     os_unfair_lock_lock(&g_lp_lib_mu);
     if (!g_lp_libs) { g_lp_libs = [NSMapTable strongToWeakObjectsMapTable]; g_lp_layer = [NSMutableDictionary dictionary]; }
     id<MTLLibrary> lib = [g_lp_libs objectForKey:bk]; int ly = g_lp_layer[bk].intValue;
     os_unfair_lock_unlock(&g_lp_lib_mu);
     if (lib) { atomic_fetch_add(&g_lp_lib_shared, 1); if (layer) *layer = ly; return lib; }
+    if (!dev) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODEV userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%s: no Metal device yet (the library is built before the device exists)", name]}];
+                return nil; }   // [nil newLibraryWithData:] returns nil and leaves the error unset: say so, or the caller can only report "no reflection json"
     dispatch_data_t d = lp_get(p, name, kind);
     if (!d) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%s: its library segment could not be mapped", name]}];
               return nil; }

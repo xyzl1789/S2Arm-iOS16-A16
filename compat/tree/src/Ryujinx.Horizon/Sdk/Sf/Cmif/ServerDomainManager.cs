@@ -51,6 +51,21 @@ namespace Ryujinx.Horizon.Sdk.Sf.Cmif
                 }
             }
 
+            // S2Arm instant snapshot replay: the entry with this id if it is free (S2AHorizonHooks.SnapForceDomainIds), else null
+            public Entry S2AAllocateEntry(int id)
+            {
+                lock (_freeList)
+                {
+                    Entry entry = GetEntry(id);
+                    if (entry == null || entry.Owner != null || !_freeList.Remove(entry))
+                    {
+                        return null;
+                    }
+
+                    return entry;
+                }
+            }
+
             public void FreeEntry(Entry entry)
             {
                 lock (_freeList)
@@ -147,7 +162,20 @@ namespace Ryujinx.Horizon.Sdk.Sf.Cmif
             {
                 for (int i = 0; i < outIds.Length; i++)
                 {
-                    EntryManager.Entry entry = _manager._entryManager.AllocateEntry();
+                    EntryManager.Entry entry = null;
+                    var forced = S2AHorizonHooks.SnapForceDomainIds;
+                    int want = 0;
+                    if (forced != null && forced.Count > 0 && (entry = _manager._entryManager.S2AAllocateEntry(want = forced.Dequeue())) == null)
+                    {
+                        S2AHorizonHooks.SnapForceDomainIdMiss++;
+                    }
+
+                    bool missed = want != 0 && entry == null;
+                    entry ??= _manager._entryManager.AllocateEntry();
+                    if (missed && entry != null)
+                    {   // 原号被占：点名原号与改分到的号（同 HLE IpcService.Add）
+                        Console.Error.WriteLine($"[s2a] 【黄】即时存档恢复：Horizon 域对象原号 {want} 已被占，改分到 {entry.Id}（游戏按原号发的请求会落到占着的那个对象上）");
+                    }
                     if (entry == null)
                     {
                         return SfResult.OutOfDomainEntries;
@@ -156,6 +184,7 @@ namespace Ryujinx.Horizon.Sdk.Sf.Cmif
                     DebugUtil.Assert(entry.Owner == null);
 
                     outIds[i] = entry.Id;
+                    S2AHorizonHooks.SnapOutIds?.Add(entry.Id);
                 }
 
                 return Result.Success;

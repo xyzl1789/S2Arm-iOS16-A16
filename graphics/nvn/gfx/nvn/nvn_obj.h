@@ -29,6 +29,7 @@ FITS(queue_t, NVNqueue);
 typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
 typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; int32_t nvmap; uint64_t gva; } pool_t;  FITS(pool_t, NVNmemoryPool);   // nvmap: the pool's nvmap handle, opened on first nvnTextureGetNvRmSurfaceNVX (0 = none yet); gva: 池的 GPU 地址（hle_nvn.c gva_alloc，0 = 没分到，用 CPU 地址）
 uint64_t nvn_ga2ca(uint64_t a);   // 游戏拿到的 GPU 地址 → 池存储的 CPU 地址；窗口外原样返回（hle_nvn.c）
+int nvn_ga_unmapped(uint64_t a);   // 换算后仍是 GPU 地址（换不成 CPU 地址、宿主上没映射）：完成回调不能往这里写（hle_nvn.c）
 int nvn_gva_snapshot(uint64_t *out, int cap);   // GPU 地址表按 {GPU 起点, CPU 起点, 字节数} 三元组写出，返回段数（帧录放 nvn_frame_rec.inc 存 state.bin 用）
 // 缓冲长度查询：CPU 地址所在活 nvnBuffer 的 {起点, 总长度}（1 = 命中）。storage 绑定只给地址、
 // size=0 时用它求精确长度；查不到再退回池尾近似。
@@ -102,7 +103,7 @@ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int
 typedef struct { NVNdevice *dev; void *native; int32_t ntex, interval; NVNtexture *tex[4]; int32_t nactive; } win_builder_t;
 FITS(win_builder_t, NVNwindowBuilder);
 // avail[i]: time at which swapchain image i can be acquired again (ns, monotonic clock) = its display time + one present period; pace: target time of this window's present pacer
-typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, nactive, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; } win_t;   // ticket[i]: ticket of the most recent present of image i
+typedef struct { uint32_t magic; void *native; int32_t ntex, interval, next, nactive, crop[4]; NVNtexture *tex[4]; uint64_t presents, avail[4], pace, ticket[4]; int32_t shown, nat, present_ll; } win_t;   // ticket[i]: ticket of the most recent present of image i; shown: image of the most recent present + 1 (0 = none yet; on the device it stays on screen until the next present flips, so it is not returned)；nat：原生窗口交换间隔同步开着（hle_nvn.c nat_itv）
 FITS(win_t, NVNwindow);
 
 // Command buffer: records are written into host blocks of each recording (hle_nvn.c, command buffer), handle = first record; a device cursor walks the command memory the game gives
@@ -223,6 +224,7 @@ typedef struct { const prog_t *prog; int32_t stages; uint8_t kok; uint8_t keys[6
 typedef struct { const prog_t *prog; uint64_t serial; int32_t stages, pad; } p_bind_program_id;
 // 宿主按序号的程序快照表（hle_nvn.c）：返回的快照指针长期有效；没有该序号返回空。安卓直连核心可能不带 hle_nvn.c 链接，故弱引用
 const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok, uint8_t stage[6]) __attribute__((weak));
+uint64_t nvn_prog_set_ns(uint64_t serial) __attribute__((weak));   // 首遇等待诊断（#1001，hle_nvn.c）：这个序号 SetShaders 的时刻（now_ns）；没开 DM_NVN_FU_SETAT / 没记到 = 0
 // 还原完整记录：prog / stages 取自记录，snap / keys / kok / stage_of 按序号查表；表里没有（或载荷长度不对）时快照只带序号、键全缺、阶段 0xff
 static inline const p_bind_program *bind_program_rec(const void *a, uint32_t size, p_bind_program *t) {
     memset(t, 0, sizeof *t); memset(t->stage_of, 0xff, sizeof t->stage_of);
@@ -234,7 +236,36 @@ static inline const p_bind_program *bind_program_rec(const void *a, uint32_t siz
     return t;
 }
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } p_bind_state;      // kind: 0 blend 1 color 2 chmask 3 ms 4 poly 5 ds
-typedef struct { int32_t first, n; uint32_t st[16]; } p_bind_vattr;
+// 状态记录里没有名字的位（位域没占满的填充）清零。记录是游戏状态对象的整份拷贝，这些位不是状态：对象里各 Set* / SetDefaults 只写有名字的位
+//   （真机引擎里 nvnColorStateSetDefaults 编成只写 2 字节的 strh，另 2 字节留着游戏内存里的残留；真 SDK 一条 str 写满 4 字节，没有「残留也算状态」这回事）。
+//   留着会进管线描述：后端按整份字节判等，同一状态成了多条管线；预热清单只存有名字的位、读回来填充为 0，预建的管线永远对不上正式绘制。
+enum { BLEND_ST_BITS = 47, COLOR_ST_BITS = 16, POLY_ST_BITS = 8, DS_ST_BITS = 39 };   // 有名字的位数（从最低位起连续）；chmask / ms / va / vs 没有填充
+_Static_assert(sizeof(blend_st) == 8 && sizeof(color_st) == 4 && sizeof(poly_st) == 4 && sizeof(ds_st) == 8 && sizeof(chmask_st) == 4 && sizeof(ms_st) == 10,
+               "状态记录的位宽变了：nvn_state_canon 的位数要同批改");
+static inline void nvn_state_canon(int kind, void *bytes) {
+    uint64_t v = 0; const unsigned n = kind == 0 || kind == 5 ? 8 : 4;
+    const unsigned bits = kind == 0 ? BLEND_ST_BITS : kind == 1 ? COLOR_ST_BITS : kind == 4 ? POLY_ST_BITS : kind == 5 ? DS_ST_BITS : 0;
+    if (!bits) return;
+    memcpy(&v, bytes, n); v &= (1ull << bits) - 1; memcpy(bytes, &v, n);
+}
+// 深度 / 模板状态对象的缓存键（nvn_mtl.m dss_get）：只留会进 MTLDepthStencilDescriptor 的字段——本遍有深度且深度测试开才取写入 / 比较函数，
+//   本遍有模板且模板测试开才取两面模板函数 / 操作与读写掩码；关着的那一半、ds_st 的 25 位填充一律清零。描述也从这个键建（同源）。
+//   #2393：原先整份 ds_st 8 字节 + 掩码进键，iPad 旷野之息 96 分钟长局缓存 128 → 151430 项，每个新键都在提交线程现建一个状态对象
+typedef struct { ds_st ds; uint32_t vm[2], wm[2]; } nvn_dss_key;
+static inline nvn_dss_key nvn_dss_key_of(ds_st ds, const uint32_t vm[2], const uint32_t wm[2], int has_depth, int has_stencil) {
+    nvn_dss_key k; memset(&k, 0, sizeof k);
+    if (has_depth && ds.dt) { k.ds.dt = 1; k.ds.dw = ds.dw; k.ds.df = ds.df; }
+    if (has_stencil && ds.st) {
+        k.ds.st = 1; k.ds.sf_f = ds.sf_f; k.ds.sf_b = ds.sf_b; k.ds.fail_f = ds.fail_f; k.ds.zfail_f = ds.zfail_f; k.ds.zpass_f = ds.zpass_f;
+        k.ds.fail_b = ds.fail_b; k.ds.zfail_b = ds.zfail_b; k.ds.zpass_b = ds.zpass_b;
+        k.vm[0] = vm[0]; k.vm[1] = vm[1]; k.wm[0] = wm[0]; k.wm[1] = wm[1];
+    }
+    return k;
+}
+// 顶点属性槽：NVN1 最多 16，NVN2（Ampere）最多 32。录制 / 回放 / Vulkan 后端都按 32 收；
+// 16 条以上只有 NVN2 游戏会发（一款 NVN2 游戏实测 n=32）；iOS（nvn_mtl.m）的状态表仍按 16 收并报红，待两端对齐（Metal 本身支持 31 条）。
+#define NVN_VATTR_MAX 32
+typedef struct { int32_t first, n; uint32_t st[NVN_VATTR_MAX]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
 typedef struct { int32_t first, n; NVNbufferRange r[16]; } p_bind_vbuf;
 typedef struct { int32_t first; uint32_t size; uint64_t addr; } p_bind_vbuf_single;
@@ -256,16 +287,21 @@ typedef struct { int32_t tbase, sbase; } p_bind_pool_bases;
 // command memory base + GetCommandMemoryUsed before each such bind (main+0x7c8964) and stores a handle there + 0x10 every frame (main+0xb7d0d4). The host keeps that word in the
 // game's command memory (hle_nvn.c rec_bind_tex1): slot carries BIND_TEX1_AT and a uint64_t address of the word follows the struct; the handle is read there at replay.
 // h is the handle as the game gives it (32 bits: texture ID | sampler ID << 20, all a patch writes); tbase / sbase are the numbering bases of the descriptor pools the command buffer
-// had bound (hle_nvn.c bind_handles), added when it is read. Read it with bind_rec, which gives a p_bind_handles
+// had bound (hle_nvn.c bind_handles), added by bind_tex1_handle when it is read.
 #define BIND_TEX1_AT 0x10000
 typedef struct { int32_t stage, slot; uint64_t h; int32_t tbase, sbase; } p_bind_tex1;
+static inline __attribute__((always_inline)) uint64_t bind_tex1_handle(const p_bind_tex1 *b) {
+    uint64_t hh = b->h;
+    if (b->slot & BIND_TEX1_AT) { uint64_t g; memcpy(&g, b + 1, 8); memcpy(&hh, (const void *)(uintptr_t)g, 8); }
+    const uint64_t tid = hh & 0xfffff, sid = (uint32_t)hh >> 20;
+    return (tid + (uint64_t)b->tbase) | (sid ? sid + (uint64_t)b->sbase : 0) << 20;   // texture ID 0 is the pool's first entry
+}
 static inline const p_bind_handles *bind_rec(uint32_t op, const void *a, p_bind_handles *t) {
     if (op != OP_BIND_TEX1) return (const p_bind_handles *)a;
-    const p_bind_tex1 *b = (const p_bind_tex1 *)a; uint64_t hh = b->h;
-    if (b->slot & BIND_TEX1_AT) { uint64_t g; memcpy(&g, b + 1, 8); memcpy(&hh, (const void *)(uintptr_t)g, 8); }
-    uint64_t tid = hh & 0xfffff, sid = (uint32_t)hh >> 20;
+    const p_bind_tex1 *b = a;
     t->stage = b->stage; t->first = b->slot & ~BIND_TEX1_AT; t->n = 1; t->defer = 0; t->src = 0;
-    t->h[0] = (tid + (uint64_t)b->tbase) | (sid ? sid + (uint64_t)b->sbase : 0) << 20; return t;   // texture ID 0 is the pool's first entry, as any other (11-02 Story of Seasons: its depth buffer at ID 0)
+    t->h[0] = bind_tex1_handle(b);
+    return t;
 }
 // Texture slots of a stage: 0-127 nvnCommandBufferBindTexture's (combined handles), 128-255 the separate texture binds. The driver keeps the two in tables of their own (c2 0x20 + 8 r and
 // 0x168 + 8 r, dm/gfx/tools/dmsh_build.py), which the shaders' reflection names as these slots, so a game may bind both kinds in the same frame (Monster Hunter Rise: BindTexture slot 0 beside separate slots 0-4)
@@ -313,7 +349,10 @@ void nvn_be_exec(const uint8_t *handle);
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value);   // in-order buffer fill within the submission (OP_CLEAR_BUF)
 void nvn_be_exec_rest(const uint64_t *handles, int n);   // Tells which handles in this submission still follow the current handle (used by the pass lookahead across handles)
 // Present: draw the swapchain texture to the front-end CAMetalLayer (only counts when there is no window)
+void nvn_be_present_prepare(const tex_t *t);   // Under the front end's submit lock: initialize a texture first used by present before handing it to the present thread
+void nvn_be_present_target(int interval, uint64_t set_ns);   // Before each present: the present interval the game asks for right now and when it set it (now_ns); logging only (per-target segments in the 5-second timing lines), never changes pacing
 uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]);   // Enqueue a present and return the ticket immediately; period_s: minimum time this image is displayed (= present period, 0 = unlimited)
+void nvn_be_present_out_size(int *w, int *h);   // Last presented source crop size in storage pixels (for HUD, matching gal_present.m nxgal_out_size)
 void nvn_be_present_wait(uint64_t ticket);                    // Wait until the present with this ticket has been processed (blit committed to the GPU queue)
 void mtl_present_flush(void);                              // Wait until all enqueued presents have been processed
 void mtl_present_test_stall(uint64_t ns);                  // Unit test: extra pause in ns before each present on the present thread
@@ -350,23 +389,33 @@ void nvn_be_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 uint64_t nvn_be_pkg_miss(void);
 uint64_t nvn_be_pkg_same(void);
 void nvn_be_pkg_gpu_stats(uint64_t *writes, uint64_t *kept, uint64_t *partial);
+uint64_t nvn_be_upload_bytes(void);   // 贴图内容交给后端的字节，进程累计（长帧行「上传 MB」）
+void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns);   // 现编墙钟进程累计：程序 / 管线（长帧行「现编毫秒」）
 uint64_t nvn_be_upload_ns_take(void);   // Take and zero: time spent uploading packaged textures on the submit thread since last time   // DM_NVN_DIRTYCHECK diagnostic: number of missed detections   // Packaged textures: number of first uploads, number of re-uploads due to pool content changes
 uint64_t nvn_be_upload_gpu_ns_take(void);   // Take and zero: GPU execution time of upload command buffers (sum of GPUEndTime − GPUStartTime)
-void nvn_be_create_stats(uint64_t *lib, uint64_t *pso);   // Cumulative: number of shader libraries loaded synchronously on the submit thread, number of render + compute pipelines created synchronously (those taken from warm-up do not count)
+uint64_t rp_sync_pipelines_ns(void);   // 同上那批管线各自建造墙钟合计（纳秒，进程累计）
+uint64_t rp_sync_pipelines_created(void);   // 新回放层后端：前台成功创建的图形和计算管线，进程累计
+// 进程累计。Metal 数提交时现场加载的库，新回放层数提交时取用的现编程序（含 worker 交付）；图形 + 计算管线只数前台现场创建。
+void nvn_be_create_stats(uint64_t *lib, uint64_t *pso);
 // CPU texture read: starting at level / layer0, written into dst with row / img byte strides
 void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img);
+// 本线程之后的 nvn_be_read_texels：线性存储、内容归 GPU 的贴图也走 GPU 拷出（on = 1）。只给诊断读回用（帧录读「只在 GPU 上的贴图」），
+//   游戏线程上的 ReadTexels 不开：照旧拒，正式游戏行为不变。同步自 S2Harmony（实现在 replay/rp_entry.c）
+void nvn_be_read_texels_linear_gpu(int on);
 // Descriptor pool registration (texture ID / sampler ID → object snapshot), program release
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v);
 void nvn_be_unreg_tex_range(int base, int n);   // 贴图池销毁时清它那段编号的登记（hle_nvn.c dpool_finalize）
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void nvn_be_tex_cpu_written(const tex_t *t);
 int nvn_be_tex_gpu_owned(uint64_t serial);                                  // its host texture is a render target or shader-writable: GPU content, never re-uploaded from guest memory
-// A program's per-stage shader key (hle_nvn.c): the first 8 bytes of sha256(first 0x880 bytes of the control section (its own length when shorter) + code area). Computed at SetShaders (NVN lets the caller free the control section once it returns, and Unity does);
+// A program's per-stage shader key (hle_nvn.c): the first 8 bytes of sha256(first 0x880 bytes of the control section (its own length when shorter; two volatile spans zeroed, nvn_key.h) + code area);
+//   an old package keyed without the zeroing gets its old key (keys_hash). Computed at SetShaders (NVN lets the caller free the control section once it returns, and Unity does);
 // a stage whose code area was not yet in any memory pool then is computed the first time it is asked for. Returns 0 = no such stage
 int prog_key(const prog_t *p, unsigned stage, uint8_t key[8]);
 void nvn_be_reg_samp(int id, const samp_par *p);
 void nvn_be_prog_release(prog_t *p);
 void nvn_be_shader_prefetch(const uint8_t key[8]);   // S2Arm: load a stage's shader library in the background (ProgramSetShaders), off the frame path
+void nvn_be_pair_prefetch(const uint8_t (*keys)[8], int n);   // S2Arm: look up the program's vertex / fragment pair's package pulling base in the background (ProgramSetShaders)
 // New serial (> 0, globally increasing)
 uint64_t nvn_new_serial(void);
 void nvn_serial_floor(uint64_t floor);   // 新序号从 floor 之后编（帧回放：避开录像里的序号）

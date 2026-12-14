@@ -1,81 +1,66 @@
-// 档位梯子·宿主侧（判定在 qladder.c，单测 runtime/tests/t_qladder.c）：直连上屏每帧经 s2a_qp_frame（runtime/src/qprompt_host.c）调 s2a_ql_host_frame。
-//   梯子种类按本局运行时状态定（不查按款表）：有真帧率来源（帧率表 / 社区补丁，s2a_fps_real_source）且 60 帧开关开着 = 原生 30 帧靠补丁 → 三档；否则两档（帧率归游戏）。
-//   档位记忆：<Documents>/ladder.txt 一行「kind=<1|2> tier=<n>」，一款一个 App、一台机一个容器 = 自然按机按款；首次从最高档起。
-//     起局（s2a_ql_boot，早于服务层 / 宽屏装表读 S2A_DOCKED）按记下的档设 S2A_DOCKED；60 帧那半在第一帧按档压回 / 放开（s2a_fps_hold，热切）。
-//   换档执行：60 帧当场热切（s2a_fps_hold）；主机 / 掌机能热切就当场切（s2a_console_mode_set → 服务层 ChangeDockedModeState），
-//     宽屏第二层（游戏代码补丁，按起局档位装的表）在生效的款切档只记下、下次启动生效（局中换档补丁还是旧档位的），给玩家一行提示。
+// 档位梯子·宿主侧（判定在 qladder.c，单测 runtime/tests/t_qladder.c / t_qladder_host.c）：直连上屏每帧经 s2a_qp_frame（runtime/src/qprompt_host.c）调 s2a_ql_host_frame。
+//   只有直连上屏会调到这里；不走直连的游戏不进梯子。直连里没有 GPU 读数的局，判定层不降不升（#1688）。
+//   梯子只跑「原生 30 帧靠补丁」的款：有真帧率来源（帧率表 / 社区补丁，s2a_fps_real_source）且 60 帧开关开着；否则帧率归游戏，没有可调的，不跑。
+//   运行模式只归玩家：梯子不改主机 / 掌机。游戏按模式开关玩法（例：一款体育游戏两人以上要求 TV 模式），梯子只调 60 帧补丁那一半（s2a_fps_hold，热切）。
+//   不跨局记档（#1688）：每局从 60 帧起。原先降档写进 <Documents>/ladder.txt、下局从记下的档起，一局掉帧之后每局都压在 30 帧，玩家开 60 帧像没用；旧文件不再读。
+//   压回 30 帧时告诉玩家（s2a_ios_fps_capped(4)：iOS ios/app.m、Mac macos/front_mac.m 横幅，带「再试 60 帧」按钮 → s2a_ql_retry60）。
 //   开关：S2A_LADDER=0 关；自动化局（s2a_unattended）缺省关、S2A_LADDER=1 才开（普查 / 测量局要固定档位）。
 #include "native.h"
 #include "s2a_qladder.h"
-#include "s2a_docs.h"   // 文档根唯一取法
 #include "s2a_unattended.h"
-#include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-int s2a_fps_real_source(void); int s2a_fps_enabled(void); void s2a_fps_hold(int hold); int s2a_widen_game(void);
-void s2a_console_mode_set(int docked); int s2a_console_mode(void);
+int s2a_fps_real_source(void); int s2a_fps_enabled(void); void s2a_fps_hold(int hold);
+void s2a_ios_fps_capped(int reason);   // runtime/src/fps.c 弱定义（单测不说），ios/app.m、macos/front_mac.m 强定义：横幅
 __attribute__((weak)) double s2a_gpu_busy_ms(void) { return -1; }   // 直连层 graphics/nvn hle_nvn.c 强定义
 __attribute__((weak)) int dm_thermal_now(void) { return -1; }        // iOS ios/app.m、Mac runtime/src/host_main.c 强定义
-__attribute__((weak)) void s2a_ios_ladder_note(const char *msg) { (void)msg; }   // iOS 横幅（ios/app.m）；Mac / 单测没有界面
+__attribute__((weak)) int nvn_be_display_hz(void) { return 0; }      // 直连后端 graphics/nvn/gfx/nvn/nvn_mtl.m 强定义：有窗口时屏幕最高刷新率
+__attribute__((weak)) int s2a_host_focused(void) { return 1; }       // runtime/src/os.c 强定义（平台壳写：iOS 前后台、Mac 失焦）
+__attribute__((weak)) int s2a_host_sleeping(void) { return 0; }      // runtime/src/os.c 强定义（iOS 后台、Mac 系统睡眠）
+__attribute__((weak)) int s2a_frame_hitch_take(void) { return 0; }   // 直连层 graphics/nvn hle_nvn.c 强定义：刚上屏这一帧有首遇现编 / 首传贴图
 
-static int g_on = -1, g_kind0, g_tier0 = -1;   // g_kind0 / g_tier0：ladder.txt 里记的（-1 = 没记过）
-static char g_path[1100];
+static int g_on = -1;
 static int ladder_on(void) {
     if (g_on < 0) { const char *e = getenv("S2A_LADDER"); g_on = e && *e ? strcmp(e, "0") != 0 : !s2a_unattended(); }
     return g_on;
 }
-static void save(int kind, int tier) {
-    if (!g_path[0]) return;
-    char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
-    FILE *f = fopen(tmp, "w"); if (!f) { LOG("【红】档位梯子：记不下档位（%s 打不开）", tmp); return; }
-    fprintf(f, "kind=%d tier=%d\n", kind, tier); fclose(f);
-    if (rename(tmp, g_path)) LOG("【红】档位梯子：记不下档位（改名失败）");
+static const char *tier_name(int t) { return t ? "30 帧" : "60 帧"; }
+static int g_ready, g_idle, g_hold_last = -1, g_nogpu_said;   // g_idle：帧率归游戏，梯子没有可调的
+static uint64_t g_t_first;   // 第一次上屏的时刻：「这一局没有 GPU 读数」要过了 S2A_QL_NOGPU_SAY_NS 还没有才说
+// 逐帧 GPU 时间晚 8 帧入账（graphics/nvn hle_nvn.c），s2a_gpu_busy_ms 在第一笔读数之前报 -1（#48 P8 起不再从 0 起）：起局头几帧苹果端也是 -1，
+//   那不是「这一局没有读数」。10 秒还没有才说——判定层本来就对 -1 不降不升，只是这一行不在每局开头误报
+#define S2A_QL_NOGPU_SAY_NS 10000000000ull
+static _Atomic int g_retry;   // 玩家要再试 60 帧（任意线程置位，上屏线程下一帧执行）
+static void apply(int t, int quiet) {
+    int hold = !s2a_ql_fps60(t), note = s2a_ql_fps_note(quiet, g_hold_last, hold, s2a_fps_enabled(), s2a_unattended());
+    g_hold_last = hold; s2a_fps_hold(hold);
+    if (note >= 0) s2a_ios_fps_capped(note);
 }
-// 起局（host_main.c host_run 开头，早于 iOS 画面设置注入、服务层与宽屏装表读 S2A_DOCKED）：读记下的档，按它设起局档位。
-//   启动环境显式给的 S2A_DOCKED 优先（测量局固定档位）
-void s2a_ql_boot(void) {
-    if (!ladder_on()) return;
-    s2a_docs_path(g_path, sizeof g_path, "ladder.txt");
-    FILE *f = fopen(g_path, "r"); int k = 0, t = -1;
-    if (f) { if (fscanf(f, "kind=%d tier=%d", &k, &t) != 2) k = 0, t = -1; fclose(f); }
-    if ((k == S2A_QL_FPS && t >= 0 && t <= 2) || (k == S2A_QL_MODE && t >= 0 && t <= 1)) { g_kind0 = k; g_tier0 = t; }
-    if (getenv("S2A_DOCKED")) return;
-    int docked = g_tier0 < 0 ? 1 : (g_kind0 == S2A_QL_FPS ? g_tier0 < 2 : g_tier0 == 0);   // 首次：最高档 = 主机
-    setenv("S2A_DOCKED", docked ? "1" : "0", 1);
-}
-static const char *tier_name(int kind, int t) {
-    static const char *f[] = {"主机 60 帧", "主机 30 帧", "掌机 30 帧"}, *m[] = {"主机", "掌机"};
-    return kind == S2A_QL_FPS ? f[t < 0 ? 0 : t > 2 ? 2 : t] : m[t < 0 ? 0 : t > 1 ? 1 : t];
-}
-static int g_kind, g_ready, g_pend_docked = -1;
-static void apply(int t, int boot) {
-    if (g_kind == S2A_QL_FPS) s2a_fps_hold(!s2a_ql_fps60(t));
-    int want = s2a_ql_docked(t), cur = s2a_console_mode(); if (cur < 0) { const char *d = getenv("S2A_DOCKED"); cur = d && !strcmp(d, "1"); }
-    if (want == cur) { g_pend_docked = -1; return; }
-    if (boot) return;   // 起局档位已在构造期设好；对不上（启动环境显式给了）就按启动环境，不改
-    if (s2a_widen_game()) { g_pend_docked = want;   // 宽屏第二层按起局档位装的表：局中切档补丁对不上，下次启动生效
-        LOG("档位梯子：%s 要切到%s，本款宽屏第二层按起局档位装表，下次启动生效", tier_name(g_kind, t), want ? "主机" : "掌机");
-        if (!s2a_unattended()) s2a_ios_ladder_note(want ? "画面档位已调高，下次启动游戏生效" : "已调到掌机档以保持流畅，下次启动游戏生效");
-        return; }
-    s2a_console_mode_set(want); g_pend_docked = -1;
-}
+// 横幅「再试 60 帧」按钮 / 局中重开 60 帧开关（runtime/src/fps.c s2a_fps_set_enabled）调；任意线程
+void s2a_ql_retry60(void) { atomic_store(&g_retry, 1); }
 // 每次上屏（qprompt_host.c s2a_qp_frame）调：game = 这一帧是局内游戏画面（s2a_qp_game）；dt 与上一帧间隔；game_itv 游戏自设交换间隔
 void s2a_ql_host_frame(uint64_t now, int game, uint64_t dt, int game_itv) {
-    if (!ladder_on()) return;
-    if (!g_ready) { g_ready = 1;
-        g_kind = s2a_fps_real_source() && s2a_fps_enabled() ? S2A_QL_FPS : S2A_QL_MODE;
-        int t = g_tier0 >= 0 && g_kind0 == g_kind ? g_tier0 : 0;
-        s2a_ql_setup(g_kind, t); apply(t, 1);
-        LOG("档位梯子：%s，起始档 %s（%s）", g_kind == S2A_QL_FPS ? "三档（主机60 → 主机30 → 掌机30，本款靠 60 帧补丁）" : "两档（主机 → 掌机，帧率归游戏）",
-            tier_name(g_kind, t), g_tier0 >= 0 && g_kind0 == g_kind ? "上次稳定档" : "首次，从最高档起");
+    if (!ladder_on() || g_idle) return;
+    if (!g_ready) { g_ready = 1; g_t_first = now;
+        if (!(s2a_fps_real_source() && s2a_fps_enabled())) { g_idle = 1; LOG("档位梯子：帧率归游戏（没有 60 帧补丁或 60 帧没开），没有可调的，不跑"); return; }
+        s2a_ql_setup(); apply(0, 1);
+        LOG("档位梯子：两档（60 帧 → 30 帧，本款靠 60 帧补丁；不改运行模式），每局从 60 帧起");
     }
-    int t = s2a_ql_frame(now, game, dt, s2a_gpu_busy_ms(), dm_thermal_now(), game_itv);
-    if (s2a_ql_stable_now()) { save(g_kind, s2a_ql_tier()); LOG("档位梯子：%s 稳住 2 分钟，记成本机本款的最后稳定档", tier_name(g_kind, s2a_ql_tier())); }
+    if (atomic_exchange(&g_retry, 0)) { s2a_ql_retry(now); apply(0, 1); LOG("档位梯子：玩家要再试 60 帧，放开 60 帧"); }
+    // #1949：失焦 / 睡眠时系统给游戏降速，那段帧率说明不了跑不跑得动：丢掉在攒的窗口，回前台后空等几秒再计时
+    if (!s2a_host_focused() || s2a_host_sleeping()) { s2a_ql_away(now); return; }
+    static unsigned rf; if (rf++ % 300 == 0) s2a_ql_set_refresh_hz(nvn_be_display_hz());   // #1857 慢帧按刷新拍取整（换屏 / 外接显示器时 300 帧内跟上）
+    double gpu = s2a_gpu_busy_ms();
+    if (gpu < 0 && !g_nogpu_said && now - g_t_first >= S2A_QL_NOGPU_SAY_NS) { g_nogpu_said = 1; LOG("档位梯子：这一局没有 GPU 读数，判不了是不是跑不动，不降档，照玩家选的 60 帧跑"); }
+    int t = s2a_ql_frame(now, game, dt, gpu, dm_thermal_now(), game_itv, s2a_frame_hitch_take());
     if (t < 0) return;
-    double fps, slow, gpu; int th; s2a_ql_last(&fps, &slow, &gpu, &th); int why = s2a_ql_why();
-    LOG("档位梯子：换到 %s（%s；上个窗口 %.1f 帧/秒、慢帧 %.1f%%、GPU 忙 %.0f%%、热状态 %d）", tier_name(g_kind, t),
-        why == S2A_QL_WHY_HOT ? "热状态危急，安全阀强降" : why == S2A_QL_WHY_FPS ? "局内帧率达不到本档目标" : "余量够、凉下来 2 分钟，升一档", fps, slow, gpu, th);
-    if (why != S2A_QL_WHY_UP) save(g_kind, t);   // 降档立刻记（上一档不稳）；升档等稳住 2 分钟再记
+    double fps, slow, gp; int th; s2a_ql_last(&fps, &slow, &gp, &th); int why = s2a_ql_why();
+    int hx = s2a_ql_last_hitch(); char hs[96] = "";
+    if (hx > 0) snprintf(hs, sizeof hs, "，不计首遇现编 / 首传贴图慢帧 %d", hx); else if (hx < 0) snprintf(hs, sizeof hs, "，首遇现编 / 首传贴图帧太多、照常算");
+    LOG("档位梯子：换到 %s（%s；上个窗口 %.1f 帧/秒、慢帧 %.1f%%%s、GPU 忙 %.0f%%、热状态 %d）%s", tier_name(t),
+        why == S2A_QL_WHY_FPS ? "局内帧率达不到本档目标" : "GPU 余量够 2 分钟，升一档", fps, slow, hs, gp, th,
+        s2a_ql_cpu_bound() ? "；GPU 没跑满，是 CPU 跟不上：本局不再按 GPU 余量升回 60 帧" : "");
     apply(t, 0);
 }
 int s2a_ql_host_on(void) { return ladder_on(); }

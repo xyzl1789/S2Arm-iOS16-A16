@@ -117,6 +117,10 @@ def main():
              "if (ns > 0) { ++dl.tv_nsec; if (dl.tv_nsec == 1000000000) { dl.tv_sec++; dl.tv_nsec = 0; } }\n"
              "        int rc = thread_condition_wait(t, &t->cv, ns > 0 ? &dl : NULL);",
              "deadline", "FAIL same operation preserves absolute deadline"),
+            ("sleep-deadline-restart", "int64_t left = (int64_t)(end - now_ns());",
+             "int64_t left = (int64_t)(end - now_ns());\n"
+             "        { static int restarted; if (left <= 0 && !restarted) { restarted = 1; end = now_ns() + (uint64_t)ns; left = ns; } }",
+             "sleep-expired", "FAIL expired deadline not restarted on resume"),
             ("sleep-no-pause-poll", "android_vm_barrier_poll(sleeper, sleep_wait_boundary);", "android_vm_barrier_poll(sleeper, NULL);",
              "sleep-vm-first", "FAIL target acknowledges pause within original 2s"),
             ("lost-result", "thread->vm_wait_safe=0;\n    atomic_store(&thread->paused_ack,0);",

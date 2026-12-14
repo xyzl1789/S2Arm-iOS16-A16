@@ -25,6 +25,8 @@
 #      反证：原样 main0 + 不带偏置的采样器（改写前本机不吃采样器偏置时）对不上手算
 #   ③' 比较采样 LOD 偏置 GPU 对拍（t_red_run.m --cmp，缺口族 31）：同 ③，贴图换 Depth32Float（第 L 级深度 0.1 + 0.25 L）、采样器比较 LESS，每项 = 参考值 0.2 / 0.45 / 0.7 三次比较之和
 #      （= 所采级号，mip 线性 → 实际 LOD），期望手算同 ③
+#   ④ #529 定点深度比较（t_red_run.m --dc）：比较采样参考值改写成 (s2a_lb[192 + id] != 0.0 ? saturate(r) : (r))；GPU 上深度 1.0、LessEqual、参考值 1.1 / 0.5：
+#      表标志 0 → 0 / 1、标志 1 → 1 / 1；反证：原样 main0 → 0 / 1（Metal 的 Depth32Float 不替定点格式限制参考值）
 # 用法：python3 graphics/nvn/tests/t_red.py（末行「t_red：N 项，失败 F」）；--emit / --emit-fs <主体> <归约变体>：给 t_nvn_red.m 写端到端核
 import glob, os, re, subprocess, sys, tempfile
 
@@ -41,7 +43,7 @@ class R:   # 被测：C# S2A.Dsh（dsh_cmp --fn）。本测要的形态常量在
     helper_samples = staticmethod(lambda s: _call('helper_samples', s))
     RED_BEGIN = '// s2a:samp-emu 4 (S2A.Dsh FsRd)\n'
     RED_PARAM = ', constant S2ASe* s2a_red [[buffer(26)]]'   # 模拟表参数：宿主 nvn_mtl.m RED_SLOT = 26（下面核）
-    RED_CALL = re.compile(r'spvDescriptorSet0\.(\w+)\.(sample|sample_compare)\(')   # fs_lb 改的两种采样
+    RED_CALL = re.compile(r'(?:spvDepthCast\(spvDescriptorSet0\.(\w+)\)|spvDescriptorSet0\.(\w+))\.(sample|sample_compare)\(')   # fs_lb 改的两种采样；深度贴图按 texture2d 声明时外面包 spvDepthCast(…)（#529 营地阴影）
     RED_ENTRY = re.compile(r'^((?:\[\[[^\]]*\]\]\s*)*)(fragment|kernel) (\S+) main0\((.*)\)\n\{\n', re.M)
     RED_HELP = ''   # 见下面 FS 之后
     @staticmethod
@@ -67,6 +69,16 @@ E2E_FS = ('#include <metal_stdlib>\nusing namespace metal;\n\n'
           '    main0_out out = {};\n'
           '    out.m_0 = float4(spvDescriptorSet0.cp_t_tcb_8.sample(spvDescriptorSet0.cp_t_tcb_8Smplr, float2(0.34375, 0.6875), level(0.0)).x);\n'
           '    return out;\n}\n')
+# --emit-se <计算> <片元> <计算正控>（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：同 --emit / --emit-fs 的主体再经 fs_se（main0 自带模拟、由函数常量 S2A_SE 开关，宿主特化 = 变体）；
+#   正控 = 计算那份把唯一一处采样点的开关换成常量 false（采样点不走模拟），宿主照样特化，读数必须对不上归约期望（t_nvn_red 核它红）
+if sys.argv[1:2] == ['--emit-se']:
+    cs = _call('fs_se', R.fs_lb(E2E)); fs = _call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS)))
+    for t in (cs, fs):
+        if 'constant bool S2A_SE [[function_constant(105)]];' not in t or 's2a_bsg(S2A_SE_ON, ' not in t or 's2a_red [[buffer(26)]]' not in t: sys.exit('✗ fs_se 没改写端到端核')
+    if cs.count('s2a_bsg(S2A_SE_ON, ') != 1 or cs.count('(S2A_SE_ON && ') != 1: sys.exit('✗ 计算核应恰好一处采样点（一个 s2a_bsg、一个归约判）')
+    bad = cs.replace('s2a_bsg(S2A_SE_ON, ', 's2a_bsg(false, ').replace('(S2A_SE_ON && ', '(false && ')
+    for f, t in zip(sys.argv[2:5], (cs, fs, bad)): open(f, 'w').write(t)
+    sys.exit(0)
 if sys.argv[1:2] in (['--emit'], ['--emit-fs']):
     lb = R.fs_lb(E2E if sys.argv[1] == '--emit' else E2E_FS)
     # 片元照出包的样子再加 Alpha 测试 / 多重采样关的函数常量声明（Dsh.cs FsAlphaMs，族 34 / 37）：变体由同一份翻译改写，带着同样的声明，宿主取它的入口必须先特化
@@ -97,6 +109,8 @@ def unlb_arg(a):   # fs_lb 改过的一个采样参数 → 原样；None = 这�
     if m: return f'{m.group(1)}({m.group(2)})'
     m = re.fullmatch(rf'(gradient2d|gradient3d|gradientcube)\(\((.*)\) \* precise::exp2\({LBR}\), \((.*)\) \* precise::exp2\({LBR}\)\)', a, re.S)
     if m and R.balanced(m.group(2)) and R.balanced(m.group(3)): return f'{m.group(1)}({m.group(2)}, {m.group(3)})'
+    m = re.fullmatch(rf'\({LBR} != 0\.0 \? saturate\((.*)\) : \((.*)\)\)', a, re.S)   # #529 比较采样的参考值：按表后半段 saturate
+    if m and m.group(1) == m.group(2) and R.balanced(m.group(1)): return m.group(1)
     return a
 def strip_lb(t):
     """fs_lb 输出 → 输入：去掉 s2a_lb 成员行；每处带 s2a_lb 的采样逐个参数还原（从后往前）"""
@@ -109,7 +123,7 @@ def strip_lb(t):
             i += 1
         if 's2a_lb[' not in t[st:i]: continue
         na = [x for x in (unlb_arg(a) for a in args) if x is not None]
-        t = t[:st] + f'spvDescriptorSet0.{m.group(1)}.{m.group(2)}({", ".join(na)})' + t[i:]
+        t = t[:st] + m.group(0) + ', '.join(na) + ')' + t[i:]   # 调用头原样（含 spvDepthCast 包法）
     return t
 def top_args(t, a):   # t[a] == '(' → (该括号组顶层逗号分开的参数, 配对 ')' 之后的下标)
     b = grp(t, a); args = []; d = 0; c0 = a + 1
@@ -317,6 +331,7 @@ ck(strip_lb(bcs) == BCS and strip_lb(bfs) == BFS, '③ 守卫：两支按形态�
 # ③' 比较采样（缺口族 31）：同 ③ 的 16 项，每项 = 参考值 0.2 / 0.45 / 0.7 三次 sample_compare 之和；LOD 参数在参考值之后（数组：层号、参考值之后）
 CHEAD = BHEAD.replace('texture2d<float> t8', 'depth2d<float> t8').replace('texture2d_array<float> tA', 'depth2d_array<float> tA').replace('texturecube<float> tC', 'depthcube<float> tC')
 def SMC(t, a, ref, post=''): return f'spvDescriptorSet0.{t}.sample_compare(spvDescriptorSet0.{t}Smplr, {a}, {ref}' + (f', {post}' if post else '') + ')'
+def RC(ref, i): return f'(spvDescriptorSet0.s2a_lb[{192 + i}] != 0.0 ? saturate({ref}) : ({ref}))'   # #529：fs_lb 改过的参考值（表后半段 = 192 + 采样器成员 id，手写）
 def C3(t, a, post=''): return '(' + ' + '.join(SMC(t, a, r, post) for r in ('0.2', '0.45', '0.7')) + ')'
 GR = 'gradient2d(float2(0.25, 0.0), float2(0.0, 0.25))'
 CCS = (CHEAD + '    device float4* cs_s0 [[id(6)]];\n};\n\nkernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n    float2 _9 = float2(0.3, 0.6);\n'
@@ -329,15 +344,29 @@ CFS = (CHEAD + '};\n\nstruct main0_out\n{\n    float4 m_0 [[color(0)]];\n    flo
        f'    out.m_1 = float4({C3("t8", "_9", "int2(1, 0)")}, {C3("tA", "_9, uint(rint(1.0))")}, {C3("tA", "_9, uint(rint(1.0))", "bias(0.5)")}, {C3("t8", "_9", "min_lod_clamp(0.0)")});\n'
        '    return out;\n}\n')
 ccs, cfs = R.fs_lb(CCS), R.fs_lb(CFS)
-for nm, t, want in (('计算比较隐式 → 参考值后插 level(b)', ccs, SMC('t8', '_9', '0.45', f'level({L1})')), ('计算比较 level(1) → level((1.0) + b)', ccs, SMC('t8', '_9', '0.7', f'level((1.0) + {L1})')),
-                    ('计算比较 gradient → 导数 × precise::exp2(b)', ccs, SMC('t8', '_9', '0.2', f'gradient2d((float2(0.25, 0.0)) * precise::exp2({L1}), (float2(0.0, 0.25)) * precise::exp2({L1}))')),
-                    ('计算比较只带 min_lod_clamp(m) → level(max(b, m))', ccs, SMC('t8', '_9', '0.2', f'level(max({L1}, 0.0))')),
-                    ('计算比较数组隐式 → 层号、参考值后插 level(b)', ccs, SMC('tA', '_9, uint(rint(1.0))', '0.2', f'level({L3})')),
-                    ('片元比较隐式 → 参考值后插 bias(b)', cfs, SMC('t8', '_9', '0.2', f'bias({L1})')), ('片元比较 bias(0.5) → bias((0.5) + b)', cfs, SMC('t8', '_9', '0.45', f'bias((0.5) + {L1})')),
-                    ('片元比较带偏移 → 偏移前插 bias(b)', cfs, SMC('t8', '_9', '0.7', f'bias({L1}), int2(1, 0)')), ('片元比较参数块加 s2a_lb [[id(6)]]', cfs, 'constant float* s2a_lb [[id(6)]];')):
+for nm, t, want in (('计算比较隐式 → 参考值后插 level(b)', ccs, SMC('t8', '_9', RC('0.45', 1), f'level({L1})')), ('计算比较 level(1) → level((1.0) + b)', ccs, SMC('t8', '_9', RC('0.7', 1), f'level((1.0) + {L1})')),
+                    ('计算比较 gradient → 导数 × precise::exp2(b)', ccs, SMC('t8', '_9', RC('0.2', 1), f'gradient2d((float2(0.25, 0.0)) * precise::exp2({L1}), (float2(0.0, 0.25)) * precise::exp2({L1}))')),
+                    ('计算比较只带 min_lod_clamp(m) → level(max(b, m))', ccs, SMC('t8', '_9', RC('0.2', 1), f'level(max({L1}, 0.0))')),
+                    ('计算比较数组隐式 → 层号、参考值后插 level(b)', ccs, SMC('tA', '_9, uint(rint(1.0))', RC('0.2', 3), f'level({L3})')),
+                    ('片元比较隐式 → 参考值后插 bias(b)', cfs, SMC('t8', '_9', RC('0.2', 1), f'bias({L1})')), ('片元比较 bias(0.5) → bias((0.5) + b)', cfs, SMC('t8', '_9', RC('0.45', 1), f'bias((0.5) + {L1})')),
+                    ('片元比较带偏移 → 偏移前插 bias(b)', cfs, SMC('t8', '_9', RC('0.7', 1), f'bias({L1}), int2(1, 0)')), ('片元比较参数块加 s2a_lb [[id(6)]]', cfs, 'constant float* s2a_lb [[id(6)]];')):
     ck(want in t, f"③' 改写：{nm}")
 ck(strip_lb(ccs) == CCS and strip_lb(cfs) == CFS, "③' 守卫：两支按形态还原 = 原样逐字节")
 ck(R.fs_rd(cfs) == cfs, "③' fs_rd：只有比较采样 → 不出变体（比较采样不进边界色混合：比较对边界深度不是线性）")
+# ④ #529 定点深度比较：比较采样的参考值按表后半段 s2a_lb[192 + 采样器成员 id] saturate（宿主按客体格式写：D16 / D24 / D24S8 写 1、D32F 写 0）。
+#   计算核：深度全 1.0 的 depth2d、LessEqual 采样器，参考值 1.1 与 0.5 各比一次（显式 level(0.0)）；期望见 t_red_run.m dc_run（标志 0 → 0 / 1，标志 1 → 1 / 1，原样 → 0 / 1）
+DCS = (CHEAD + '    device float4* cs_s0 [[id(6)]];\n};\n\nkernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+       f'    spvDescriptorSet0.cs_s0[0] = float4({SMC("t8", "float2(0.5)", "1.1", "level(0.0)")}, {SMC("t8", "float2(0.5)", "0.5", "level(0.0)")}, 0.0, 0.0);\n}}\n')
+dcs = R.fs_lb(DCS)
+ck(SMC('t8', 'float2(0.5)', RC('1.1', 1), f'level((0.0) + {L1})') in dcs, '④ 改写：比较采样参考值 → (s2a_lb[192 + 1] != 0.0 ? saturate(r) : (r))')
+ck(strip_lb(dcs) == DCS, '④ 守卫：按形态还原 = 原样逐字节')
+# ④' 同一核、深度贴图按 texture2d 声明、比较采样外包 spvDepthCast(…)（SPIRV-Cross 的另一种形态；#529 营地阴影就是这种，第一次修复只认直接调用）：
+#   改写后参考值同样按表后半段 saturate、偏置同样加，包法原样留着；守卫还原 = 原样逐字节
+DCW = DCS.replace('spvDescriptorSet0.t8.sample_compare(', 'spvDepthCast(spvDescriptorSet0.t8).sample_compare(')
+dcw = R.fs_lb(DCW)
+ck(DCW != DCS and SMC('t8', 'float2(0.5)', RC('1.1', 1), f'level((0.0) + {L1})').replace('spvDescriptorSet0.t8.sample_compare(', 'spvDepthCast(spvDescriptorSet0.t8).sample_compare(') in dcw,
+   "④' 改写：spvDepthCast 包法的比较采样参考值 → (s2a_lb[192 + 1] != 0.0 ? saturate(r) : (r))，偏置 level((0.0) + b)，包法照留")
+ck(strip_lb(dcw) == DCW, "④' 守卫：按形态还原 = 原样逐字节")
 with tempfile.TemporaryDirectory() as tmp:
     exe = os.path.join(tmp, 't_red_run')
     r = subprocess.run(['xcrun', 'clang', '-O1', '-fobjc-arc', '-Wall', '-I', os.path.join(ROOT, 'graphics/nvn/gfx/nvn'), '-o', exe, os.path.join(HERE, 't_red_run.m'),
@@ -363,5 +392,29 @@ with tempfile.TemporaryDirectory() as tmp:
         lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
         for l in lines: ck(l.startswith('✓'), l[2:])
         if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'比较偏置执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
+        fd = [os.path.join(tmp, f) for f in ('dc.metal', 'dc_lb.metal')]
+        for p, t in zip(fd, (DCS, dcs)): open(p, 'w').write(t)
+        r = subprocess.run([exe, '--dc', *fd], capture_output=True, text=True, timeout=150)
+        lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
+        for l in lines: ck(l.startswith('✓'), l[2:])
+        if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'定点深度比较执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
+# S（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：两支（计算、片元）经 fs_se 后按出包成批合编（生产 Unity.Src，dsh_batch --unity src）拼一批 + 单键批：
+#   S2A_SE 声明行、辅助块（起止标记夹住）各只一次且在所有键命名空间之前（全局：宿主按编号认常量、批里只编一次声明头）；整批 xcrun metal -c 编得过
+sys.path.insert(0, TOOLS); import dsh_batch   # noqa: E402
+SE_DECL = 'constant bool S2A_SE [[function_constant(105)]];'; SE_HB = '// s2a:samp-emu-help 4 begin (S2A.Dsh FsSe)'
+se_cs = _call('fs_se', R.fs_lb(E2E)); se_fs = _call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS)))
+ck(all(t.count(SE_DECL) == 1 and t.count(SE_HB) == 1 for t in (se_cs, se_fs)), 'S fs_se：计算 / 片元各一行 S2A_SE 声明、一个辅助块')
+with tempfile.TemporaryDirectory(prefix='t_red_se_') as td:
+    for nm, items in (('两键批', [('aaaaaaaaaaaaaaaa', se_cs), ('bbbbbbbbbbbbbbbb', se_fs)]), ('单键批', [('cccccccccccccccc', se_fs)])):
+        args = []
+        for i, (k, txt) in enumerate(items):
+            f = os.path.join(td, f'{nm}{i}.metal'); open(f, 'w').write(txt); args += [k, f]
+        o = os.path.join(td, f'{nm}.metal'); r = subprocess.run([*dsh_batch.get()[0], '--unity', 'src', o, *args], capture_output=True, text=True)
+        if r.returncode: ck(False, f'S {nm}：dsh_batch --unity src 报错 {(r.stdout + r.stderr).strip()[-300:]}'); continue
+        u = open(o).read(); ns = u.index('namespace n')
+        ck(u.count(SE_DECL) == 1 and u.index(SE_DECL) < ns and u.count(SE_HB) == 1 and u.index(SE_HB) < ns and u.count('kernel void s2a_se_fold()') == 1,
+           f'S {nm}：S2A_SE 声明 {u.count(SE_DECL)} 行、辅助块 {u.count(SE_HB)} 个、折行标记核 {u.count("kernel void s2a_se_fold()")} 个（期望各 1，都在命名空间之前）')
+        r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', o, '-o', os.path.join(td, f'{nm}.air')], capture_output=True, text=True)
+        ck(r.returncode == 0, f'S {nm}：整批 xcrun -sdk macosx metal -c 编过' + ('' if r.returncode == 0 else f'：{r.stderr.strip()[:400]}'))
 print(f't_red：{n} 项，失败 {bad}（GPU 每项 {len(pts)} 个位置）')
 sys.exit(1 if bad else 0)

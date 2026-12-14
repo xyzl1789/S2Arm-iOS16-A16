@@ -4,7 +4,7 @@
 // 首遇现建读数（graphics/nvn/fe_stat.h，10-29 删直连链接版后）：
 //   纯计算按手算值核两行固定格式（MARK 前 / 后、转后台前 / 中 / 后各一笔，耗时取整到 0.1 ms 不碰 .x5）；
 //   真路径：MARK 前建的两条不进 MARK 口径（0 条），宿主 s2a_ap_log 打「S2A 标记 MARK」后再建一对 → MARK 口径 1 条，与建管线计数增量相同
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 void s2a_ap_log(const char *fmt, ...);   // runtime/src/ap_host.c（本单测链宿主对象）
 
 static unsigned failures, checks;
@@ -32,6 +32,9 @@ static int p_rows(const char *path) {
 
 int main(void) {
     @autoreleasepool {
+        // 等管线不限时：卡死阀（DM_NVN_PSO_UNSAFE_WAIT_MS）是墙钟，负载高时现编一条 Metal 管线可能拖很久（11-21 门禁负载 70 / 18 核曾因当时的 100 ms 每帧预算假红）。
+        //   本测核的是配对核对与计数口径，与编译快慢无关
+        setenv("DM_NVN_PSO_UNSAFE_WAIT_MS", "0", 1);
         char user[] = "/tmp/t_pairguard_XXXXXX"; int fd = mkstemp(user); REQUIRE(fd >= 0); close(fd); setenv("DM_PSO_USER", user, 1);
         char map[] = "/tmp/t_pairguard_map_XXXXXX"; fd = mkstemp(map); REQUIRE(fd >= 0); close(fd); setenv("DM_NVN_SHMAP", map, 1);
         mtl_init();

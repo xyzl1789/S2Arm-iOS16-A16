@@ -216,7 +216,7 @@ public final class PlayerKeysTest {
         ByteArrayInputStream slow = new ByteArrayInputStream(bytes(NEXT)) {
             public synchronized int read(byte[] b, int off, int len) {
                 reading.countDown();
-                try { if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException(); }
+                try { if (!release.await(60, TimeUnit.SECONDS)) throw new IllegalStateException(); }   // hang guard only
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(); }
                 return super.read(b, off, len);
             }
@@ -229,10 +229,10 @@ public final class PlayerKeysTest {
             catch (Throwable e) { error.set(e); }
         });
         first.start();
-        check(reading.await(5, TimeUnit.SECONDS), "first reader started");
+        check(reading.await(60, TimeUnit.SECONDS), "first reader started");   // waits below are 60 s hang guards, not timing checks
         second.start();
         release.countDown();
-        first.join(5000); second.join(5000);
+        first.join(60_000); second.join(60_000);
         check(!first.isAlive() && !second.isAlive() && error.get() == null, "serialized imports complete");
         unchanged(directory, original, "serialized second value complete");
     }

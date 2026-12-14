@@ -175,7 +175,7 @@ class ContractTests(unittest.TestCase):
             validate("event", after)
             self.assertEqual(set(before) - set(after), set())
             for key in before:
-                if key not in ("timestamp", "elapsed", "result"):
+                if key not in ("timestamp", "elapsed", "advancedAt", "result"):   # advancedAt：上次前进的墙钟时刻，同 timestamp 每次跑不同
                     self.assertEqual(before[key], after[key], key)
         for key, value in old[-1]["result"].items():
             self.assertEqual(value, new[-1]["result"][key])
@@ -183,7 +183,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(new[2]["stageId"], "direct")
         self.assertEqual(new[-1]["code"], "job.succeeded")
         validate("artifact", new[-1]["result"]["artifactManifest"])
-        persisted = Path(self.request["privateRoot"]) / "jobs/contract-test.events.jsonl"
+        persisted = Path(self.request["privateRoot"]) / "logs/jobs/contract-test.events.jsonl"   # 库没建好：任务记录退回 <私有目录>/logs/jobs
         # Both runs use the same fixture ID: only the new run has contract fields.
         for event in [json.loads(line) for line in persisted.read_text().splitlines()][len(old):]:
             validate("event", event)
@@ -420,7 +420,7 @@ class ContractTests(unittest.TestCase):
                                  text=True, capture_output=True, timeout=20)
             self.assertEqual(run.returncode, expected, run.stderr)
 
-    def test_entry_rejects_bad_contract_and_insecure_request_file(self):
+    def test_entry_rejects_bad_contract_but_accepts_default_permission_request(self):
         path = self.root / "request.json"
         atomic(path, self.request | {"contract": "invalid-secret-contract"})
         command = [sys.executable, "-I", "-B", str(ROOT / "pack/jobs/target_main.py"), "--request", str(path)]
@@ -429,10 +429,10 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("invalid-secret-contract", run.stderr)
         self.assertFalse(Path(self.request["privateRoot"]).exists())
         atomic(path, self.request)
-        path.chmod(0o644)
+        path.chmod(0o644)   # 11-16 不再自设权限：系统缺省权限（0644）的请求照常收、照常出事件（原先按「不是 0600」拒收、stdout 为空）
         run = subprocess.run(command, text=True, capture_output=True, timeout=20)
-        self.assertNotEqual(run.returncode, 0)
-        self.assertEqual(run.stdout, "")
+        self.assertTrue(run.stdout.strip(), run.stderr)
+        self.assertEqual(json.loads(run.stdout.splitlines()[0])["jobId"], self.request["taskId"])
 
 
 if __name__ == "__main__":

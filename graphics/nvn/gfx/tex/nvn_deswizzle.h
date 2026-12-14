@@ -21,4 +21,7 @@ extern int nvn_gob_switch2;
 
 int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
                        uint32_t *row_bytes, uint32_t *rows, uint32_t *slices,
-                       uint64_t *base, unsigned *tileH, unsigned *tileD, uint32_t *bpb);
+                       uint64_t *base, unsigned *tileH, unsigned *tileD, uint32_t *bpb);// 同步自 S2Harmony：块线性单切片只解一个矩形（局部重传）
+int nvn_deswizzle_rect(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, uint32_t x_bytes, uint32_t y_rows, uint32_t w_bytes, uint32_t h_rows,
+                       void *dst_linear, size_t dst_pitch);
+

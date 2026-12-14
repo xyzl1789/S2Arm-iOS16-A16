@@ -39,7 +39,7 @@ def _fake_ndk_clang(ndk):
     tag = 'darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64'
     bindir = ndk / 'toolchains/llvm/prebuilt' / tag / 'bin'
     bindir.mkdir(parents=True, exist_ok=True)
-    clang = bindir / 'aarch64-linux-android29-clang'
+    clang = bindir / 'aarch64-linux-android34-clang'
     clang.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo fixture-clang; exit 0; fi\n'
                      'prev=; for a in "$@"; do [ "$prev" = -o ] && : > "$a"; prev=$a; done\nexit 0\n')
     clang.chmod(0o755)
@@ -60,10 +60,10 @@ class BuildTest(unittest.TestCase):
             shutil.copytree(ANDROID / 'codecs', codecs, ignore=shutil.ignore_patterns('tests', '__pycache__'))
             _copy_toolchain(repo)
             local = root / 'local'; local.mkdir()
-            for name in ('opus', 'vpx'):
+            for name in ('opus', 'vpx', 'dav1d'):
                 data = (name + ' fixture').encode()
                 sha = hashlib.sha256(data).hexdigest()
-                filename = 'opus-1.2.tar.gz' if name == 'opus' else 'libvpx-1.2.tar.gz'
+                filename = {'opus': 'opus-1.2.tar.gz', 'vpx': 'libvpx-1.2.tar.gz', 'dav1d': 'dav1d-1.2.tar.xz'}[name]
                 (local / filename).write_bytes(data)
                 service = repo / 'services' / name; service.mkdir(parents=True)
                 (service / 'build.sh').write_text('VER=1.2; SHA=' + sha + '\n')
@@ -82,7 +82,7 @@ class BuildTest(unittest.TestCase):
             bindir = ndk / ('toolchains/llvm/prebuilt/' + ('darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64') + '/bin')
             bindir.mkdir(parents=True)
             tools = {
-                'aarch64-linux-android29-clang': '#!/bin/sh\nif [ "$1" = --version ]; then echo fixture-clang; exit; fi\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then shift; : > "$1"; exit; fi; shift; done\n',
+                'aarch64-linux-android34-clang': '#!/bin/sh\nif [ "$1" = --version ]; then echo fixture-clang; exit; fi\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then shift; : > "$1"; exit; fi; shift; done\n',
                 'llvm-ar': '#!/bin/sh\n: > "$2"\n',
                 'llvm-ranlib': '#!/bin/sh\nexit 0\n',
             }
@@ -108,6 +108,7 @@ class BuildTest(unittest.TestCase):
                         result = subprocess.run(['bash', str(build), *args], env=env, capture_output=True, text=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(len(list((expected / 'codecs/sources').glob('*.tar.gz'))), 3)
+                    self.assertEqual(len(list((expected / 'codecs/sources').glob('*.tar.xz'))), 1)   # dav1d 按上游 xz 存
                     result = subprocess.run(['bash', str(build), '--avc-only'], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     built = Path(result.stdout.strip())
@@ -256,20 +257,20 @@ class BuildTest(unittest.TestCase):
             root=Path(temporary); repo=root/'repo';codecs=repo/'android/codecs'
             shutil.copytree(ANDROID/'codecs',codecs,ignore=shutil.ignore_patterns('tests','__pycache__'))
             _copy_toolchain(repo)
-            for name in ('opus','vpx'):
+            for name in ('opus','vpx','dav1d'):
                 dest=repo/'services'/name;dest.mkdir(parents=True)
                 shutil.copy2(ANDROID.parents[0]/'services'/name/'build.sh',dest/'build.sh')
             sdk=root/'sdk';ndk=sdk/'ndk/29.0.14206865';ndk.mkdir(parents=True)
             (ndk/'source.properties').write_text('Pkg.Revision = 29.0.14206865\n')
             tag='darwin-x86_64' if os.uname().sysname=='Darwin' else 'linux-x86_64'
-            compiler=ndk/'toolchains/llvm/prebuilt'/tag/'bin/aarch64-linux-android29-clang';compiler.parent.mkdir(parents=True)
+            compiler=ndk/'toolchains/llvm/prebuilt'/tag/'bin/aarch64-linux-android34-clang';compiler.parent.mkdir(parents=True)
             compiler.write_text('#!/bin/sh\necho clang-fixture-version\n');compiler.chmod(0o755)
             cmake=root/'cmake';cmake.write_text('#!/bin/sh\necho cmake-version-fixture\n');cmake.chmod(0o755)
             env=dict(os.environ,ANDROID_HOME=str(sdk),S2A_BUILD_CACHE=str(root/'cache'),CMAKE=str(cmake))
             def keys():
                 result=subprocess.run(['bash',str(codecs/'build.sh'),'--cache-keys'],env=env,capture_output=True,text=True,check=True)
                 return dict(line.split() for line in result.stdout.splitlines())
-            before=keys();self.assertEqual(set(before),{'opus','vpx','avc'})
+            before=keys();self.assertEqual(set(before),{'opus','vpx','dav1d','avc'})
             # libavc's recipe includes the shared helper layer (cache.sh/build.sh):
             # helper semantics can change flags/toolchain handling, so AVC must be
             # invalidated while Opus/VPX keep their own independent keys.
@@ -281,6 +282,9 @@ class BuildTest(unittest.TestCase):
             after=keys();self.assertEqual(after['opus'],before['opus']);self.assertEqual(after['vpx'],before['vpx']);self.assertNotEqual(after['avc'],shared['avc'])
             with (codecs/'opus-build.sh').open('a') as f:f.write('\n# opus recipe change\n')
             last=keys();self.assertNotEqual(last['opus'],after['opus']);self.assertEqual(last['vpx'],after['vpx']);self.assertEqual(last['avc'],after['avc'])
+            self.assertEqual(last['dav1d'],before['dav1d'])   # 共用层（build.sh / cache.sh）与别的配方改动都不动 dav1d 的键
+            with (codecs/'dav1d-build.sh').open('a') as f:f.write('\n# dav1d recipe change\n')
+            av1=keys();self.assertNotEqual(av1['dav1d'],last['dav1d']);self.assertEqual({k:av1[k] for k in ('opus','vpx','avc')},{k:last[k] for k in ('opus','vpx','avc')})
 
     def test_opus_recipe_maps_build_directory_out_of_embedded_paths(self):
         # __FILE__ 会把随机 mktemp 目录写进 .a，两路/重跑因此字节不同；CFLAGS 必须把它映射成定值。

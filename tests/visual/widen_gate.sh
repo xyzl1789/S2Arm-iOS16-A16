@@ -18,7 +18,8 @@
 # 按款挑（tools/gate.sh 派 gate-host 时由 tests/visual/gate.sh 的子项键 widen/<款> 给）：WIDEN_GATE_SKIP="<款…>" 这几款不跑（别处另跑）、WIDEN_GATE_ONLY="<款…>" 只跑这几款；
 #   款名不在判据表里 = 红；末行写明另跑 / 只跑了哪几款。
 # 缓存 ${S2A_WIDEN_GATE_CACHE:-~/.s2arm/run/s2arm/cache/widen_gate}（都只省时间、不影响出图）：
-#   （录像解压不再缓存：10-24 盘紧，九款 + 正例 16 份解压后 12 GB 常驻，解压只要约 6 秒——改解到本次临时目录 $T/rec，退出即删）；
+#   rec/<录像名>.<压缩包内容哈希前 16 位>.rec 解压后的录像，按内容常驻复用（11-18：每次解到本次临时目录，16 份约 12 GB 落在系统临时目录、跑完才删，并行时把门禁主机内置盘挤到 3 GB；
+#   常驻每款只留当前版本一份，旧哈希的删）；缓存所在盘余量 < WIDEN_REC_MIN_FREE_GB（缺省 30）时退回旧做法——解到本次临时目录、退出即删（10-24 盘紧时的口径）；
 #   spv/ 回放见过的 SPIR-V（SW_GAL_SPV_DUMP 累积）→ lib/<键>/ 离线着色器库（graphics/metal/tools/gal_offline.py，与运行时现编同一份翻译代码；
 #   键 = tests/visual/widen_lib_key.sh：只认翻译代码 + 打包脚本，渲染器里翻译用不到的代码改了不换库）。原因：运行时现编在低优先级线程上，本机负载 60–80 时动森到第 30 帧 167 秒、
 #   带离线库 7 秒、出图逐字节相同（10-21 实测）。回放里有现编（库里没有的新 SPIR-V，如包装层改了着色器）就在判完后重建库，下次就快。
@@ -34,7 +35,29 @@ die() { echo "🔴 $1"; echo "宽屏门禁：期望 九款中间区 / 出图参�
 for k in ${WIDEN_GATE_SKIP:-} ${WIDEN_GATE_ONLY:-}; do cut -f1 "$TAB" | grep -qxF "$k" || die "按款挑的 $k 不在判据表 $TAB 里"; done
 [ -f "$RECS/list.tsv" ] || die "金样录像清单缺：$RECS/list.tsv"
 command -v zstd > /dev/null || die "没有 zstd（brew install zstd），录像解不了"
-mkdir -p "$T/rec" "$C/sh" || die "缓存目录建不了：$C"
+mkdir -p "$T/rec" "$C/sh" "$C/rec" || die "缓存目录建不了：$C"
+RECC=$C/rec; free_gb=$(df -Pk "$RECC" 2> /dev/null | awk 'NR == 2 { print int($4 / 1048576) }')
+[ "${free_gb:-0}" -ge "${WIDEN_REC_MIN_FREE_GB:-30}" ] || { echo "⚪ 录像缓存所在盘只剩 ${free_gb:-?} GB（< ${WIDEN_REC_MIN_FREE_GB:-30}）：本次解到临时目录、退出即删"; RECC=; }
+# rec_get <名> <压缩包>：让 $T/rec/<名>.rec 就位。有 RECC：按压缩包内容常驻（同内容直接用，别的树刚解完的也算——mv 原子到位；
+#   同一录像的旧版本删），本次临时目录里放硬链接（跨卷复制）；没有 RECC：解到本次临时目录。解压失败返回 1
+rec_get() {
+  local k=$1 z=$2 zh base cf old
+  [ -e "$T/rec/$k.rec" ] && return 0
+  if [ -n "$RECC" ]; then
+    zh=$(shasum -a 256 "$z" | cut -c1-16); base=${z#"$RECS"/}; base=${base%.zst}; base=${base//\//_}; cf=$RECC/$base.$zh.rec   # 基名 = 录像库里的相对路径（多款都叫 <款>/gal.rec.zst，只取文件名会互相当成旧版本删掉）
+    if [ ! -f "$cf" ]; then
+      zstd -q -d -f "$z" -o "$cf.tmp.$$" && mv "$cf.tmp.$$" "$cf" || { rm -f "$cf.tmp.$$"; return 1; }
+      for old in "$RECC/$base".????????????????.rec; do [ "$old" = "$cf" ] || rm -f "$old"; done
+    fi
+    # 复用也刷新时间（12-11）：维护方清理按「2 小时没改过」删 rec/ 下的缓存，复用不刷新时一份早解好、一直在用的录像会在本局建好软链后被删，
+    #   回放一开就 FileNotFoundException（一台 Mac 门禁机 d3 那次）；刷新后「2 小时没改过」= 2 小时没人用
+    touch "$cf" 2> /dev/null
+    # 放硬链接不放软链（12-11）：缓存条目被清理删了，本局手里这份照样在（同一份数据多一个名字），用完随 $T 回收；跨卷硬链不了就复制
+    ln "$cf" "$T/rec/$k.rec" 2> /dev/null || cp "$cf" "$T/rec/$k.rec" || return 1
+  else
+    zstd -q -d -f "$z" -o "$T/rec/$k.rec.tmp.$$" && mv "$T/rec/$k.rec.tmp.$$" "$T/rec/$k.rec" || { rm -f "$T/rec/$k.rec.tmp.$$"; return 1; }
+  fi
+}
 
 # 量具正对照（判据会绿着失效）：合成一对图，正好居中 → 差异 0；错 1 列 → 差异 > 0
 python3 - "$T/pc" <<'EOF' || die "量具正对照没过（widen_mid.py 坏了）"
@@ -57,7 +80,7 @@ else
   PLAY=$T/play
   make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" -j8 > "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libnxgal 编译失败"; }
   make -C graphics/dsx OUT="$T/dsx" "$T/dsx/libdsx.dylib" >> "$T/make.log" 2>&1 || { tail -5 "$T/make.log"; die "libdsx 编译失败"; }   # 回放器参照端循环上限 DllImport("dsx")
-  timeout 400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$PLAY/" tests/visual/galplay > "$T/build.log" 2>&1 || { grep -E ' error ' "$T/build.log" | sort -u | head -5; die "galplay 编译失败"; }
+  env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$PLAY/" tests/visual/galplay > "$T/build.log" 2>&1 || { grep -E ' error ' "$T/build.log" | sort -u | head -5; die "galplay 编译失败"; }
   cp "$T/gal/libnxgal.dylib" "$T/dsx/libdsx.dylib" "$PLAY/"
 fi
 [ -x "$PLAY/galplay" ] && [ -f "$PLAY/libnxgal.dylib" ] || die "回放器没编出来：$PLAY/galplay / libnxgal.dylib"
@@ -97,9 +120,7 @@ while IFS=$'\t' read -r g mode fr nn ns kn ks xc rok odk recc sc note; do
   if [ "${recc:--}" = - ]; then rec=$(awk -F'\t' -v g="$g" '$1 == g { print $2 }' "$RECS/list.tsv"); else rec=$recc; fi
   [ -n "$rec" ] && [ -f "$RECS/$rec" ] || { red=1; echo "🔴 ${g}：金样录像缺（${rec:-list.tsv 里没有这款}）"; continue; }
   z=$RECS/$rec
-  if [ ! -f "$T/rec/$g.rec" ]; then
-    zstd -q -d -f "$z" -o "$T/rec/$g.rec.tmp.$$" && mv "$T/rec/$g.rec.tmp.$$" "$T/rec/$g.rec" || { rm -f "$T/rec/$g.rec.tmp.$$"; red=1; echo "🔴 ${g}：录像解压失败 $z"; continue; }
-  fi
+  rec_get "$g" "$z" || { red=1; echo "🔴 ${g}：录像解压失败 $z"; continue; }
   GAMES+=("$g	$mode	$fr	$nn	$ns	$kn	$ks	$xc	$rok	$odk	${sc:--}")
 done < "$TAB"
 [ ${#GAMES[@]} -gt 0 ] || [ "$GAMES_O" -gt 0 ] || die "判据表里一款都没跑成"
@@ -109,14 +130,18 @@ tz=$((SECONDS - t0))
 ENVS=(NXGAL_BOUNDS_COUNT=0 NXGAL_SHADER_CACHE_DIR=$C/sh SW_GAL_SPV_DUMP=$C/spv); [ -f "$LIB/gal.shards" ] && { ENVS+=(NXGAL_SHLIB_DIR=$LIB); touch "$LIB"; }
 
 # 回放：每款 不放宽（A）+ 放宽（W / G）各一次，全部并行；只放到表里最后一帧
+# 收卡死按进展、不按固定墙钟（11-25）：galplay 每次上屏写进展文件，RIDLE 秒没有新上屏或总时长到 RHARD 才收（退出码同 timeout 的 124）。
+#   原先每遍 timeout 150：门禁步骤一律 taskpolicy -c utility 跑，18 遍并行回放在高负载门禁主机上最重的两款放到 150 秒被杀、
+#   判「回放没放完」，同提交换空闲主机复跑绿（11-24 21:16、11-25 00:32 / 00:51 三次）——慢不是错，卡住才是
+RIDLE=${WIDEN_REPLAY_IDLE_S:-120}; RHARD=${WIDEN_REPLAY_HARD_S:-900}
 TPLAY=$(date +%s)   # 回放开局时刻：崩溃留证只收这之后的报告
 for row in "${GAMES[@]}"; do
   IFS=$'\t' read -r g mode fr _ <<< "$row"
   last=${fr##*,}; ex=(--widen 2.1727 --widen-check); [ "$mode" = G ] && ex+=(--game-wide)
   # 同产品 s2a_widen_layout()：第二层启用了界面布局尺寸点（lytsz）= 游戏界面布局也是宽的
   [ "$mode" = G ] && [ "$(cat graphics/widen/tables/"${g}"_*/widen_enable.handheld.tsv 2> /dev/null | awk -F'\t' 'NR > 1 && $4 == 1 && $3 == "lytsz"' | wc -l | tr -d ' ')" -gt 0 ] && ex+=(--layout-wide)
-  ( env "${ENVS[@]}" NXGAL_XC_LOG="$T/$g.A.xc" timeout 150 "$PLAY/galplay" "$T/rec/$g.rec" "$T/$g/A" --frames "$fr" --until $((last + 1)) > "$T/$g.A.log" 2>&1; echo $? > "$T/$g.A.rc" ) &
-  ( env "${ENVS[@]}" NXGAL_XC_LOG="$T/$g.W.xc" timeout 150 "$PLAY/galplay" "$T/rec/$g.rec" "$T/$g/W" --frames "$fr" --until $((last + 1)) "${ex[@]}" > "$T/$g.W.log" 2>&1; echo $? > "$T/$g.W.rc" ) &
+  ( bash tools/idle_timeout.sh "$RIDLE" "$RHARD" "$T/$g.A.prog" -- env "${ENVS[@]}" NXGAL_XC_LOG="$T/$g.A.xc" GALPLAY_PROGRESS="$T/$g.A.prog" "$PLAY/galplay" "$T/rec/$g.rec" "$T/$g/A" --frames "$fr" --until $((last + 1)) > "$T/$g.A.log" 2>&1; echo $? > "$T/$g.A.rc" ) &
+  ( bash tools/idle_timeout.sh "$RIDLE" "$RHARD" "$T/$g.W.prog" -- env "${ENVS[@]}" NXGAL_XC_LOG="$T/$g.W.xc" GALPLAY_PROGRESS="$T/$g.W.prog" "$PLAY/galplay" "$T/rec/$g.rec" "$T/$g/W" --frames "$fr" --until $((last + 1)) "${ex[@]}" > "$T/$g.W.log" 2>&1; echo $? > "$T/$g.W.rc" ) &
 done
 wait
 tr=$((SECONDS - t0))
@@ -188,9 +213,7 @@ if [ -z "${WIDEN_GATE_ONLY:-}" ]; then
     case $brec in ''|'#'*|录像) continue;; esac
     nb=$((nb + 1)); bk=bands_$(echo "$brec" | tr '/.' '__')
     [ -f "$RECS/$brec" ] || { red=1; echo "🔴 两侧来历正例录像缺：$RECS/${brec}（${bnote}）"; continue; }
-    if [ ! -f "$T/rec/$bk.rec" ]; then
-      zstd -q -d -f "$RECS/$brec" -o "$T/rec/$bk.rec.tmp.$$" && mv "$T/rec/$bk.rec.tmp.$$" "$T/rec/$bk.rec" || { rm -f "$T/rec/$bk.rec.tmp.$$"; red=1; echo "🔴 两侧来历正例录像解压失败：$brec"; continue; }
-    fi
+    rec_get "$bk" "$RECS/$brec" || { red=1; echo "🔴 两侧来历正例录像解压失败：$brec"; continue; }
     BA=(--widen 2.1727); [ -n "${bargs:-}" ] && read -r -a BA <<< "$bargs"   # 第 5 列回放参数（空 = 整套放宽）；按空格拆成数组，不靠 zsh / bash 分词差异
     # 录像旁有同名 .widen.idx（出包的宽屏索引）就按产品口径回放：没有它镜头点认不出，读改写镜头的绘制当界面画（10-23 八方2 存档页：无索引逐帧 3、有索引 0 / 2）
     BE=(); bidx="$RECS/${brec%.rec.zst}.widen.idx"; [ -f "$bidx" ] && BE=(S2A_WIDEN_IDX="$bidx")
@@ -208,9 +231,7 @@ if [ -z "${WIDEN_GATE_ONLY:-}" ]; then
     case $frec in ''|'#'*|录像) continue;; esac
     nfl=$((nfl + 1)); fk=fill_$(echo "$frec" | tr '/.' '__')
     [ -f "$RECS/$frec" ] || { red=1; echo "🔴 铺满正例录像缺：$RECS/${frec}（${fnote}）"; continue; }
-    if [ ! -f "$T/rec/$fk.rec" ]; then
-      zstd -q -d -f "$RECS/$frec" -o "$T/rec/$fk.rec.tmp.$$" && mv "$T/rec/$fk.rec.tmp.$$" "$T/rec/$fk.rec" || { rm -f "$T/rec/$fk.rec.tmp.$$"; red=1; echo "🔴 铺满正例录像解压失败：$frec"; continue; }
-    fi
+    rec_get "$fk" "$RECS/$frec" || { red=1; echo "🔴 铺满正例录像解压失败：$frec"; continue; }
     env "${ENVS[@]}" timeout 150 "$PLAY/galplay" "$T/rec/$fk.rec" "$T/$fk" --frames "$ffr" --until $((ffr + 1)) --widen 2.1727 > "$T/$fk.log" 2>&1
     line=$(python3 - "$T/$fk" "$ffr" "$flim" <<'EOF'
 import json, sys

@@ -6,6 +6,7 @@
 已提交输入在一次阶段操作内保持不变。--clone-result只接root_begin的
 成功输出；生产由roots.sh在暴露新根/写owner之前统一迁移，不接受任意目录作克隆证明。
 """
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', 'tools')); from pool_workers import env_jobs  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -18,8 +19,11 @@ import tempfile
 # 仓库里唯一的 RomFS 遍历（graphics/nvn/tools/romfs_list.py）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'graphics' / 'nvn' / 'tools'))
 import romfs_list
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from progress import Ticker   # 出包进度（tools/progress.py，不进阶段键）
 
 BLOCK = 64 * 1024
+SHARED = os.environ.get('S2A_CONSUME') == '1'   # 一键出包 --consume：产物根里不可变输入可以是软链（见 inventory）；没设照旧拒绝软链
 SCHEMA = 2
 HELPER_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -42,6 +46,10 @@ def inventory(root):
         try:
             info = base.lstat()
         except FileNotFoundError:
+            # RomFS 不落散文件（11-16）：目录不在、旁边有 <目录>.std 标准镜像 → 成员从镜像盘点（romfs_list），名字 / 大小 / 抽样字节与目录形态相同，键不变
+            if romfs_list.image_of(base) is not None:
+                pending.append((str(base), top))
+                continue
             if top == 'romfs':
                 raise
             continue
@@ -63,15 +71,21 @@ def inventory(root):
         tree = romfs_list.scan(folder)
         for error in tree.errors.values():
             raise error
+        image = tree.image.path if tree.image is not None else None
         for child in tree.entries:
             if child.lstat_error is not None:
                 raise child.lstat_error
             info = child.lstat
             name = relative + '/' + child.rel
+            if stat.S_ISLNK(info.st_mode) and SHARED and image is None:
+                # 一键出包 --consume：产物根 aoc/ 里是指向解包那一份的绝对软链（clonedir --link）——按它指向的普通文件算（签名、字节都取目标）
+                info = os.stat(child.path)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('shared resource link does not point to a regular file')
             if stat.S_ISDIR(info.st_mode):
                 continue
             elif stat.S_ISREG(info.st_mode):
-                entries[name] = signature(info)
+                entries[name] = signature(info) if image is None else image_signature(image, info.st_size)
             else:
                 raise ValueError('resource is not a regular file or directory')
     return dict(sorted(entries.items(), key=lambda row: os.fsencode(row[0])))
@@ -182,10 +196,23 @@ def save_title_memo(root, entries):
             os.unlink(temp)
 
 
-def read_digest(path, expected, full):
+def image_signature(image, size):
+    """镜像里的成员（没有自己的 inode / 时间）：设备、inode、修改 / 变更时间取镜像文件本身，大小取成员的；镜像换了或被改 → 签名变 → 重采"""
+    info = os.stat(image)
+    return [info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IFREG]
+
+
+def read_digest(path, expected, full, image=None):
+    """image：成员在 RomFS 镜像里时给镜像路径（内容经 romfs_list.open_file 从镜像读，前后核镜像文件的签名）"""
     h = hashlib.sha256()
-    with path.open('rb') as stream:
-        if signature(os.fstat(stream.fileno())) != expected:
+    if image is None:
+        opened, now = path.open('rb'), lambda stream: signature(os.fstat(stream.fileno()))
+        settled = lambda: signature(path.stat())   # 跟随软链（--consume 的共享输入）；普通文件与 lstat 相同
+    else:
+        opened, now = romfs_list.open_file(path), lambda stream: image_signature(image, romfs_list.file_size(path))
+        settled = lambda: image_signature(image, romfs_list.file_size(path))
+    with opened as stream:
+        if now(stream) != expected:
             raise OSError('resource changed before hashing')
         if full:
             for data in iter(lambda: stream.read(1024 * 1024), b''):
@@ -205,23 +232,60 @@ def read_digest(path, expected, full):
             if len(tail) != BLOCK or stream.tell() != expected[2]:
                 raise OSError('resource changed while hashing')
             h.update(tail)
-        if signature(os.fstat(stream.fileno())) != expected or signature(path.lstat()) != expected:
+        if now(stream) != expected or settled() != expected:
             raise OSError('resource changed while hashing')
     return h.hexdigest()
 
 
-def resource_key(root):
+SIG_FIELDS = ('设备', 'inode', '大小', '修改时间', '变更时间', '类型')
+
+
+def sig_diff(a, b):
+    return '、'.join(f for f, x, y in zip(SIG_FIELDS, a, b) if x != y) or '签名前后一致、读到的长度不符'
+
+
+def read_current(path, full, image=None):
+    """照当前字节算摘要（与 read_digest 读同样的字节：exefs/main 整份、≤128 KiB 整份、其余首尾各 64 KiB），不核签名：签名一直在变时用"""
+    h = hashlib.sha256()
+    with (romfs_list.open_file(path) if image is not None else path.open('rb')) as stream:
+        size = romfs_list.file_size(path) if image is not None else os.fstat(stream.fileno()).st_size
+        if full or size <= 2 * BLOCK:
+            for data in iter(lambda: stream.read(1024 * 1024), b''):
+                h.update(data)
+        else:
+            h.update(stream.read(BLOCK)); stream.seek(-BLOCK, 2); h.update(stream.read(BLOCK))
+    return h.hexdigest()
+
+
+def resource_key(root, *, handoff=False):
     root = Path(root).resolve(strict=True)
     current = inventory(root)
     memo = load_memo(root)
     old = memo['entries'] if memo else {}
     if memo and set(old) == set(current) and all(old[n]['signature'] == sig for n, sig in current.items()):
+        if handoff:
+            publish_once(root, memo['key'])
         return memo['key']  # 已验证全部成员/身份，不再读输入字节或重算汇总键。
     changed = [(name, sig) for name, sig in current.items()
                if name not in old or old[name]['signature'] != sig]
+    images = {top: romfs_list.image_of(root / top) for top in ('romfs', 'aoc')}
+    # 算键期间输入被改（11-29 010015100B514000：「resource changed while hashing」整单失败，那时同机还有 4 个作业）：按新签名重读，至多 3 次；
+    #   还在变就照当前字节算、这次不写缓存（下次重算），打一行黄写明哪个文件哪几项变了——不挡出包（11-17 维护者：校验不过不拒绝），也不把一时的读数记进缓存
+    notes = []
     def sample(row):
         name, sig = row
-        return name, {'signature': sig, 'digest': read_digest(root / name, sig, name == 'exefs/main')}
+        image = images.get(name.split('/')[0])
+        full = name == 'exefs/main'
+        for _ in range(3):
+            args = (root / name, sig, full) + ((image,) if image else ())
+            try:
+                return name, {'signature': sig, 'digest': read_digest(*args)}
+            except OSError as e:
+                if 'resource changed' not in str(e):
+                    raise
+                new = image_signature(image, romfs_list.file_size(root / name)) if image else signature((root / name).stat())
+                notes.append(f'{name}（{sig_diff(sig, new)}）'); sig = new
+        return name, {'signature': sig, 'digest': read_current(root / name, full, image)}
     entries = {name: old[name] for name, sig in current.items() if name in old and old[name]['signature'] == sig}
     # 本根 memo 里从没出现过的路径（新克隆的根、memo 按根目录 inode 取不到），再按同款摘要缓存：字节数 + mtime 都相同就复用
     #   （exefs/main 整份哈希、很小，始终重算）。本根 memo 里有、身份变了的（原地改字节再把 mtime 改回 / 替换）一律重采：
@@ -232,11 +296,16 @@ def resource_key(root):
                if name != 'exefs/main' and name not in old and name in same and same[name][:2] == [sig[2], sig[3]] and same[name][2:4] != [sig[0], sig[1]]}
         entries.update(hit)
         changed = [row for row in changed if row[0] not in hit]
-    workers = min(max(1, int(os.environ.get('S2A_JOBS', os.cpu_count() or 1))), max(1, len(changed)))
+    workers = min(env_jobs('S2A_JOBS'), max(1, len(changed)))
+    # 进度（S2A_PROGRESS）：新解包 / 新克隆的根要逐个文件读首尾抽样（一款大作 4.8 万个文件约 6 GB、二十多秒），原先没有计数，界面在抽取开工前停半分钟
+    tk = Ticker('游戏输入键', len(changed))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        entries.update(pool.map(sample, changed))
-    if inventory(root) != current:
+        for name, entry in pool.map(sample, changed):
+            entries[name] = entry; tk.step()
+    after = inventory(root)
+    if set(after) != set(current):
         raise OSError('resource membership changed while hashing')
+    notes += [f'{n}（{sig_diff(entries[n]["signature"], after[n])}，算完之后）' for n in after if after[n] != entries[n]['signature']]
     h = hashlib.sha256(b's2arm-resource-inputs-v1\0')
     h.update(bytes.fromhex(entries['exefs/main']['digest']))
     for name in current:
@@ -244,10 +313,15 @@ def resource_key(root):
             continue
         relative = os.fsencode(name)
         h.update(len(relative).to_bytes(8, 'little') + relative +
-                 current[name][2].to_bytes(8, 'little') + bytes.fromhex(entries[name]['digest']))
+                 entries[name]['signature'][2].to_bytes(8, 'little') + bytes.fromhex(entries[name]['digest']))
     key = h.hexdigest()[:16]
+    if notes:   # 读数不稳：键照用，不写缓存（下次重算）
+        print(f'【黄】游戏输入在算键时被改动（{len(notes)} 处，如 {"；".join(sorted(set(notes))[:3])}）：本次键照算、不写缓存，下次重算', file=sys.stderr)
+        return key
     save_memo(root, entries, key)
     save_title_memo(root, entries)
+    if handoff:
+        publish_once(root, key)
     return key
 
 
@@ -333,8 +407,6 @@ if __name__ == '__main__':
         publish_once(target, sys.argv[3])
         print(target)
     elif len(sys.argv) == 2:
-        key = resource_key(sys.argv[1])
-        publish_once(sys.argv[1], key)
-        print(key)
+        print(resource_key(sys.argv[1], handoff=True))
     else:
         raise SystemExit('usage: resource_input_key.py ROOT | --clone-result SOURCE KEY < root_begin-output')

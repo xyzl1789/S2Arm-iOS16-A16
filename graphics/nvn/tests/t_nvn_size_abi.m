@@ -1,7 +1,7 @@
 // Authored IR libraries through the real shader loader and public NVN recording.
 // Independent physical float readback plus the support address actually bound
 // to Metal distinguish GPU output from merely populated CPU producer state.
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "../gfx/nvn/nvn_protos.h"
 extern void *h_nvnBootstrapLoader(const char *name);
 static NVNdevice device;
@@ -187,7 +187,7 @@ static void wide_gpu(int base_l) {
     float f,legacy,fy; memcpy(&f,support+192,4); memcpy(&legacy,support+192+16,4); memcpy(&fy,support+1440,4);
     REQUIRE(f==(float)base_p/base_l&&legacy==-f&&fy==1);
     REQUIRE((f==(float)p/l)==(base_l==128));
-    pthread_mutex_lock(&g_rmu); id<MTLTexture> actual_view=tex_by_id(256); pthread_mutex_unlock(&g_rmu);
+    os_unfair_lock_lock(&g_rmu); id<MTLTexture> actual_view=tex_by_id(256); os_unfair_lock_unlock(&g_rmu);
     REQUIRE(actual_view&&actual_view.width==(NSUInteger)base_p&&actual_view.parentRelativeLevel==0&&actual_view.parentRelativeSlice==1&&actual_view.mipmapLevelCount==3);
     REQUIRE(tex_mtl((const tex_t *)&source.texture)==tex_mtl((const tex_t *)&source.alias));
     NSData *target_data=wide_read(&target_image,base_p,&target_pitch);
@@ -273,7 +273,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     setenv("DM_MSL_DIR",argv[1],1); setenv("S2A_WIDEN_DIRECT",wide?"1":"0",1);
     if(wide) { setenv("S2A_SCREEN_W","2346",1); setenv("S2A_SCREEN_H","1080",1); setenv("S2A_WIDEN_VERIFIED","1",1); setenv("S2A_WIDEN_FULL","1",1); }
     setenv("DM_NVN_SHMAP",[[@(argv[1]) stringByAppendingPathComponent:@"shader_map.tsv"] fileSystemRepresentation],1);
-    setenv("DM_NVN_FIRST_SKIP","0",1); setenv("DM_PSO_MANIFEST","off",1); setenv("DM_PSO_ARCHIVE","0",1);
+    setenv("DM_PSO_MANIFEST","off",1); setenv("DM_PSO_ARCHIVE","0",1);
     NSData *json=[NSData dataWithContentsOfFile:[@(argv[1]) stringByAppendingPathComponent:@"manifest.json"]]; REQUIRE(json);
     NSDictionary *manifest=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil]; REQUIRE([manifest[@"chain"] isEqual:@DMSH_CHAIN]);
     assets=manifest[@"assets"]; REQUIRE(assets); setup(); shmap_load();
@@ -293,7 +293,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     const float expected[]={10,6,0,1}; REQUIRE(!memcmp(memory+RESULT,expected,16));
     bound_table(fs,8,5,10,6); bound_table(cs,0,0,10,6);
     REQUIRE(tex_mtl((const tex_t *)&source_a.texture)==tex_mtl((const tex_t *)&source_a.alias));
-    pthread_mutex_lock(&g_rmu); id<MTLTexture> selected_a=tex_by_id(256); pthread_mutex_unlock(&g_rmu);
+    os_unfair_lock_lock(&g_rmu); id<MTLTexture> selected_a=tex_by_id(256); os_unfair_lock_unlock(&g_rmu);
     REQUIRE(selected_a&&selected_a.width==6&&selected_a.height==4&&selected_a.parentRelativeLevel==1&&selected_a.parentRelativeSlice==1);
     uint64_t previous_sub=fs->ab_size_sub;
     begin(); states(); target(&out_a); draw_record(render,b); submit(); pixels(&out_a,0,10,6,0,0);
@@ -307,7 +307,13 @@ int main(int argc,char **argv) { @autoreleasepool {
       pixels(&out_a,0,6,4,0,0); }
     // 缺口族 37（多重采样关，白盒）：关多重采样、4 样本目标 → 管线键 msoff = 1；NVN 缺省（开）→ 0；带 S2A_MSOFF 的特化函数建得出
     { const uint32_t cf[8]={MTLPixelFormatRGBA32Float}; pso_key k; state_reset(); S.ms.enable=0; pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(fs->has_atms&&k.msoff==1&&k.at==0);   // 上一组的 GREATER 还在 S 里：先复位
-      state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1)&&fs_atms_fn(fs,0,5,1)); }
+      state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,4,0); REQUIRE(k.msoff==0); REQUIRE(fs_atms_fn(fs,0,0,1,0,0)&&fs_atms_fn(fs,0,5,1,0,0)); }
+    // #427 输出类型由常量选（Dsh.cs FsFout，白盒）：size_lod0_ps 的 main0 带 S2A_FU / S2A_FS（fout_fc）；画布 0 是 RGBA32Uint 的管线描述选到特化入口（不是 main0 本身）、建得出；
+    //   同一份描述换回不特化的 main0 建不出（浮点输出配不上无符号画布 = 原先要从源码现编变体的情形）；同一组常量第二次取到同一个函数（按 (u, at, msoff, need) 缓存）
+    { const uint32_t cf[8]={MTLPixelFormatRGBA32Uint}; pso_key k; state_reset(); pso_key_fill(&k,vs,fs,cf,0,0,1,0); REQUIRE(fs->fout_fc&&pso_fout_need(&k,fs,0)==1);
+      MTLRenderPipelineDescriptor *d=pso_desc(&k,vs,fs,nil,0); REQUIRE(d.fragmentFunction&&d.fragmentFunction!=fs->fn&&d.fragmentFunction==fs_atms_fn(fs,0,0,0,1,0));
+      NSError *e=nil; REQUIRE([g_dev newRenderPipelineStateWithDescriptor:d error:&e]);
+      d.fragmentFunction=fs->fn; e=nil; REQUIRE(![g_dev newRenderPipelineStateWithDescriptor:d error:&e]); }
     // frag_coord_ps: exact, no texture entries → the pass copy. Two passes of different size in one submission, then a third pass in the next one
     NvShader *coord=load(@"frag_coord_ps"); NVNprogram *coordp=program(vs,coord,nil); image out_c,out_d; make_image(&out_c,13,9,NVN_FORMAT_RGBA32F); make_image(&out_d,17,11,NVN_FORMAT_RGBA32F);
     begin(); states(); target(&out_c); draw_record(coordp,a); draw_record(coordp,a); submit();

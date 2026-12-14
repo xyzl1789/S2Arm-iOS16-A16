@@ -10,12 +10,23 @@
 // 清单里 fps60 / fps60_display 的值（-1 = 没读到）：只记下来，读的时候判（审计 P1-80：原先 fps60_display 写 DM_PRESENT_INTERVAL=display 进进程环境，
 //   图形层见到这个变量就不再套 60 帧开关，设置里关 60 帧再进程内重启仍每个显示节拍出一帧；环境变量只留给启动时显式指定的人）
 static int g_caps_fps60 = -1, g_caps_fps60_display;
+// 清单 fps60 原因说本构建号同局 A/B 红（开 60 帧游戏会加速，tools/caps_policy.py patch_ab）：档位梯子压回时横幅不给「再试 60 帧」，照实说明（11-24 #2201）
+static int g_caps_fps_fast;
+int s2a_caps_fps60_speeds_up(const char *why) { return why && strstr(why, "逻辑速度同局 A/B 红") != NULL; }
+int s2a_caps_fps_fast(void) { return g_caps_fps_fast; }
 // 本局要不要放开出图间隔的「来源」（不含开关；开关由 s2a_present_fps60_gate 按当局 S2A_FPS60 套）：清单 fps60_display 1（引擎通用全引擎档：没有帧率表 / 社区补丁 / Unity·UE 推导的款），
 //   或清单 fps60 0、玩家在设置页手动开了（ios/settings.m 写 S2A_FPS60=1，清单那行因此没改环境）
+// 11-11 维护者：出包默认原帧率、60 帧玩家手动开——清单里的 fps60 1 / fps60_display 1（含全引擎档）不再替玩家开 60 帧；
+//   本局 60 帧开着（S2A_FPS60=1）时放开出图间隔的来源：清单 fps60_display 1（全引擎档 / 逻辑速度同局 A/B 绿：A/B 就是放开着测的），
+//   或这款不是「速度已验证正确、默认开」的款（玩家手动开：配带速度修正的补丁才对，玩家自选）。
+//   已验证款里的 fps.tsv（帧率表自己带 present display 行，fps.c 起局设）与游戏原生 60 帧（交换间隔本就不需要放开，caps_policy native60「跟随游戏」）
+//   不由清单放开：宿主替它们写的 S2A_FPS60=1 不等于玩家开了，原先放开来源只认玩家开，不能因为默认开就把原生 60 帧的款也改成每个显示节拍一帧
+// 我方 60 帧那一层（帧率表 fps.tsv / 全引擎放开出图间隔 / 逻辑速度 A/B 绿）缺省不用（11-13 维护者撤掉、只用社区补丁；11-14 补帧手测后确认）：
+//   出包侧 tools/caps_policy.py patch_only 已不再写这些来源，这里是运行时同一个开关——老包清单里还写着「fps.tsv」等原因、包里还带 fps.tsv，
+//   原先照旧默认开我方 60 帧（11-14 手测旧包：帧率表 60 帧开着，60 撑不住被档位梯子降档弹「跑不稳 60 帧」）。S2A_CAPS_OWN=1 回到旧口径，只给内部对照用
 int s2a_fps60_display_source(void) {
-    if (g_caps_fps60_display) return 1;
     const char *e = getenv("S2A_FPS60");
-    return g_caps_fps60 == 0 && e && !strcmp(e, "1");
+    return s2a_caps_own() && e && !strcmp(e, "1") && (g_caps_fps60_display || g_caps_fps60 != 1);
 }
 
 static char g_pkeys[16][32]; static int g_npkeys;
@@ -31,7 +42,15 @@ void s2a_caps_reset(void) {
         const char *cur = getenv(g_caps_env[i].name);
         if (cur && !strcmp(cur, g_caps_env[i].val)) unsetenv(g_caps_env[i].name);
     }
-    g_ncaps_env = 0; g_caps_fps60 = -1; g_caps_fps60_display = 0; g_npkeys = 0;
+    g_ncaps_env = 0; g_caps_fps60 = -1; g_caps_fps60_display = 0; g_caps_fps_fast = 0; g_npkeys = 0;
+}
+
+int s2a_caps_fps60_verified(const char *val, const char *why) {
+    if (!(val && val[0] == '1' && why)) return 0;
+    if (strstr(why, "游戏原生 60 帧")) return 1;
+    // 社区帧率补丁要同时带「逻辑速度同局 A/B 绿」（11-23，#2120：只字节命中不等于逻辑速度对；tools/caps_policy.py patch_ab_green）。只写「社区帧率补丁」的老包清单不再算已验证
+    if (strstr(why, "社区帧率补丁") && strstr(why, "逻辑速度同局 A/B 绿")) return 1;
+    return s2a_caps_own() && (strstr(why, "fps.tsv") || strstr(why, "逻辑速度同局 A/B 绿"));   // 我方来源：只在旧口径（S2A_CAPS_OWN=1）算
 }
 
 // 一行能力：src = "能力清单" / "补丁" / "补丁例外"
@@ -46,19 +65,25 @@ static void apply_cap(const char *cap, const char *v, const char *why, const cha
         }
         // fps60 → S2A_FPS60（1 = 开；0 = 关，回原帧率，见 fps.c fps_on_at_start）
         else if (!strcmp(cap, "fps60")) {
-            g_caps_fps60 = v[0] == '1';   // 记下清单值（设置页已写了 S2A_FPS60 时也记：手动开 = 清单 0 + 环境 1，s2a_fps60_display_source）
-            if (getenv("S2A_FPS60")) return;
-            caps_setenv("S2A_FPS60", v);
-            LOG("%s：60 帧%s（S2A_FPS60=%s）原因：%s", src, v[0] == '1' ? "开" : "关", v, why);
+            // 11-11 维护者：出包默认游戏原本的帧率、60 帧玩家手动开；例外是速度已验证正确的款保留默认 60：清单原因来自我方帧率表（fps.tsv，正确帧步）、
+            //   普查同局 A/B 逻辑速度绿、或游戏原生 60 帧（放开出图间隔不会变快）。老包的清单原因里就写着来源，所以新壳认得出、不用重出包。
+            //   全引擎档 / Unity·UE 推导不算：清单写 1 也不替玩家开。
+            //   社区帧率补丁算（11-13 维护者「版本精确命中的默认打上」）：补丁要逐字节核对上这个构建的原字节才编得进包，进了包就是精确命中，自带速度修正
+            int verified = s2a_caps_fps60_verified(v, why);
+            g_caps_fps60 = verified; g_caps_fps_fast = s2a_caps_fps60_speeds_up(why);
+            if (verified && !getenv("S2A_FPS60")) caps_setenv("S2A_FPS60", "1");
+            const char *e = getenv("S2A_FPS60"); int on = e && !strcmp(e, "1");
+            LOG("%s：60 帧清单值 %s（原因：%s）——%s，本局 60 帧%s", src, v, why, verified ? "速度已验证正确，默认开" : "不替玩家开",
+                on ? (verified ? "开" : "开（玩家开了）") : "关（游戏原本帧率）");
             // 普查同局 A/B 模式（S2A_FPS_AB=1，tools/census 设）：60 帧没开的款也要能在自动玩家测开段时放开出图间隔——设 DM_PRESENT_INTERVAL=display，
             //   平时由 fps.c 降档原因 3 退回游戏间隔（整局仍是原帧率），只在 A/B 开段（s2a_fps_ab_set 2）放开。60 帧开着的款不动（照包里的来源走）
             const char *ab = getenv("S2A_FPS_AB");
-            if (v[0] == '0' && ab && !strcmp(ab, "1") && !getenv("DM_PRESENT_INTERVAL")) { caps_setenv("DM_PRESENT_INTERVAL", "display"); LOG("%s：普查同局 A/B 模式，60 帧没开的款放开出图间隔待测（平时仍按原帧率，见 fps.c 降档原因 3）", src); }
+            if (ab && !strcmp(ab, "1") && !getenv("DM_PRESENT_INTERVAL")) { caps_setenv("DM_PRESENT_INTERVAL", "display"); LOG("%s：普查同局 A/B 模式，60 帧没开的款放开出图间隔待测（平时仍按原帧率，见 fps.c 降档原因 3）", src); }
         }
         // fps60_display 1（引擎通用全引擎档，pack/gen_caps.sh）：只记下来，图形层每局按 60 帧开关读时判（s2a_fps60_display_source + game_profile.h）
         else if (!strcmp(cap, "fps60_display")) {
-            g_caps_fps60_display = v[0] == '1';
-            if (g_caps_fps60_display) LOG("%s：60 帧开着时放开出图间隔（每局按 60 帧开关判）原因：%s", src, why);
+            g_caps_fps60_display = v[0] == '1';   // 只记下：60 帧开着时才算放开来源（s2a_fps60_display_source）
+            if (g_caps_fps60_display) LOG("%s：清单写了放开出图间隔（原因：%s）——60 帧开着时放开", src, why);
         }
         // gyro / haptics / direct：Settings.bundle 已缺省开，无需环境变量
         // （direct 由出包期 S2A_DUAL 决定，手柄 / 马达 / 陀螺仪 / 快捷菜单代码内置）

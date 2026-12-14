@@ -1,19 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- 手机当掌机的震动（#528 第 10 项，PhoneFeedback.java）：普通权限，安装即授予 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 在手机上出包（Beta，PackService）：出包十几到几十分钟，前台服务（dataSync 类）+ 部分唤醒锁让它在后台跑完；都是普通权限，安装即授予 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 原地使用游戏文件（游戏库「原地使用游戏文件夹…」、deploy_game.py 的原地模式）：直接读共享存储上的资源目录，
+         不再拷一份进私有目录。要「所有文件访问」（安卓 11+；minSdk 30，恒走这条）。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
     <!-- Optional so the shell can explain unsupported hardware. -->
     <uses-feature android:name="android.hardware.vulkan.version"
         android:version="0x00401000" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:appCategory="game" android:label="${appLabel}" android:theme="@style/AppTheme"
+    <application android:name=".S2ArmApplication" android:appCategory="game" android:label="${appLabel}" android:theme="@style/AppTheme"
         android:isGame="true" android:resizeableActivity="false"
         android:icon="${appIcon}" android:allowBackup="false" android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true"
-        android:pageSizeCompat="disabled">
+        android:pageSizeCompat="disabled" android:requestLegacyExternalStorage="true">
+        <!-- #48 A4：两个 supports 都 false = 不接管 Game Mode 优化，保留 OEM 厂商干预；
+             系统省电档由应用内轮询 getGameMode() 读到后限直连 present 周期。 -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+        <!-- 允许 shell 做性能采样（simpleperf 按应用采样，Android 10+）：不开放调试 / run-as / 数据访问，玩家无感；
+             回放线程逐函数热点要在玩家包上量（调试包计时有额外开销）。 -->
+        <profileable android:shell="true" />
         <!-- Rotation / resize reach surfaceChanged (swapchain rebuild) instead of recreating the activity.
              screenOrientation (app/build.gradle): a per-game app runs landscape either way up, as the
              first version's screen configuration assumes (implementation plan §7.4); the diagnostic app
@@ -29,17 +48,65 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".LibraryActivity" android:exported="true" android:launchMode="singleTop">
+        <activity android:name=".LibraryActivity" android:exported="true" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape" android:enableOnBackInvokedCallback="true" tools:ignore="DiscouragedApi">
+            <!-- 两件套导入（TwoFileImport）：「用 S2Arm 打开」.s2arm。文件管理器多给 application/octet-stream 或不给类型，
+                 扩展名只在 file / content 路径里认得到（pathPattern 每段各写一条，.s2arm 前有几个点都匹配） -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.s2arm" />
+                <data android:pathPattern=".*\\..*\\.s2arm" />
+                <data android:pathPattern=".*\\..*\\..*\\.s2arm" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
         </activity>
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:screenOrientation="${screenOrientation}" tools:ignore="DiscouragedApi"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" android:enableOnBackInvokedCallback="true">
         </activity>
+        <service android:name=".GameSessionService" android:process=":game" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep the active local game session running when switching apps until the game exits." />
+        </service>
         <activity android:name=".GameActivity" android:exported="false" android:process=":game"
+            android:preferMinimalPostProcessing="true"
             android:launchMode="singleTask" android:taskAffinity="${applicationId}.game"
-            android:excludeFromRecents="true" android:screenOrientation="${screenOrientation}"
+            android:excludeFromRecents="true" android:screenOrientation="sensorLandscape"
             tools:ignore="DiscouragedApi"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" android:enableOnBackInvokedCallback="true" />
+        <!-- 在手机上出包（Beta）：页面 + 前台服务（OnDevicePack 的流程，guest 经 GlibcProcess 跑 oneclick.sh / two_piece.py） -->
+        <activity android:name=".PackActivity" android:exported="false" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape" tools:ignore="DiscouragedApi" />
+        <service android:name=".PackService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <!-- #528 item 15: the diagnostic bundle reaches the chosen app only through the share intent's one-off grant -->
+        <provider android:name=".DiagnosticShareProvider" android:authorities="${applicationId}.diag"
+            android:exported="false" android:grantUriPermissions="true" />
+        <!-- 私有目录入口（DocumentsProvider）：系统文件管理器的侧边栏多一个「S2Arm 文件」根。
+             只露白名单（PrivateFilesAccess）：games/ user/ logs/ 只读（浏览、复制出来），touch-layouts/
+             可增删改；keys/、pack-out/（出包时拷进去的 prod.keys）、App 会加载进自己进程的代码
+             （rootfs/ tool/ gpu_drivers/ dev-runtime/）和导入暂存一律不可见、不可达；
+             MANAGE_DOCUMENTS 是签名级权限，只有系统文档界面能挂根浏览，第三方应用只在玩家亲手
+             选中文件时拿到一次性授权。 -->
+        <provider android:name=".PrivateFilesProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>
 

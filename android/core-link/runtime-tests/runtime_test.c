@@ -25,6 +25,25 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
 int s2a_android_vk_skip_module(const char *name) { assert(name); return 0; }
 void s2a_nro_table_load(const char *dir) { assert(dir); }
 void s2a_caps_apply(const char *dir) { (void)dir; }
+void s2a_game_defaults_apply(const char *dir, const char *caps) { (void)dir; (void)caps; }
+void s2a_fps_start(const char *dir) { assert(dir); }
+// 12-02 补齐 runtime.c 后来接上的外部件（原先这里没有替身，本单测在 main 上链接不过）：一律回中性值、不加行为
+int s2a_android_dguard_launch(uint64_t program_id, const char *game_data_dir, unsigned direct_abi) { (void)program_id; (void)game_data_dir; (void)direct_abi; return 0; }
+unsigned s2a_android_fault_unsupported_record(void) { return 0; }
+int s2a_android_host_publish_running(int (*publish)(void)) { return publish ? publish() : 0; }
+int s2a_android_stall_off_apply(const char *docs) { (void)docs; return 0; }
+int s2a_android_vk_nvn_guest(void) { return 0; }
+int s2a_capprobe_ensure(void) { return 0; }
+int s2a_gfx_mode(void) { return 0; }
+void s2a_glslc_tool_maybe(void) {}
+int s2a_host_session_state(void) { return 0; }
+int s2a_npdm_ounce(const char *path) { (void)path; return 0; }
+unsigned s2a_session_generation(void) { return 1; }
+int s2a_session_running(unsigned generation) { (void)generation; return 0; }
+int s2a_session_stop_requested(void) { return 0; }
+#if !defined(__ANDROID__) && !defined(S2A_ENTRY_FIXTURE)   // 安卓分支与引入本文件的线程门夹具各有自己的定义（见文件尾）
+uint32_t s2a_thread_current(void) { return 71; }   // 主线程已登记：句柄同 s2a_thread_main_init，guest_main 把它作 nnosInitialize 的 x0
+#endif
 
 static const char *mode;
 static char trace[2048];
@@ -105,7 +124,9 @@ static void nnmain(void) {
 }
 void s2a_host_shutdown(const char *why) { assert(!strcmp(why,"nnMain 返回")); record("shutdown"); }
 void *guest_sym(const char *name) {
-    if (is("sdk-missing") && !strcmp(name,"nninitStartup")) return NULL;
+    if (is("sdk-missing") && (!strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2"))) return NULL;
+    if (is("sdk-none") && (!strcmp(name,"_init_libc0") || !strcmp(name,"nnosInitialize") || !strcmp(name,"_init_libc1") ||
+        !strcmp(name,"nninitInitializeSdkModule") || !strcmp(name,"nninitStartup") || !strcmp(name,"_init_libc2") || !strcmp(name,"nnMain"))) return NULL;
     if (!strcmp(name,"_init_libc0")) return libc0;
     if (!strcmp(name,"nnosInitialize")) return nnos;
     if (!strcmp(name,"_init_libc1")) return libc1;
@@ -178,8 +199,10 @@ static void build_descriptor(void) {
         "\"gameContentRoot\":\"sha256-%s\",\"moduleSetDigest\":\"sha256-%s\","
         "\"frontend\":\"nvn\",\"backend\":\"vulkan-direct\",\"directABI\":1,"
         "\"translatorClosure\":\"ryujinx-2026.10-dsh1\",\"sourceParserVersion\":1,"
-        "\"profiles\":[{\"profileHash\":\"sha256-%s\"}],\"files\":[],"
-        "\"runtimeCompilerABI\":\"s2a-direct-compile-v1\"}", hash, hash, hash);
+        "\"profiles\":[{\"profileHash\":\"sha256-%s\"}],"
+        // 声明了设备档就必须有该档的离线文件（graphics.c：files / profiles 同空同非空、每档都有文件）
+        "\"files\":[{\"path\":\"shaders/vulkan/direct/1/sha256-%s/library.bin\",\"sha256\":\"%s\",\"size\":1}],"
+        "\"runtimeCompilerABI\":\"s2a-direct-compile-v1\"}", hash, hash, hash, hash, hash);
     descriptor_bytes = strlen(descriptor_json);
 }
 
@@ -192,7 +215,7 @@ int main(int argc,char **argv) {
     if (is("args")) {
         char *v[]={"one","two"}; struct s2a_guest_main_args args={0x10000,2,v}; s2a_guest_main(&args);
         assert(argc_calls==1 && guest_calls==1);
-        assert(!strcmp(trace,"xstack ordinal acquire switch thread libc0 nnos libc1 sdk startup libc2 inits argc argv nnMain shutdown "));
+        assert(!strcmp(trace,"thread xstack ordinal acquire switch libc0 nnos libc1 sdk startup libc2 inits argc argv nnMain shutdown "));
     } else if (!strncmp(mode, "v2-", 3)) {
         const char *names[]={"main","sdk"};
         struct s2a_android_runtime_request r={
@@ -324,6 +347,11 @@ int main(int argc,char **argv) {
                 // 正常收局必须清掉 attempt 锁（方案 §10：正常 Stop 才可清，异常清理不能清）。
                 // `63ec50c7` 把清理移到 guest join 之后、shutdown 收尾之前；返回时锁已经不在了。
                 // 这里同时验证“已经清过再清一次”是幂等的，不把正常收局误报成遗留锁。
+                // 过期例的 attempt 锁按校正后的本引擎身份分目录：键用手写的新 closure 重算，旧键目录从未建过。
+                if (is("v2-closure-stale")) {
+                    snprintf(parsed.translator_closure, sizeof parsed.translator_closure, "%s", "s2a-dc1-engine-new");
+                    assert(!s2a_direct_implementation_key(&parsed, parsed.profile_hashes[0], key, why, sizeof why));
+                }
                 assert(!s2a_direct_attempt_pending(g_v2_state, key));
                 assert(s2a_direct_attempt_clear(g_v2_state, key) == S2A_ATTEMPT_OK);
             }
@@ -349,12 +377,13 @@ int main(int argc,char **argv) {
             assert(s.last_phase==expected_phase); // Failed/StopRequested也必须保留实际进度。
             assert(s2a_android_runtime_status(session+1,&s)==S2A_RUNTIME_ARGUMENT);
             assert(s2a_android_runtime_run(&r)==S2A_RUNTIME_ALREADY_USED && stop_calls==1);
-            if (is("ready") || is("source-ready")) {
+            // 未解析导入不拦起局（同苹果）；程序本体号与起局请求号不同也不拦（D-PTVW 拼装转包，只报红，run.py 核红行）：照常起到 nnMain
+            if (is("ready") || is("source-ready") || is("unresolved") || is("identity")) {
                 assert(rc==S2A_RUNTIME_RETURNED && service_calls==1 && guest_calls==1 && !argc_calls);
                 #ifdef S2A_ENTRY_FIXTURE
                 assert(!strcmp(trace,"window selfcheck signals crash term det load memory writers-init track-prepare vm-prepare services thread xstack ordinal acquire switch libc0 nnos libc1 sdk startup libc2 inits nnMain shutdown "));
 #else
-                assert(!strcmp(trace,"window selfcheck signals crash term det load memory writers-init track-prepare vm-prepare services xstack ordinal acquire switch thread libc0 nnos libc1 sdk startup libc2 inits nnMain shutdown "));
+                assert(!strcmp(trace,"window selfcheck signals crash term det load memory writers-init track-prepare vm-prepare services thread xstack ordinal acquire switch libc0 nnos libc1 sdk startup libc2 inits nnMain shutdown "));
 #endif
             } else {
                 assert(!guest_calls && !strstr(trace,"xstack") && !argc_calls);
@@ -362,9 +391,8 @@ int main(int argc,char **argv) {
                 else if (is("selfcheck")) assert(rc==S2A_RUNTIME_SELFCHECK && !service_calls && !strstr(trace,"load"));
                 else if (is("writers-init") || is("track-prepare") || is("vm-prepare")) assert(rc==S2A_RUNTIME_TRACKING && !service_calls);
                 else if (is("signals")) assert(rc==S2A_RUNTIME_SIGNALS && !service_calls && !strstr(trace,"load"));
-                else if (is("unresolved")) assert(rc==S2A_RUNTIME_IMPORT && !service_calls && !strstr(trace,"memory"));
-                else if (is("stack") || is("identity")) assert(rc==S2A_RUNTIME_MEMORY && !service_calls);
-                else if (is("sdk-missing")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
+                else if (is("stack")) assert(rc==S2A_RUNTIME_MEMORY && !service_calls);
+                else if (is("sdk-missing") || is("sdk-none")) assert(rc==S2A_RUNTIME_SDK && !service_calls);
                 else if (is("stop-load") || is("stop-services")) assert(rc==S2A_RUNTIME_STOP && s.state==S2A_RUNTIME_STOP_REQUESTED);
                 else if (is("vk-prepare")) assert(rc==S2A_RUNTIME_SERVICES && s.state==S2A_RUNTIME_FAILED && s.services_error==EINVAL &&
                                                   !service_calls && !strstr(trace,"load"));

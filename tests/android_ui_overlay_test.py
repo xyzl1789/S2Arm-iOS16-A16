@@ -31,7 +31,7 @@ class AndroidUiOverlay(unittest.TestCase):
     def test_entries_carry_overlay_after_romfs(self):
         staging = Path(self.tmp.name) / 'staging'; staging.mkdir()
         done = mock.Mock(returncode=0, stdout='', stderr='')
-        with mock.patch.object(pack, 'stage_system_data', return_value=None), mock.patch.object(pack, 'rewrite'), \
+        with mock.patch.object(pack, 'stage_system_data', return_value=None), mock.patch.object(pack, 'rewrite', return_value=None), \
                 mock.patch.object(pack, 'stage_address_requirements', return_value=str(staging / 'addr_need.tsv')), \
                 mock.patch.object(pack.subprocess, 'run', return_value=done):
             entries = pack.entries_from_root(str(self.root), str(staging))

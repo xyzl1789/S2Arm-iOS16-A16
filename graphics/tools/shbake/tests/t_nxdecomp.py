@@ -81,6 +81,24 @@ check(Z.gzip_dec(gzip.compress(text)[:-20]) is None, '截断的 gzip → None')
 bad = bytearray(enc_lz10(small)); bad[1] ^= 0x40
 check(Z.lz1x_dec(bytes(bad)) is None, '原长对不上的 LZ10 → None')
 check(Z.lzma_alone_dec(b'\x5d' + bytes(rnd.randrange(256) for _ in range(200))) is None, '乱码当 LZMA → None')
+# ④ 内嵌流渐进喂（12-07：原先每遇到一个魔数先拷 b[i:i + 512 MB]，背靠背几万个 LZ4 帧的归档抽取 4298 秒）。期望值按构造定：
+#   背靠背两帧 A ‖ B ‖ 64 字节尾：从 0 解 = (A 原文, len(A))、从 len(A) 解 = (B 原文, len(B))；B 用不可压的随机字节造、压缩后 > 4 × FEED0，走多块喂
+#   拷贝量：每块按 FEED0、2·FEED0…翻倍，喂到流尾为止，合计 < 2 × 压缩长 + FEED0（旧写法一次切到 min(余下长度, MAX_OUT) = 整个 16 MB 缓冲）
+#   输出封顶：MAX_OUT 临时设成 4096，解出 4096 字节的帧照收、4097 字节的判 None（同旧写法 decompress(…, MAX_OUT) 后要求 eof）
+class Sliced:   # 只读缓冲：记下每次切片的长度
+    def __init__(self, b): self.b = b; self.cut = 0
+    def __len__(self): return len(self.b)
+    def __getitem__(self, k): r = self.b[k]; self.cut += len(r) if isinstance(k, slice) else 0; return r
+big = bytes(rnd.randrange(256) for _ in range(300000))
+for name, comp, dec in (('gzip', gzip.compress, Z.gzip_dec), ('xz', lambda x: lzma.compress(x, format=lzma.FORMAT_XZ), Z.xz_dec), ('LZ4 帧', lz4.frame.compress, Z.lz4f_dec)):
+    A, B = comp(text), comp(big); buf = A + B + bytes(64)
+    check(dec(buf, 0) == (text, len(A)), f'{name} 背靠背第一帧：(原文, 压缩长 {len(A)})')
+    check(len(B) > 4 * Z.FEED0 and dec(buf, len(A)) == (big, len(B)), f'{name} 背靠背第二帧（{len(B)} 字节，多块喂）：(原文, 压缩长)')
+    sb = Sliced(A + bytes(16 << 20)); r = dec(sb, 0)
+    check(r == (text, len(A)) and sb.cut < 2 * len(A) + Z.FEED0, f'{name} 拷贝量 {sb.cut} < 2 × {len(A)} + FEED0（不切到 16 MB 缓冲尾）')
+    m0 = Z.MAX_OUT; Z.MAX_OUT = 4096
+    try: check(dec(comp(text[:4096]) + bytes(8), 0) is not None and dec(comp(text[:4097]) + bytes(8), 0) is None, f'{name} 输出封顶：4096 字节照收、4097 字节 → None')
+    finally: Z.MAX_OUT = m0
 # ③ 端到端
 CM = bytes.fromhex('3412769801000000'); MG = bytes.fromhex('78563412') + bytes(12)
 code = bytearray(0x200); code[:16] = MG; struct.pack_into('<I', code, 0x30, 5 << 10); struct.pack_into('<Q', code, 0x50, 0xe30000000007000f); struct.pack_into('<Q', code, 0x58, 77 | 1 << 40); struct.pack_into('<Q', code, 0xf8, 0x50b0000000070f00)

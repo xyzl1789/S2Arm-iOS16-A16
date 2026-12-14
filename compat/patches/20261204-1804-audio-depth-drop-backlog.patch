@@ -1,0 +1,256 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index 1d497042d4f06e0ca5b3feff6b46af97e9ea363f..f37681b7b6079cb36f9ec20dedcaf1e9be2bc6df 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -1688,6 +1688,29 @@ namespace Ryujinx.Audio.Backends.Apple
+             ? (_pump.InFlightBytes + _samples.Length) / _bytesPerFrame
+             : -1;
+ 
++        // S2Arm (#2505): a backlog queued behind a stalled / restarted device. Dropped samples were never submitted: credit them as handed
++        //   back (same as reclaiming unplayed buffers on a restart), so the buffers queued after them are released in order as they play
++        public long S2ADropQueuedBeyond(long keepFrames)
++        {
++            if (!Volatile.Read(ref _queueRunning) || Volatile.Read(ref _disposed))
++            {
++                return 0;
++            }
++
++            long bytes = _pump.DropQueuedBeyond(keepFrames * _bytesPerFrame);
++
++            if (bytes <= 0)
++            {
++                return 0;
++            }
++
++            _credit.Reclaimed((int)Math.Min(bytes, int.MaxValue));
++            S2ACredit();
++            _paceEvent.Set();
++
++            return bytes / _bytesPerFrame;
++        }
++
+         public override void PrepareToClose() { }
+         // S2Arm: the buffer goes back to the game (Stop / FlushBuffers / Dispose) possibly before it was played: keep what it held
+         public override void UnregisterBuffer(AudioBuffer buffer) => _samples.Release(buffer);
+diff --git a/src/Ryujinx.Audio.Backends.Apple/S2AOutputDiag.cs b/src/Ryujinx.Audio.Backends.Apple/S2AOutputDiag.cs
+index de1340554dad9f1fd1a9914177132e07a8885c12..3bad24c3e9d79521a9455a3dcd2b7f4ad4437c18 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/S2AOutputDiag.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/S2AOutputDiag.cs
+@@ -588,6 +588,7 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+                 long skipped = Interlocked.Exchange(ref AudioProcessor.S2ASkippedPeriods, 0);
+                 long catchUps = Interlocked.Exchange(ref AudioProcessor.S2ACatchUps, 0);   // #1957：在途不到目标一半时越过墙钟上限追设备的渲染拍数
++                long dropped = Interlocked.Exchange(ref AudioProcessor.S2ADroppedFrames, 0);   // #2505：有界等待用尽仍超深时丢掉的未交设备积压帧数
+                 long nanSamples = Interlocked.Exchange(ref Ryujinx.Audio.Renderer.Dsp.Command.DeviceSinkCommand.S2ANaNSamples, 0);
+                 long lateNs = Interlocked.Exchange(ref AudioProcessor.S2AMaxLateNs, 0);
+                 HudAudio(-1, 0, skipped);   // 渲染丢周期是整个渲染器的，不分会话：单报一次
+@@ -656,7 +657,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                     Console.Error.WriteLine(
+                         $"[声] 输出 #{d.Index} 10 秒：回调 {cb - d._repCallbacks} 次，交设备 {sub - d._repSubmitted} 帧、播完 {pl - d._repPlayed} 帧，" +
+                         $"账上在途归零 {und - d._repUnderruns} 次（最长 {maxStarveMs:F1} ms；设备交还早于播完，归零时设备内部仍有缓冲，断音看真缺口与交还迟到）、停流 {pau - d._repPauses} 次，回调后最少在途 {(minInFlight == long.MaxValue ? -1 : minInFlight)} 帧，" +
+-                        $"回调最长间隔 {maxGapMs:F1} ms、交设备入队最长 {maxEnqMs:F1} ms；渲染丢周期 {skipped}、追设备 {catchUps} 拍、周期最晚 {lateNs / 1e6:F1} ms；真缺口 {gap - d._repGapFrames} 帧（{(gap - d._repGapFrames) * 1000.0 / d._rate:F1} ms）；放回提前量 {Volatile.Read(ref d._leadFrames)} 帧；交还迟到 {lb - d._repLateBursts} 次（最多比一拉晚 {lateOverMs:F1} ms）{lat}{level}{(d._ring != null ? $"；wav 丢 {d._ringDropped} B" : "")}");
++                        $"回调最长间隔 {maxGapMs:F1} ms、交设备入队最长 {maxEnqMs:F1} ms；渲染丢周期 {skipped}、追设备 {catchUps} 拍、丢积压 {dropped} 帧、周期最晚 {lateNs / 1e6:F1} ms；真缺口 {gap - d._repGapFrames} 帧（{(gap - d._repGapFrames) * 1000.0 / d._rate:F1} ms）；放回提前量 {Volatile.Read(ref d._leadFrames)} 帧；交还迟到 {lb - d._repLateBursts} 次（最多比一拉晚 {lateOverMs:F1} ms）{lat}{level}{(d._ring != null ? $"；wav 丢 {d._ringDropped} B" : "")}");
+ 
+                     HudAudio(d.Index, gap * 1000 / d._rate, 0);
+ 
+diff --git a/src/Ryujinx.Audio/Backends/Common/AudioSampleQueue.cs b/src/Ryujinx.Audio/Backends/Common/AudioSampleQueue.cs
+index 549095f53e59eb5ff97b9939538e103bab0ab306..93982adce38a0045380b317429ac3713f4c07fc6 100644
+--- a/src/Ryujinx.Audio/Backends/Common/AudioSampleQueue.cs
++++ b/src/Ryujinx.Audio/Backends/Common/AudioSampleQueue.cs
+@@ -139,6 +139,49 @@ namespace Ryujinx.Audio.Backends.Common
+             }
+         }
+ 
++        /// <summary>
++        /// S2Arm: drop up to <paramref name="bytes"/> from the head of the stream unread (stale samples the device will never be given).
++        /// </summary>
++        /// <returns>The number of bytes dropped</returns>
++        public long Skip(long bytes)
++        {
++            lock (_lock)
++            {
++                long total = 0;
++
++                while (total < bytes && _count > 0)
++                {
++                    ref Segment s = ref _segments[_head];
++
++                    long n = Math.Min(s.Size - s.Offset, bytes - total);
++
++                    if (s.Buffer == null)
++                    {
++                        long fromRing = Math.Clamp(s.Stored - s.Offset, 0, n);
++
++                        if (fromRing > 0)
++                        {
++                            _ring.Clear((int)fromRing);
++                        }
++                    }
++
++                    s.Offset += n;
++                    total += n;
++                    _length -= n;
++
++                    if (s.Offset == s.Size)
++                    {
++                        s = default;
++                        _head = (_head + 1) % _segments.Length;
++                        _count--;
++                        _firstGuest = Math.Max(_firstGuest - 1, 0);
++                    }
++                }
++
++                return total;
++            }
++        }
++
+         /// <summary>
+         /// The buffer goes back to its owner: copy in whatever of it has not been read yet.
+         /// </summary>
+diff --git a/src/Ryujinx.Audio/Backends/Common/DeviceBufferPump.cs b/src/Ryujinx.Audio/Backends/Common/DeviceBufferPump.cs
+index 5adfbe5623f4381724d0bd991d4fdcd218ed3562..bd01cac24f41355d3440745c650aec150e3a6bb4 100644
+--- a/src/Ryujinx.Audio/Backends/Common/DeviceBufferPump.cs
++++ b/src/Ryujinx.Audio/Backends/Common/DeviceBufferPump.cs
+@@ -265,6 +265,30 @@ namespace Ryujinx.Audio.Backends.Common
+             }
+         }
+ 
++        /// <summary>
++        /// S2Arm (#2505): drop the queued samples not yet submitted beyond <paramref name="keepBytes"/>, from the oldest. They count as
++        /// submitted (the caller credits them as handed back), so buffers queued after them are released in order as they play.
++        /// </summary>
++        /// <returns>The number of bytes dropped</returns>
++        public long DropQueuedBeyond(long keepBytes)
++        {
++            lock (_lock)
++            {
++                long excess = (Samples.Length - keepBytes) / _bytesPerFrame * _bytesPerFrame;
++
++                if (excess <= 0)
++                {
++                    return 0;
++                }
++
++                long n = Samples.Skip(excess);
++
++                Interlocked.Add(ref _submittedSampleBytes, n);
++
++                return n;
++            }
++        }
++
+         /// <summary>
+         /// S2Arm: start the device anyway (prime floor could not be reached, e.g. a quiet game): latch primed so the
+         /// caller's start gate opens. Only raises; never lowers.
+diff --git a/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs b/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
+index 89cb3edf99c4171a875004c6c0e7808e1bac58b4..4b67ddf0dddcb1ea81745950768e41de02419b79 100644
+--- a/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
+@@ -11,6 +11,7 @@ namespace Ryujinx.Audio.Backends.CompatLayer
+         // S2Arm (11-13 断音): the renderer's output always comes through this wrapper; pass the real session's depth through (frames:
+         //   downmixing keeps the frame count, the rate is the real session's)
+         public long S2ABufferedFrames => _realSession is Ryujinx.Audio.Integration.IS2AOutputDepth d ? d.S2ABufferedFrames : -1;
++        public long S2ADropQueuedBeyond(long keepFrames) => _realSession is Ryujinx.Audio.Integration.IS2AOutputDepth d ? d.S2ADropQueuedBeyond(keepFrames) : 0;
+ 
+         private readonly HardwareDeviceSessionOutputBase _realSession;
+         private readonly SampleFormat _userSampleFormat;
+diff --git a/src/Ryujinx.Audio/Integration/HardwareDeviceImpl.cs b/src/Ryujinx.Audio/Integration/HardwareDeviceImpl.cs
+index 8c270857df8e55c9b5e92755aefece9f47680cfb..fdfe8be8bcf07b211b802d90bdbc41a1f4cd595f 100644
+--- a/src/Ryujinx.Audio/Integration/HardwareDeviceImpl.cs
++++ b/src/Ryujinx.Audio/Integration/HardwareDeviceImpl.cs
+@@ -17,6 +17,9 @@ namespace Ryujinx.Audio.Integration
+         /// <summary>S2Arm: frames given to the output and not handed back by it yet; -1 when the backend cannot tell (or is not playing).</summary>
+         public long S2ABufferedFrames => _session is IS2AOutputDepth d ? d.S2ABufferedFrames : -1;
+ 
++        /// <summary>S2Arm (#2505): drop the output's not-yet-submitted samples beyond <paramref name="keepFrames"/>; frames dropped.</summary>
++        public long S2ADropQueuedBeyond(long keepFrames) => _session is IS2AOutputDepth d ? d.S2ADropQueuedBeyond(keepFrames) : 0;
++
+         private readonly byte[] _buffer;
+ 
+         // S2Arm: one AudioBuffer per tag, reused every 4 rounds (was a new one per round); all fields are re-set before queueing
+@@ -94,6 +97,12 @@ namespace Ryujinx.Audio.Integration
+     public interface IS2AOutputDepth
+     {
+         long S2ABufferedFrames { get; }
++
++        /// <summary>
++        /// S2Arm (#2505): drop the samples queued and not yet submitted to the device beyond <paramref name="keepFrames"/>, oldest first,
++        /// as if played (a backlog left by a stall is sound the player would hear late, never in time); returns the frames dropped.
++        /// </summary>
++        long S2ADropQueuedBeyond(long keepFrames) => 0;
+     }
+ 
+     /// <summary>
+diff --git a/src/Ryujinx.Audio/Renderer/Dsp/AudioProcessor.cs b/src/Ryujinx.Audio/Renderer/Dsp/AudioProcessor.cs
+index dd4e90986512f92c168abb9dc406737b35b91728..736db248e052e7c35fd96e589b526ec5e6661502 100644
+--- a/src/Ryujinx.Audio/Renderer/Dsp/AudioProcessor.cs
++++ b/src/Ryujinx.Audio/Renderer/Dsp/AudioProcessor.cs
+@@ -325,6 +325,31 @@ namespace Ryujinx.Audio.Renderer.Dsp
+                 PerformanceCounter.ElapsedTicks + (untilNs - nowNs) * PerformanceCounter.TicksPerMillisecond / 1_000_000);
+         }
+ 
++        // S2Arm (#2505, 0400486024DEC000 实机): the bounded wait ran out with the output still well above the target. Rendering keeps the
++        //   wall clock (the game waits on this loop's event: slowing it to drain would slow the game, for as long as a dead device stays
++        //   dead), so nothing drains a backlog left by a stall or a queue restart (74400 frames = 1.55 s stayed in flight for good).
++        //   It is sound the player would only hear late: each fed output drops what it holds unsubmitted beyond the target, oldest first.
++        //   What is already submitted stays (a device with a deep queue of its own loses nothing while it keeps up)
++        public static long S2ADroppedFrames;   // 诊断：丢掉的积压帧数（10 秒行读取清零）
++
++        private void S2ADropBacklog()
++        {
++            for (int i = 0; i < OutputDevices.Length; i++)
++            {
++                if (OutputDevices[i] is not HardwareDeviceImpl d || d.S2AAppends == _s2aSeenAppends[i])
++                {
++                    continue;
++                }
++
++                long n = d.S2ADropQueuedBeyond(S2ADepthFrames);
++
++                if (n > 0)
++                {
++                    Interlocked.Add(ref S2ADroppedFrames, n);
++                }
++            }
++        }
++
+         // True: paced by depth (the next render may start now). False: no fed output can tell its depth: use the wall clock
+         private bool S2ADepthWait(long increment, long timeNow)
+         {
+@@ -351,6 +376,7 @@ namespace Ryujinx.Audio.Renderer.Dsp
+             _s2aVirt = Math.Max(_s2aVirt, timeNow - 8 * increment);
+ 
+             bool catchUp = false;
++            bool overDepth = false;
+ 
+             if (++_s2aCatchUpTick >= S2ACatchUpEvery)
+             {
+@@ -376,8 +402,15 @@ namespace Ryujinx.Audio.Renderer.Dsp
+                 }
+ 
+                 // Wall clock: the output is near the target (a device a little slower than the clock), or it stopped draining (bounded wait)
+-                if ((timeNow >= _s2aVirt && buffered < S2ADepthFrames + 2 * period) || timeNow >= _s2aVirt + 4 * increment)
++                if (timeNow >= _s2aVirt && buffered < S2ADepthFrames + 2 * period)
++                {
++                    break;
++                }
++
++                if (timeNow >= _s2aVirt + 4 * increment)
+                 {
++                    overDepth = true;
++
+                     break;
+                 }
+ 
+@@ -403,6 +436,11 @@ namespace Ryujinx.Audio.Renderer.Dsp
+                 buffered = Math.Max(0, S2AFedBufferedFrames(false));
+             }
+ 
++            if (overDepth)
++            {
++                S2ADropBacklog();
++            }
++
+             S2AFedBufferedFrames(true);
+ 
+             if (catchUp)

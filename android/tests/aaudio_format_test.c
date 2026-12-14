@@ -12,6 +12,7 @@ int s2a_capacity_call_wide(int (*operation)(void *), void *argument, int *result
 }
 static AAudioStream stream;
 static AAudioStreamBuilder builder;
+static aaudio_result_t start_result;
 static int actual_format, actual_rate = 48000, actual_channels = 2, closed, starts, pauses;
 static void (*error_callback)(AAudioStream *, void *, aaudio_result_t);
 static void *error_user;
@@ -25,12 +26,12 @@ SETTER(Direction) SETTER(Format) SETTER(SampleRate) SETTER(ChannelCount) SETTER(
 void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder *b, aaudio_data_callback_result_t (*cb)(AAudioStream *, void *, void *, int32_t), void *u) { (void)b; data_callback=cb; data_user=u; }
 void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *b, void (*cb)(AAudioStream *, void *, aaudio_result_t), void *u) { (void)b; error_callback=cb; error_user=u; }
 int AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **s) { (void)b; *s=&stream; return 0; }
-void AAudioStreamBuilder_delete(AAudioStreamBuilder *b) { (void)b; }
+aaudio_result_t AAudioStreamBuilder_delete(AAudioStreamBuilder *b) { (void)b; return AAUDIO_OK; }
 #define GETTER(name, value) int AAudioStream_get##name(AAudioStream *s) { (void)s; return (value); }
-GETTER(Format, actual_format) GETTER(SampleRate, actual_rate) GETTER(ChannelCount, actual_channels) GETTER(FramesPerBurst, 128) GETTER(XRunCount, 0) GETTER(BufferSizeInFrames, 256) GETTER(SharingMode, 0)
+GETTER(Format, actual_format) GETTER(SampleRate, actual_rate) GETTER(ChannelCount, actual_channels) GETTER(FramesPerBurst, 128) GETTER(XRunCount, 0) GETTER(BufferSizeInFrames, 256) GETTER(BufferCapacityInFrames, 2048) GETTER(SharingMode, 0) GETTER(PerformanceMode, 0)
 int AAudioStream_close(AAudioStream *s) { (void)s; closed++; return 0; }
 int AAudioStream_setBufferSizeInFrames(AAudioStream *s, int n) { (void)s; return n; }
-int AAudioStream_requestStart(AAudioStream *s) { (void)s; starts++; return 0; }
+int AAudioStream_requestStart(AAudioStream *s) { (void)s; starts++; return start_result; }
 int AAudioStream_requestPause(AAudioStream *s) { (void)s; pauses++; return 0; }
 int AAudioStream_requestStop(AAudioStream *s) { (void)s; return 0; }
 int main(void) {
@@ -82,6 +83,23 @@ int main(void) {
     s2a_aaudio_close(a);
     actual_format=AAUDIO_FORMAT_PCM_FLOAT;
     assert(s2a_aaudio_open(S2A_PCM_F32, 48000, 2, 10, &a)==0);
+    // 同步启动失败没有错误回调。核对直接启动和前台恢复都由 service 重开旧流。
+    for (int resume = 0; resume < 2; resume++) {
+        s2a_aaudio_set_foreground(!resume);
+        start_result = resume ? AAUDIO_ERROR_INTERNAL : AAUDIO_ERROR_DISCONNECTED;
+        assert(s2a_aaudio_start(a) == (resume ? AAUDIO_OK : start_result));
+        if (resume) {
+            s2a_aaudio_set_foreground(1);
+            s2a_aaudio_service(a);
+        }
+        int old_closed = closed;
+        start_result = AAUDIO_OK;
+        s2a_aaudio_service(a);
+        assert(closed == old_closed + 1);
+        s2a_aaudio_service(a);
+        assert(closed == old_closed + 1);
+        assert(s2a_aaudio_pause(a) == AAUDIO_OK);
+    }
     s2a_aaudio_close(a);
     puts("AAudio format: mismatch rejected and closed on open/reopen; matching i16/f32 accepted");
 }

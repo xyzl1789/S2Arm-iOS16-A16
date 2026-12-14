@@ -15,7 +15,7 @@ namespace S2A.Services.Tests
     public static unsafe partial class Program
     {
         [DynamicDependency(DynamicallyAccessedMemberTypes.NonPublicFields,
-            "Ryujinx.Audio.Backends.Apple.AppleHardwareDeviceSession", "Ryujinx.Audio.Backends.Apple")]
+            "Ryujinx.Audio.Backends.Apple.AppleHardwareDeviceSession", "Ryujinx.Audio.Backends.Apple")]   // 平台例外：苹果音频后端（只在苹果编），撤回 #2157 恢复的 0.6.10 原行
         internal static int AppleAudioDispose()
         {
             try

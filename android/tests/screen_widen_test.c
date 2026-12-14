@@ -35,7 +35,7 @@ static int run_case(int which) {
         }
         if (which == 6 || which == 8) setenv("S2A_WIDESCREEN", "1", 1);   // 显式开（F1 后与缺省同义）
         if (which == 9) setenv("S2A_WIDESCREEN", "0", 1);                 // 名单内但玩家设置关 → 名单开不了
-        if (which == 10) setenv("S2A_WIDEN_CAPS", "1", 1);                // 包内能力清单开（安卓行 → widen 1；F7 发布缺省关在名单内也开）
+        if (which == 10) setenv("S2A_WIDEN_CAPS", "1", 1);   // 包内能力清单开（出包侧只给验过、没有社区满屏补丁的款写 1，维护者 11-15「两者合成一套」）→ 放
     }
     if (which == 0) {
         if (s2a_screen_w() != 0 || s2a_screen_h() != 0) return 1;
@@ -53,7 +53,7 @@ static int run_case(int which) {
     int h = s2a_screen_h();
     const int wanted_w[] = {0, 1920, 2400, 1920, 1920, 1920, 1920, 1920, 2400, 1920, 2400};
     const int wanted_h[] = {0, 1440, 1080, 1080, 1318, 1440, 1440, 1080, 1080, 1080, 1080};
-    const int wanted_full[] = {-1, -1, -1, -1, -1, 1, 1, 0, 1, 0, 1};
+    const int wanted_full[] = {-1, -1, -1, -1, -1, 1, 1, 0, 1, 0, 1};   // 10 清单开 → 放开，同 5 / 6 / 8 整套放宽
     if (which >= 5) {
         int full = s2a_widen_full();
         if (full != wanted_full[which]) { fprintf(stderr, "case %d: widen full=%d\n", which, full); return 1; }

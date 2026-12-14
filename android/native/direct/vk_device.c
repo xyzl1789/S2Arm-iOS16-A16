@@ -1,12 +1,21 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L   // clock_gettime / nanosleep（s2a_vk_wait_fences）
+#endif
+#if defined(__OHOS__)
+#define VK_USE_PLATFORM_OHOS 1
+#define S2A_VK_PLATFORM_SURFACE "VK_OHOS_surface"
+#else
 #define VK_USE_PLATFORM_ANDROID_KHR 1
+#define S2A_VK_PLATFORM_SURFACE "VK_KHR_android_surface"
+#endif
 #include "vk_device.h"
-#include "vk_membuf.h"
 #include "gs_path.h"
 #include "../capprobe/capprobe.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -32,28 +41,93 @@ static int fail(char *why, size_t n, const char *text) {
     return -1;
 }
 
-static int has_instance_extension(const char *name) {
-    uint32_t count = 0;
-    if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS) return 0;
-    VkExtensionProperties *ext = calloc(count ? count : 1, sizeof *ext);
-    if (!ext) return 0;
-    vkEnumerateInstanceExtensionProperties(NULL, &count, ext);
-    int found = 0;
-    for (uint32_t i = 0; i < count; i++) if (!strcmp(ext[i].extensionName, name)) { found = 1; break; }
-    free(ext);
-    return found;
+// 支持范围的下限：物理设备（GPU 驱动）至少 Vulkan 1.1。loader 是 1.1 不代表 GPU 是（老 Mali / Adreno 5xx 驱动报 1.0），
+//   只查 loader 时这类设备会一路走到后面的特性检查或建管线才失败、原因看不懂。0 = 够；-1 = 不够，why 写明 GPU 报的版本。
+//   原因串开头的英文短语是契约：外壳 PlayerError.stopText 按它认出来、给玩家换成看得懂的话（android/tests/vk_api_floor_test.sh 核两边一致）。
+static int physical_api_floor(uint32_t api, char *why, size_t n) {
+    if (api >= VK_API_VERSION_1_1) return 0;
+    char text[160];
+    snprintf(text, sizeof text, "GPU supports only Vulkan 1.0 (apiVersion=%u.%u.%u), outside the supported range (Vulkan 1.1+ required)",
+             VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), VK_API_VERSION_PATCH(api));
+    return fail(why, n, text);
 }
 
-static int has_device_extension(VkPhysicalDevice physical, const char *name) {
-    uint32_t count = 0;
-    if (vkEnumerateDeviceExtensionProperties(physical, NULL, &count, NULL) != VK_SUCCESS) return 0;
-    VkExtensionProperties *ext = calloc(count ? count : 1, sizeof *ext);
-    if (!ext) return 0;
-    vkEnumerateDeviceExtensionProperties(physical, NULL, &count, ext);
-    int found = 0;
-    for (uint32_t i = 0; i < count; i++) if (!strcmp(ext[i].extensionName, name)) { found = 1; break; }
-    free(ext);
+// 扩展查询（physical 为空 = 实例扩展，否则 = 该物理设备的设备扩展）：1 = 有，0 = 确实没有（枚举完整成功且不在表里），
+//   -1 = 能力未知（枚举失败；why 写原因）。第二次取数回 VK_INCOMPLETE（两次调用之间表变长）按新的数目重取，最多 4 轮；部分结果不拿来判「没有」
+static int extension_state(VkPhysicalDevice physical, const char *name, char *why, size_t why_n) {
+    for (int round = 1; round <= 4; round++) {
+        uint32_t count = 0;
+        VkResult r = physical ? vkEnumerateDeviceExtensionProperties(physical, NULL, &count, NULL) : vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
+        if (r != VK_SUCCESS) { snprintf(why, why_n, "取数目回 VkResult %d（第 %d 轮）", (int)r, round); return -1; }
+        VkExtensionProperties *ext = calloc(count ? count : 1, sizeof *ext);
+        if (!ext) { snprintf(why, why_n, "分配 %u 项失败（第 %d 轮）", count, round); return -1; }
+        uint32_t got = count;
+        r = physical ? vkEnumerateDeviceExtensionProperties(physical, NULL, &got, ext) : vkEnumerateInstanceExtensionProperties(NULL, &got, ext);
+        if (r == VK_INCOMPLETE) { free(ext); continue; }
+        if (r != VK_SUCCESS || got > count) {
+            free(ext); snprintf(why, why_n, "取表回 VkResult %d、%u / %u 项（第 %d 轮）", (int)r, got, count, round); return -1;
+        }
+        int found = 0;
+        for (uint32_t i = 0; i < got; i++) if (!strcmp(ext[i].extensionName, name)) { found = 1; break; }
+        free(ext);
+        return found;
+    }
+    snprintf(why, why_n, "连续 4 轮取表都回 VK_INCOMPLETE");
+    return -1;
+}
+// 启用判断只认「确实有」；能力未知时报红并按未启用处理（不当成「确实不支持」默默略过）
+static int has_extension(VkPhysicalDevice physical, const char *name) {
+    char why[96] = "";
+    int st = extension_state(physical, name, why, sizeof why);
+    if (st < 0) S2A_DLOG("【红】vk %s扩展 %s：枚举失败（%s），能力未知，按未启用处理\n", physical ? "设备" : "实例", name, why);
+    return st > 0;
+}
+static int has_instance_extension(const char *name) { return has_extension(VK_NULL_HANDLE, name); }
+static int has_device_extension(VkPhysicalDevice physical, const char *name) { return has_extension(physical, name); }
+
+// 弱链接[capshape]：nvn_plat_vk_instance_exts（宿主能力形态档 android/tests/caps_shape 不链平台件，靠弱符号为空）
+// 弱链接[capshape]：s2a_android_vk_custom_driver_prepare
+const char *const *nvn_plat_vk_instance_exts(uint32_t *n) __attribute__((weak));
+
+// ---------- 调试：Khronos 校验层（开关 debug.s2a.vk_validation=1，默认关） ----------
+// 调试包里带了 libVkLayer_khronos_validation.so 时，应用自己在建实例那一刻启用它，报出来的每种错打一行（之后按 2 的幂再报次数）。
+// 不改手机的系统设置；包里没有这个库、或开关没开，就和平时完全一样。
+#if defined(__ANDROID__)
+static VkDebugUtilsMessengerEXT g_val_messenger;
+static struct { int32_t id; uint64_t n; } g_val_seen[128]; static int g_val_nseen;
+static VKAPI_ATTR VkBool32 VKAPI_CALL val_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+                                             const VkDebugUtilsMessengerCallbackDataEXT *d, void *user) {
+    (void)type; (void)user;
+    if (!d || sev < VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) return VK_FALSE;
+    int k = 0; for (; k < g_val_nseen; k++) if (g_val_seen[k].id == d->messageIdNumber) break;
+    if (k == g_val_nseen) { if (g_val_nseen == 128) return VK_FALSE; g_val_seen[g_val_nseen].id = d->messageIdNumber; g_val_seen[g_val_nseen].n = 0; g_val_nseen++; }
+    uint64_t n = ++g_val_seen[k].n;
+    if (n == 1) __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "【红】vk 校验（%s）%s：%.700s", sev >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "错" : "警告", d->pMessageIdName ? d->pMessageIdName : "?", d->pMessage ? d->pMessage : "");
+    else if (!(n & (n - 1))) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "vk 校验：%s 累计 %llu 次", d->pMessageIdName ? d->pMessageIdName : "?", (unsigned long long)n);
+    return VK_FALSE;
+}
+static int val_wanted(void) {
+    char v[PROP_VALUE_MAX] = {0}, e[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.s2a.debug_env", e) <= 0 || e[0] != '1') return 0;
+    if (__system_property_get("debug.s2a.vk_validation", v) <= 0 || v[0] != '1') return 0;
+    uint32_t n = 0; if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || !n) return 0;
+    VkLayerProperties *lp = calloc(n, sizeof *lp); if (!lp) return 0;
+    int found = 0; if (vkEnumerateInstanceLayerProperties(&n, lp) == VK_SUCCESS || n) for (uint32_t i = 0; i < n; i++) if (!strcmp(lp[i].layerName, "VK_LAYER_KHRONOS_validation")) found = 1;
+    free(lp);
+    __android_log_print(ANDROID_LOG_INFO, "S2Arm", "vk 校验：开关开着，校验层%s", found ? "在包里，启用" : "不在包里，不启用");
     return found;
+}
+#endif
+
+void s2a_vk_format_properties(VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out) {
+    memset(out, 0, sizeof *out);
+    if (format == VK_FORMAT_A4B4G4R4_UNORM_PACK16_EXT) {
+        out->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        return;
+    }
+    vkGetPhysicalDeviceFormatProperties(physical, format, out);
 }
 
 int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) {
@@ -64,27 +138,62 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     if (api < VK_API_VERSION_1_1) return fail(why, why_size, "Vulkan loader below 1.1");
 
     const char *wanted[] = {
-        "VK_KHR_get_physical_device_properties2", "VK_KHR_surface", "VK_KHR_android_surface",
+        "VK_KHR_get_physical_device_properties2", "VK_KHR_surface", S2A_VK_PLATFORM_SURFACE,
         "VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1" };
-    const char *enabled[sizeof wanted / sizeof *wanted];
+    const char *enabled[sizeof wanted / sizeof *wanted + 9];
     uint32_t enabled_count = 0;
     for (unsigned i = 0; i < sizeof wanted / sizeof *wanted; i++)
         if (has_instance_extension(wanted[i])) enabled[enabled_count++] = wanted[i];
-    out->has_android_surface = has_instance_extension("VK_KHR_android_surface");
+    // 平台件要的表面扩展（graphics/nvn/replay/nvn_plat_vk.h；鸿蒙是 VK_OHOS_surface，宿主测试是无头表面）。
+    // 上面写死的安卓名字是旧层留下的，旧层删除后这张表只留与平台无关的几项。
+    if (nvn_plat_vk_instance_exts) {
+        uint32_t pn = 0; const char *const *pe = nvn_plat_vk_instance_exts(&pn);
+        for (uint32_t i = 0; pe && i < pn && i < 8; i++) {
+            int dup = 0; for (uint32_t k = 0; k < enabled_count; k++) if (!strcmp(enabled[k], pe[i])) dup = 1;
+            if (!dup && has_instance_extension(pe[i])) enabled[enabled_count++] = pe[i];
+        }
+    }
+    int instance_surface_maintenance1 = 0, instance_surface_capabilities2 = 0;
+    for (uint32_t i = 0; i < enabled_count; i++) {
+        if (!strcmp(enabled[i], "VK_EXT_surface_maintenance1")) instance_surface_maintenance1 = 1;
+        if (!strcmp(enabled[i], "VK_KHR_get_surface_capabilities2")) instance_surface_capabilities2 = 1;
+    }
+    out->has_android_surface = has_instance_extension(S2A_VK_PLATFORM_SURFACE);
 
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "s2a-direct-vk";
     app.applicationVersion = 1;
     app.pEngineName = "s2a";
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = S2A_VK_APP_API_VERSION;
     VkInstanceCreateInfo info = {0};
     info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     info.pApplicationInfo = &app;
+#if defined(__ANDROID__)
+    static const char *const val_layers[] = {"VK_LAYER_KHRONOS_validation"};
+    int validate = val_wanted();
+    if (validate) { enabled[enabled_count++] = "VK_EXT_debug_utils"; info.enabledLayerCount = 1; info.ppEnabledLayerNames = val_layers; }
+#endif
     info.enabledExtensionCount = enabled_count;
     info.ppEnabledExtensionNames = enabled;
+    // nvk 路径也给自定义驱动一个机会：game 构建里 vkCreateInstance 被 --wrap 接管，
+    // 这里先填窄 shim。没选驱动时返回 NULL，系统 loader 路径与改前完全相同。
+    {
+        extern void *s2a_android_vk_custom_driver_prepare(const char *) __attribute__((weak));
+        if (s2a_android_vk_custom_driver_prepare) (void)s2a_android_vk_custom_driver_prepare(NULL);
+    }
     if (vkCreateInstance(&info, NULL, &out->instance) != VK_SUCCESS)
         return fail(why, why_size, "vkCreateInstance failed");
+#if defined(__ANDROID__)
+    if (validate) {
+        PFN_vkCreateDebugUtilsMessengerEXT mk = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(out->instance, "vkCreateDebugUtilsMessengerEXT");
+        VkDebugUtilsMessengerCreateInfoEXT mi = {0}; mi.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+        mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+        mi.pfnUserCallback = val_cb;
+        if (!mk || mk(out->instance, &mi, NULL, &g_val_messenger) != VK_SUCCESS) g_val_messenger = VK_NULL_HANDLE;
+    }
+#endif
 
     uint32_t physical_count = 0;
     if (vkEnumeratePhysicalDevices(out->instance, &physical_count, NULL) != VK_SUCCESS || !physical_count)
@@ -95,18 +204,31 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     out->physical = physicals[0];   // 首个＝系统主 GPU；多 GPU 选择是 C8，不在首版猜。
     free(physicals);
     vkGetPhysicalDeviceProperties(out->physical, &out->properties);
+    // #1749 M0：设备事实现查一次、落盘成设备档案、打【事实】摘要（dev_facts.c，只查询不改启用项）。放在一切「缺能力就拒绝」之前（含下一行的 1.1 版本下限）：
+    //   建不成设备的机器也留下档案（1.0 设备只记核心查询）。弱引用：只链 vk_device.c 的宿主探针照旧能链接（没有就不记）。
+    {
+        extern int s2a_dev_facts_on_device_create(VkPhysicalDevice) __attribute__((weak));
+        if (s2a_dev_facts_on_device_create) (void)s2a_dev_facts_on_device_create(out->physical);
+    }
+    if (physical_api_floor(out->properties.apiVersion, why, why_size)) return -1;
     vkGetPhysicalDeviceMemoryProperties(out->physical, &out->memory);
     out->has_2d_array_compatible = out->properties.apiVersion >= VK_API_VERSION_1_1 ||
                                    has_device_extension(out->physical, "VK_KHR_maintenance1");
 
     VkPhysicalDeviceDriverProperties driver = {0};
     driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-    VkPhysicalDeviceProperties2 props2 = {0};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &driver;
-    vkGetPhysicalDeviceProperties2(out->physical, &props2);
+    // 驱动属性是 1.2 核心 / VK_KHR_driver_properties：有效版本（应用申请 1.1 与设备取低）不到 1.2 时只在列了扩展才挂；
+    //   都没有 = 驱动身份未知（名字空、ID 0），按名字识别的特殊处理都不命中
+    if (s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_2 ||
+        has_device_extension(out->physical, "VK_KHR_driver_properties")) {
+        VkPhysicalDeviceProperties2 props2 = {0};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(out->physical, &props2);
+    }
     snprintf(out->driver_name, sizeof out->driver_name, "%.120s", driver.driverName);
     snprintf(out->driver_info, sizeof out->driver_info, "%.120s", driver.driverInfo);
+    out->driver_id = (int)driver.driverID;
 
     uint32_t family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(out->physical, &family_count, NULL);
@@ -128,7 +250,8 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         // The older backend does not use the per-program guard.
         "vertexPipelineStoresAndAtomics",
 #endif
-        "shaderStorageImageWriteWithoutFormat", "shaderInt16",
+        // shaderInt16 不在这里（#1340）：生成器不声明 Int16，设备有就启用；声明了的程序在建程序时按程序拒收。
+        "shaderStorageImageWriteWithoutFormat",
         "occlusionQueryPrecise", "shaderImageGatherExtended", "samplerAnisotropy", "depthClamp",
     };
     for (unsigned i = 0; i < sizeof required / sizeof *required; i++) {
@@ -140,7 +263,6 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         else if (!strcmp(name, "vertexPipelineStoresAndAtomics")) value = features.vertexPipelineStoresAndAtomics;
 #endif
         else if (!strcmp(name, "shaderStorageImageWriteWithoutFormat")) value = features.shaderStorageImageWriteWithoutFormat;
-        else if (!strcmp(name, "shaderInt16")) value = features.shaderInt16;
         else if (!strcmp(name, "occlusionQueryPrecise")) value = features.occlusionQueryPrecise;
         else if (!strcmp(name, "shaderImageGatherExtended")) value = features.shaderImageGatherExtended;
         else if (!strcmp(name, "samplerAnisotropy")) value = features.samplerAnisotropy;
@@ -151,22 +273,58 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
             return fail(why, why_size, text);
         }
     }
-    VkPhysicalDeviceFeatures enabled_features = features;
-    // 不启用声明外的能力：只开首版执行层实际需要的字段。
+    VkPhysicalDeviceFeatures enabled_features = {0};
+    // #1581 P OOB 审计：顶点窗口和动态 SSBO/UBO 访问尚未证明自限，保留核心 robustness。
+    // 见 rp_draw.c 的顶点绑定、DirectGpuAccessor.QueryHostStorageWindowClamp 和 InstEmitMemory.Ldc。
+    enabled_features.robustBufferAccess = features.robustBufferAccess;
+    enabled_features.fullDrawIndexUint32 = features.fullDrawIndexUint32;
+    enabled_features.imageCubeArray = features.imageCubeArray;
+    enabled_features.independentBlend = features.independentBlend;
+    enabled_features.dualSrcBlend = features.dualSrcBlend;
+    enabled_features.logicOp = features.logicOp;
+    enabled_features.multiDrawIndirect = features.multiDrawIndirect;
+    enabled_features.drawIndirectFirstInstance = features.drawIndirectFirstInstance;
+    enabled_features.depthClamp = features.depthClamp;
+    enabled_features.depthBiasClamp = features.depthBiasClamp;
+    enabled_features.fillModeNonSolid = features.fillModeNonSolid;
+    enabled_features.largePoints = features.largePoints;
+    enabled_features.multiViewport = features.multiViewport;
+    enabled_features.samplerAnisotropy = features.samplerAnisotropy;
+    enabled_features.textureCompressionETC2 = features.textureCompressionETC2;
+    enabled_features.textureCompressionASTC_LDR = features.textureCompressionASTC_LDR;
+    enabled_features.textureCompressionBC = features.textureCompressionBC;
+    enabled_features.occlusionQueryPrecise = features.occlusionQueryPrecise;
+    enabled_features.vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics;
+    enabled_features.fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
+    enabled_features.shaderTessellationAndGeometryPointSize = features.shaderTessellationAndGeometryPointSize;
+    enabled_features.shaderStorageImageMultisample = features.shaderStorageImageMultisample;
+    enabled_features.shaderUniformBufferArrayDynamicIndexing = features.shaderUniformBufferArrayDynamicIndexing;
+    enabled_features.shaderSampledImageArrayDynamicIndexing = features.shaderSampledImageArrayDynamicIndexing;
+    enabled_features.shaderStorageBufferArrayDynamicIndexing = features.shaderStorageBufferArrayDynamicIndexing;
+    enabled_features.shaderStorageImageArrayDynamicIndexing = features.shaderStorageImageArrayDynamicIndexing;
+    enabled_features.shaderResourceMinLod = features.shaderResourceMinLod;
+    enabled_features.variableMultisampleRate = features.variableMultisampleRate;
     enabled_features.shaderFloat64 = VK_FALSE;
     enabled_features.shaderInt64 = VK_FALSE;
     enabled_features.sparseBinding = VK_FALSE;
     enabled_features.sparseResidencyBuffer = VK_FALSE;
     enabled_features.sparseResidencyImage2D = VK_FALSE;
-    // #1456：与通用侧同一个能力位——capprobe 结果文件判 gs_occlusion 可用才启用 GS；
-    // 名单/探测/运行时回写说不行（或无结果文件）就关，走已验证的转计算。
-    // 直连执行层首版不建 GS 管线，此位只决定设备特性是否启用并如实进入 caps JSON。
-    // #1482：s2a_vk_gs_path 内正向落 "graphics GS path: ..." 一行并内置
-    // debug.s2a.gs_path 双门强制开关（native/direct/gs_path.c）。符号弱引用：
-    // 只链 vk_device.c 的宿主探针照旧能链接（NULL→关 GS，与无判定文件同向安全）。
-    enabled_features.geometryShader =
-        s2a_vk_gs_path && s2a_vk_gs_path(features.geometryShader, NULL) ? VK_TRUE : VK_FALSE;
-    enabled_features.tessellationShader = VK_FALSE;
+    // #3033：设备支持几何着色器就启用。capprobe 判的是「几何 + 遮挡查询」组合会不会丢设备（#1456 G710 r32p1），
+    //   不是几何着色器能不能用：原先组合判不过（或没判定）就整个关掉，而直连没有计算替代，带几何阶段的程序一律拒编、绘制全丢。
+    //   现在组合只决定 gs_occlusion_ok：不安全时后端在带几何阶段的绘制前结束遮挡查询、按可见处理（backend_vulkan.c）。
+    //   s2a_vk_gs_path（native/direct/gs_path.c，含 debug.s2a.gs_path 双门强制开关）返回组合是否安全；弱引用为空 = 没有判定 = 不安全。
+    VkBool32 hw_gs = features.geometryShader;
+#ifndef __ANDROID__
+    if (getenv("S2A_VK_TEST_HIDE_GS")) hw_gs = VK_FALSE;   // 宿主单测：模拟设备没有 geometryShader（lavapipe 本身有）
+#endif
+    const char *gs_why = "no-provider";
+    out->gs_occlusion_ok = s2a_vk_gs_path && s2a_vk_gs_path(hw_gs, &gs_why) ? VK_TRUE : VK_FALSE;
+    enabled_features.geometryShader = hw_gs;
+    fprintf(stderr, "[s2a] vk geometry: geometryShader=%s，几何+遮挡查询=%s（%s）\n",
+            hw_gs ? "开" : "设备不支持", out->gs_occlusion_ok ? "安全" : "不安全：带几何阶段的绘制不挂遮挡查询、按可见", gs_why);
+    enabled_features.tessellationShader =
+        (features.tessellationShader && out->properties.limits.maxTessellationPatchSize > 0)
+            ? VK_TRUE : VK_FALSE;
     // C2 生成的 SPIR-V 会声明这些能力；只在实际支持时启用，不支持则留给 shader 校验显式失败。
     enabled_features.shaderImageGatherExtended = features.shaderImageGatherExtended;
     enabled_features.shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats;
@@ -208,8 +366,31 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     fprintf(stderr, "[s2a] vk BC route: native=0x%04x compute=0x%04x%s\n",
             out->bc_native_mask, out->bc_decode_mask, out->bc_decode_forced ? " (force)" : "");
 
+    // #398：D24 深度附件不是必备能力（三星 Xclipse 只有 D16S8 / D32S8）。缺了就让 NVN DEPTH24(_STENCIL8)
+    // 按 D32 建，与 Mac 后端同一做法。位定义同 nvn_vk_format.h 的 NVN_VK_DEPTH_SUBST_*；格式映射在
+    // nvn_vk_format.c，弱引用：只链 vk_device.c 的宿主探针照旧能链接（它们不走 NVN 格式映射）。
+    {
+        extern uint32_t nvn_vk_depth_subst_pick(VkFormatFeatureFlags, VkFormatFeatureFlags,
+                                                VkFormatFeatureFlags, VkFormatFeatureFlags) __attribute__((weak));
+        extern void nvn_vk_format_set_depth_subst(uint32_t) __attribute__((weak));
+        const VkFormat dv[4] = { VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                 VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D32_SFLOAT };
+        VkFormatFeatureFlags df[4];
+        for (int i = 0; i < 4; i++) {
+            VkFormatProperties fp;
+            memset(&fp, 0, sizeof fp);
+            vkGetPhysicalDeviceFormatProperties(out->physical, dv[i], &fp);
+            df[i] = fp.optimalTilingFeatures;
+        }
+        out->depth_subst_mask = nvn_vk_depth_subst_pick ? nvn_vk_depth_subst_pick(df[0], df[1], df[2], df[3]) : 0;
+        if (nvn_vk_format_set_depth_subst) nvn_vk_format_set_depth_subst(out->depth_subst_mask);
+        fprintf(stderr, "[s2a] vk depth route: D24S8->%s X8D24->%s\n",
+                (out->depth_subst_mask & 1u) ? "D32S8" : "native", (out->depth_subst_mask & 2u) ? "D32" : "native");
+    }
+
     out->has_swapchain = has_device_extension(out->physical, "VK_KHR_swapchain");
     out->has_swapchain_maintenance1 = has_device_extension(out->physical, "VK_EXT_swapchain_maintenance1");
+    const int has_timeline = has_device_extension(out->physical, "VK_KHR_timeline_semaphore");
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance = {0};
     maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {0};
@@ -218,31 +399,187 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     draw_parameters.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT index_u8 = {0};
     index_u8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+    // KHR 与 EXT 共用一个特性结构。NDK 29 的头还没有 KHR 扩展名宏。
+    const char *u8_ext = has_device_extension(out->physical, "VK_KHR_index_type_uint8") ? "VK_KHR_index_type_uint8" :
+                         has_device_extension(out->physical, "VK_EXT_index_type_uint8") ? "VK_EXT_index_type_uint8" : NULL;
+    // #975：VK_EXT_4444_formats 给 NVN RGBA4 的精确格式 A4B4G4R4（可选；没有就走退回格式 + 通道补偿）。
+    VkPhysicalDevice4444FormatsFeaturesEXT f4444 = {0};
+    f4444.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT;
+    const int has_4444 = has_device_extension(out->physical, "VK_EXT_4444_formats");
+    // #1070：placed 映射探针（只查、不启用）。NDK 29 自带的头（275 版）还没有这个扩展：结构与类型号照 Vulkan 头原文补在本地
+#ifndef VK_EXT_map_memory_placed
+    typedef struct { VkStructureType sType; void *pNext; VkBool32 memoryMapPlaced, memoryMapRangePlaced, memoryUnmapReserve; } VkPhysicalDeviceMapMemoryPlacedFeaturesEXT;
+    typedef struct { VkStructureType sType; void *pNext; VkDeviceSize minPlacedMemoryMapAlignment; } VkPhysicalDeviceMapMemoryPlacedPropertiesEXT;
+#define S2A_STYPE_PLACED_FEATURES ((VkStructureType)1000272000)
+#define S2A_STYPE_PLACED_PROPERTIES ((VkStructureType)1000272001)
+#else
+#define S2A_STYPE_PLACED_FEATURES VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT
+#define S2A_STYPE_PLACED_PROPERTIES VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT
+#endif
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {0};
+    placed.sType = S2A_STYPE_PLACED_FEATURES;
+    out->placed_ext = has_device_extension(out->physical, "VK_EXT_map_memory_placed");
+    out->map_memory2_ext = has_device_extension(out->physical, "VK_KHR_map_memory2");
+    // 出包预编库的顶点着色器不改写深度（near = 0 口径）；near = -w 的游戏靠管线把裁剪深度设成 [-1, 1] 得到同一结果
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc = {0};
+    dcc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+    const int has_dcc = has_device_extension(out->physical, "VK_EXT_depth_clip_control");
+    // VK_EXT_host_query_reset（三机 8E/9400/9000 与 lavapipe 全支持）：主机侧直接重置查询池，
+    // 省去命令缓冲内 vkCmdResetQueryPool 及 report_ts 的独立前置缓冲 init_cb + ALL_COMMANDS 全管线屏障。
+    VkPhysicalDeviceHostQueryResetFeaturesEXT hqr = {0};
+    hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT;
+    const int has_hqr = has_device_extension(out->physical, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    // 设备按 Vulkan 1.1 创建：扩展的 properties2 / maintenance3 依赖由 1.1 满足。
+    // 扩展不可枚举时保持未知；仅在列出且物理设备版本满足依赖时查询。
+    VkPhysicalDeviceFaultFeaturesEXT fault = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    char device_fault_why[96];
+    out->device_fault_ext_state = extension_state(out->physical, VK_EXT_DEVICE_FAULT_EXTENSION_NAME,
+                                                   device_fault_why, sizeof device_fault_why);
+    char descriptor_why[96] = "";
+    out->descriptor_indexing_ext_state = extension_state(out->physical, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+                                                          descriptor_why, sizeof descriptor_why);
+    if (out->descriptor_indexing_ext_state < 0)
+        S2A_DLOG("【红】vk 设备扩展 %s：枚举失败（%s），能力未知，按未启用处理\n",
+                 VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, descriptor_why);
+    int descriptor_query = out->descriptor_indexing_ext_state == 1 && out->properties.apiVersion >= VK_API_VERSION_1_1;
+    VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptor_supported = {0};
+    descriptor_supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+    VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptor_enabled = {0};
+    descriptor_enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {0};
+    border.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+    const int want_gpl = prop_int("debug.s2a.nvk_pipe_gpl", 1) == 1;
+    const int probe_gpl = want_gpl &&
+        has_device_extension(out->physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_device_extension(out->physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    // 变换反馈（NVN transform feedback）：列出扩展才查特性位；启用后直连编译器按控制段布局出 Xfb，后端录 Begin / End（rp_draw.c）
+    const int has_xfb = has_device_extension(out->physical, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_enabled = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    const int has_cache_ctl = has_device_extension(out->physical, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cache_ctl_supported = {0};
+    cache_ctl_supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
+    VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT cache_ctl_enabled = {0};
+    cache_ctl_enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT;
     {
         VkPhysicalDeviceFeatures2 query = {0};
         query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        draw_parameters.pNext = &timeline;
-        timeline.pNext = &index_u8;
+        // 只属于扩展的特性结构只在设备列出该扩展时挂（规范：pNext 上的结构必须属于设备支持的版本或扩展；没列却挂，驱动多半忽略、位停在 0）。
+        //   index_type_uint8 原先无条件挂进查询链（启用时才看扩展），#1879 的形态档假驱动按规范判红后发现
+        void **tail = &draw_parameters.pNext; *tail = NULL;
+        if (has_timeline) { *tail = &timeline; tail = &timeline.pNext; *tail = NULL; }
+        if (u8_ext) { *tail = &index_u8; tail = &index_u8.pNext; *tail = NULL; }
+        if (has_4444) { *tail = &f4444; tail = &f4444.pNext; *tail = NULL; }
+        if (has_dcc) { *tail = &dcc; tail = &dcc.pNext; *tail = NULL; }
+        if (has_hqr) { *tail = &hqr; tail = &hqr.pNext; *tail = NULL; }
+        if (has_cache_ctl) { *tail = &cache_ctl_supported; tail = &cache_ctl_supported.pNext; *tail = NULL; }
+        if (probe_gpl) { *tail = &gpl; tail = &gpl.pNext; *tail = NULL; }
+        if (has_xfb) { *tail = &xfb; tail = &xfb.pNext; *tail = NULL; }
         query.pNext = &draw_parameters;
         if (out->has_swapchain_maintenance1) {
             maintenance.pNext = &draw_parameters;
             query.pNext = &maintenance;
         }
+        if (out->placed_ext) { placed.pNext = query.pNext; query.pNext = &placed; }   // 只在列出扩展时挂查询结构（同下）
+        if (has_device_extension(out->physical, "VK_EXT_custom_border_color")) {   // 只在 advertise 时挂查询结构
+            border.pNext = query.pNext;
+            query.pNext = &border;
+        }
+        if (descriptor_query) { descriptor_supported.pNext = query.pNext; query.pNext = &descriptor_supported; }
+        if (out->device_fault_ext_state == 1 && out->properties.apiVersion >= VK_API_VERSION_1_1) {   // 依赖 properties2，同上按 1.1 判
+            fault.pNext = query.pNext; query.pNext = &fault;
+        }
         vkGetPhysicalDeviceFeatures2(out->physical, &query);
-        out->swapchain_maintenance1_enabled = out->has_swapchain_maintenance1 && maintenance.swapchainMaintenance1 == VK_TRUE;
-        out->timeline_semaphore_enabled = timeline.timelineSemaphore == VK_TRUE;
+        if (descriptor_query) {
+            out->descriptor_indexing_runtime = descriptor_supported.runtimeDescriptorArray == VK_TRUE;
+            out->descriptor_indexing_partial = descriptor_supported.descriptorBindingPartiallyBound == VK_TRUE;
+            out->descriptor_indexing_sampled_nonuniform = descriptor_supported.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
+            out->descriptor_indexing_storage_nonuniform = descriptor_supported.shaderStorageImageArrayNonUniformIndexing == VK_TRUE;
+            out->descriptor_indexing_variable_count = descriptor_supported.descriptorBindingVariableDescriptorCount == VK_TRUE;
+            out->descriptor_indexing_sampled_update_after_bind = descriptor_supported.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
+        }
+        out->swapchain_maintenance1_enabled = out->has_swapchain_maintenance1 &&
+            instance_surface_maintenance1 && instance_surface_capabilities2 && maintenance.swapchainMaintenance1 == VK_TRUE;
+        out->timeline_semaphore_enabled = has_timeline && timeline.timelineSemaphore == VK_TRUE;
         out->shader_draw_parameters_enabled = draw_parameters.shaderDrawParameters == VK_TRUE;
+        out->formats_4444_enabled = has_4444 && f4444.formatA4B4G4R4 == VK_TRUE;
+        out->depth_clip_control_enabled = has_dcc && dcc.depthClipControl == VK_TRUE && prop_int("debug.s2a.nvk_dcc", 1) != 0;
+        out->placed_map = out->placed_ext && placed.memoryMapPlaced == VK_TRUE;
+        out->placed_range = out->placed_ext && placed.memoryMapRangePlaced == VK_TRUE;
+        out->placed_unmap_reserve = out->placed_ext && placed.memoryUnmapReserve == VK_TRUE;
+        out->transform_feedback_enabled = has_xfb && xfb.transformFeedback == VK_TRUE && prop_int("debug.s2a.nvk_xfb", 1) != 0;
+        if (out->transform_feedback_enabled) {   // NVN 有 4 个捕获槽，后端开始 / 暂停一次带满 4 个计数槽：设备给不到 4 个槽就不开
+            VkPhysicalDeviceTransformFeedbackPropertiesEXT xp; memset(&xp, 0, sizeof xp);
+            xp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 xp2; memset(&xp2, 0, sizeof xp2);
+            xp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; xp2.pNext = &xp;
+            vkGetPhysicalDeviceProperties2(out->physical, &xp2);
+            out->transform_feedback_enabled = xp.maxTransformFeedbackBuffers >= 4;
+            out->transform_feedback_draw = out->transform_feedback_enabled && xp.transformFeedbackDraw == VK_TRUE;
+            out->transform_feedback_max_stride = xp.maxTransformFeedbackBufferDataStride;
+        }
+        index_u8.pNext = NULL;   // 查询链拆掉；建设备的链在下面按启用情况重接
     }
     // C2 顶点 SPIR-V 声明 DrawParameters（gl_VertexIndex / gl_InstanceIndex）；没有该特征不能合法消费模块。
     if (!out->shader_draw_parameters_enabled)
         return fail(why, why_size, "required feature missing: shaderDrawParameters");
 
-    // 容量取两边并集：main 的 index_type_uint8 + 本 PR 的 host import / AHB（其余是 swapchain /
-    // maintenance1 / 校准扩展），共 6 项，留到 10 不至于以后再加一项就越界。
-    const char *device_ext[10];
+    // 容量 = 所有可选扩展同时启用时的项数（swapchain / maintenance1 / 校准 / index_type_uint8 / display_timing / host import /
+    // AHB + queue_family_foreign / indirect count / 4444 / 实例除数 / 镜像夹取 / 自定义边框色 / 深度裁剪控制 / min-max 归约，校准 KHR / EXT 二选一 = 15；加 descriptor indexing / load_store_op_none / timeline 共 18），留余量。
+    // 整组齐全才启用：缺任一项时可继续启动，但不承诺 pool/non-uniform 能力。
+    // 存储图像非一致索引也必须一起启用：生成器（MarkNonUniform）一开就同时声明采样 + 存储两种能力，
+    // 只启用采样会让 SPIR-V 的能力声明与设备不符（C1 的 profile 一致性核对按这条走）。
+    const int descriptor_enable = descriptor_query && out->descriptor_indexing_runtime &&
+                                  out->descriptor_indexing_partial && out->descriptor_indexing_sampled_nonuniform &&
+                                  out->descriptor_indexing_storage_nonuniform;
+    const int want_hqr = prop_int("debug.s2a.nvk_host_query_reset", 1) != 0;
+    const int hqr_enable = has_hqr && hqr.hostQueryReset == VK_TRUE && want_hqr;
+    const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
+    const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
+                                 cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
+    const char *device_ext[31];
     uint32_t device_ext_count = 0;
+    if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
+    if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
+    if (out->transform_feedback_enabled) device_ext[device_ext_count++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
+    // 反馈没有独立的 feature 位。实例仍申请 1.1，物理设备报 1.3 也须实际启用 EXT。
+    const int pipe_feedback_core = s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_3;
+    const int pipe_feedback_ext = !pipe_feedback_core &&
+        has_device_extension(out->physical, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+    if (pipe_feedback_ext) device_ext[device_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
+    const uint32_t gpl_ext_at = device_ext_count;
+    if (gpl.graphicsPipelineLibrary) {
+        device_ext[device_ext_count++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
+        device_ext[device_ext_count++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+    }
+    if (cache_ctl_enable) device_ext[device_ext_count++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
+    // apiVersion=1.1，不能拿物理设备支持 1.3 当作应用已启用核心 NONE。
+    // 此扩展没有额外 feature 位；缺失时仍走独立快照，不能用 DONT_CARE 假代 NONE。
+    out->load_store_op_none_enabled = has_device_extension(out->physical, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+    if (out->load_store_op_none_enabled) device_ext[device_ext_count++] = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+    S2A_DLOG("[s2a] vk read-only attachment: load_store_op_none=%d\n", out->load_store_op_none_enabled);
     if (out->has_swapchain) device_ext[device_ext_count++] = "VK_KHR_swapchain";
+    // 格式列表（VkImageFormatListCreateInfo）：可改格式的颜色图按列表建，Adreno 才保 UBWC 帧缓冲压缩（backend_vulkan.c tex_fmt_allowed 一节）
+    out->image_format_list_enabled = has_device_extension(out->physical, "VK_KHR_image_format_list");
+    if (out->image_format_list_enabled) device_ext[device_ext_count++] = "VK_KHR_image_format_list";
+    VkPhysicalDeviceImagelessFramebufferFeaturesKHR imageless = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES_KHR,
+    };
+    if (out->image_format_list_enabled &&
+        has_device_extension(out->physical, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 query = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &imageless,
+        };
+        vkGetPhysicalDeviceFeatures2(out->physical, &query);
+        if (imageless.imagelessFramebuffer) {
+            out->imageless_framebuffer_enabled = 1;
+            device_ext[device_ext_count++] = VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME;
+        }
+    }
     if (out->swapchain_maintenance1_enabled) device_ext[device_ext_count++] = "VK_EXT_swapchain_maintenance1";
+    if (has_timeline) device_ext[device_ext_count++] = "VK_KHR_timeline_semaphore";
     // 时间戳换算成游戏时钟要用校准扩展求 GPU 域与 CLOCK_MONOTONIC 的偏移。两种扩展同名同签名，
     // 优先 KHR；都没有时时间戳走“完成点取 guest_tick”的兜底（不是伪造 GPU 时刻）。
     out->calibrated_timestamps = 0;
@@ -253,16 +590,23 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         out->calibrated_timestamps = 2;
         device_ext[device_ext_count++] = "VK_EXT_calibrated_timestamps";
     }
-    out->index_type_uint8_enabled = has_device_extension(out->physical, "VK_EXT_index_type_uint8") &&
-                                    index_u8.indexTypeUint8 == VK_TRUE;
-    if (out->index_type_uint8_enabled) device_ext[device_ext_count++] = "VK_EXT_index_type_uint8";
+    out->index_type_uint8_enabled = u8_ext && index_u8.indexTypeUint8 == VK_TRUE;
+    if (out->index_type_uint8_enabled) device_ext[device_ext_count++] = u8_ext;
+    // B2：display_timing 在驱动 advertise 且 debug.s2a.display_timing=1 时才启用——默认关：
+    // 默认路径不请求扩展、不挂 presentID、不轮询（同 frame_log/gpu_time 惯例）。
+    // has_display_timing = advertise ∧ 本局已启用，cap 位与 attach 的 supported 都按可用性如实报。
+    out->has_display_timing = has_device_extension(out->physical, "VK_GOOGLE_display_timing") &&
+                              prop_int("debug.s2a.display_timing", 0) == 1;
+    if (out->has_display_timing) device_ext[device_ext_count++] = "VK_GOOGLE_display_timing";
     // 零拷贝可行性探测（只读，不改行为）：VK_EXT_external_memory_host 允许把一个 host 指针导入成 VkBuffer
     // 内存——这是把 guest 内存直接交给 GPU、免掉每笔 memcpy 的唯一合法路径（Metal 侧靠
     // newBufferWithBytesNoCopy 就做到了）。这里只查 advertise + 对齐要求；是否启用由调用方按属性决定。
     out->has_external_memory_host = has_device_extension(out->physical, "VK_EXT_external_memory_host");
     if (out->has_external_memory_host) {
-        PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)
-            vkGetInstanceProcAddr(out->instance, "vkGetPhysicalDeviceProperties2");
+        // 实例申请 1.1、装载器低于 1.1 起局即拒：1.1 核心名必在；同一判定写法，申请版本改了也不用再改
+        const char *get2_name = s2a_vk_pick_entry(S2A_VK_APP_API_VERSION, VK_API_VERSION_1_1, "vkGetPhysicalDeviceProperties2",
+            1, "vkGetPhysicalDeviceProperties2KHR");
+        PFN_vkGetPhysicalDeviceProperties2 get2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(out->instance, get2_name);
         if (get2) {
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {0};
             hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
@@ -300,7 +644,107 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         device_ext[device_ext_count++] = "VK_ANDROID_external_memory_android_hardware_buffer";
         device_ext[device_ext_count++] = "VK_EXT_queue_family_foreign";   // 与 AHB 成对（VUID-vkCreateDevice / spec 外部内存要求）
     }
+    int indirect_count_ext = has_device_extension(out->physical, "VK_KHR_draw_indirect_count");
+    if (indirect_count_ext) device_ext[device_ext_count++] = "VK_KHR_draw_indirect_count";
+    // #977：KHR 和 EXT 的特性结构同型，属性结构不同。并存时取 KHR 的 firstInstance 限制。
+    const int divisor_khr = has_device_extension(out->physical, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    const char *divisor_ext = divisor_khr ? VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME :
+        has_device_extension(out->physical, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) ?
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME : NULL;
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdiv = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
+    if (divisor_ext) {
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vdiv};
+        vkGetPhysicalDeviceFeatures2(out->physical, &q);
+        if (vdiv.vertexAttributeInstanceRateDivisor == VK_TRUE) {
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR khr = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT ext = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                .pNext = divisor_khr ? (void *)&khr : (void *)&ext};
+            vkGetPhysicalDeviceProperties2(out->physical, &p2);
+            uint32_t max = divisor_khr ? khr.maxVertexAttribDivisor : ext.maxVertexAttribDivisor;
+            if (max > 1) {
+                out->vertex_divisor_enabled = 1;
+                out->max_vertex_attrib_divisor = max;
+                out->vertex_divisor_requires_zero_first_instance = divisor_khr && khr.supportsNonZeroFirstInstance != VK_TRUE;
+                device_ext[device_ext_count++] = divisor_ext;
+            }
+        }
+    }
+    fprintf(stderr, "[s2a] vk vertex divisor: enabled=%d max=%u ext=%s zero_first_instance=%d\n",
+            out->vertex_divisor_enabled, out->max_vertex_attrib_divisor,
+            out->vertex_divisor_enabled ? divisor_ext : "none", out->vertex_divisor_requires_zero_first_instance);
+    // #976：NVN 的 MIRROR_CLAMP_TO_EDGE 环绕。扩展没有特性结构，advertise 即可启用；没有时建这种采样器报 UNSUPPORTED。
+    out->sampler_mirror_clamp_enabled = has_device_extension(out->physical, "VK_KHR_sampler_mirror_clamp_to_edge");
+    if (out->sampler_mirror_clamp_enabled) device_ext[device_ext_count++] = "VK_KHR_sampler_mirror_clamp_to_edge";
+    if (out->formats_4444_enabled) device_ext[device_ext_count++] = "VK_EXT_4444_formats";
+    if (out->depth_clip_control_enabled) device_ext[device_ext_count++] = "VK_EXT_depth_clip_control";
+    // #976：NVN 的任意边框色。要 customBorderColors 特性；customBorderColorWithoutFormat 按设备如实开（没有时后端建这种采样器报 UNSUPPORTED）。
+    out->custom_border_enabled = border.customBorderColors == VK_TRUE;
+    out->custom_border_without_format = out->custom_border_enabled && border.customBorderColorWithoutFormat == VK_TRUE;
+    out->custom_border_max = 0;
+    if (out->custom_border_enabled) {
+        device_ext[device_ext_count++] = "VK_EXT_custom_border_color";
+        VkPhysicalDeviceCustomBorderColorPropertiesEXT bp = {0};
+        bp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2 = {0};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &bp;
+        vkGetPhysicalDeviceProperties2(out->physical, &p2);
+        out->custom_border_max = bp.maxCustomBorderColorSamplers;
+    }
+    if (descriptor_enable) device_ext[device_ext_count++] = VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
+    // #976：NVN 采样器的 min / max 归约。扩展没有特性结构；属性里的 filterMinmaxImageComponentMapping 决定归约结果的可用分量。
+    out->sampler_minmax_enabled = has_device_extension(out->physical, "VK_EXT_sampler_filter_minmax");
+    if (out->sampler_minmax_enabled) {
+        VkPhysicalDeviceSamplerFilterMinmaxPropertiesEXT mp = {0};
+        mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2 = {0};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &mp;
+        vkGetPhysicalDeviceProperties2(out->physical, &p2);
+        out->minmax_image_mapping = mp.filterMinmaxImageComponentMapping == VK_TRUE;
+        device_ext[device_ext_count++] = "VK_EXT_sampler_filter_minmax";
+    }
+    fprintf(stderr, "[s2a] vk sampler minmax: enabled=%d image_mapping=%d\n", out->sampler_minmax_enabled, out->minmax_image_mapping);
+    // VK_EXT_memory_budget：只读 heap usage/budget 监控（暂存预触只读余量，不参与淘汰）。
+    out->memory_budget_enabled = has_device_extension(out->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (out->memory_budget_enabled) device_ext[device_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
     out->device_extension_count = device_ext_count;
+
+    // #975：NVN 16 位打包格式的路由（格式表在 nvn_vk_format.c 的 k_p16，弱引用同 #398 深度替换）。
+    // 精确格式要扩展的：A4B4G4R4 看上面 4444 是否启用；A1B5G5R5 要 VK_KHR_maintenance5，本设备按 Vulkan 1.1 建，
+    // 它的依赖链（dynamic_rendering → depth_stencil_resolve → create_renderpass2）这里不开，按不可用处理（走退回格式）。
+    {
+        extern int nvn_vk_p16_entry(int, uint32_t *, VkFormat *, VkFormat *) __attribute__((weak));
+        extern uint32_t nvn_vk_p16_fallback_pick(const VkFormatFeatureFlags *, const VkFormatFeatureFlags *) __attribute__((weak));
+        extern void nvn_vk_format_set_p16_fallback(uint32_t) __attribute__((weak));
+        VkFormatFeatureFlags ex[8] = {0}, fb[8] = {0};   // 8 = NVN_VK_P16_N
+        VkFormat e = VK_FORMAT_UNDEFINED, f = VK_FORMAT_UNDEFINED;
+        for (int i = 0; nvn_vk_p16_entry && i < 8 && nvn_vk_p16_entry(i, NULL, &e, &f); i++) {
+            VkFormatProperties fp;
+            int gated = (e == VK_FORMAT_A4B4G4R4_UNORM_PACK16_EXT && !out->formats_4444_enabled) || e == VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;
+            if (!gated) { s2a_vk_format_properties(out->physical, e, &fp); ex[i] = fp.optimalTilingFeatures; }
+            if (f != VK_FORMAT_UNDEFINED) { s2a_vk_format_properties(out->physical, f, &fp); fb[i] = fp.optimalTilingFeatures; }
+        }
+        out->p16_fallback_mask = nvn_vk_p16_fallback_pick ? nvn_vk_p16_fallback_pick(ex, fb) : 0;
+        if (nvn_vk_format_set_p16_fallback) nvn_vk_format_set_p16_fallback(out->p16_fallback_mask);
+        fprintf(stderr, "[s2a] vk packed16 route: 4444=%d fallback=0x%02x\n", out->formats_4444_enabled, out->p16_fallback_mask);
+    {   // #1070 placed 探针：对齐值与单次分配上限（属性链；只读，不改任何启用项）
+        VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = {0}; pp.sType = S2A_STYPE_PLACED_PROPERTIES;
+        VkPhysicalDeviceMaintenance3Properties m3 = {0}; m3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        if (out->placed_ext) m3.pNext = &pp;
+        VkPhysicalDeviceProperties2 p2 = {0}; p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2.pNext = &m3;
+        vkGetPhysicalDeviceProperties2(out->physical, &p2);
+        out->placed_align = out->placed_ext ? (uint64_t)pp.minPlacedMemoryMapAlignment : 0;
+        out->max_alloc = (uint64_t)m3.maxMemoryAllocationSize;
+        fprintf(stderr, "[s2a] vk placed map: ext=%d map2=%d placed=%d range=%d unmap_reserve=%d align=%llu max_alloc=%llu（只查未启用）\n",
+                out->placed_ext, out->map_memory2_ext, out->placed_map, out->placed_range, out->placed_unmap_reserve,
+                (unsigned long long)out->placed_align, (unsigned long long)out->max_alloc);
+    }
+    }
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info = {0};
@@ -316,7 +760,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     device_info.enabledExtensionCount = device_ext_count;
     device_info.ppEnabledExtensionNames = device_ext;
     draw_parameters.shaderDrawParameters = VK_TRUE;
-    draw_parameters.pNext = out->timeline_semaphore_enabled ? (VkBaseInStructure *)&timeline
+    draw_parameters.pNext = has_timeline ? (VkBaseInStructure *)&timeline
                           : out->index_type_uint8_enabled ? (VkBaseInStructure *)&index_u8 : NULL;
     timeline.timelineSemaphore = out->timeline_semaphore_enabled ? VK_TRUE : VK_FALSE;
     timeline.pNext = out->index_type_uint8_enabled ? (VkBaseInStructure *)&index_u8 : NULL;
@@ -328,8 +772,138 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     } else {
         device_info.pNext = &draw_parameters;
     }
-    if (vkCreateDevice(out->physical, &device_info, NULL, &out->device) != VK_SUCCESS)
-        return fail(why, why_size, "vkCreateDevice failed");
+    if (out->vertex_divisor_enabled) {   // 接在链尾：只开实例除数（零除数用不到：NVN 除数 0 = 逐顶点）
+        vdiv.vertexAttributeInstanceRateDivisor = VK_TRUE;
+        vdiv.vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+        vdiv.pNext = NULL;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)&device_info;
+        while (tail->pNext) tail = tail->pNext;
+        tail->pNext = (VkBaseOutStructure *)&vdiv;
+    }
+    if (out->formats_4444_enabled) {   // 接在链尾：只开 A4B4G4R4（A4R4G4B4 用不到）
+        f4444.formatA4B4G4R4 = VK_TRUE;
+        f4444.formatA4R4G4B4 = VK_FALSE;
+        f4444.pNext = NULL;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)device_info.pNext;
+        while (tail->pNext) tail = tail->pNext;
+        tail->pNext = (VkBaseOutStructure *)&f4444;
+    }
+    if (out->depth_clip_control_enabled) {   // 同样接在链尾（查询时它挂在 index_u8 后面，这里重接）
+        dcc.depthClipControl = VK_TRUE;
+        dcc.pNext = NULL;
+        VkBaseOutStructure *tail = (VkBaseOutStructure *)device_info.pNext;
+        while (tail->pNext) tail = tail->pNext;
+        tail->pNext = (VkBaseOutStructure *)&dcc;
+    }
+    if (out->custom_border_enabled) {
+        border.customBorderColors = VK_TRUE;
+        border.customBorderColorWithoutFormat = out->custom_border_without_format ? VK_TRUE : VK_FALSE;
+        border.pNext = (void *)device_info.pNext;
+        device_info.pNext = &border;
+    }
+    if (descriptor_enable) {
+        // 用全零的新结构，避免把查询结果中其他已支持但当前不用的位误传为启用。
+        descriptor_enabled.runtimeDescriptorArray = VK_TRUE;
+        descriptor_enabled.descriptorBindingPartiallyBound = VK_TRUE;
+        descriptor_enabled.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        descriptor_enabled.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+        descriptor_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &descriptor_enabled;
+    }
+    if (out->transform_feedback_enabled) {   // 只开 transformFeedback；几何流（geometryStreams）用不到
+        xfb_enabled.transformFeedback = VK_TRUE;
+        xfb_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &xfb_enabled;
+    }
+    VkPhysicalDeviceHostQueryResetFeaturesEXT hqr_enabled = {0};
+    hqr_enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT;
+    if (hqr_enable) {
+        hqr_enabled.hostQueryReset = VK_TRUE;
+        hqr_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &hqr_enabled;
+    }
+    if (cache_ctl_enable) {
+        cache_ctl_enabled.pipelineCreationCacheControl = VK_TRUE;
+        cache_ctl_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &cache_ctl_enabled;
+    }
+    if (fault.deviceFault) {
+        fault.deviceFaultVendorBinary = VK_FALSE;
+        fault.pNext = (void *)device_info.pNext;
+        device_info.pNext = &fault;
+    }
+    if (out->imageless_framebuffer_enabled) {
+        imageless.pNext = (void *)device_info.pNext;
+        device_info.pNext = &imageless;
+    }
+    if (gpl.graphicsPipelineLibrary) {
+        gpl.pNext = (void *)device_info.pNext;
+        device_info.pNext = &gpl;
+    }
+    VkResult device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
+    if (gpl.graphicsPipelineLibrary &&
+        (device_result == VK_ERROR_FEATURE_NOT_PRESENT || device_result == VK_ERROR_EXTENSION_NOT_PRESENT ||
+         device_result == VK_ERROR_INITIALIZATION_FAILED)) {
+        // 驱动公布的可选 GPL 能力仍可能在逻辑设备创建时拒绝，只撤这两个扩展及其 feature。
+        const uint32_t tail = device_info.enabledExtensionCount - gpl_ext_at - 2;
+        memmove(device_ext + gpl_ext_at, device_ext + gpl_ext_at + 2, tail * sizeof device_ext[0]);
+        device_info.enabledExtensionCount -= 2;
+        device_info.pNext = gpl.pNext;
+        gpl.graphicsPipelineLibrary = VK_FALSE;
+        S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
+        device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
+    }
+    if (device_result != VK_SUCCESS) return fail(why, why_size, "vkCreateDevice failed");
+    if (fault.deviceFault) {
+        out->get_device_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(out->device, "vkGetDeviceFaultInfoEXT");
+        if (!out->get_device_fault_info) S2A_DLOG("【红】VK_EXT_device_fault 已启用但缺少 vkGetDeviceFaultInfoEXT 入口\n");
+    }
+    if (hqr_enable) {
+        out->reset_query_pool = (PFN_vkResetQueryPoolEXT)s2a_vk_dev_entry(out->device, s2a_vk_effective_api(out->properties.apiVersion),
+            VK_API_VERSION_1_2, "vkResetQueryPool", 1, "vkResetQueryPoolEXT");   // 走到这里 = 已启用 VK_EXT_host_query_reset
+        out->host_query_reset_enabled = out->reset_query_pool != NULL;
+    }
+    S2A_DLOG("[s2a] vk host query reset: ext=%d feature=%d want=%d entry=%d enabled=%d\n",
+             has_hqr, hqr.hostQueryReset == VK_TRUE, want_hqr, out->reset_query_pool != NULL, out->host_query_reset_enabled);
+    out->pipeline_creation_feedback_enabled = pipe_feedback_core || pipe_feedback_ext;
+    if (gpl.graphicsPipelineLibrary) {
+        // There is no separate independent-sets feature bit. Probe the layout
+        // once before admitting this device to the library path.
+        const VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT};
+        VkPipelineLayout probe;
+        VkResult r = vkCreatePipelineLayout(out->device, &ci, NULL, &probe);
+        if (r == VK_SUCCESS) {
+            out->graphics_pipeline_library_enabled = 1;
+            vkDestroyPipelineLayout(out->device, probe, NULL);
+        } else {
+            S2A_DLOG("[s2a] vk graphics pipeline library: independent layout unavailable (%d)\n", (int)r);
+        }
+    }
+    S2A_DLOG("[s2a] vk graphics pipeline library: want=%d probe=%d enabled=%d\n",
+             want_gpl, probe_gpl, out->graphics_pipeline_library_enabled);
+    out->pipeline_creation_cache_control_enabled = cache_ctl_enable;
+    S2A_DLOG("[s2a] vk pipeline cache control: ext=%d feature=%d want=%d enabled=%d\n",
+             has_cache_ctl, cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE,
+             want_cache_ctl, out->pipeline_creation_cache_control_enabled);
+    out->descriptor_indexing_enabled = descriptor_enable;
+    S2A_DLOG("[s2a] vk descriptor indexing: ext_state=%d queried=%d runtime=%d partial=%d sampled_nonuniform=%d "
+             "storage_nonuniform=%d variable_count=%d sampled_update_after_bind=%d enabled=%d "
+             "stage_sampled=%u stage_samplers=%u set_sampled=%u set_samplers=%u\n",
+             out->descriptor_indexing_ext_state, descriptor_query, out->descriptor_indexing_runtime,
+             out->descriptor_indexing_partial, out->descriptor_indexing_sampled_nonuniform,
+             out->descriptor_indexing_storage_nonuniform, out->descriptor_indexing_variable_count,
+             out->descriptor_indexing_sampled_update_after_bind, out->descriptor_indexing_enabled,
+             out->properties.limits.maxPerStageDescriptorSampledImages, out->properties.limits.maxPerStageDescriptorSamplers,
+             out->properties.limits.maxDescriptorSetSampledImages, out->properties.limits.maxDescriptorSetSamplers);
+    if (indirect_count_ext) {
+        const uint32_t eff = s2a_vk_effective_api(out->properties.apiVersion);   // 走到这里 = 已启用 VK_KHR_draw_indirect_count
+        out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_2,
+            "vkCmdDrawIndirectCount", 1, "vkCmdDrawIndirectCountKHR");
+        out->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCountKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_2,
+            "vkCmdDrawIndexedIndirectCount", 1, "vkCmdDrawIndexedIndirectCountKHR");
+        out->draw_indirect_count_enabled = out->draw_indirect_count && out->draw_indexed_indirect_count;
+    }
     vkGetDeviceQueue(out->device, out->queue_family, 0, &out->queue);
     VkCommandPoolCreateInfo pool = {0};
     pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -337,67 +911,6 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     pool.queueFamilyIndex = out->queue_family;
     if (vkCreateCommandPool(out->device, &pool, NULL, &out->command_pool) != VK_SUCCESS)
         return fail(why, why_size, "vkCreateCommandPool failed");
-    // 内存后端自检（诊断，debug.s2a.mem_probe=1）：扩展 advertise 不等于能用，逐后端实测一遍
-    // 「CPU 写→GPU 读」「GPU 写→CPU 读」。只在要求时跑，不影响默认路径。符号弱引用，
-    // 让只链 vk_device.c 的宿主探针照旧能链接。
-    if (prop_int("debug.s2a.mem_probe", 0)) {
-        extern int s2a_gpu_mem_probe(struct s2a_vk_device *, struct s2a_gpu_mem_caps *, char *, size_t)
-            __attribute__((weak));
-        extern int s2a_gpu_mem_selftest(struct s2a_vk_device *, int, char *, size_t) __attribute__((weak));
-        if (s2a_gpu_mem_probe && s2a_gpu_mem_selftest) {
-            const struct { int kind; int enabled; const char *name; } try[] = {
-                { S2A_GPU_MEM_HOST_IMPORT, out->external_memory_host_enabled, "host_import" },
-                { S2A_GPU_MEM_AHB, out->ahb_import_enabled, "ahb" },
-                { S2A_GPU_MEM_UPLOAD, 1, "upload" },
-            };
-            struct s2a_gpu_mem_caps caps;
-            char wy[256] = "";
-            if (s2a_gpu_mem_probe(out, &caps, wy, sizeof wy) == 0) {
-                S2A_DLOG( "[s2a] mem caps: host_import=%d align=%llu ahb=%d dmabuf=%d shared_enabled=%d\n",
-                        caps.host_import, (unsigned long long)caps.host_align, caps.ahb, caps.dmabuf,
-                        caps.shared_enabled);
-                extern double s2a_gpu_mem_bench(struct s2a_vk_device *, int, size_t, char *, size_t)
-                    __attribute__((weak));
-                for (unsigned i = 0; i < sizeof try / sizeof try[0]; i++) {
-                    if (!try[i].enabled) {
-                        S2A_DLOG("[s2a] mem selftest %s: skipped (not enabled)\n", try[i].name);
-                        continue;
-                    }
-                    wy[0] = 0;
-                    int rc = s2a_gpu_mem_selftest(out, try[i].kind, wy, sizeof wy);
-                    S2A_DLOG("[s2a] mem selftest %s: rc=%d %s\n", try[i].name, rc, wy);
-                    // 扩展存在、自检通过，还要看“当 guest 内存用”时 CPU 写入带宽：共享映射常不可缓存，
-                    // 写池子会变慢，慢到一定程度就不该换过去。
-                    if (rc == 0 && i < 2) {
-                        extern int s2a_gpu_mem_selftest_alias(struct s2a_vk_device *, char *, size_t)
-                            __attribute__((weak));
-                        if (s2a_gpu_mem_selftest_alias) {
-                            wy[0] = 0;
-                            int arc = s2a_gpu_mem_selftest_alias(out, wy, sizeof wy);
-                            S2A_DLOG("[s2a] mem alias %s: rc=%d %s\n", try[i].name, arc, wy);
-                        }
-                    }
-                    {
-                        extern double s2a_gpu_mem_bench_scatter(struct s2a_vk_device *, int, size_t, char *, size_t)
-                            __attribute__((weak));
-                        if (rc == 0 && s2a_gpu_mem_bench_scatter) {
-                            wy[0] = 0;
-                            double ns = s2a_gpu_mem_bench_scatter(out, try[i].kind, 4u << 20, wy, sizeof wy);
-                            S2A_DLOG("[s2a] mem scatter %s: %.1f ns/写 (%s)\n", try[i].name, ns, wy);
-                        }
-                    }
-                    if (rc == 0 && s2a_gpu_mem_bench) {
-                        wy[0] = 0;
-                        double mbs = s2a_gpu_mem_bench(out, try[i].kind, 32u << 20, wy, sizeof wy);
-                        S2A_DLOG("[s2a] mem bench %s: 32MB cpu-write %.0f MB/s (%s)\n",
-                                 try[i].name, mbs, wy);
-                    }
-                }
-            } else {
-                S2A_DLOG( "[s2a] mem probe failed: %s\n", wy);
-            }
-        }
-    }
     return 0;
 }
 
@@ -413,6 +926,13 @@ int s2a_vk_device_destroy(struct s2a_vk_device *device, int idle_proven) {
         if (device->command_pool) vkDestroyCommandPool(device->device, device->command_pool, NULL);
         vkDestroyDevice(device->device, NULL);
     }
+#if defined(__ANDROID__)
+    if (device->instance && g_val_messenger) {
+        PFN_vkDestroyDebugUtilsMessengerEXT rm = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(device->instance, "vkDestroyDebugUtilsMessengerEXT");
+        if (rm) rm(device->instance, g_val_messenger, NULL);
+        g_val_messenger = VK_NULL_HANDLE;
+    }
+#endif
     if (device->instance) vkDestroyInstance(device->instance, NULL);
     memset(device, 0, sizeof *device);
     return 0;
@@ -527,4 +1047,17 @@ done:
     vkDestroyBuffer(device->device, buf, NULL);
     if (why && why_size) snprintf(why, why_size, "%s", text);
     return rc;
+}
+
+VkResult s2a_vk_wait_fences(VkDevice device, uint32_t n, const VkFence *fences, uint64_t timeout_ns) {
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t el = 0;
+    for (;;) {
+        VkResult r = vkWaitForFences(device, n, fences, VK_TRUE, timeout_ns - el);
+        if (r != VK_TIMEOUT) return r;
+        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+        el = (uint64_t)(t.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)t.tv_nsec - (uint64_t)t0.tv_nsec;
+        if (el >= timeout_ns) return VK_TIMEOUT;                    // 墙钟真到时限
+        struct timespec nap = {0, 200000}; nanosleep(&nap, NULL);   // 提前返回：让出 0.2 毫秒再等，不空转
+    }
 }

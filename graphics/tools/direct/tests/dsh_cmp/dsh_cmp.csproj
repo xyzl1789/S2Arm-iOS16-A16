@@ -12,5 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../dsh/S2A.Dsh.csproj" />
+    <ProjectReference Include="../../dsh/pull/S2A.Dsh.Pull.csproj" />
   </ItemGroup>
 </Project>

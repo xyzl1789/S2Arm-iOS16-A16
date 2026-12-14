@@ -14,23 +14,71 @@ using System.Threading.Tasks;
 
 static class DshBatch
 {
+    // D-K8NM（Windows 0.6.4–0.6.13：出库退出码 -1、build.log 一字不留）：程序自己走到的退出都记一行，分得清「自己退的」和「被结束 / 本机代码直接退的」：
+    //   未捕获异常记类型与消息（.NET 缺省也打异常栈，这行保证有一句中文原因、先刷出去）；出库（build）返回非 0 时记返回码（--metal-probe 等探测本来就会返回非 0，不加行）。-1 却没有这两行 = 不是本程序自己退的
     static int Main(string[] argv)
     {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            try { Console.Error.WriteLine($"[RED] dsh_batch 未捕获异常（进程将结束）：{(e.ExceptionObject as Exception)?.GetType().FullName}：{(e.ExceptionObject as Exception)?.Message}"); Console.Error.Flush(); } catch { }
+        };
+        int rc;
+        // 主线程上抛出的异常在这里接住、自己打一行原因再退 1：交给 .NET 缺省处理会由运行时按系统代码页（中文 Windows 是 GBK）打「Unhandled exception…」，
+        //   调用方按 UTF-8 读成乱码（#2660：玩家只看到一串乱码，原文是「磁盘空间不足」）。并行里的异常包在 AggregateException 里，取第一个内层的消息
+        try { rc = MainCore(argv); }
+        catch (Exception ex)
+        {
+            var inner = ex is AggregateException ag ? ag.Flatten().InnerExceptions.FirstOrDefault() ?? ex : ex;
+            try { Console.Error.WriteLine($"[RED] dsh_batch 出错退出：{inner.GetType().FullName}：{inner.Message}"); Console.Error.Flush(); } catch { }
+            rc = 1;
+        }
+        if (rc != 0 && argv.Length >= 1 && argv[0] == "build") { try { Console.Error.WriteLine($"[dsh_batch] 程序自己返回退出码 {rc}"); Console.Error.Flush(); } catch { } }
+        return rc;
+    }
+
+    static int MainCore(string[] argv)
+    {
+        // 输出固定 UTF-8（中文 Windows 缺省 GBK，调用方按 UTF-8 读成乱码，#165）；直接换写入器，没有控制台的进程也成立
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
+        Console.SetError(new StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true });
         if (argv.Length == 1 && argv[0] == "--xfp") { Console.WriteLine(DshCompiler.Xfp); return 0; }
+        if (argv.Length == 3 && argv[0] == "--outline-file")
+        {
+            string source = File.ReadAllText(argv[1]), output = DshOutline.Compute(source);
+            File.WriteAllText(argv[2], output, new System.Text.UTF8Encoding(false));
+            Console.WriteLine(output == source ? "outlined 0" : "outlined 1"); return 0;
+        }
         if (argv.Length >= 1 && argv[0] == "--tool-fp") { Console.WriteLine(Build.ToolFpCli(argv[1..])); return 0; }   // 验收：整份工具指纹（翻译键里那一项）
-        if (argv.Length == 2 && argv[0] == "--lib-fp") { Console.WriteLine(Build.LibFp(argv[1])); return 0; }   // 单测：直连库 libdsx 进翻译键的功能身份（tests/nxgal_fp_test.sh）
+        if (argv.Length == 2 && argv[0] == "--lib-fp") { Console.WriteLine(ToolLib.Fp(argv[1])); return 0; }   // 单测：直连库 libdsx 进翻译键的功能身份（tests/nxgal_fp_test.sh）
+        if (argv.Length >= 1 && argv[0] == "--metal-probe")   // 抽取前先试编（#2491，direct_lib.py）：--metal-probe [--no-mac] [--no-ios] [--lock <dmsh_chain.lock>]；0 = 能用，1 = 一行【红】原因
+        {
+            int li = Array.IndexOf(argv, "--lock"); if (li > 0 && li + 1 < argv.Length) Metal.LockPath = argv[li + 1];
+            string why = Metal.ProbeOnly(!argv.Contains("--no-mac"), !argv.Contains("--no-ios"));
+            Console.WriteLine(why ?? "metal probe ok"); return why == null ? 0 : 1;
+        }
         if (argv.Length >= 1 && argv[0] == "build") return Build.Entry(argv[1..]);
         if (argv.Length >= 1 && argv[0] == "--c1cb") return C1Cb.Cli(argv[1..]);
+        if (argv.Length >= 4 && argv[0] == "--admit-sim") return AdmitSim.Cli(argv[1..]);   // 翻译内存准入的单测入口（Admit.cs）
+        if (argv.Length == 1 && argv[0] == "--c1cb-fp") { Console.WriteLine(Build.C1CbFpPublic()); return 0; }   // 两张表的算法指纹（C1Cb.cs 源码 sha256 前 16 位；t_dmsh_reuse 核）
+        if (argv.Length == 3 && argv[0] == "--spvc-file") return InprocSpvCross.FileCli(argv[1], argv[2]);   // 单测：线程池线程上翻一支 SPIR-V（tests/spvc_deep_stack_test.sh）
         if (argv.Length >= 1 && argv[0] == "--libpack") return LibPack.Cli(argv[1..]);
+        if (argv.Length >= 2 && argv[0] == "--win-relative")   // 单测：Windows 版 Metal 编译器参数里带空格 / 非 ASCII 的路径改成相对工作区（Metal.WinRelative，t_metal_nospace.py ⑥）
+        {
+            try { foreach (var x in Metal.WinRelative(argv[2..], argv[1])) Console.WriteLine(x); return 0; }
+            catch (InvalidOperationException e) { Console.WriteLine("stop: " + e.Message); return 2; }
+        }
+        if (argv.Length >= 3 && argv[0] == "--metal-compile") return Metal.CompileCli(argv[1..]);   // 单测：盘写满整次停、普通编不过只记这一支（graphics/tools/direct/tests/t_metal_nospace.py）
         if (argv.Length == 1 && argv[0] == "--compiler-why") { Console.Out.Write(Metal.CompilerWhy(Console.In.ReadToEnd()) ?? ""); return 0; }   // 单测：编译器 stderr → 出库清单记的那一句（Metal.CompilerWhy）
+        if (argv.Length == 4 && argv[0] == "--metal-lanes") return Metal.LanesCli(argv[1..]);   // 单测：单键超封顶按源码大小记 metal 内存（graphics/tools/direct/tests/t_metal_key_lanes.py）
         if (argv.Length >= 1 && argv[0] == "--unity") return Unity.Cli(argv[1..]);
         Console.Error.WriteLine("用法：dsh_batch build … | --xfp | --unity … | --libpack … | --c1cb …（见 Program.cs 文件头）"); return 2;
     }
 }
 
 /// <summary>spirv-cross 命令行在进程内（libspvc_cli spvc_cli_run_mem，同 spvc_inproc.run 那份库）：参数与 CliSpvCross 相同，SPIR-V 与 MSL 都在内存里进出</summary>
-sealed unsafe class InprocSpvCross : ISpvCross
+sealed unsafe class InprocSpvCross : ISpvCross, IMsl30Target
 {
+    public bool UseMsl30 => Build.CompatXc;
     readonly delegate* unmanaged<int, byte**, byte*, nuint, byte**, nuint*, byte**, nuint*, int> _run;
     readonly delegate* unmanaged<byte*, void> _free;
     public InprocSpvCross(string lib)
@@ -41,10 +89,32 @@ sealed unsafe class InprocSpvCross : ISpvCross
     }
     public string Msl(byte[] spv, out string err) => Run(spv, true, out err);
     public string Glsl450(byte[] spv, out string err) => Run(spv, false, out err);
+    // 单测入口（tests/spvc_deep_stack_test.sh）：在线程池线程上翻一支，同出库 Translate 的 Parallel.ForEach；翻成功返回 0。
+    //   嵌套深的着色器不栈溢出靠的是 dsh_batch.csproj 的 System.Threading.DefaultStackSize = 64 MB（#57，对线程池线程同样生效；Windows NativeAOT 发版件另靠同文件的 IlcDefaultStackSize）
+    public static int FileCli(string lib, string spvPath)
+    {
+        var xc = new InprocSpvCross(lib); var spv = File.ReadAllBytes(spvPath);
+        var (msl, err) = Task.Run(() => { var m = xc.Msl(spv, out var e); return (m, e); }).Result;
+        Console.WriteLine(msl != null ? $"msl {msl.Length} chars" : $"spirv-cross failed: {err}");
+        return msl != null ? 0 : 1;
+    }
     string Run(byte[] spv, bool msl, out string err)   // 输入输出都在内存（spvc_cli_run_mem：命令行里 "mem:in" / "mem:out"，spvc_cli/shim.h）
     {
         var args = new List<string> { "spirv-cross" };
-        if (msl) { args.AddRange(CliSpvCross.XC); args.Add("mem:in"); } else { args.Add("mem:in"); args.Add("--version"); args.Add("450"); }
+        if (msl && Build.CompatXc)
+        {
+            // MSL 3.0 下 OpImageTexelPointer 会被改成额外的原子缓冲，宿主没有绑定它。
+            // 沿用出库的单支失败通道，不把错误绑定的程序放入缓存或批库。
+            var words = MemoryMarshal.Cast<byte, uint>(spv.AsSpan());
+            for (int i = 5; i < words.Length; )
+            {
+                int count = (int)(words[i] >> 16);
+                if (count == 0 || count > words.Length - i) { err = "SPIR-V 指令长度无效"; return null; }
+                if ((words[i] & 0xffff) == 60) { err = "MSL 3.0 不支持原生图像原子操作（OpImageTexelPointer）"; return null; }
+                i += count;
+            }
+        }
+        if (msl) { args.AddRange(Build.XcArgs); args.Add("mem:in"); } else { args.Add("mem:in"); args.Add("--version"); args.Add("450"); }
         args.Add("--output"); args.Add("mem:out");
         var bufs = args.Select(x => Marshal.StringToCoTaskMemUTF8(x)).ToArray();
         try

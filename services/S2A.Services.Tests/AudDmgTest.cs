@@ -5,15 +5,16 @@ using System.Text;
 
 namespace S2A.Services.Tests
 {
-    // auddmg:u（Switch 2 虚拟音频设备管理，nn::audio::devmgr）：时之笛 GetDefaultVirtualOutputDevice → devmgr::Initialize 连不上就 Abort。
-    //   报文按游戏 sdk 客户端组包函数反推的线上格式手写（时之笛 sdk 0x2ad8e0 / 0x2adde0 / 0x134360 / 0x1a3090 / 0x2ae280 / 0x2ae430 等）：
-    //     管理对象 0：in u32 种类 @0（SDK 恒发 2）、aruid @8、u64 @0x10（恒 0），带 pid；回会话（move）
+    // auddmg:u（Switch 2 虚拟音频设备管理，nn::audio::devmgr）：0400486024DEC000 GetDefaultVirtualOutputDevice → devmgr::Initialize 连不上就 Abort。
+    //   报文按游戏 sdk 客户端组包函数反推的线上格式手写（0400486024DEC000 sdk 0x2ad8e0 / 0x2adde0 / 0x134360 / 0x1a3090 / 0x2ae280 / 0x2ae430 等）：
+    //     管理对象 0：in u32 种类 @0（客户端库修订号：新 sdk 发 2、较早 sdk 发 1）、aruid @8、u64 @0x10（恒 0），带 pid；回会话（move）；种类 3 → 未知命令、报红 1 次
     //     会话 0  ：in bool @0、u32 功能 @4；B 缓冲 n×0x100；回 u32 个数 @0
     //     会话 100：in u32 功能 @0；B 缓冲 0x100
     //     会话 200：in u32 功能 @0；A 缓冲 = 设备名，长度 = 字符串长（不带 0）；只回结果码
     //     会话 500：in u32 功能 @0、u64 凭据 @8；A 缓冲设备名；回复制句柄；600 同入参、只回结果码
     //   期望不跑实现即可写出：宿主只有一个声音输出，名字与 audout:u ListAudioOuts 同一来源（本用例现场从 audout:u 取，再对字面 "DeviceOut"）；
-    //   功能 1 = 输出；状态变化事件不触发。负例：功能 2（输入）、未知设备名、未实现的 900 号 → 未知命令结果码（模块 10 描述 221）且各报红 1 次
+    //   功能 1 = 输出；状态变化事件不触发。输入（功能 2，#2151）：宿主那一个收音设备，名字 "TrueRawAudioIn"（时之笛开哼唱识别时 300 发的设备名，11-25 玩家日志；原先借 audin:u 的 "BuiltInHeadset"，300 报未知设备、输入流没建、Purge 崩），列 1 个、缺省就是它；
+    //   负例：未知功能 3、未知设备名、未实现的 900 号 → 未知命令结果码（模块 10 描述 221）且各报红 1 次
     public static unsafe partial class Program
     {
         [SvcCase]
@@ -55,6 +56,18 @@ namespace S2A.Services.Tests
                     return;
                 }
 
+                // 较早 sdk 的修订号 1（0400DDB020648000，D-BQ8B）：同样开出会话；种类 3（语义不明）→ 未知命令、报红 1 次
+                foreach ((uint kind, bool ok) in new[] { (1u, true), (3u, false) })
+                {
+                    BitConverter.TryWriteBytes(open.AsSpan(0), kind);
+                    Msg km = Msg.Cmif(0, open); km.SendPid = true;
+                    long kred0 = Red.Total;
+                    Reply kr = Call(gs.Move[0], km);
+                    Check($"auddmg IUserSessionManager 0（种类 {kind}）", ok ? "结果 0、move 1 个会话、报红 +0" : $"结果 0x{Red.ResultUnknownCommand:X}、move 0 个、报红 +1",
+                        ok ? $"结果 {kr.Result}、move {kr.Move.Count} 个{(kr.Move.Count == 1 && FakeNative.KindOf(kr.Move[0]) == ObjKind.Session ? "会话" : "")}、报红 +{Red.Total - kred0}"
+                           : $"结果 0x{kr.Result:X}、move {kr.Move.Count} 个、报红 +{Red.Total - kred0}");
+                }
+
                 uint us = orr.Move[0];
 
                 byte[] Fn(uint functionality) => BitConverter.GetBytes(functionality);
@@ -68,6 +81,21 @@ namespace S2A.Services.Tests
                 string first = Encoding.ASCII.GetString(new ReadOnlySpan<byte>(buf, 0x100)).Split('\0')[0];
                 Check("auddmg 0 ListVirtualDeviceNames（输出）", $"结果 0、1 个、{audoutName}、名字后补 0", $"结果 {lr.Result}、{*(int*)lr.Data} 个、{first}、名字后{(buf[first.Length] == 0 ? "补 0" : "没补 0")}");
 
+                // 0：同 SDK ListVirtualInputDevices（bool 0、功能 2）：宿主那一个收音设备（#2151 前回 0 个，时之笛照开输入流后 PurgeInputStream 崩）
+                new Span<byte>(buf, 0x100).Fill(0xCC);
+                byte[] li = new byte[8];
+                BitConverter.TryWriteBytes(li.AsSpan(4), 2u);
+                Msg lin = Msg.Cmif(0, li); lin.B.Add(((ulong)buf, 8 * 0x100));
+                long redIn = Red.Total;
+                Reply lir = Call(us, lin);
+                string inName = Encoding.ASCII.GetString(new ReadOnlySpan<byte>(buf, 0x100)).Split('\0')[0];
+                Check("auddmg 0 ListVirtualDeviceNames（输入，功能 2）", "结果 0、1 个、TrueRawAudioIn、红 +0", $"结果 {lir.Result}、{*(int*)lir.Data} 个、{inName}、红 +{Red.Total - redIn}");
+
+                // 100：缺省输入设备 = 列表第一项
+                new Span<byte>(buf, 0x100).Fill(0xCC);
+                Reply dir = Call(us, WithB(Msg.Cmif(100, Fn(2)), buf, 0x100));
+                Check("auddmg 100 GetDefaultVirtualDeviceName（输入）", "结果 0、TrueRawAudioIn", $"结果 {dir.Result}、{Encoding.ASCII.GetString(new ReadOnlySpan<byte>(buf, 0x100)).Split('\0')[0]}");
+
                 // 100：缺省输出设备
                 new Span<byte>(buf, 0x100).Fill(0xCC);
                 Msg d = Msg.Cmif(100, Fn(1)); d.B.Add(((ulong)buf, 0x100));
@@ -79,6 +107,14 @@ namespace S2A.Services.Tests
                 int n = Encoding.ASCII.GetBytes(audoutName, new Span<byte>(buf, 0x100));
                 Msg av = Msg.Cmif(200, Fn(1)); av.A.Add(((ulong)buf, (ulong)n));
                 Check("auddmg 200 IsVirtualDeviceAvailable（本机输出名，长 = 字符串长）", "结果 0x0", $"结果 0x{Call(us, av).Result:X}");
+
+                // 200（输入，功能 2）：游戏发的输入设备名 "TrueRawAudioIn" 认得（#2151 0.6.10：300 / 401 / 700 同一道 RequireDevice，原先这里报红「不是本机虚拟设备」）
+                long redMic = Red.Total;
+                int nIn = Encoding.ASCII.GetBytes("TrueRawAudioIn", new Span<byte>(buf, 0x100));
+                Msg avIn = Msg.Cmif(200, Fn(2)); avIn.A.Add(((ulong)buf, (ulong)nIn));
+                uint avInR = Call(us, avIn).Result;
+                Check("auddmg 200 IsVirtualDeviceAvailable（输入名 TrueRawAudioIn，功能 2）", "结果 0x0、红 +0", $"结果 0x{avInR:X}、红 +{Red.Total - redMic}");
+                n = Encoding.ASCII.GetBytes(audoutName, new Span<byte>(buf, 0x100));   // 下面 500 / 600 / 负例沿用输出名
 
                 // 500 / 600：事件读端、不触发；同凭据释放成功
                 byte[] ep = new byte[0x10];
@@ -97,7 +133,7 @@ namespace S2A.Services.Tests
                 // 负例：语义不明的取值与未实现命令一律报红、回未知命令
                 (string Name, Msg M)[] reds =
                 [
-                    ("0 功能 2（输入）", WithB(Msg.Cmif(0, [0, 0, 0, 0, 2, 0, 0, 0]), buf, 8 * 0x100)),
+                    ("100 功能 3（语义不明）", WithB(Msg.Cmif(100, Fn(3)), buf, 0x100)),
                     ("200 未知设备名", WithA(Msg.Cmif(200, Fn(1)), buf, Encoding.ASCII.GetBytes("Nope", new Span<byte>(buf, 0x100)))),
                     ("900 GetPhysicalDeviceName（未实现）", WithA(WithB(Msg.Cmif(900, Fn(1)), buf + 0x400, 0x100), buf, n)),
                 ];

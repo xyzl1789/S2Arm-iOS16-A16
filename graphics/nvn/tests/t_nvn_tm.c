@@ -1,0 +1,295 @@
+// 分时抽样（#1103）的宿主单测：回放热路径里的逐步计时（rp_draw 的各步、rp_pass_begin 的四段、rp_tex_resolve 的等锁 / 持锁）
+// 改为每 N 帧只完整计 1 帧（nvk_tm_stride，缺省 32；nvk_tm_full=1 = 每帧都计 = 原行为），「分时」行里这几项按计时过的帧数求每帧值。
+// 与 t_nvn_replay.c 共用同一份替身（重命名它的 main 后 include）。
+// 覆盖：
+//   ① 开关：缺省每 32 帧计 1 帧；nvk_tm_stride 可改并夹到 1..1024；nvk_tm_full=1 压过它；读一次后不再变，会话重开（rp_draw_reset）才重读。
+//   ② 帧边界：rp_tm_frame_end 每调一次算一帧；采样帧 = 第 N、2N、3N… 帧（从 0 起数），RP_PERF_TM_FRAMES 数得对。
+//   ③（Linux，假时钟）非采样帧里绘制 / 开通道 / 换目标 / 计算派发 / 贴图解析一次时钟都不取、各步读数为 0；采样帧里照旧取、读数大于 0。
+//   ④（Linux，假时钟）同一批帧：抽样（每 4 帧计 1 帧）与全量（每帧都计）打出的三行读数（绘制各步 / 开通道与取管线细分 / 贴图解析）逐字相同，
+//      「计时抽样」说明行写着间隔与本窗口计了几帧。
+// 期望值都由用例自己写下的输入直接得出，不经被测实现计算。
+// 负对照：环境变量 T_NVN_TM_FULL=1 把「抽样」的几处强制成 nvk_tm_full=1（等于改动前每帧都计）→ ② ③ ④ 必须变红。
+// 非 Linux 平台没有假时钟：只核对开关与帧边界（③ ④ 跳过，结尾那行会写明）。
+#define main replay_fixture_main
+#define nvn_plat_flag fixture_plat_flag
+#define nvn_plat_log fixture_plat_log
+#include "t_nvn_replay.c"
+#undef nvn_plat_log
+#undef nvn_plat_flag
+#undef main
+#include <limits.h>
+#if defined(__linux__)
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#endif
+
+// ---------- 开关与日志替身 ----------
+static int g_tm_stride_flag = INT_MIN;   // INT_MIN = 没设（取产品缺省 32）
+static int g_tm_full_flag;
+static int g_tm_floor_flag = INT_MIN;   // INT_MIN = 没设（取产品缺省 1000 毫秒）
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_tm_stride") && g_tm_stride_flag != INT_MIN) return g_tm_stride_flag;
+    if (!strcmp(name, "nvk_tm_full")) return g_tm_full_flag;
+    if (!strcmp(name, "nvk_tm_floor_ms") && g_tm_floor_flag != INT_MIN) return g_tm_floor_flag;
+    return fixture_plat_flag(name, dflt);
+}
+// 抓「分时」里要比对的几行（INFO 级；每个前缀留最后一条）
+enum { L_DRAW, L_PASS, L_RES, L_NOTE, L_N };
+static const char *const k_line_prefix[L_N] = {"分时（绘制各步，每帧毫秒）：", "分时（开通道与取管线细分，每帧毫秒）：", "分时（贴图解析，每帧）：", "分时（计时抽样）："};
+static char g_line[L_N][1400];
+void nvn_plat_log(int level, const char *cls, const char *text) {
+    if (level == NVN_PLAT_LOG_INFO) for (int i = 0; i < L_N; i++) if (!strncmp(text, k_line_prefix[i], strlen(k_line_prefix[i]))) { snprintf(g_line[i], sizeof g_line[i], "%s", text); break; }
+    fixture_plat_log(level, cls, text);
+}
+static void set_tm(int stride, int full) { g_tm_stride_flag = stride; g_tm_full_flag = full; rp_draw_reset(); }   // 会话重开才重读开关
+// 负对照：T_NVN_TM_FULL=1 时「抽样」用例实际按每帧都计跑
+static int neg_full(void) { const char *e = getenv("T_NVN_TM_FULL"); return e && *e && *e != '0'; }
+static void set_sampled(int stride) { set_tm(stride, neg_full()); }
+
+// ---------- 假时钟（仅 Linux）：开着时每读一次走 g_clk_step 纳秒，并数读了几次；关着时转给真时钟 ----------
+#if defined(__linux__)
+static int g_clk_fake; static uint64_t g_clk_ns = 1000000000000ull, g_clk_reads, g_clk_step = 50000;
+int clock_gettime(clockid_t id, struct timespec *ts) {
+    if (!g_clk_fake) return (int)syscall(SYS_clock_gettime, id, ts);
+    g_clk_reads++; g_clk_ns += g_clk_step;
+    ts->tv_sec = (time_t)(g_clk_ns / 1000000000ull); ts->tv_nsec = (long)(g_clk_ns % 1000000000ull);
+    return 0;
+}
+static void clk_begin(void) { g_clk_reads = 0; g_clk_fake = 1; }
+static uint64_t clk_reads(void) { return g_clk_reads; }
+static void clk_end(void) { g_clk_fake = 0; }
+#define HAVE_FAKE_CLOCK 1
+#else
+#define HAVE_FAKE_CLOCK 0
+#endif
+
+#if HAVE_FAKE_CLOCK
+// 最小程序：没有绑定项（同 t_nvn_res.c 的 res_prog_min）
+static void tm_prog_min(void) {
+    memset(&g_fprog, 0, sizeof g_fprog);
+    for (int st = 0; st < RP_PROG_INLINE_STAGES; st++) for (int i = 0; i < RP_PROG_ENT_MAX; i++) g_fprog.ent[st][i].src_reg2 = UINT16_MAX;
+    g_fprog.sh[0] = &g_fsh[0]; g_fprog.sh[1] = &g_fsh[1]; g_fprog.support_bytes = 2608; g_fprog.color_out_mask = 0xffffffffu;
+}
+#endif
+
+// ---------- ① 开关 ----------
+static void t_tm_flag(void) {
+    set_tm(INT_MIN, 0); CHECK(rp_tm_stride() == 32 && rp_tm() == 0);   // 缺省：每 32 帧计 1 帧，第一帧不计
+    set_tm(1, 0);       CHECK(rp_tm_stride() == 1 && rp_tm() == 1);    // 每帧都计：从头就开着
+    set_tm(5, 0);       CHECK(rp_tm_stride() == 5 && rp_tm() == 0);
+    set_tm(0, 0);       CHECK(rp_tm_stride() == 1);                    // < 1 夹到 1
+    set_tm(-7, 0);      CHECK(rp_tm_stride() == 1);
+    set_tm(5000, 0);    CHECK(rp_tm_stride() == 1024);                 // > 1024 夹到 1024
+    set_tm(1024, 0);    CHECK(rp_tm_stride() == 1024);
+    set_tm(5, 1);       CHECK(rp_tm_stride() == 1 && rp_tm() == 1);    // nvk_tm_full=1 压过 nvk_tm_stride
+    set_tm(7, 0);
+    CHECK(rp_tm_stride() == 7);
+    g_tm_stride_flag = 3;                                              // 开关值变了，但没重开会话：读过一次就不再变
+    CHECK(rp_tm_stride() == 7);
+    rp_draw_reset();                                                   // 会话重开：重读
+    CHECK(rp_tm_stride() == 3);
+    set_tm(INT_MIN, 0);
+}
+
+// ---------- ② 帧边界与采样帧 ----------
+static void t_tm_frames(void) {
+    uint64_t pf[RP_PERF_N];
+    set_sampled(4); rp_perf_take(pf);
+    int timed[20], nt = 0;
+    for (int f = 0; f <= 16; f++) { if (rp_tm() && nt < 20) timed[nt++] = f; rp_tm_frame_end(); }
+    CHECK(nt == 4 && timed[0] == 4 && timed[1] == 8 && timed[2] == 12 && timed[3] == 16);   // 采样帧：第 4、8、12、16 帧（从 0 起数），第 0 帧不计
+    rp_perf_take(pf); CHECK(pf[RP_PERF_TM_FRAMES] == 4);                                    // 每个采样帧结束时记一帧
+    set_tm(1, 0); rp_perf_take(pf);
+    int all = 1; for (int f = 0; f < 10; f++) { all &= rp_tm() != 0; rp_tm_frame_end(); }
+    CHECK(all);                                                                             // 每帧都计：每帧都是采样帧
+    rp_perf_take(pf); CHECK(pf[RP_PERF_TM_FRAMES] == 10);
+    // 按时间保底：间隔 1024 帧时按帧数要第 1024 帧才计；一帧拖过 1 秒（停帧），下一帧照样计（只卡「睡够 1.1 秒」这一下限，不受机器快慢影响）
+    if (!neg_full()) {
+        g_tm_floor_flag = 0; set_tm(1024, 0); rp_tm_frame_end();
+        struct timespec nap0 = {1, 100000000}; nanosleep(&nap0, NULL);
+        rp_tm_frame_end(); CHECK(rp_tm() == 0);                                   // 保底关着（nvk_tm_floor_ms=0）：拖 1.1 秒也不计
+        g_tm_floor_flag = INT_MIN;
+        set_tm(1024, 0); rp_tm_frame_end(); CHECK(rp_tm() == 0);                 // 缺省保底 1 秒：刚开会话，第 1 帧不计
+        struct timespec nap = {1, 100000000}; nanosleep(&nap, NULL);
+        rp_tm_frame_end(); CHECK(rp_tm() == 1);                                   // 这一帧拖了 1.1 秒 → 下一帧计
+        rp_tm_frame_end(); CHECK(rp_tm() == 0);                                   // 计完重新起算：紧接着的下一帧不计
+    }
+    set_tm(INT_MIN, 0);
+}
+
+#if HAVE_FAKE_CLOCK
+// 一帧：开一次提交，回放「设目标 + 20 笔绘制」，再解析 100 次同一张 CPU 贴图（纪元快路），收尾；返回这一帧里取时钟的次数。
+// 20 笔绘制各自什么状态都不变（整组沿用），每帧的取时钟模式一样，按帧比读数才有意义。
+static tex_t g_tm_rt, g_tm_rt2, g_tm_cpu;
+static stream g_tm_s;
+enum { TM_STRESS_STREAMS = 4, TM_STRESS_PASSES = 6 };   // 压力帧：4 条流（单条流缓冲只有 4096 字节）× 每条 6 个通道（交替两个目标）、每笔绘制换一次图元（= 换管线）
+static stream g_tm_s2[TM_STRESS_STREAMS];
+static int g_tm_bad;   // 解析失败的次数（采样只管计时，不该影响解析结果）
+static uint64_t tm_frame_streams(const stream *const *ss, int n) {
+    const uint64_t r0 = clk_reads();
+    nvn_be_sub_begin();
+    for (int k = 0; k < n; k++) nvn_be_exec(ss[k]->b);
+    for (int i = 0; i < 100; i++) g_tm_bad += rp_tex_resolve(&g_tm_cpu, &g_fake_cmd) == NULL;
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    return clk_reads() - r0;
+}
+static uint64_t tm_frame(void) { const stream *const ss[1] = {&g_tm_s}; return tm_frame_streams(ss, 1); }
+static void tm_scene_open(void) {
+    pass_fresh();
+    g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0;
+    tm_prog_min();
+    memset(g_pmem, 0, sizeof g_pmem);
+    g_tm_rt = mk_tex(950, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    g_tm_cpu = mk_tex(951, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0); g_tm_cpu.mem = g_pmem;
+    memset(&g_tm_s, 0, sizeof g_tm_s);
+    put_set_rt(&g_tm_s, &g_tm_rt, NULL);
+    for (int i = 0; i < 20; i++) { p_draw *d = put(&g_tm_s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+    end(&g_tm_s);
+    g_tm_rt2 = mk_tex(952, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    memset(g_tm_s2, 0, sizeof g_tm_s2);
+    for (int k = 0; k < TM_STRESS_STREAMS; k++) {
+        for (int i = 0; i < TM_STRESS_PASSES; i++) {
+            put_set_rt(&g_tm_s2[k], i & 1 ? &g_tm_rt2 : &g_tm_rt, NULL);
+            p_draw *d = put(&g_tm_s2[k], OP_DRAW, sizeof *d); d->prim = i & 1 ? 5 : 4; d->count = 3; d->instances = 1;
+        }
+        end(&g_tm_s2[k]);
+    }
+}
+static void tm_scene_close(void) { nvn_be_tex_release(&g_tm_rt); nvn_be_tex_release(&g_tm_rt2); nvn_be_tex_release(&g_tm_cpu); pass_fresh(); }
+
+// ---------- ③ 非采样帧不取时钟 ----------
+static void t_tm_gating(void) {
+    uint64_t pf[RP_PERF_N];
+    tm_scene_open();
+    set_sampled(2);                                    // 每 2 帧计 1 帧：第 0、1 帧不计，第 2 帧计
+    clk_begin();
+    tm_frame(); rp_tm_frame_end();                     // 第 0 帧（首次：新建贴图、开通道，不进比较）
+    rp_perf_take(pf);
+    const uint64_t quiet = tm_frame();                 // 第 1 帧：非采样帧
+    rp_perf_take(pf);
+    uint64_t quiet_sum = 0;
+    const int steps[] = {RP_PERF_D_PROG, RP_PERF_D_PREP, RP_PERF_D_TEX, RP_PERF_D_PIPE, RP_PERF_D_DYN, RP_PERF_D_BIND, RP_PERF_D_DRAW, RP_PERF_D_TAIL, RP_PERF_D_PASS, RP_PERF_D_PGET,
+                         RP_PERF_PB_VIEW, RP_PERF_PB_BAR, RP_PERF_PB_BE, RP_PERF_PB_MARK, RP_PERF_RES_LOCK, RP_PERF_RES_INIT};
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) quiet_sum += pf[steps[i]];
+    CHECK(quiet_sum == 0);                             // 非采样帧：各步 / 开通道 / 贴图解析的读数一点都没记
+    rp_tm_frame_end();                                 // 第 1 帧结束 → 下一帧是采样帧
+    CHECK(rp_tm() == 1);
+    const uint64_t loud = tm_frame();                  // 第 2 帧：采样帧
+    rp_perf_take(pf);
+    int each_pos = 1; for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) if (steps[i] != RP_PERF_D_PGET) each_pos &= pf[steps[i]] > 0;   // 取管线只在换管线时发生，整组沿用的帧里没有
+    CHECK(each_pos);                                   // 采样帧：各步读数都有
+    // 取时钟次数：非采样帧只剩提交 / 回放入口出口那几次（与是否抽样无关）；
+    // 采样帧至少多出 20 笔绘制 × 每笔 10 次（入口 + 9 步）+ 100 次贴图解析 × 3 次（还有开通道、取管线那几次，这里不卡死个数）
+    CHECK(quiet <= 16);
+    CHECK(loud - quiet >= 20 * 10 + 100 * 3);
+    CHECK(g_tm_bad == 0);
+    // 压力帧：4 次 exec × 6 个通道（交替两个目标）、每笔绘制换一次图元 = 24 个通道 + 24 次换管线。
+    // 非采样帧取时钟的次数不能随通道数 / 换管线次数涨：开通道的计时、取管线前后的计时只要有一处漏了门控，这里就会多出 24 次或更多。
+    // 对照组：同样 4 次 exec、但每次只是一个通道里 20 笔不换管线的绘制（取时钟的底数随 exec 次数走，与通道数 / 换管线次数无关）。
+    const stream *const ref4[TM_STRESS_STREAMS] = {&g_tm_s, &g_tm_s, &g_tm_s, &g_tm_s};
+    const stream *const str4[TM_STRESS_STREAMS] = {&g_tm_s2[0], &g_tm_s2[1], &g_tm_s2[2], &g_tm_s2[3]};
+    rp_tm_frame_end();                                 // 第 2 帧结束 → 第 3 帧是非采样帧
+    CHECK(rp_tm() == 0);
+    const uint64_t quiet_ref = tm_frame_streams(ref4, TM_STRESS_STREAMS);   // 第 3 帧（非采样）：对照组
+    rp_perf_take(pf);
+    rp_tm_frame_end();                                 // → 第 4 帧是采样帧：压力帧第一次跑（建通道 / 管线），同时量采样帧里这些步骤取了多少次
+    CHECK(rp_tm() == 1);
+    const uint64_t loud_s = tm_frame_streams(str4, TM_STRESS_STREAMS);
+    rp_perf_take(pf);
+    rp_tm_frame_end();                                 // → 第 5 帧：非采样帧，压力帧
+    CHECK(rp_tm() == 0);
+    const uint64_t quiet_s = tm_frame_streams(str4, TM_STRESS_STREAMS);
+    rp_perf_take(pf);
+    quiet_sum = 0; for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) quiet_sum += pf[steps[i]];
+    CHECK(quiet_sum == 0);
+    CHECK(g_gdraws >= 3 * 20 + 20 * TM_STRESS_STREAMS + 2 * TM_STRESS_STREAMS * TM_STRESS_PASSES);   // 压力帧的绘制真的画了（不是被当成坏记录丢掉后「安静」）
+    // 多 20 个通道、24 次换管线：换目标前后的那对时钟也纳入抽样（D2b），非采样帧里不再随通道 / 换目标数增长；
+    // 对照组同 exec 次数、同绘制数，取时钟次数应当持平（留 2 次余量）。
+    CHECK(quiet_s <= quiet_ref + 2);
+    CHECK(loud_s >= quiet_s + 24 * 4);                 // 采样帧里这些步骤照旧计时（每个通道至少 4 次、每次换管线 2 次，这里只卡下限）
+    // 派发帧：一条流里 24 次计算派发（没有绑定项的最小计算程序）。rp_dispatch 的各段计时（取程序 / 取资源 / 收通道 / 间接 / 绑定 / 整段）同样只在采样帧里做：
+    // 非采样帧取时钟的次数与只有空流的帧持平（留 2 次余量）；任何一处漏了门控就多出 24 次或更多。
+    stream sd = {0}, se = {0};
+    for (int i = 0; i < 24; i++) { p_dispatch *dp = put(&sd, OP_DISPATCH, sizeof *dp); dp->x = dp->y = dp->z = 1; }
+    end(&sd); end(&se);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cresolve_rc = 0;
+    const stream *const ssd[1] = {&sd}, *const sse[1] = {&se};
+    rp_tm_frame_end();                                 // → 第 6 帧：采样帧，派发帧第一次跑（建计算管线）
+    CHECK(rp_tm() == 1);
+    const int nd0 = g_ndisp;
+    const uint64_t loud_d = tm_frame_streams(ssd, 1);
+    CHECK(g_ndisp - nd0 == 24);                        // 24 次派发真的发到了后端
+    rp_tm_frame_end();                                 // → 第 7 帧：非采样帧，空流（对照组）
+    CHECK(rp_tm() == 0);
+    const uint64_t quiet_e = tm_frame_streams(sse, 1);
+    rp_tm_frame_end(); CHECK(rp_tm() == 1); (void)tm_frame_streams(sse, 1);   // 第 8 帧：采样帧，空流（只为翻到下一个非采样帧）
+    rp_tm_frame_end();                                 // → 第 9 帧：非采样帧，派发帧
+    CHECK(rp_tm() == 0);
+    const int nd1 = g_ndisp;
+    const uint64_t quiet_d = tm_frame_streams(ssd, 1);
+    CHECK(g_ndisp - nd1 == 24);
+    rp_perf_take(pf);
+    CHECK(quiet_d <= quiet_e + 2);
+    CHECK(loud_d >= quiet_d + 24 * 2);                 // 采样帧里派发照旧计时（每次至少整段一对，这里只卡下限）
+    if (getenv("T_NVN_TM_VERBOSE")) printf("  [数据] 非采样帧取时钟 %llu 次，采样帧 %llu 次；4 次 exec 对照组非采样 %llu 次；压力帧：非采样 %llu 次，采样 %llu 次；派发帧：非采样 %llu 次、采样 %llu 次，空流 %llu 次；g_gdraws=%d\n",
+                                           (unsigned long long)quiet, (unsigned long long)loud, (unsigned long long)quiet_ref, (unsigned long long)quiet_s, (unsigned long long)loud_s,
+                                           (unsigned long long)quiet_d, (unsigned long long)loud_d, (unsigned long long)quiet_e, (int)g_gdraws);
+    clk_end();
+    tm_scene_close();
+    set_tm(INT_MIN, 0);
+}
+
+// ---------- ④ 抽样与全量打出的读数逐字相同 ----------
+// 每帧：开通道 + 20 笔绘制 + 100 次贴图解析 + 上屏。热身一帧（新建贴图 / 首次开通道）后清读数，再跑 16 帧；
+// 最后一帧上屏前把假时钟拨快 6 秒，触发 5 秒一次的「分时」打印。
+static void tm_run_lines(int stride, int full, char out[L_N][1400]) {
+    tm_scene_open();
+    set_tm(stride, full);
+    rp_present_set_surface(&g_fake_surf, 120);
+    for (int i = 0; i < L_N; i++) g_line[i][0] = 0;
+    clk_begin();
+    uint64_t pf[RP_PERF_N];
+    tm_frame(); nvn_be_present(&g_tm_rt, 0, NULL);     // 热身帧
+    rp_perf_take(pf);
+    for (int f = 1; f <= 16; f++) {
+        tm_frame();
+        if (f == 16) g_clk_ns += 6000000000ull;
+        nvn_be_present(&g_tm_rt, 0, NULL);
+    }
+    clk_end();
+    for (int i = 0; i < L_N; i++) memcpy(out[i], g_line[i], sizeof g_line[i]);
+    rp_present_set_surface(NULL, 0);
+    tm_scene_close();
+    rp_present_reset();
+    set_tm(INT_MIN, 0);
+}
+static void t_tm_lines(void) {
+    static char full[L_N][1400], samp[L_N][1400];
+    // 只比按帧数抽样：第 16 帧把假时钟拨快 6 秒好让 5 秒一行的读数打出来，开着 1 秒保底会让下一帧也计，
+    //   上屏自己那次取锁就按下一帧的抽样标志记进本窗口，与全量差这一笔（保底本身由 t_tm_frames 测）
+    g_tm_floor_flag = 0;
+    tm_run_lines(1, 1, full);                          // 全量：nvk_tm_full=1，每帧都计
+    tm_run_lines(4, neg_full(), samp);                 // 抽样：每 4 帧计 1 帧（负对照时强制成全量）
+    g_tm_floor_flag = INT_MIN;
+    CHECK(g_tm_bad == 0);
+    for (int i = 0; i < L_NOTE; i++) CHECK(full[i][0] && samp[i][0]);                 // 三行读数都打出来了
+    for (int i = 0; i < L_NOTE; i++) CHECK(!strcmp(full[i], samp[i]));                // 抽样与全量逐字相同（按计时过的帧数求每帧值）
+    CHECK(strstr(full[L_NOTE], "每 1 帧（最长隔 1 秒）完整计 1 帧，本窗口计了 16 帧") != NULL);      // 说明行：全量 = 每帧都计、16 帧
+    CHECK(strstr(samp[L_NOTE], "每 4 帧（最长隔 1 秒）完整计 1 帧，本窗口计了 4 帧") != NULL);       // 抽样：第 4、8、12、16 帧
+    if (getenv("T_NVN_TM_VERBOSE")) { printf("  [全量] %s\n  [抽样] %s\n  [说明] %s\n", full[L_DRAW], samp[L_DRAW], samp[L_NOTE]); }
+}
+#endif
+
+int main(int argc, char **argv) {
+    rp_perf_refresh();
+    (void)argc; (void)argv;
+    t_tm_flag();
+    t_tm_frames();
+#if HAVE_FAKE_CLOCK
+    t_tm_gating();
+    t_tm_lines();
+#endif
+    printf("t_nvn_tm：%d 项检查，%d 项红%s\n", g_checks, g_fail, HAVE_FAKE_CLOCK ? "" : "（本平台没有假时钟：取时钟次数与读数两类断言跳过）");
+    return g_fail ? 1 : 0;
+}

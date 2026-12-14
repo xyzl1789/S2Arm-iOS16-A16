@@ -10,6 +10,23 @@
 extern "C" {
 #endif
 
+// Shared production policy for direct runtime, captured facts and offline identity.
+// Historical decoder re-encoding retains the policy stored in its wire version.
+// 图形槽按 NVN 的 VS/FS/GS/TCS/TES 排列；细分必须成对，GS 或 FS 可留空。
+static inline int s2a_direct_graphics_stage_span(uint32_t mask) {
+    switch (mask) {
+        case 1u: return 1;
+        case 3u: return 2;
+        case 7u: return 3;
+        case 0x19u: case 0x1bu: case 0x1du: case 0x1fu: return 5;
+        default: return 0;
+    }
+}
+
+static inline int s2a_direct_requires_linked_varying_interface(uint32_t stage_mask) {
+    return stage_mask == 3u;
+}
+
 // provider 在 Prepare 时合成、在 Activate 后可供 Draw 读取的请求身份半（profile 原文 + session/generation）。
 struct s2a_direct_compile_context {
     uint64_t session;
@@ -63,6 +80,7 @@ struct s2a_compile_graphics_src {
     int has_alpha_test_reference;
     float alpha_test_reference;
     int has_unaligned_ssbo, unaligned_ssbo;
+    int advanced_blend;                 // 颜色目标 0 的 NVN 高级混合（位 0–7 模式、8–9 重叠、10 源已预乘；0 = 没开，不写这个键）
     int has_geometry_shader;
     int host_supports_quads;
     // 由 NVN API 面确定（不是默认值）：NVN 没有强制 early-Z 的入口，也没有视口变换开关。
@@ -75,14 +93,17 @@ struct s2a_compile_graphics_src {
 struct s2a_compile_texture_src {
     const char *stage;          // "vs" / "fs"
     uint32_t handle;            // cbuf 表里的 HandleIndex
-    int cbuf_slot;              // -1 = 组合纹理（本契约唯一支持）
+    int cbuf_slot;              // -1 = 组合纹理；2 = c2 的分离纹理来源
     const char *sampler_type;   // "2d" / "2d-array" / "cube" ...
     const char *format;         // 编译器 TextureFormat 名
     int is_buffer;
     int normalized;
-    int separate;
+    int separate;               // 事实来自分离纹理槽，而非组合槽
     uint32_t array_length;
 };
+
+// Five graphics stages, each with 40 combined and 128 separate texture slots.
+#define S2A_COMPILE_TEXTURE_MAX 840
 
 struct s2a_compile_request_input {
     uint64_t session;
@@ -92,14 +113,21 @@ struct s2a_compile_request_input {
     size_t profile_bytes;
     int direct_abi;
     const char *translator_closure;
-    struct s2a_compile_stage_src stages[2];
+    struct s2a_compile_stage_src stages[5];
     int stage_count;
+    // Android new replay VS+FS pair opts in. Zero preserves legacy requests.
+    int requires_linked_varying_interface;
+    // 诊断（缺省 0）：1 = 请结果信封附 VS/FS 两侧「逻辑 location → 宿主 Location」表（linkMap），只许配对 VS+FS 带。
+    int link_map_diag;
     struct s2a_compile_graphics_src gfx;
-    struct s2a_compile_texture_src textures[64];   // 真实绑定的纹理事实；0 条 = 没有可用来源
+    struct s2a_compile_texture_src textures[S2A_COMPILE_TEXTURE_MAX];   // 真实绑定的纹理事实；0 条 = 没有可用来源
     int texture_count;
     uint32_t texture_array_length;  // 真实纹理描述符池容量；0 = 未知
     uint32_t sampler_array_length;  // 真实采样器描述符池容量；0 = 未知
     int transform_feedback_enabled;
+    // 驱动的贴图句柄表（常量缓冲 2）有多少个 8 字节项；0 = 不给（请求里不出 textureBufferLengths）。
+    // 着色器按运行时下标取句柄时，翻译器把它变成长度为这个数的贴图数组（BindlessToArray）。
+    uint32_t handle_table_entries;
 };
 
 struct s2a_compile_outcome {
@@ -120,6 +148,9 @@ int s2a_compile_request_execute(uint64_t session, uint64_t generation, const cha
                                 struct s2a_compile_outcome *out);
 
 void s2a_compile_outcome_free(struct s2a_compile_outcome *out);
+// 崩溃处理里调（异步信号安全，只 open / write / close）：本线程正在执行 s2a_compile_request_execute 时，
+// 把那份请求落成 S2A_FRAME_LOG_DIR/compile-inflight-<pid>-<槽>.log；没在编 / 没配目录什么都不做。
+void s2a_compile_inflight_dump(void);
 
 /* Internal diagnostic ownership only; not part of s2a_direct's managed ABI.
  * build -> original allocation take -> execute is the supported graphics path.

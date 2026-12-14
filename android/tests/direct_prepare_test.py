@@ -164,7 +164,7 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse(self.report.exists())
 
     def test_runtime_control_window_boundaries(self):
-        # hle_nvn.c prog_control_len: own in [0x760,0x880), otherwise
+        # Switch 1 control length (nvn_key.h nvn_key_ctl_len, hle_nvn.c prog_ctl_bytes): own in [0x760,0x880), otherwise
         # 0x880. Raw record length is NOT the runtime captured control length.
         for own, captured in ((0x75f, 0x880), (0x760, 0x760),
                               (0x87f, 0x87f), (0x880, 0x880), (0x88c, 0x880)):
@@ -662,7 +662,7 @@ class NativeIdentityTests(unittest.TestCase):
             '-I' + str(android / 'native'), '-I' + str(repo / 'runtime/include'),
             '-I' + str(repo / 'graphics/nvn/gfx/nvn/include'), str(fixture),
             str(android / 'native/direct/input_identity.c'), str(android / 'native/direct/texture_facts.c'),
-            str(android / 'native/direct/sha256.c'), '-o', str(exe)], check=True, capture_output=True)
+            str(android.parent / 'runtime/src/s2a_sha256.c'), '-o', str(exe)], check=True, capture_output=True)
         result = subprocess.run([str(exe)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         sys.path.insert(0, str(TOOL.parent))
@@ -694,8 +694,27 @@ class NativeIdentityTests(unittest.TestCase):
         encoded = encode(facts)
         self.assertEqual(encoded.returncode, 0, encoded.stderr)
         output = json.loads(encoded.stdout)
+        self.assertEqual(bytes.fromhex(output['canonical'])[5], 5, 'pair must use v5')
         self.assertEqual(bytes.fromhex(output['canonical']), binary_out.read_bytes())
         self.assertEqual(output['identity'], hashlib.sha256(binary_out.read_bytes()).hexdigest())
+        # Repeat parity with wide cbuf usage: paired policy remains v5, not v4.
+        wide_source = source.replace('in.ubo_use[0] = 0;', 'in.ubo_use[0] = 0x38u;')
+        self.assertNotEqual(wide_source, source, 'wide fixture anchor must match')
+        fixture.write_text(wide_source)
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
+            '-I' + str(android / 'native'), '-I' + str(repo / 'runtime/include'),
+            '-I' + str(repo / 'graphics/nvn/gfx/nvn/include'), str(fixture),
+            str(android / 'native/direct/input_identity.c'), str(android / 'native/direct/texture_facts.c'),
+            str(android.parent / 'runtime/src/s2a_sha256.c'), '-o', str(exe)], check=True, capture_output=True)
+        wide_run = subprocess.run([str(exe)], capture_output=True, text=True)
+        self.assertEqual(wide_run.returncode, 0, wide_run.stderr + wide_run.stdout)
+        facts['ubo_use'][0] = 0x38
+        wide_encoded = encode(facts)
+        self.assertEqual(wide_encoded.returncode, 0, wide_encoded.stderr)
+        wide_output = json.loads(wide_encoded.stdout)
+        self.assertEqual(bytes.fromhex(wide_output['canonical'])[5], 5)
+        self.assertEqual(bytes.fromhex(wide_output['canonical']), binary_out.read_bytes())
+        facts['ubo_use'][0] = 0
         # Repeated input and semantic variations exercise the transport mapping.
         self.assertEqual(encode(facts).stdout, encoded.stdout)
         for group, name, value in [(facts,'texture_array_length',10257),

@@ -10,7 +10,7 @@ static void dump(const char *path) {
     s2a_game_tsv g; char err[200];
     int got = s2a_game_tsv_load(path, &g, err, sizeof err);
     printf("%s\t%d\t%#llx\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n", path, got, (unsigned long long)g.app_pool, g.present_display, g.fps_hold, g.render_cond,
-           g.tex_flush_upload, g.tex_dirty_upload, g.tex_dyn_slots, g.gpu_ts_segment, g.vconv_range, g.alpha_from_red, g.feedback_snap, g.zero_skip, err);   // draw_barriers 不在这里：game.py 还没有它（冷窗口补）
+           g.tex_flush_upload, g.tex_dirty_upload, g.tex_dyn_slots, g.gpu_ts_segment, g.vconv_range, g.alpha_from_red, g.feedback_snap, g.zero_skip, err);
 }
 
 int main(int argc, char **argv) {
@@ -19,12 +19,11 @@ int main(int argc, char **argv) {
 
     s2a_game_tsv_parse("", &g, err, sizeof err);   // 空档：全按缺省
     CK(g.app_pool == 0xCD500000ull && !g.present_display && g.fps_hold && g.render_cond && g.tex_flush_upload && g.tex_dirty_upload &&
-       g.tex_dyn_slots && g.gpu_ts_segment && !g.vconv_range && !g.draw_barriers_game && !*g.alpha_from_red && !*g.feedback_snap && !*g.zero_skip && !*err,
-       "空档缺省：app_pool 0xCD500000、上屏按游戏、帧保持开、条件渲染开、贴图上传 / 脏页开、动态句柄开、GPU 起止计时、按绘制转顶点关、绘制遍屏障 full、名单空");
-    s2a_game_tsv_parse("draw_barriers\tgame\n", &g, err, sizeof err);
-    CK(g.draw_barriers_game && !*err, "draw_barriers game：只按游戏自己的屏障排序");
-    s2a_game_tsv_parse("draw_barriers\tsome\n", &g, err, sizeof err);
-    CK(!g.draw_barriers_game && *err, "draw_barriers 值看不懂：报错、按缺省 full（实得 %d「%s」）", g.draw_barriers_game, err);
+       g.tex_dyn_slots && g.gpu_ts_segment && !g.vconv_range && !*g.alpha_from_red && !*g.feedback_snap && !*g.zero_skip && !*err,
+       "空档缺省：app_pool 0xCD500000、上屏按游戏、帧保持开、条件渲染开、贴图上传 / 脏页开、动态句柄开、GPU 起止计时、按绘制转顶点关、名单空");
+
+    s2a_game_tsv_parse("gpu_timestamps\tbad\n", &g, err, sizeof err);
+    CK(g.gpu_ts_segment == 1 && *err, "gpu_timestamps 值看不懂：报错、按缺省 segment（实得 %d「%s」）", g.gpu_ts_segment, err);
 
     s2a_game_tsv_parse(NULL, &g, err, sizeof err);
     CK(g.render_cond && g.gpu_ts_segment && !*err, "没有文件（NULL）同空档");
@@ -56,6 +55,6 @@ int main(int argc, char **argv) {
     CK(s2a_game_tsv_load("/nonexistent/game.tsv", &g, err, sizeof err) == 0 && g.render_cond == 1, "文件不在：返回 0、全按缺省");
 
     if (fails) { printf("✗ t_game_tsv：%d 处不符\n", fails); return 1; }
-    printf("✓ t_game_tsv：13 组用例全符（随包 game.tsv 解析、真实语义缺省、显式值优先）\n");
+    printf("✓ t_game_tsv：11 组用例全符（随包 game.tsv 解析、真实语义缺省、显式值优先）\n");
     return 0;
 }

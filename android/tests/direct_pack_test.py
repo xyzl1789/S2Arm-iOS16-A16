@@ -29,7 +29,7 @@ CC = shutil.which('cc') or shutil.which('clang')
 NATIVE = HERE.parent / 'native'
 INCLUDES = ['-I', str(NATIVE), '-I', str(HERE.parent.parent / 'runtime' / 'include')]
 CONSUMER_SOURCES = [str(HERE / 'direct_graphics_test.c'), str(NATIVE / 'direct/graphics.c'),
-                    str(NATIVE / 'direct/json.c'), str(NATIVE / 'direct/sha256.c'),
+                    str(NATIVE / 'direct/json.c'), str(NATIVE.parent.parent / 'runtime/src/s2a_sha256.c'),
                     str(NATIVE / 'direct/s2a_direct_abi.c')]
 
 
@@ -72,7 +72,11 @@ class DirectPackTest(unittest.TestCase):
         (self.root / 'systemdata/fonts/fixture.bfttf').write_bytes(b'not a real font')
         # make_pack 只消费产品根里已由 refresh sysdata 阶段准备好的系统数据；
         # 这里把共用合成器列出的每个号都造一份带载荷的目录（内容不参与断言）。
-        for sid in ('0100000000000802', '0100000000000823'):
+        # 号表与被测件同一个来源（sysdata_synth --ids）：82fd8111 加 0400000000000849
+        # 时硬编码清单漏跟、全部用例炸缺号——照抄同一份清单才不会过时。
+        ids = subprocess.run([sys.executable, str(Path(pack.REPO) / 'pack' / 'sysdata_synth.py'), '--ids'],
+                             capture_output=True, text=True, check=True).stdout.split()
+        for sid in ids:
             (self.root / 'systemdata' / sid).mkdir(parents=True)
             (self.root / 'systemdata' / sid / 'fixture.bin').write_bytes(b'fixture')
         # 安卓打包前置的能力清单：与共用合成根同一个生成入口（refresh 的 gen_caps.sh 安卓口径）。
@@ -218,6 +222,14 @@ class DirectPackTest(unittest.TestCase):
             pack.write_pack(str(self.out), [('modules', str(empty))])
         self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, before)
 
+    def test_artifact_modules_survive_glob_metachars_in_out_path(self):
+        """出包目录名带 [ ] 等 glob 元字符时，工件 modules 不许静默落空：
+        glob.glob(join(out, …)) 会把目录名当字符类（qa-169163 惊奇包 8E 导入前红）。"""
+        self.out = self.base / '[meta] out' / 'package'
+        self.build()
+        artifact = self.artifact()
+        self.assertEqual([m['name'] for m in artifact['modules']], ['main'])
+
     def test_cli_refuses_a_root_that_already_has_the_descriptor(self):
         (self.root / pack.GRAPHICS_MANIFEST).parent.mkdir(parents=True)
         (self.root / pack.GRAPHICS_MANIFEST).write_text('{}')
@@ -227,6 +239,64 @@ class DirectPackTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 pack.main()
 
+
+    def tree(self, root):
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(Path(root).rglob('*')) if p.is_file()}
+
+    def test_one_pass_attach_equals_two_pass(self):
+        """一遍出包（12-05）：先出包、再挂描述符，与「带 --direct-graphics 整包再出一遍」逐字节相同（每个文件、index、artifact、manifest）。
+        期望不靠被测实现推：两遍出包是现行口径，产物直接拿来比。"""
+        path = self.write_descriptor()
+        packed = dict(packed_by_version='9.9.9', packed_by_build='abcdef123')
+        with patch.dict(os.environ, {'SOURCE_DATE_EPOCH': '1700000000'}):
+            self.out, self.staging = self.base / 'two-pass', self.base / 'stage-two/modules'
+            entries = self.entries() + [(pack.GRAPHICS_MANIFEST, str(path))]
+            pack.write_pack(str(self.out), entries, False, pack.load_graphics(str(path)), packed=packed)
+            two = self.tree(self.out)
+            self.out, self.staging = self.base / 'one-pass', self.base / 'stage-one/modules'
+            pack.write_pack(str(self.out), self.entries(), False, None, packed=packed)
+            before = self.tree(self.out)
+            n, total = pack.attach_graphics(str(self.out), str(path), packed=packed)
+            one = self.tree(self.out)
+        self.assertNotEqual(before, two, '挂之前就和两遍相同：比对没测到东西')
+        self.assertEqual(sorted(one), sorted(two))
+        self.assertEqual([k for k in one if one[k] != two[k]], [])
+        index = (self.out / 'index.tsv').read_text().splitlines()
+        self.assertTrue(index[-1].startswith(pack.GRAPHICS_MANIFEST + '\t'), '描述符行在 index 末尾')
+        self.assertEqual((n, total), (len(index), sum(int(x.split('\t')[1]) for x in index)))
+
+    def test_attach_refuses_and_keeps_the_pack(self):
+        """挂不上的三种：已经带描述符、index 被动过、不是完整包 → 退出；前两种原包的 manifest 不动"""
+        path = self.write_descriptor()
+        self.build(path)
+        manifest = (self.out / 'manifest.json').read_bytes()
+        with self.assertRaises(SystemExit):
+            pack.attach_graphics(str(self.out), str(path))
+        self.assertEqual((self.out / 'manifest.json').read_bytes(), manifest)
+        self.out, self.staging = self.base / 'tampered', self.base / 'stage-tampered/modules'
+        self.build()
+        with open(self.out / 'index.tsv', 'a') as f:
+            f.write('extra\t1\t' + '0' * 64 + '\n')
+        manifest = (self.out / 'manifest.json').read_bytes()
+        with self.assertRaises(SystemExit):
+            pack.attach_graphics(str(self.out), str(path))
+        self.assertEqual((self.out / 'manifest.json').read_bytes(), manifest)
+        with self.assertRaises(SystemExit):
+            pack.attach_graphics(str(self.base / 'no-such-pack'), str(path))
+
+    def test_attach_cli(self):
+        path = self.write_descriptor()
+        self.build()
+        argv = ['make_pack.py', str(self.out), '--attach-graphics', str(path), '--packed-by-version', '1.2.3']
+        with patch.object(sys, 'argv', argv):
+            pack.main()
+        artifact = self.artifact()
+        self.assertEqual(artifact['requiredFeatures'], [pack.GRAPHICS_FEATURE])
+        self.assertEqual(artifact['packed_by_version'], '1.2.3')
+        for bad in (['--direct-graphics', str(path)], ['--force']):
+            with patch.object(sys, 'argv', ['make_pack.py', str(self.out), '--attach-graphics', str(path), *bad]):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    pack.main()
 
 if __name__ == '__main__':
     unittest.main()

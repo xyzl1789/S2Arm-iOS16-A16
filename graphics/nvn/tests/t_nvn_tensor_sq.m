@@ -13,10 +13,11 @@
 //   ④ 输出起点 (64,64)、宽高 64x64、步长 1/64 → 输入有效 64x64（整张）放大进输出右下 64x64：(80,80) 对到输入 16.5 → A²（R ≈ 0.25）；
 //      (120,120) 对到 56.5 → B²（R ≈ 4）；(32,32) 不在区域里，保持 ③ 的 A²（R ≈ 0.25）。不按输出区域（整张输出）时 (80,80) 对到输入 40 → B²（R ≈ 4）
 //   ⑤ 推常量不成立（宽 0）→ 照整张图，计数不加
+// ⑥ 诊断开关 DM_NVN_TENSOR_STANDIN=0：出口层不顶替、输出图逐位不变；撤掉恢复。负对照（11-11 手工）：去掉 tensor_standin 开头的开关判断 → ⑥ 放大 1 次、关计数 0，两项红
 // 每种情形顶替两次、读第二次的输出：新建的 MetalFX 空间放大器（Metal 4）头一次编码约 1/10 写出全 0（11-05 改前代码同样复现：同格式第二个提交里新建放大器 40 次 4 次全 0，
 //   是既有现象、不归本单测管，记在 docs/坑记录.md），第二次起稳定
 // 负对照（11-05 手工做过，写进报告）：把 tensor_standin 里 in 的取法改回恒为 c（= 改前）→ ① 红（实测输出 0.484 / 0.244 / 1.94、①/② = 1 / 1 / 1）
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "FAIL setup %s:%d %s\n", __FILE__, __LINE__, #x); exit(2); } } while (0)
@@ -87,6 +88,23 @@ int main(void) { @autoreleasepool {
     VERIFY(near(w[0], 0.5f, 0.08f) && near(w[1], 0.25f, 0.08f) && near(w[2], 2.0f, 0.08f), "② 读写同域：输出 (%g, %g, %g)（期望 ≈ 0.5, 0.25, 2）", w[0], w[1], w[2]);
     VERIFY(w[0] > 0 && w[1] > 0 && w[2] > 0 && near(v[0] / w[0], 0.5f, 0.04f) && near(v[1] / w[1], 0.25f, 0.04f) && near(v[2] / w[2], 2.0f, 0.04f),
            "①/② 逐分量 (%g, %g, %g)（期望 = 输入 0.5, 0.25, 2；不平方时为 1）", v[0] / w[0], v[1] / w[1], v[2] / w[2]);
+    // ⑦ sRGB 域出口层（11-14 一款体育游戏画面发白，nvn_tensor.inc 文件头「输出域之二」）：tensor_srgb = 48、tensor_sq = 0 → 输入逐分量 sRGB 解码后放大：
+    //   期望 ≈ g·(0.2140, 0.0509, 4.954)（((x + 0.055) / 1.055)^2.4，手算）。g 随像素最亮分量变（11-14 M 系实测：最亮 2 → 0.97、4 → 0.95、4.95 → 0.91），
+    //   所以绝对值容差 12%，与 g 无关的那条看同一像素的分量比：R/B = 0.04321、G/B = 0.01027（不解码时 0.25 / 0.125），容差 5%（R11G11B10 量化）。
+    //   负对照（11-14 手工）：tensor_standin 里 dom 恒取 0（= 改前）→ ⑦ 计数与两项数值都红（输出 ≈ ② 本身、R/B 0.25）
+    cs->tensor_srgb = 48; cs->tensor_log = 0; up0 = g_tensor_up; sq0 = g_tensor_sq_runs; uint64_t sr0 = g_tensor_srgb_runs; float x7[3];
+    standin(cs); standin(cs); read_at(tex_mtl(&to), OW / 2, OH / 2, x7);
+    VERIFY(g_tensor_up == up0 + 2 && g_tensor_srgb_runs == sr0 + 2 && g_tensor_sq_runs == sq0, "⑦ 放大 2 次（实 %llu）、sRGB 解码 2 次（实 %llu）、平方 0 次（实 %llu）",
+           (unsigned long long)(g_tensor_up - up0), (unsigned long long)(g_tensor_srgb_runs - sr0), (unsigned long long)(g_tensor_sq_runs - sq0));
+    VERIFY(near(x7[0], 0.2140f, 0.12f) && near(x7[1], 0.0509f, 0.12f) && near(x7[2], 4.954f, 0.12f), "⑦ 出口层 sRGB 域：输出 (%g, %g, %g)（期望 ≈ 0.214, 0.0509, 4.95）", x7[0], x7[1], x7[2]);
+    VERIFY(x7[2] > 0 && near(x7[0] / x7[2], 0.04321f, 0.05f) && near(x7[1] / x7[2], 0.01027f, 0.05f),
+           "⑦ 同像素分量比 R/B %g、G/B %g（期望 0.0432、0.0103；不解码时 0.25、0.125）", x7[0] / x7[2], x7[1] / x7[2]);
+    {   // 平方域优先：两种计数都有时照平方（tensor_sq 先判）
+        cs->tensor_sq = 32; cs->tensor_log = 0; sq0 = g_tensor_sq_runs; sr0 = g_tensor_srgb_runs;
+        standin(cs);
+        VERIFY(g_tensor_sq_runs == sq0 + 1 && g_tensor_srgb_runs == sr0, "⑦ 平方与 sRGB 都有：平方 %llu 次、解码 %llu 次（期望 1 / 0）", (unsigned long long)(g_tensor_sq_runs - sq0), (unsigned long long)(g_tensor_srgb_runs - sr0));
+        cs->tensor_sq = 0; cs->tensor_srgb = 0; cs->tensor_log = 0;
+    }
     {   // ③ ④ 的输入：左上 32x32 = A、其余 = B（测试自己填）
         id<MTLBuffer> src = [g_dev newBufferWithLength:CW * CH * 4 options:MTLResourceStorageModeShared];
         for (int y = 0; y < CH; y++) for (int x = 0; x < CW; x++) ((uint32_t *)src.contents)[y * CW + x] = x < 32 && y < 32 ? 0x8C004040u : 0x8C020100u;
@@ -118,6 +136,31 @@ int main(void) { @autoreleasepool {
     VERIFY(g_tensor_rect_runs == rc0 && g_tensor_up == up1 + 1 && (cr->tensor_log & 4), "⑤ 推常量宽 0：不按有效区域（实 %llu 次）、照整张放大 1 次（实 %llu）、报红 %d",
            (unsigned long long)(g_tensor_rect_runs - rc0), (unsigned long long)(g_tensor_up - up1), (cr->tensor_log & 4) != 0);
     #undef PUSH
-    printf("%s t_nvn_tensor_sq：%u 项，%u 项不过（张量核网络顶替：平方域出口层先平方输入、同域照原样；按推常量取输入有效区域与输出区域）\n", fails ? "✗" : "✓", checks, fails);
+    // ⑥ 诊断开关 DM_NVN_TENSOR_STANDIN（11-11 #376）：取值表手写（=0 关，不设 / 空 / 其他值开，同 DM_NVN_GMEM）；①–⑤ 都在不设时跑 = 缺省照旧顶替
+    VERIFY(tensor_standin_decide(NULL) == 1 && tensor_standin_decide("") == 1 && tensor_standin_decide("1") == 1 && tensor_standin_decide("0") == 0,
+           "⑥ 取值：不设 %d、空 %d、1 %d、0 %d（期望 1 1 1 0）", tensor_standin_decide(NULL), tensor_standin_decide(""), tensor_standin_decide("1"), tensor_standin_decide("0"));
+    {   // 经真 getenv 关掉：出口层不顶替（不放大、不平方、记一次关），输出图逐位不变；撤掉后回到顶替
+        float b0[3], b1[3]; read_at(tex_mtl(&to), 32, 32, b0);
+        setenv("DM_NVN_TENSOR_STANDIN", "0", 1); g_tensor_standin_on = -1;
+        uint64_t up2 = g_tensor_up, sq2 = g_tensor_sq_runs, off2 = g_tensor_off; cs->tensor_sq = 0;   // 不平方：真顶替会把 (32,32) 写成 A ≈ 0.5（≠ 现值 A² ≈ 0.25），逐位比才有判别力
+        standin(cs); read_at(tex_mtl(&to), 32, 32, b1);
+        VERIFY(g_tensor_up == up2 && g_tensor_sq_runs == sq2 && g_tensor_off == off2 + 1, "⑥ =0：放大 %llu 次、平方 %llu 次、关计数 +%llu（期望 0 / 0 / 1）",
+               (unsigned long long)(g_tensor_up - up2), (unsigned long long)(g_tensor_sq_runs - sq2), (unsigned long long)(g_tensor_off - off2));
+        VERIFY(!memcmp(b0, b1, sizeof b0), "⑥ =0：输出图 (32,32) 前 (%g, %g, %g) 后 (%g, %g, %g)（期望逐位相同）", b0[0], b0[1], b0[2], b1[0], b1[1], b1[2]);
+        unsetenv("DM_NVN_TENSOR_STANDIN"); g_tensor_standin_on = -1; up2 = g_tensor_up;
+        standin(cs);
+        VERIFY(g_tensor_up == up2 + 1, "⑥ 撤掉后照旧顶替：放大 %llu 次（期望 1）", (unsigned long long)(g_tensor_up - up2));
+    }
+    {   // ⑧ 动态分辨率（第三类 GPU 挂死 4/4 份样本都紧跟输入尺寸变化）：同一张输出图、输入图尺寸不同 → 同一个放大器（改前按输入尺寸各建一个）；
+        //   放大器输入容量 = 输出尺寸。期望手写：854x480、683x384 两种输入，输出 1920x1080，放大器同一个、容量 1920x1080
+        MTLTextureDescriptor *di = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:854 height:480 mipmapped:NO]; di.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> i1 = [g_dev newTextureWithDescriptor:di]; di.width = 683; di.height = 384; id<MTLTexture> i2 = [g_dev newTextureWithDescriptor:di];
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1920 height:1080 mipmapped:NO]; dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        id<MTLTexture> oo = [g_dev newTextureWithDescriptor:dd];
+        NvDlss *f1 = tensor_scaler(i1, oo), *f2 = tensor_scaler(i2, oo);
+        VERIFY(f1 && f1 == f2, "⑧ 输入 854x480 与 683x384、输出 1920x1080：同一个放大器（%p / %p）", (__bridge void *)f1, (__bridge void *)f2);
+        VERIFY(f1 && f1->iw == 1920 && f1->ih == 1080, "⑧ 放大器输入容量 = 输出尺寸：%lux%lu（期望 1920x1080）", f1 ? (unsigned long)f1->iw : 0ul, f1 ? (unsigned long)f1->ih : 0ul);
+    }
+    printf("%s t_nvn_tensor_sq：%u 项，%u 项不过（张量核网络顶替：平方域出口层先平方输入、sRGB 域先解码输入、同域照原样；按推常量取输入有效区域与输出区域；诊断开关关掉不顶替）\n", fails ? "✗" : "✓", checks, fails);
     return fails ? 1 : 0;
 } }

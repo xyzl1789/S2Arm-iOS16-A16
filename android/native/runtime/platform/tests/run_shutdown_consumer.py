@@ -99,7 +99,9 @@ def main():
             assert "managed-dispose" not in log
         assert ("优雅退出完成" in log) == (status == 0)
         if mode in ("touch-hang", "serial-hang"):
-            assert 1.3 < elapsed < 3.0
+            # 124 只有兜底给；用时只判下限（没提前开火）。不判上限：兜底没开火 = 一直挂着，由 run 的 15 s 硬超时报红
+            #   （原上限 3.0 s 余量 1.5 s，满载停顿即误红，12-07 墙钟判据清单第 15 项）
+            assert elapsed > 1.3, (mode, elapsed)
     # Vulkan shutdown phases with a fake driver and a guest allocator that may enter an SVC.
     drained = "收局排空：已受理Vulkan调用全部出账"
     for mode in ("vk-svc", "vk-core"):  # original P1 interleavings A / B, admitted token frames

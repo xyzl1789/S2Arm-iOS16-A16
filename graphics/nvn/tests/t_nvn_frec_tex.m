@@ -6,7 +6,8 @@
 //   ④ RGBA8Unorm 4 倍多重采样 32×16：清成 (0.2, 0.4, 0.6, 1.0) 后录，盖成全 0 后放，再解析成单采样读回 = (51, 102, 153, 255)
 //   ⑤ Depth32Float 4 倍多重采样 32×16：清成 0.25 后录，盖成 1.0 后放，深度解析（取样本 0）读回 = 0.25
 //   录：存 5 张、不存 0 张。旧录法（不认这三类）存 0 张、放回后内容是盖过的那份 → ①–⑤ 红
-#include "../gfx/nvn/nvn_mtl.m"
+//   ⑦ 录像目录逐级建：三级都不在的目录 → 开、建好；路上有同名文件 → 不开。旧代码只建最后一级 → 第一条红
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
@@ -86,6 +87,22 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> md = resolve_ms(msd); id<MTLBuffer> r5 = blit_out(md, 32 * 16 * 4, 32 * 4, 32 * 16 * 4, 32, 16, 0, MTLBlitOptionNone); const float *d5 = r5.contents; int all5 = 1;
     for (int i = 0; i < 32 * 16; i++) all5 &= d5[i] == 0.25f;
     VERIFY(all5, "⑤ 多重采样深度解析（样本 0）%.3f（期望 0.250）", d5[0]);
+    // ⑥ 整帧录（fr_capture）走完后 g_mu 不被占着：11-11 #450 把解锁写进了注释，录帧拿了 g_mu 不放，随后 nvn_be_wait 再锁就自锁死
+    //    （路易吉洋馆 3 Mac 局录帧卡在出图）。这里真调一次：卡住会被 alarm 收掉（退出非 0）；返回后 trylock 必须拿得到
+    // ⑦ 录像目录逐级建（11-28：父目录不在时原先只建最后一级、建不成，之后每份文件都写不进去）：三级都不在的目录 → 开、目录在；
+    //   路上有同名文件挡着 → 不开（期望手写）
+    { char top[] = "/tmp/t_nvn_frec_dir_XXXXXX"; REQUIRE(mkdtemp(top)); char deep[300], blk[300], bad[300];
+      snprintf(deep, sizeof deep, "%s/a/b/c", top); snprintf(blk, sizeof blk, "%s/file", top); snprintf(bad, sizeof bad, "%s/file/x", top);
+      FILE *bf = fopen(blk, "w"); REQUIRE(bf); fclose(bf);
+      struct stat st; setenv("S2A_FRAME_REC", deep, 1); g_fr_on = -1; g_fr_nat = 0; int on = fr_on();
+      VERIFY(on == 1 && !stat(deep, &st) && S_ISDIR(st.st_mode), "⑦ 三级都不在的录像目录：开（%d）、目录建好", on);
+      setenv("S2A_FRAME_REC", bad, 1); g_fr_on = -1; g_fr_nat = 0; on = fr_on();
+      VERIFY(on == 0, "⑦ 路上有同名文件挡着：不开（%d）", on);
+      unsetenv("S2A_FRAME_REC"); g_fr_on = -1; g_fr_nat = 0; }
+    char dir[] = "/tmp/t_nvn_frec_cap_XXXXXX"; REQUIRE(mkdtemp(dir)); snprintf(g_fr_dir, sizeof g_fr_dir, "%s", dir);
+    int crop[4] = {0, 0, 32, 16}; fr_capture("cap", NULL, 1 / 30.0, crop);
+    int got = pthread_mutex_trylock(&g_mu); if (!got) pthread_mutex_unlock(&g_mu);
+    VERIFY(got == 0, "⑥ 整帧录走完后 g_mu 可拿（trylock %d，期望 0）", got);
   }
     if (failures) { printf("✗ t_nvn_frec_tex：%u 项里 %u 项不符\n", checks, failures); return 1; }
     printf("✓ t_nvn_frec_tex：%u 项全过（帧录 GPU 贴图：压缩 / 深度模板 / 深度 / 多重采样颜色 / 多重采样深度 存放还原）\n", checks); return 0;

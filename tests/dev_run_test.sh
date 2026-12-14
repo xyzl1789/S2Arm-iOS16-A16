@@ -8,7 +8,8 @@ sed_edit() { sed -i.s2a-bak "$1" "$2" && rm -f "$2.s2a-bak"; }
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 export S2A_DISK_HELD=1   # 工作盘准入闸（tools/disk_admit_gate.sh）由 disk_admit_test 测；本测不读真盘、不写真账
 export S2A_DEVICES_NO_LOCAL=1 S2A_MACHINE_NO_LOCAL=1 S2A_VISION_BRIDGE=0   # 驾驶员桥缺省关（它局中拉信箱文件）；只在专验它的用例里开
-export S2A_TEST_ROOT=$T/lock S2A_DEVICE_NO_USB_CHECK=1 DEVBATTERY_FAKE="80 1 1 0" FAKE_DEV=$T/dev
+export S2A_TEST_ROOT=$T/lock S2A_DEVICE_NO_USB_CHECK=1 FAKE_DEV=$T/dev
+export FAKE_OWNER=$$   # 假 App 盯着本单测：本单测被强杀时它自己退（tests/fake_app.py _owner_watch）
 export S2A_OWNPLAY_DIR=$T/ownplay S2A_BOARD=$T/board.tsv S2A_SCHED_DIR=$T/sched S2A_PSO_SEED_DIR=$T/pso_seed S2A_DEVICE_LEDGER=$T/ledger.tsv   # 非测试局日志抢救 / 首遇现编报 / 管线种子来源：只写临时目录，不碰真记分板、收件箱与 pso_seed/
 # 停顿判据缺省 10 秒（同真机缺省）：本机负载高时假 App（python）会被饿住 2–3 秒不出帧，判据 2 秒会把别的用例误判「出图停在」（10-22 晚实测）；
 #   只有专验停帧的用例（stall / livef / gpuslow）各自显式设短
@@ -16,11 +17,11 @@ export S2A_DEVICECTL="python3 $H/tests/fake_devicectl.py" S2A_POLL_S=0.2 S2A_POL
 DV=$T/dev/00000000-0000-0000-0000-000000000001; mkdir -p $T/lock $T/dev $T/bin; for c in ideviceinfo idevicediagnostics; do printf '#!/bin/sh\nexit 1\n' > $T/bin/$c; chmod +x $T/bin/$c; done; export PATH=$T/bin:$PATH
 mkipa() {   # $1 输出 ipa，$2 包名
   local w=$T/ipa_$$_$RANDOM; mkdir -p $w/Payload/X.app
-  plutil -create xml1 $w/Payload/X.app/Info.plist; plutil -insert CFBundleIdentifier -string "$2" $w/Payload/X.app/Info.plist
+  python3 -c 'import plistlib,sys; plistlib.dump({"CFBundleIdentifier": sys.argv[2]}, open(sys.argv[1], "wb"))' $w/Payload/X.app/Info.plist "$2"   # 不用 plutil：Linux 门禁台也能跑
   (cd $w && zip -qr "$1" Payload); rm -rf $w
 }
 mkpack() {   # $1 包目录：重算 index.tsv 与 manifest
-  (cd $1 && find . -type f ! -name index.tsv ! -name manifest.json | sed 's#^\./##' | LC_ALL=C sort | while read -r f; do printf '%s\t%s\t%s\n' "$f" "$(stat -f %z "$f")" "$(shasum -a 256 "$f" | cut -d' ' -f1)"; done > index.tsv
+  (cd $1 && find . -type f ! -name index.tsv ! -name manifest.json | sed 's#^\./##' | LC_ALL=C sort | while read -r f; do printf '%s\t%s\t%s\n' "$f" "$(wc -c < "$f" | tr -d " ")" "$(shasum -a 256 "$f" | cut -d' ' -f1)"; done > index.tsv
    printf '{"version": 2, "index_sha256": "%s"}\n' "$(shasum -a 256 index.tsv | cut -d' ' -f1)" > manifest.json)
 }
 J=$T/job; mkdir -p $J/pack/romfs $J/save/device; for i in 1 2 3; do echo "file $i" > $J/pack/romfs/f$i.bin; done; echo s > $J/save/device/s.dat; echo 1600000000 > $J/system_time; echo Japanese > $J/language; mkpack $J/pack
@@ -31,14 +32,16 @@ grp() {   # grp <组名>：建本组环境（作业目录从模板复制），�
   G=$T/g_$1; mkdir -p $G/lock $G/dev; cp -R $T/job $G/job; J=$G/job
   export S2A_TEST_ROOT=$G/lock FAKE_DEV=$G/dev SW_DEVLOCK_HIST=$G/h.tsv SW_DEVLOCK_WD_LOG=$G/wd.log; DV=$G/dev/00000000-0000-0000-0000-000000000001
 }
-run() { local o; o=$(timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
+# 虚拟时钟（12-11 去墙钟）：每局一个从 0 开始的时钟文件（放本组目录 ${G}：各组并行、计数各自从 1 起，放 $T 会撞名共用一个时钟），执行器 / 假 devicectl / 假 App 锁步推进，时序判据不随机器负载漂（门禁机上 7 天红过 14 次，全是这类）
+CLKN=0
+run() { local o; CLKN=$((CLKN + 1)); echo 0 > "$G/clock_$CLKN"; o=$(S2A_DR_CLOCK=$G/clock_$CLKN timeout 200 bash $H/tools/dev_run.sh $J 2>&1); RES=$(printf '%s\n' "$o" | grep '^RESULT=' | tail -1); OUT=$(printf '%s' "$RES" | sed -n 's/.*out=\([^ ]*\).*/\1/p'); LOG="$o"; }
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; echo "    $RES"; printf '%s\n' "$LOG" | tail -8 | sed 's/^/    | /'; fi; }
 
 g_incr() { grp incr   # 增量装包 / 推送：同一台假设备上依次跑
 run; ck "首局 → done" '[[ $RES == RESULT=done* ]]'
 ck "首局装包 1 次" '[ "$(wc -l < $DV/installs.log)" -eq 1 ]'
 ck "首局推 3 个资源文件" 'grep -q "资源包：推 3 个文件" $OUT/run.log'
-[ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "首局进统一账本：本局目录一行、设备列写设备名「测试设备1」（不是 CoreDevice 标识）、结果 done、窗口 MARK，run.log 记「统一账本」摘要（tools/device_ledger.py）" 'awk -F"\t" -v o=$OUT "\$NF==o && \$4==\"测试设备1\" && \$6==\"done\" && \$7==\"MARK\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER && grep -q "统一账本（MARK）" $OUT/run.log'
+[ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "首局进统一账本：本局目录一行、设备列写设备名「测试设备1」（不是 CoreDevice 标识）、结果 done、窗口 MARK，run.log 记「统一账本」摘要（tools/device_ledger.py）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$4==\"测试设备1\" && \$6==\"done\" && \$7==\"MARK\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER && grep -q "统一账本（MARK）" $OUT/run.log'
 ck "首局 run.log 出五问帧率格（按 frames.tsv 同记分板口径；局只有几秒 → 未测）" 'grep -q "五问帧率格：未测（" $OUT/run.log'
 ck "首局机上解包、.applied 对上" '[ "$(cat $DV/apps/com.s2arm.test/Documents/资源包/.applied)" = "$(python3 -c "import json;print(json.load(open(\"$J/pack/manifest.json\"))[\"index_sha256\"])")" ] && [ -f $DV/apps/com.s2arm.test/Documents/资源包/romfs/f2.bin ]'
 ck "存档推到每局独立目录、起局带 S2A_SAVE_DIR 与 S2A_SYSTEM_TIME" 'ls -d $DV/apps/com.s2arm.test/Documents/sv_*/device/s.dat > /dev/null && tail -1 $DV/launches.log | grep -q "\"S2A_SAVE_DIR\": \"sv_" && tail -1 $DV/launches.log | grep -q "\"S2A_SYSTEM_TIME\": \"1600000000\"" && tail -1 $DV/launches.log | grep -q "\"S2A_SYSTEM_LANGUAGE\": \"Japanese\""'
@@ -151,9 +154,13 @@ g_restart() { grp restart   # 进程内重启（11-04 维护者转 Windows 出�
   # 手算：MARK 第 60 帧开窗，第 63 帧重启归零；采 2 秒（30 帧/秒）收局时机上帧号约 50–60 < 开窗帧号 → 旧判据红。分段累计：重启前末个心跳 60 + 重启后帧号 > 60 → 绿
   echo ACT_S=2 >> $J/job.env; FAKE_SCENE=restart MARK_AT=60 run
   ck "MARK 后进程内重启、帧号归零 → done（按重启分段累计帧号，不判「窗口内没出新帧」）" '[[ $RES == RESULT=done* ]] && grep -q "收局：窗口" $OUT/run.log && ! grep -q "没出新帧" $OUT/run.log'
-  [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "重启局进统一账本：窗口列「重启后段」（MARK 在重启前，读数取重启后那段）" 'awk -F"\t" -v o=$OUT "\$NF==o && \$7==\"重启后段\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
+  [ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "重启局进统一账本：窗口列「重启后段」（MARK 在重启前，读数取重启后那段）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$7==\"重启后段\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
+g_starve() { grp starve   # 去墙钟（12-11）：假 App 每 30 帧被饿住 3 秒真实时间（FAKE_REAL_LAG，模拟满载机器），停顿判据 2 秒、窗口 4 秒 → 照常 done。
+  #   时序判据走虚拟时钟（S2A_DR_CLOCK）：饿住期间执行器拉文件等假 App 追上，虚拟时间不走，不会误判停帧；改回读真实时间就红（12-11 旧版注入同样饿住：lag / restart 两组红）
+  sed_edit 's/^ACT_S=1$/ACT_S=4/' $J/job.env; FAKE_REAL_LAG=3 S2A_STALL_S=2 MARK_AT=5 run
+  ck "假 App 中途被饿住 3 秒（> 停顿判据 2 秒）→ 不判停帧、照常 done" '[[ $RES == RESULT=done* ]] && ! grep -q "出图停在" $OUT/run.log'; }
 g_nomark() { grp nomark; sed_edit 's/^ARRIVE_S=30$/ARRIVE_S=3/' $J/job.env; FAKE_SCENE=nomark run; ck "没 MARK → 红（没到达代表场景）" '[[ $RES == RESULT=red*没到达* ]]'
-[ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "没 MARK 的红局也进统一账本：本局目录一行、结果 red、窗口「整局」（tools/device_ledger.py）" 'awk -F"\t" -v o=$OUT "\$NF==o && \$6==\"red\" && \$7==\"整局\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
+[ -z "${S2A_PRIVATE_TOOLS:-}" ] || ck "没 MARK 的红局也进统一账本：本局目录一行、结果 red、窗口「整局」（tools/device_ledger.py）" 'LC_ALL=C awk -F"\t" -v o=$OUT "\$NF==o && \$6==\"red\" && \$7==\"整局\"{f=1} END{exit !f}" $S2A_DEVICE_LEDGER'; }
 g_guard() { grp guard   # 起局前的拦截：都不该起局
 mkdir -p $DV; : >> $DV/launches.log; n0=$(wc -l < $DV/launches.log)
 mkipa $T/wrong.ipa com.other; mv $J/app.ipa $T/right.ipa; cp $T/wrong.ipa $J/app.ipa
@@ -176,7 +183,7 @@ mkdir -p $P/.incoming; (cd $J/pack && COPYFILE_DISABLE=1 tar -cf $P/.incoming/1_
 echo 上次没解完 > $P/.applied; echo "10-21 00:56:58 解包失败：解 1_001.tar（截短包，已删，下次部署补推） 返回 -4（已解 0 个包 2 个文件）" >> $P/../unpack.log
 run; ck "上次解包撞截短包 → 不信 .pushed：补推残包里的 f1（推 1 个）、解包后机上有 f1" '[[ $RES == RESULT=done* ]] && grep -q "资源包：推 1 个文件" $OUT/run.log && grep -q "不信 .pushed" $OUT/run.log && [ "$(cat $P/romfs/f1.bin 2>/dev/null)" = "file 1" ]'
 }
-g_stale() { grp stale   # 10-26 运维线（测试设备2 巫师3）：重启打断推送，.incoming 留下截短批、.pushed 记着那批的文件 → 下一局先盖掉残批、不信 .pushed、补推缺的，App 不撞截短
+g_stalepush() { grp stalepush   # 10-26 运维线（测试设备2 巫师3）：重启打断推送，.incoming 留下截短批、.pushed 记着那批的文件 → 下一局先盖掉残批、不信 .pushed、补推缺的，App 不撞截短
 run; ck "残批组首局 → done" '[[ $RES == RESULT=done* ]]'
 P=$DV/apps/com.s2arm.test/Documents/资源包; grep -v romfs/f2.bin $P/index.tsv > $P/index.applied.tsv; rm -f $P/romfs/f2.bin
 mkdir -p $P/.incoming; (cd $J/pack && COPYFILE_DISABLE=1 tar -cf $T/full.tar romfs/f2.bin) && head -c 700 $T/full.tar > $P/.incoming/1792980305_002.tar; grep romfs/f2.bin $J/pack/index.tsv | cut -f1,3 > $P/.pushed
@@ -219,24 +226,30 @@ ck "拉文件连续失败 10 秒 → 不判停、照常 done、失败单独计�
 rm -f $DV/stale_*; sed_edit 's/^ACT_S=.*/ACT_S=6/' $J/job.env; S2A_STALL_S=2 FAKE_SCENE=stall run
 ck "真停帧（心跳在长、帧停 40）→ 仍判红「出图停在第 40 帧」、不带「没有新心跳」" '[[ $RES == RESULT=red*出图停在第\ 40\ 帧* ]] && [[ $RES != *没有新心跳* ]]'
 # 连心跳都停（进程整个卡死，或拉取一直不更新）：满 3 倍判据仍判红，原因写明 host.log 没增长
-sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_STALL_NO_HB=1 S2A_STALL_S=2 FAKE_SCENE=stall run   # 窗口 20 秒长过 3 倍判据 6 秒
+# 心跳每 7 帧一行（FAKE_HB_EVERY=7）：最后一行落在第 35 帧，不和停住的第 40 帧同时出——缺省每 10 帧一行时第 40 帧那行与停帧同一刻写出，
+#   执行器先拉 host.log 后拉帧号，两次拉取一错开就把它当「停帧之后来过新心跳」立刻判真停帧（11-10 预跑与 main 同红），等不到 3 倍判据
+sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_HB_EVERY=7 FAKE_STALL_NO_HB=1 S2A_STALL_S=2 FAKE_SCENE=stall run   # 窗口 20 秒长过 3 倍判据 6 秒
 ck "心跳也停 → 满 3 倍判据判红、原因写明「host.log 也 N 秒没有新心跳」" '[[ $RES == RESULT=red*出图停在第\ 40\ 帧*host.log\ 也*没有新心跳* ]]'
 # Duo 现场形态（11-06 两局）：心跳迟到但别的行照常到（host.log 在长）→ 不许按「host.log 变长」当新鲜读数判停
-sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_STALL_NO_HB=1 FAKE_STALL_CHATTER=1 S2A_STALL_S=2 FAKE_SCENE=stall FAKE_STALL_RESUME_S=4 run
+sed_edit 's/^ACT_S=.*/ACT_S=20/' $J/job.env; FAKE_HB_EVERY=7 FAKE_STALL_NO_HB=1 FAKE_STALL_CHATTER=1 S2A_STALL_S=2 FAKE_SCENE=stall FAKE_STALL_RESUME_S=4 run
 ck "心跳迟到 4 秒（期间别的行照常写）、之后恢复出帧 → 不判停、照常 done（实得：${RES:0:60}）" '[[ $RES == RESULT=done* ]] && ! grep -q "【红】出错即停：出图停在" $OUT/run.log'; }
 g_recheck() { grp recheck   # 判红前重读的截止保护（维护方 A3 第 6 条）：拉取超时按测试段剩余秒数截短，剩余 ≤ 0 不重读
+now() { date +%s; }   # 摘出来的函数用执行器的时钟函数 now（12-11 去墙钟）；本组只测截短逻辑，用真实秒
 eval "$(sed -n '/^frame_now() {/,/^}/p' $H/tools/dev_run.sh)"
 eval "$(sed -n '/^reframe() {/,/^}/p' $H/tools/dev_run.sh)"
+eval "$(sed -n '/^freshmark() {/p' $H/tools/dev_run.sh)"; HB0=0; HG_T=0   # reframe 拉到新副本后调它记心跳（原先没摘，报 freshmark: command not found）
 O2=$T/recheck; mkdir -p $O2/live; printf 'frame\n1\n2\n3\n' > $O2/live/f.tsv; O=$O2
 LIVEF=1; n=0; n0=0; stl=0; tch=$(date +%s); S2A_LIVE_PULL_T=30; lp=
 livepull() { lp="$lp ${CPF_T:-?}"; }
 SEC=100; T0=$(date +%s)
 reframe; ck "剩余 100 秒、S2A_LIVE_PULL_T=30 → 重读按 30 秒（实得 ${lp# }），帧号 3" '[[ "${lp# }" = 30 ]] && [ "$n" = 3 ]'
-lp=; T0=$(( $(date +%s) - 97 ))   # 剩余 ~3 秒
-reframe; ck "剩余不足 S2A_LIVE_PULL_T → 超时截短到剩余秒数（实得 ${lp# }）" '[ -n "${lp# }" ] && [ "${lp# }" -ge 1 ] && [ "${lp# }" -le 4 ]'
+lp=; T0=$(( $(date +%s) - 90 ))   # 剩余 ~10 秒（原 ~3 秒判 1..4：记时刻到 reframe 之间停 3 秒剩余就 ≤0、不重读，误红；12-07 墙钟判据清单第 55 项）
+reframe; ck "剩余不足 S2A_LIVE_PULL_T → 超时截短到剩余秒数（实得 ${lp# }）" '[ -n "${lp# }" ] && [ "${lp# }" -ge 1 ] && [ "${lp# }" -le 10 ]'
 lp=; rc=0; T0=$(( $(date +%s) - 101 )); reframe || rc=$?
 ck "剩余 ≤ 0 → 不重读（返回 1）、一次都没拉（实得 rc=${rc}、拉取「${lp}」）" '[ "$rc" = 1 ] && [ -z "$lp" ]'
 }
+g_batt() { grp batt   # 11-13 电量闸已删（维护者：「不用读电量，不要自己挡自己」）：App 报多低的电量都不挡局
+FAKE_BATT='5%，未充电' run; ck "App 报电量 5% 未充电 → 照常 done（不读电量、不挡局）" '[[ $RES == RESULT=done* ]]'; }
 g_con() { grp con   # 局中日志走控制台流（S2A_CONSOLE=1 / 二进制带 S2A_LOG_CONSOLE 自动开）：局中不拉文件；文件服务起局后挂死照样判 MARK / 出帧 / 收局
 S2A_CONSOLE=1 run; ck "控制台流局 → done；起局带 S2A_LOG_CONSOLE=1、流里有 MARK、收局拉回 host.log 与流对得上" '[[ $RES == RESULT=done* ]] && tail -1 $DV/launches.log | grep -q "\"S2A_LOG_CONSOLE\": \"1\"" && grep -q "S2A 标记 MARK" $OUT/live/host.log && grep -q "窗口起点" $OUT/run.log && [ "$(grep -c "心跳" $OUT/live/host.log)" -ge 1 ] && ! grep -q "$(printf "\r")" $OUT/live/host.log && ! grep -q "Launched application" $OUT/live/host.log'
 ck "控制台流里没有 C# 侧 [gal] 行、收局拉回的 host.log 里有（以拉回为准）" '! grep -q "^\[gal\]" $OUT/live/host.log && grep -q "^\[gal\] 帧节拍" $OUT/host.log'
@@ -244,12 +257,8 @@ S2A_CONSOLE=1 ENVJSON='"S2A_LOG_CONSOLE":"0"' run; ck "局环境显式 S2A_LOG_C
 rm -f $DV/launched; FAKE_HANG_AFTER_LAUNCH=1 S2A_CONSOLE=1 S2A_END_PULL_T=2 run; ck "起局后文件服务挂死 → 照样 MARK、出帧、done；host.log 由控制台流顶上；第一次超时后余下跳过、记待拉" '[[ $RES == RESULT=done* ]] && grep -q "窗口起点" $OUT/run.log && grep -q "用控制台流顶上" $OUT/run.log && grep -q "Documents/host.log" $OUT/pending_pull.txt && grep -q "Documents/frames.tsv" $OUT/pending_pull.txt && [ "$(grep -c "超 2 秒（文件服务挂住）" $OUT/run.log)" = 1 ]'
 ck "局中一次文件都不拉：起局后只有收局那 1 次拉（挂住后余下跳过）" '[ "$(sed -n "/device process launch/=" $DV/calls.log | tail -1 | xargs -I{} sed -n "{},\$p" $DV/calls.log | grep -c "device copy from")" = 1 ]'
 rm -f $DV/launched; S2A_CONSOLE=1 FAKE_SCENE=crash MARK_AT=100 run; ck "控制台流局 App 崩溃退出 → 红「App 提前退出」带退出码 1" '[[ $RES == RESULT=red*App\ 提前退出*退出码\ 1* ]]'
-w=$T/ipa_con; mkdir -p $w/Payload/X.app; plutil -create xml1 $w/Payload/X.app/Info.plist; plutil -insert CFBundleIdentifier -string com.s2arm.test $w/Payload/X.app/Info.plist; printf 'xx S2A_LOG_CONSOLE yy' > $w/Payload/X.app/S2Arm
+w=$T/ipa_con; mkdir -p $w/Payload/X.app; python3 -c 'import plistlib,sys; plistlib.dump({"CFBundleIdentifier": "com.s2arm.test"}, open(sys.argv[1], "wb"))' $w/Payload/X.app/Info.plist; printf 'xx S2A_LOG_CONSOLE yy' > $w/Payload/X.app/S2Arm
 rm -f $J/app.ipa; (cd $w && zip -qr $J/app.ipa Payload); run; ck "缺省 auto：App 二进制带 S2A_LOG_CONSOLE → 自动走控制台流" '[[ $RES == RESULT=done* ]] && [ -s $OUT/live/con.raw ] && grep -q "控制台流" $OUT/run.log'; }
-g_batt() { grp batt   # 电量闸读 App 心跳区的「[s2a] [电] 电量 N%，状态」（日志行带 [s2a] 前缀；10-21 前按行首匹配、一次没读到，局中电量闸形同虚设）
-FAKE_BATT='25%，未充电' run; ck "App 报电量 25% 未充电 → skip（未跑，不是游戏的红）「低于 30%」、落低电量标记" '[[ $RES == RESULT=skip*电量\ 25%* ]] && [ -f $G/lock/battery/device_low_battery ]'
-rm -f $G/lock/battery/device_low_battery; FAKE_BATT='55%，未充电' run; ck "开局电量 55% 未充电 → skip（未跑），理由「开局电量 55% 低于 60%」（10-23 原先收 red、被记分板打成能玩红）" '[[ $RES == RESULT=skip*开局电量\ 55%\ 低于\ 60%* ]]'
-rm -f $G/lock/battery/device_low_battery; FAKE_BATT='25%，充电中' run; ck "电量 25% 但在充电 → 照常 done" '[[ $RES == RESULT=done* ]]'; }
 g_screen() { grp screen   # 整屏截图：正常局 MARK 时与收局前各一张 2868×1320；截屏失败不影响结论；开局挂死也截一张、结论写明
 pngwh() { python3 -c "import struct,sys;b=open(sys.argv[1],'rb').read(24);print('%dx%d' % struct.unpack('>II', b[16:24]))" "$1" 2>/dev/null; }
 S2A_SHOT_MIN_S=0 run; ck "正常局：screen/ 下 mark.png 与 end.png、都是 2868×1320" '[[ $RES == RESULT=done* ]] && [ "$(pngwh $OUT/screen/mark.png)" = 2868x1320 ] && [ "$(pngwh $OUT/screen/end.png)" = 2868x1320 ]'
@@ -265,7 +274,10 @@ rm -f $C/guest.data; run; ck "机上缺 guest.data → 拉回 3 个、记「不�
 FAKE_SCENE=gc run; ck "红局（分配闸门）也拉" '[[ $RES == RESULT=red* ]] && [ -s $OUT/shcache_rt/shared.toc ]'; }
 g_apcrash() { grp apcrash   # 收推送的 App 起来即崩、没走到解包（10-22 链 SDK 27 没接 UIScene 的包，原先白等到部署预算用完报「收推送超时」）→ 当场红；解得慢但活着的不误判
 run; P=$DV/apps/com.s2arm.test/Documents/资源包; ck "首局 → done" '[[ $RES == RESULT=done* ]]'
-echo 旧包 > $P/.applied; rm -f $DV/launched; t0=$(date +%s); FAKE_APPLY=crash run; ck "收推送 App 起来即崩 → 红 push「App 没走到解包」带 pid、30 秒内收局、没起正式局" '[[ $RES == RESULT=push*App\ 没走到解包* ]] && grep -q "App 没走到解包：收推送的 App（pid [0-9]*）" $OUT/run.log && [ $(( $(date +%s) - t0 )) -lt 30 ] && [ ! -e $DV/launched ]'
+echo 旧包 > $P/.applied; rm -f $DV/launched; t0=$(date +%s); FAKE_APPLY=crash run; dt=$(( $(date +%s) - t0 ))
+# 要证的是「当场收局、不白等到部署预算用完」：判据看它没走预算超时那条路（run.log 没有「机上收推送超 N 秒」），不看墙钟——
+#   11-15 02:25 起 main 上这条连红 30 小时：整套 8 组并行 + 门禁机负载 60 时这一局就要 30 秒以上，单跑 53 秒全过（11-16 维护者）
+ck "收推送 App 起来即崩 → 红 push「App 没走到解包」带 pid、当场收局（没等到部署预算超时）、没起正式局（实得 ${dt} 秒、${RES:0:60}）" '[[ $RES == RESULT=push*App\ 没走到解包* ]] && grep -q "App 没走到解包：收推送的 App（pid [0-9]*）" $OUT/run.log && ! grep -q "机上收推送超" $OUT/run.log && [ ! -e $DV/launched ]'
 echo 旧包 > $P/.applied; FAKE_APPLY=slow run; ck "收推送 App 解得慢（8 秒）但进程活着 → 照常解完、done" '[[ $RES == RESULT=done* ]] && grep -q "机上解开推送包" $OUT/run.log'
 # 11-02 测试设备2 暗黑2：机上 .applied 推之前就等于本包清单（新旧包索引相同）、又推了包；App 先写进度行、3 秒后才解完写完成行 →
 #   只认本次的完成行「解开 N 个包 … .applied = 本包」，期望照常解完 done、不报「收推送包数不符」（旧判法见到第一行进度就数批数判红）
@@ -299,6 +311,13 @@ H0=$DV/apps/com.s2arm.test/Documents; { cat $H0/host.log; echo '[s2a] 维护者 
 n=$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l); run; d2=$(printf '%s\n' "$LOG" | sed -n 's/.*存 \([^；]*\)；首遇.*/\1/p' | tail -1)   # 存到哪个目录以本局日志为准（同一分钟建的目录按修改时间排不可靠）
 ck "首行相同、内容不同（手玩局）→ 认出、存新目录，host.log 带手玩那行、frames.tsv 一并存" '[[ $RES == RESULT=done* ]] && [ "$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l)" -eq $((n + 1)) ] && grep -q "维护者 手玩 v3 进局" $d2/host.log && grep -q "32700" $d2/frames.tsv'
 n=$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l); DEPLOY_ONLY=1 run; ck "只部署：机上还是测试局那份 → 不存（只部署也走抢救，不误报）" '[ "$(ls -d $S2A_OWNPLAY_DIR/*/ | wc -l)" -eq "$n" ]'; }
+g_orphan() { grp orphan   # 单测被 SIGKILL 后，它起的假 App 5 秒内自己退；停着不走的时钟 = 现场漏收的那种（12-13）
+  local d=$T/g_orphan/o p; mkdir -p $d; echo 0 > $d/clock
+  bash -c 'FAKE_OWNER=$$ S2A_DR_CLOCK=$0/clock S2A_PACK_APPLY_ONLY=1 FAKE_APPLY=slow FAKE_DOCS=$0 python3 "$1" > /dev/null 2>&1 & echo $! > $0/pid; while :; do sleep 1; done' $d "$H/tests/fake_app.py" & local o=$!
+  for _ in $(seq 100); do ls $d/clock.ack.* > /dev/null 2>&1 && break; sleep 0.2; done
+  p=$(cat $d/pid); ck "单测还在时假 App 照常活着" 'sleep 2; kill -0 $p 2>/dev/null'
+  kill -9 $o; wait $o 2>/dev/null; for _ in $(seq 25); do kill -0 $p 2>/dev/null || break; sleep 0.2; done
+  ck "单测被强杀后假 App 自己退" '! kill -0 $p 2>/dev/null'; kill -9 $p 2>/dev/null; }
 g_alt() { grp alt   # 同局交替 S2A_ALT（runtime/src/alt.c）：轮询 0.2 秒 → 护边前 1 秒、后 1+2 = 3 秒；段长 6 秒 → 第 k 段采样点 a = 6k+1、b = 6k+3（距 MARK 秒）
 mkdir -p $G/bin; printf '#!/bin/sh\nd=$(date +%%s); echo $d >> %s/pwcalls.log\nprintf "<?xml version=\\"1.0\\"?><plist version=\\"1.0\\"><dict><key>IORegistry</key><dict><key>PowerTelemetryData</key><dict><key>AccumulatedSystemLoad</key><integer>%%s</integer><key>SystemLoadAccumulatorCount</key><integer>%%s</integer></dict></dict></dict></plist>\\n" $((d*4000)) $d\n' $G > $G/bin/idevicediagnostics; chmod +x $G/bin/idevicediagnostics
 echo ACT_S=14 >> $J/job.env
@@ -336,7 +355,7 @@ g_prune() { grp prune   # 装包 / 推包前机上空间不够 → 卸 24 小时
 g_space() { grp space; run
 echo "file 1 改" > $J/pack/romfs/f1.bin; mkpack $J/pack
 printf '#!/bin/sh\necho 1000\n' > $G/ideviceinfo; chmod +x $G/ideviceinfo; PATH=$G:$PATH run
-ck "① 读到可写 1000 字节 → RESULT=push「测试设备空间不足」、一批没推" '[[ $RES == RESULT=push*测试设备空间不足* ]] && grep -q "测试设备剩余空间不足：可写 0 GB < 要 1 GB" $OUT/run.log && ! ls $DV/apps/com.s2arm.test/Documents/资源包/.incoming/*.tar > /dev/null 2>&1'
+ck "① 读到可写 1000 字节 → RESULT=push「测试设备空间不足」、一批没推" '[[ $RES == RESULT=push*测试设备空间不足* ]] && grep -q "手机剩余空间不足：可写 0 GB < 要 1 GB" $OUT/run.log && ! ls $DV/apps/com.s2arm.test/Documents/资源包/.incoming/*.tar > /dev/null 2>&1'
 FAKE_ENOSPC=.incoming run
 ck "② 读不到剩余、推 tar 时 POSIX 28 → RESULT=push「测试设备空间不足（推 … POSIX 28）」、本机不留 push.tar" '[[ $RES == RESULT=push*测试设备空间不足*POSIX\ 28* ]] && [ ! -e $OUT/push.tar ]'
 printf '#!/bin/sh\necho 1000000000000\n' > $G/ideviceinfo; PATH=$G:$PATH run
@@ -385,20 +404,24 @@ run; ck "Vulkan 包测试局：程序号取 npdm，vk_spv 2 支并进 pso_seed/0
 #   假 s2a-devpush 把清单打成 pax tar 写进假容器同名位置。① 有工具 + UDID → 汇总行「流式 s2a-devpush N 批 / devicectl 0 批」、本机不留 push.tar、App 照常解开、done
 #   ② 工具这批写失败 → 这批退回 devicectl（「流式推 … 没成」+「devicectl 1 批」）、done
 g_stream() { grp stream
-  printf '#!/bin/bash\n[ "$3" = put-tar ] || exit 2\n[ -n "${FAKE_DEVPUSH_FAIL:-}" ] && { echo "AFC 连不上" >&2; exit 1; }\nr="$FAKE_DEVPUSH_DIR/apps/$2/$6"; mkdir -p "$(dirname "$r")"\nCOPYFILE_DISABLE=1 tar --format pax -cf "$r" -C "$5" -T "$4" && echo "put-tar $(wc -l < "$4" | tr -d " ") 个文件 $(stat -f %%z "$r") 字节 → $6"\n' > $G/s2a-devpush; chmod +x $G/s2a-devpush
+  printf '#!/bin/bash\n[ "$3" = put-tar ] || exit 2\n[ -n "${FAKE_DEVPUSH_FAIL:-}" ] && { echo "AFC 连不上" >&2; exit 1; }\nr="$FAKE_DEVPUSH_DIR/apps/$2/$6"; mkdir -p "$(dirname "$r")"\nCOPYFILE_DISABLE=1 tar --format pax -cf "$r" -C "$5" -T "$4" && echo "put-tar $(wc -l < "$4" | tr -d " ") 个文件 $(wc -c < "$r" | tr -d " ") 字节 → $6"\n' > $G/s2a-devpush; chmod +x $G/s2a-devpush
   S2A_DEVPUSH=$G/s2a-devpush FAKE_DEVPUSH_DIR=$DV run
   ck "流式推包：有 s2a-devpush + UDID → 各批流式写、devicectl 0 批、本机不留 push.tar、done" '[[ $RES == RESULT=done* ]] && grep -q "流式 s2a-devpush 1 批 / devicectl 0 批" $OUT/run.log && [ ! -e $OUT/push.tar ] && [ "$(cat $DV/apps/com.s2arm.test/Documents/资源包/romfs/f1.bin)" = "file 1" ]'
   echo changed2 > $J/pack/romfs/f3.bin; mkpack $J/pack
   S2A_DEVPUSH=$G/s2a-devpush FAKE_DEVPUSH_DIR=$DV FAKE_DEVPUSH_FAIL=1 run
   ck "流式推包这批失败 → 退回 devicectl、done" '[[ $RES == RESULT=done* ]] && grep -q "流式推 .* 没成" $OUT/run.log && grep -q "流式 s2a-devpush 0 批 / devicectl 1 批" $OUT/run.log && [ "$(cat $DV/apps/com.s2arm.test/Documents/资源包/romfs/f3.bin)" = changed2 ]'
 }
-GS=${DEV_RUN_GROUPS:-"stream ${S2A_PRIVATE_TOOLS:+prune }incr vpush shot hang gc stall stall2 gpuhang procs crash nomark restart guard apq trunc stale livef lag stale recheck screen batt con shc apcrash smoke ownplay alt wire dlib own space vbr pso psod vkspv"}   # 单跑某组：DEV_RUN_GROUPS=hang
+# 起组顺序按用时从长到短（11-14 慢单测提速：最长的 stale ≈ 100 秒、hang ≈ 90 秒原先排在第 6 / 22 位，限 8 组并行时它们起得晚、最后单独拖尾；
+#   长组先起、短组填空，墙钟贴近「总组秒数 / 并行数」）。组集合不变，新组按实测用时插进对应位置
+GS=${DEV_RUN_GROUPS:-"stale hang incr starve apcrash lag apq ${S2A_PRIVATE_TOOLS:+prune }dlib livef shot ownplay alt gpuhang space con procs vbr own shc screen pso smoke wire trunc stream stalepush vkspv vpush psod stall restart stall2 nomark crash gc batt recheck guard orphan"}   # 单跑某组：DEV_RUN_GROUPS=hang
 # 组并行限流（11-02 体验线定因：每组执行器按 0.2 秒轮询、每轮起一个 python 假 devicectl，单份约 150 个滚动短命进程；
 #   30 组全并行、门禁里两三份并发把 gate-host 负载顶到 200+）：同时最多 DEV_RUN_PAR 组，缺省核数 × 2/3（2–8；本机 18 核 / gate-host 12 核都是 8）。
 #   同负载实测（本机）：全并行 84 秒、子孙进程峰值 244 → 限 8 组 82 秒、峰值 82；限 6 组 93 秒、峰值 60。轮询间隔不动（alt / lag 等组的时序断言按 0.2 秒算）
 NP=${DEV_RUN_PAR:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 12) * 2 / 3 ))}; [ "$NP" -lt 2 ] && NP=2; [ "$NP" -gt 8 ] && NP=8
+# 组名 / 组函数不许重复（11-09：两个 g_stale 同名、清单里 stale 列了两次 → 同一组并行起两份、共用组目录与假设备互相清状态，门禁随机红；前一组用例被遮住从没跑过）
+d=$( { tr ' ' '\n' <<< "$GS" | grep .; } | sort | uniq -d; grep -o '^g_[a-z0-9_]*()' "$0" | sort | uniq -d); [ -z "$d" ] || { echo "不通 组名或组函数重复：$(echo $d)"; bad=1; }
 for g in $GS; do while [ "$(jobs -rp | wc -l)" -ge "$NP" ]; do sleep 0.2; done; ( g_$g ) > $T/out_$g 2>&1 & done; wait
 for g in $GS; do cat $T/out_$g; done; grep -q '^不通' $T/out_* && bad=1
 for g in $GS; do grep -q '^通' $T/out_$g || { echo "不通 组 $g 一条结果都没出（组脚本中途出错？）"; tail -3 $T/out_$g | sed 's/^/    | /'; bad=1; }; done   # 组脚本自己出错时没有「不通」行，不能算绿
-for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
+for p in $T/g_*/dev/*/app.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done; [ -n "${DEV_RUN_KEEP:-}" ] && echo "保留 $T" || rm -rf $T   # 只收本单测起的假 App（门禁里几份单测并行）
 [ $bad = 0 ] && echo "dev_run 单测全过" || { echo "dev_run 单测有不通"; exit 1; }

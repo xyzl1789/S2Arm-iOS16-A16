@@ -13,6 +13,11 @@ struct JobProgress: Equatable {
     private(set) var done: Double?
     private(set) var total: Double?
     private(set) var unit = ""
+    /// 本阶段可能弹钥匙串授权（作业事件 keychainPrompt，pack/jobs/core.py begin(keychain=)）：只在这时挂「请在钥匙串弹框里允许」的提示
+    private(set) var keychainPrompt = false
+    /// 整单进度（作业层每条事件的 overall，0–1，只增不减、成功才到 1；pack/jobs/overall.py）。作业页大百分比与分段条只显示它，不再按当前计数器自己拼
+    ///   （11-11 维护者：「百分比反复到 91% 又跳回 40%」）。没有的作业（导入等）为 nil，照旧
+    private(set) var overall: Double?
     /// 本阶段在这里开始的时刻（阶段时钟从它走）。
     private(set) var stageStarted: Date?
     /// 按实测速率算的剩余秒数，截至 etaAt。
@@ -22,13 +27,16 @@ struct JobProgress: Equatable {
     private(set) var rate: Double?
     /// 本计数器第一次读数：作业时钟与已完成量（速率的起点）。
     private var origin: (t: Double, done: Double)?
+    /// 上次前进时刻（作业事件 advancedAt，pack/jobs/core.py emit：换了一步或计数变了才更新，心跳不算）。给「上次前进 N 秒前」：
+    ///   玩家据此分得清「后台还在走、只是慢」和「卡住了」（#1770 / #1773）
+    private(set) var advancedAt: Date?
     /// 出包 / 准备的里程碑（plan 事件 + 每条事件的当前 milestone）：步骤清单、每步实际用时、按本机历史的预计还需（适配层 MilestoneEstimate）。
     private(set) var track = MilestoneTrack()
 
     static func == (a: JobProgress, b: JobProgress) -> Bool {
-        a.stage == b.stage && a.index == b.index && a.count == b.count && a.done == b.done && a.total == b.total && a.unit == b.unit
+        a.stage == b.stage && a.overall == b.overall && a.keychainPrompt == b.keychainPrompt && a.index == b.index && a.count == b.count && a.done == b.done && a.total == b.total && a.unit == b.unit
             && a.stageStarted == b.stageStarted && a.eta == b.eta && a.etaAt == b.etaAt && a.rate == b.rate
-            && a.origin?.t == b.origin?.t && a.origin?.done == b.origin?.done && a.track == b.track
+            && a.origin?.t == b.origin?.t && a.origin?.done == b.origin?.done && a.track == b.track && a.advancedAt == b.advancedAt
     }
 
     /// 速率至少要量这么久（作业时钟秒）才报剩余时间：头一两次读数的速度不稳。
@@ -42,10 +50,13 @@ struct JobProgress: Equatable {
         let newIndex = number("stageIndex").map { Int($0) }
         if e.ev == "stage" || name != stage || (newIndex != nil && newIndex != index) {
             stage = name; stageStarted = now
-            done = nil; total = nil; unit = ""; origin = nil; eta = nil; etaAt = nil; rate = nil
+            done = nil; total = nil; unit = ""; origin = nil; eta = nil; etaAt = nil; rate = nil; keychainPrompt = false
         }
         if let newIndex { index = newIndex }
+        if let a = number("advancedAt") { advancedAt = Date(timeIntervalSince1970: a) }
+        if let k = e.fields["keychainPrompt"] as? Bool { keychainPrompt = k }
         if let c = number("stageCount") { count = Int(c) }
+        if let o = number("overall") { overall = max(overall ?? 0, min(1, o)) }
         guard let d = number("done"), let t = number("total"), t > 0 else { return }
         // 换了一个计数器（总量变了 / 从头数起）：速率从这一次读数重算
         if t != total || d < (done ?? 0) || origin == nil { origin = (e.t, d); eta = nil; etaAt = nil; rate = nil }
@@ -57,8 +68,16 @@ struct JobProgress: Equatable {
         }
     }
 
+    /// 距上次前进的秒数（没有 advancedAt 的旧事件为 nil，不显示）
+    func sinceAdvance(at now: Date) -> Double? { advancedAt.map { max(0, now.timeIntervalSince($0)) } }
+
     /// 作业结束：最后一步的用时到此为止。
-    mutating func finish(at now: Date = Date()) { track.finish(at: now.timeIntervalSince1970) }
+    /// 作业结束。succeeded：成功收尾时整单记满（作业层成功结果那条事件带 overall = 1，但它到的时候作业页多半已按出口标成结束、
+    ///   ingest 不再收，整单就停在上一条的 0.99；控制口 /state 的 overall 据此验收会判错）。失败 / 取消停在原处（同 pack/jobs/overall.py）
+    mutating func finish(at now: Date = Date(), succeeded: Bool = false) {
+        track.finish(at: now.timeIntervalSince1970)
+        if succeeded, overall != nil { overall = 1 }
+    }
 
     /// 本阶段计数占比（没有总量为 nil）。
     var fraction: Double? { guard let done, let total, total > 0 else { return nil }; return min(1, done / total) }
@@ -77,6 +96,17 @@ struct JobProgress: Equatable {
         guard let rate, rate > 0 else { return "" }
         if unit == "B" { return ByteCountFormatter.string(fromByteCount: Int64(rate), countStyle: .file) + "/s" }
         return String(format: "%.1f", rate) + (unit.isEmpty ? "/s" : " \(unit)/s")
+    }
+
+    /// 本步还需（实测速率，在两次事件之间倒数）：剩余时间只有这一套（剃刀 M20），作业页「还剩」与出包页「本步还需 / 预计还需」都从这里取
+    func stepLeft(at now: Date) -> Double? {
+        guard let eta, let etaAt else { return nil }
+        return max(0, eta - now.timeIntervalSince(etaAt))
+    }
+
+    /// 出包页的时间推算：本步用上面的实测值，整单 = 本步 + 后面各步本机历史（没有实测时本步也按历史兜底）
+    func estimate(at now: Date) -> MilestoneEstimate {
+        track.estimate(fraction: fraction, measuredStep: stepLeft(at: now), now: now.timeIntervalSince1970)
     }
 
     /// 「已用 · 还剩」，left 是界面语言的「还剩 %@」。

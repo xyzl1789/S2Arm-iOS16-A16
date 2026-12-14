@@ -1,6 +1,6 @@
 // 系统键盘桥接的公用分发（约定见 runtime/include/s2a_text_input.h）：服务层经 Native.cs Imports 直连这两个导出，
-//   平台的输入框实现在启动时登记（iOS ios/textinput.m、Mac 玩家前端 macos/textinput_mac.m）；
-//   没登记的平台（安卓、Mac 开发宿主）回 0 = 不交互，服务层退回自动应答
+//   平台的输入框实现在启动时登记（iOS ios/textinput.m、Mac 玩家前端 macos/textinput_mac.m、安卓 android/core-runtime/AndroidTextInput.cs）；
+//   没登记的平台（Mac 开发宿主）回 0 = 不交互，服务层退回自动应答
 #include "s2a_text_input.h"
 #include <stdatomic.h>
 #include <stddef.h>

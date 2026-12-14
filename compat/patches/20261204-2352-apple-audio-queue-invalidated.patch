@@ -1,0 +1,130 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index f37681b7b6079cb36f9ec20dedcaf1e9be2bc6df..d0893d993f47ab2a3e225c7cbed86a16e163d9be 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -93,6 +93,7 @@ namespace Ryujinx.Audio.Backends.Apple
+         private int _virtualHead, _virtualCount;
+         private long _virtualEnd, _virtualFrames;   // 末块播完的时刻；本次无设备期间交还的帧数（只给日志）
+         private long _virtualPausedAt;   // 游戏 Stop 的时刻（0 = 没停）：停着不交还，Start 时余下的块整体顺延
++        private bool _queueDead;     // 队列被系统作废（QueueInvalidated）或作废后重建失败（_audioQueue 为 0）：试回设备一律重建
+         private bool _closedStuck;   // S2Arm (11-14): Dispose left the queue allocated (TrySuspend failed): a Pump returning later submits nothing
+         private const int CreditBurstGapMicroseconds = 2000;
+         private const int CreditMaxLeadMilliseconds = 100;
+@@ -159,6 +160,9 @@ namespace Ryujinx.Audio.Backends.Apple
+         private const int WatchFullMs = 250;
+         private const int VirtualProbeMs = 500;
+         private const int HealBackoffMs = 2000;
++        // kAudioQueueErr_QueueInvalidated：系统媒体服务重置时旧队列全部作废，停 / 释放都回这个（12-04 D-2MP8：回前台时看门狗 3 秒里停了 148 次都是它、
++        //   没进无设备播放；游戏关输出时释放也是它，原先抛给游戏的服务调用）。队列已死：按停好了处理，之后重建
++        private const int QueueInvalidated = -66671;
+         // #1921：队列时钟越过交付量多少帧算真跑前（10 ms @48k；正常播放时时钟不会越过交付量，留一点读数时差）
+         private const long AheadToleranceFrames = 480;
+         // S2Arm (#1598 Mac 无声)：一次交设备（AudioQueueEnqueueBuffer，问音频服务进程）卡这么久 = 输出队列卡死，看门狗重启它。
+@@ -482,9 +486,10 @@ namespace Ryujinx.Audio.Backends.Apple
+             //   随后又不回调）再进无设备播放，游戏这期间一直收到交还
+             if (!_virtualForInterrupt)
+             {
+-                if (now - _lastHealTicks >= (long)VirtualProbeMs * Stopwatch.Frequency / 1000)
++                // 队列已被作废：媒体服务重置通知一到就重建（主路径）；通知没来就每 HealBackoffMs 试建一次，不按 VirtualProbeMs 连着试
++                if (now - _lastHealTicks >= (long)(_queueDead ? HealBackoffMs : VirtualProbeMs) * Stopwatch.Frequency / 1000)
+                 {
+-                    S2ARecover($"无设备播放 {(now - _lastHealTicks) * 1000 / Stopwatch.Frequency} ms 后试回设备（不在系统中断里，最近系统通知 {S2AAudioNotes.Last}）", false, now, false);
++                    S2ARecover($"无设备播放 {(now - _lastHealTicks) * 1000 / Stopwatch.Frequency} ms 后试回设备（不在系统中断里，最近系统通知 {S2AAudioNotes.Last}）", _queueDead, now, false);
+                 }
+ 
+                 return;
+@@ -756,11 +761,12 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+             lock (_lock)
+             {
+-                if (_audioQueue == nint.Zero)
++                if (_disposed || (_audioQueue == nint.Zero && !_queueDead))
+                 {
+                     return;
+                 }
+ 
++                rebuild |= _queueDead;
+                 _lastHealTicks = now;
+                 long inFlightFrames = _pump.InFlightBytes / _bytesPerFrame;
+                 bool active = _driver.S2AReactivateSession();
+@@ -778,7 +784,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                         Volatile.Write(ref _virtual, false);
+                     }
+ 
+-                    stopRc = AudioQueueStop(_audioQueue, true);
++                    stopRc = _audioQueue != nint.Zero ? AudioQueueStop(_audioQueue, true) : 0;
+ 
+                     if (!rebuild)
+                     {
+@@ -793,9 +799,14 @@ namespace Ryujinx.Audio.Backends.Apple
+                         return stopRc;
+                     }
+ 
+-                    AudioQueueDispose(_audioQueue, true);
++                    if (_audioQueue != nint.Zero)
++                    {
++                        AudioQueueDispose(_audioQueue, true);   // 作废的队列回 QueueInvalidated：照样丢开，回调句柄同一个、新队列接着用
++                    }
++
+                     Interlocked.Exchange(ref _returnedMask, 0);
+                     newRc = CreateQueue();
++                    _queueDead = newRc != 0;   // 建不起来（媒体服务还在重置）：_audioQueue 为 0，下面回到无设备播放，之后再试
+ 
+                     return 0;   // 旧队列连同它的缓冲已销毁：在途的槽全部收回
+                 }, _guestWait, out int reclaimed);
+@@ -1253,16 +1264,25 @@ namespace Ryujinx.Audio.Backends.Apple
+         {
+             lock (_lock)
+             {
+-                if (_audioQueue == nint.Zero || Volatile.Read(ref _virtual) || !_healOn)
++                if ((_audioQueue == nint.Zero && !_queueDead) || Volatile.Read(ref _virtual) || !_healOn)
+                 {
+                     return;
+                 }
+ 
+                 long inFlightFrames = _pump.InFlightBytes / _bytesPerFrame;
+                 int stopRc = 0;
++                bool invalidated = false;
+                 bool got = _pump.TryRestart(() =>
+                 {
+-                    stopRc = AudioQueueStop(_audioQueue, true);
++                    stopRc = _audioQueue != nint.Zero ? AudioQueueStop(_audioQueue, true) : 0;
++
++                    // 队列已被系统作废：设备不会再回调、缓冲也回不来了，按停好了处理（收回在途、进无设备播放），试回设备时重建
++                    if (stopRc == QueueInvalidated || _audioQueue == nint.Zero)
++                    {
++                        invalidated = true;
++                        _queueDead = true;
++                        stopRc = 0;
++                    }
+ 
+                     if (stopRc == 0)
+                     {
+@@ -1303,7 +1323,7 @@ namespace Ryujinx.Audio.Backends.Apple
+                 // 补交缓冲要读游戏内存，交给送数线程（S2APumpOnPace）：本方法在看门狗线程上、持着关会话要的锁，不能等游戏
+                 Volatile.Write(ref _pumpRequested, 1);
+                 _paceEvent.Set();
+-                Console.Error.WriteLine($"[声] 输出 #{_diag.Index}：{why}（在途 {inFlightFrames} 帧）→ 停输出队列、收回 {reclaimed / _bytesPerFrame} 帧，改走无设备播放" +
++                Console.Error.WriteLine($"[声] 输出 #{_diag.Index}：{why}（在途 {inFlightFrames} 帧）→ {(invalidated ? "队列已被系统作废（媒体服务重置），按已停处理" : "停输出队列")}、收回 {reclaimed / _bytesPerFrame} 帧，改走无设备播放" +
+                     "（游戏的声音按采样率当作播完交还，没声；设备能用了再回到设备）");
+             }
+         }
+@@ -1740,8 +1760,16 @@ namespace Ryujinx.Audio.Backends.Apple
+                             AudioQueueStop(_audioQueue, true);
+                             int result = AudioQueueDispose(_audioQueue, true);
+                             if (result != 0)
+-                                throw new InvalidOperationException($"AudioQueueDispose failed: {result}; callback handle retained");
+-                            _audioQueue = nint.Zero;
++                            {
++                                // 释放失败（12-04 D-2MP8：媒体服务重置中队列已作废，回 QueueInvalidated）：原先抛给游戏关输出的服务调用、
++                                //   本会话停在半关状态。队列已停，回调不一定都结束了：连同回调句柄与下混一起留着不放（同送数线程卡住那一支），照常关完
++                                leaked = true;
++                                Console.Error.WriteLine($"[声] {(result == QueueInvalidated ? "" : "【红】")}输出 #{_diag.Index}：释放队列回 rc={result}{(result == QueueInvalidated ? "（队列已被系统作废）" : "")}，队列与回调句柄留着不放，照常关会话");
++                            }
++                            else
++                            {
++                                _audioQueue = nint.Zero;
++                            }
+                         }
+                         else
+                         {

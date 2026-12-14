@@ -2,6 +2,7 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
@@ -57,29 +58,101 @@ abstract class CapProbeJniLibsTask extends DefaultTask {
     }
 }
 
-abstract class RewriterLicensesTask extends DefaultTask {
-    @InputFile abstract RegularFileProperty getCapstoneLicense()
-    @InputFile abstract RegularFileProperty getLlvmLicense()
-    @InputFile abstract RegularFileProperty getLz4Source()
+// 设备端出包的 bionic 跳板（android/builder/execld/s2a_gldboot.c）：与 capprobe 助手同一路线按 lib*.so 进 jniLibs，
+// STORED+16 KB 对齐留在包内；pack/GlibcProcess 以 "/system/bin/linker64 <sourceDir>!/lib/arm64-v8a/libs2a_gldboot.so
+// <files 里的 glibc ld.so> …" 起 glibc 进程（files/ 里的文件不能 execve，只能被装载器映射）。
+abstract class GldBootJniLibsTask extends DefaultTask {
+    @Inject abstract ExecOperations getExecOps()
+    @InputFile abstract RegularFileProperty getPackageScript()
+    @InputFile abstract RegularFileProperty getBootSource()
+    @InputFile abstract RegularFileProperty getNdkToolchain()
     @OutputDirectory abstract DirectoryProperty getOutputDirectory()
 
     @TaskAction void generate() {
-        def capstone = capstoneLicense.get().asFile.getText('UTF-8')
-        def llvm = llvmLicense.get().asFile.getText('UTF-8')
-        def source = lz4Source.get().asFile.getText('UTF-8')
-        def end = source.indexOf('*/')
-        // The sdist root LICENSE belongs to the Python wrapper, not the C library.
-        if (!source.startsWith('/*') || end < 0)
-            throw new GradleException('Fixed LZ4 C source has no leading license comment')
-        def lz4 = source.substring(0, end + 2)
-        if (!capstone.trim() || !llvm.trim() || !lz4.contains('BSD 2-Clause License') || !lz4.contains('Yann Collet'))
-            throw new GradleException('Fixed preparation license source is empty or unrecognized')
+        execOps.exec {
+            executable 'bash'
+            args packageScript.get().asFile.absolutePath
+            environment 'OUT', outputDirectory.get().asFile.absolutePath
+            workingDir packageScript.get().asFile.parentFile
+        }
+        File boot = new File(outputDirectory.get().asFile, 'arm64-v8a/libs2a_gldboot.so')
+        if (!boot.isFile() || boot.length() == 0)
+            throw new GradleException("gldboot packaging produced no libs2a_gldboot.so under ${outputDirectory.get().asFile}")
+    }
+}
+
+// 第三方许可文本只在打包时进 APK：仓库里只留 third_party 下的原件（assets/ 是资源目录，
+// 公开仓扫描不读其正文）。输出目录交给 AGP 作为 assets 生成源接线，打包与 lint 都会自动依赖它。
+abstract class ThirdPartyLicenseAssetsTask extends DefaultTask {
+    @InputFile abstract RegularFileProperty getAdrenotoolsLicense()
+    @InputFile abstract RegularFileProperty getLinkernsbypassLicense()
+    @InputFile abstract RegularFileProperty getFsrLicense()
+    @InputFile abstract RegularFileProperty getCapstoneLicense()
+    @InputFile abstract RegularFileProperty getCapstoneLlvmLicense()
+    @InputFile abstract RegularFileProperty getLz4License()
+    @InputFile abstract RegularFileProperty getNxnativeLicense()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void copy() {
         def licenses = new File(outputDirectory.get().asFile, 'licenses')
         if (!licenses.isDirectory() && !licenses.mkdirs())
-            throw new GradleException('Cannot create preparation license assets')
-        new File(licenses, 'capstone-LICENSE.txt').setText(capstone + '\n' + llvm, 'UTF-8')
-        new File(licenses, 'lz4-LICENSE.txt').setText(lz4 + '\n', 'UTF-8')
+            throw new GradleException('Cannot create third-party license assets')
+        new File(licenses, 'libadrenotools-LICENSE.txt').bytes = adrenotoolsLicense.get().asFile.bytes
+        new File(licenses, 'liblinkernsbypass-LICENSE.txt').bytes = linkernsbypassLicense.get().asFile.bytes
+        // AMD FidelityFX FSR1 EASU (MIT): 着色器在每个包里，所以这份许可也总在包里。
+        new File(licenses, 'easu-fsr1-LICENSE.txt').bytes = fsrLicense.get().asFile.bytes
+        // 游戏库静态链的改写器（运行时现场改写 NRO）：Capstone / LZ4 的许可副本在 runtime/rewriter/LICENSES/（verify-apk.py 按库里的标记逐字节核）
+        new File(licenses, 'capstone-LICENSE.txt').bytes = capstoneLicense.get().asFile.bytes
+        new File(licenses, 'capstone-LLVM-LICENSE.txt').bytes = capstoneLlvmLicense.get().asFile.bytes
+        new File(licenses, 'lz4-LICENSE.txt').bytes = lz4License.get().asFile.bytes
+        new File(licenses, 'nxnative-MIT-LICENSE.txt').bytes = nxnativeLicense.get().asFile.bytes   // 改写器自旋锁规则改编自 nxnative（MIT）
     }
+}
+
+def thirdPartyLicenseAssets = tasks.register('thirdPartyLicenseAssets', ThirdPartyLicenseAssetsTask) {
+    adrenotoolsLicense.set(layout.file(provider { file("${rootDir}/third_party/libadrenotools/LICENSE") }))
+    linkernsbypassLicense.set(layout.file(provider { file("${rootDir}/third_party/libadrenotools/lib/linkernsbypass/LICENSE") }))
+    fsrLicense.set(layout.file(provider { file("${rootDir}/third_party/ffx_fsr1/LICENSE.txt") }))
+    capstoneLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/capstone.txt") }))
+    capstoneLlvmLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/capstone-llvm.txt") }))
+    lz4License.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/lz4.txt") }))
+    nxnativeLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/nxnative-MIT.txt") }))
+    outputDirectory.set(layout.buildDirectory.dir('generated/licenses'))
+}
+
+// 设备端出包环境包的戳记：同一次发版先出 payload.pkg（android/builder/build_payload.sh），再把它的 payload-stamp
+// （整个 payload.pkg 的 sha256）与 manifest.json 打进 APK 的 assets/payload/。App 下载 payload.pkg 后、解包前按它核整文件
+// sha256（PackPayload.rebuild），不符就报真实原因、本机旧环境不动。戳记不能写进源码：payload 里带的就是本仓这一提交的源码。
+// -Ps2arm.payloadDir=<build_payload.sh 的输出目录>；不给就不带戳记（App 端读不到戳记时提示这版不能在手机上出包）。
+// 通用 App 构建入口 android/tools/engine_template.py 缺 --payload-dir 判红，只有显式 --without-payload 的内部测试包才不带。
+abstract class PayloadStampAssetsTask extends DefaultTask {
+    @Optional @InputFile abstract RegularFileProperty getStamp()
+    @Optional @InputFile abstract RegularFileProperty getManifest()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void copy() {
+        def out = new File(outputDirectory.get().asFile, 'payload')
+        out.deleteDir()
+        if (!stamp.present) return
+        def s = stamp.get().asFile.text.trim()
+        if (!(s ==~ /[0-9a-f]{64}/)) throw new GradleException("payload-stamp 不是 64 位十六进制 sha256：${stamp.get().asFile}")
+        if (!out.mkdirs()) throw new GradleException('Cannot create payload stamp assets')
+        new File(out, 'payload-stamp').text = s + '\n'
+        new File(out, 'manifest.json').bytes = manifest.get().asFile.bytes
+    }
+}
+
+def payloadDir = project.findProperty('s2arm.payloadDir')
+def payloadStampAssets = tasks.register('payloadStampAssets', PayloadStampAssetsTask) {
+    if (payloadDir != null) {
+        def d = file(payloadDir)
+        ['payload-stamp', 'manifest.json'].each { n ->
+            if (!new File(d, n).isFile()) throw new GradleException("s2arm.payloadDir 下没有 ${n}：${d}（先跑 android/builder/build_payload.sh）")
+        }
+        stamp.set(new File(d, 'payload-stamp'))
+        manifest.set(new File(d, 'manifest.json'))
+    }
+    outputDirectory.set(layout.buildDirectory.dir('generated/payload-stamp'))
 }
 
 // Per-game APK (implementation plan §2.3 / §8.2): S2ARM_ANDROID_GAME_DIR or -Ps2arm.gameDir, the
@@ -87,51 +160,35 @@ abstract class RewriterLicensesTask extends DefaultTask {
 // and its rewritten modules as assets. Unset: org.s2arm.android; nativeMode=game can consume imported revisions.
 def gameDirName = project.findProperty('s2arm.gameDir') ?: System.getenv('S2ARM_ANDROID_GAME_DIR')
 def nativeMode = project.findProperty('s2arm.nativeMode') ?: 'diagnostic'
+def pgoMode = project.findProperty('s2arm.pgo')
+def pgoProfile = project.findProperty('s2arm.pgoProfile')
 def vammLayout = project.findProperty('s2arm.vammLayout') ?: 'alias'
 if (!(vammLayout in ['alias', 'balanced'])) throw new GradleException('s2arm.vammLayout must be alias or balanced')
 if (!(nativeMode in ['diagnostic', 'game'])) throw new GradleException('s2arm.nativeMode must be diagnostic or game')
+// game 模式的原生库有 OpenSSL 依赖：少了 libssl / libcrypto 的包开局会
+// SIGABRT（RyuJinx 换不到 libssl 就 abort）。这条检查把“忘跑 openssl/build.sh →
+// 静默出现坏包”提前到出包时。（host/build.sh 带 Gradle 任务时不跑 openssl 步骤）
+if (nativeMode == 'game') {
+    tasks.configureEach { t ->
+        if (t.name in ['mergeDebugNativeLibs', 'mergeReleaseNativeLibs', 'mergeDebugJniLibFolders', 'mergeReleaseJniLibFolders']) {
+            t.doFirst {
+                def libs = new File(rootDir, '../build/android-cs/jniLibs/arm64-v8a')
+                ['libssl.so', 'libcrypto.so'].each { name ->
+                    if (!new File(libs, name).isFile())
+                        throw new GradleException("game \u6a21\u5f0f\u7f3a ${name}\uff1a\u5148\u8dd1 bash android/openssl/build.sh\uff08\u7f3a\u5b83\u7684\u5305\u5f00\u5c40 SIGABRT\uff09")
+                }
+            }
+        }
+    }
+}
 def gameDir = null
 def game = new Properties()
 if (gameDirName) {
-    gameDir = new File(gameDirName).isAbsolute() ? file(gameDirName) : file("${rootDir}/../../${gameDirName}")
+    gameDir = new File(gameDirName).isAbsolute() ? file(gameDirName) : file("${rootDir}/../${gameDirName}")
     file("${gameDir}/game.properties").withInputStream { game.load(it) }
     if (!(game.titleId ==~ /[0-9A-F]{16}/)) throw new GradleException("${gameDir}/game.properties: titleId is not 16 hex digits")
 }
 
-
-// Preparation is experimental and opt-in. Disabled builds do not inspect or
-// require the fixed rewriter dependency tree, nor package another library.
-def rewriterFlag = project.hasProperty('s2arm.rewriter')
-        ? project.property('s2arm.rewriter').toString() : System.getenv('S2ARM_ANDROID_REWRITER')
-if (rewriterFlag != null && !(rewriterFlag in ['0', '1']))
-    throw new GradleException('s2arm.rewriter / S2ARM_ANDROID_REWRITER must be 0 or 1')
-def rewriterEnabled = rewriterFlag == '1'
-def rewriterDeps = null
-def rewriterLicenseSources = [:]
-def rewriterAssets = layout.buildDirectory.dir('generated/rewriter-assets')
-if (rewriterEnabled) {
-    def location = project.findProperty('s2arm.rewriterDeps') ?: System.getenv('S2A_REWRITER_DEPS')
-    if (!location) throw new GradleException('Preparation JNI requires existing S2A_REWRITER_DEPS (or -Ps2arm.rewriterDeps); no download is performed')
-    rewriterDeps = file(location).canonicalFile
-    rewriterLicenseSources = [
-        capstone: new File(rewriterDeps, 'capstone-5.0.7/src/LICENSE.TXT'),
-        llvm: new File(rewriterDeps, 'capstone-5.0.7/src/LICENSE_LLVM.TXT'),
-        lz4: new File(rewriterDeps, 'lz4-4.4.5/lz4libs/lz4.c')
-    ]
-    rewriterLicenseSources.each { name, source ->
-        if (!source.isFile() || source.length() == 0)
-            throw new GradleException("Preparation dependency lacks real nonempty license source: ${source}")
-    }
-}
-def rewriterLicenseTask = null
-if (rewriterEnabled) {
-    rewriterLicenseTask = tasks.register('prepareRewriterLicenses', RewriterLicensesTask) {
-        capstoneLicense.set(rewriterLicenseSources.capstone)
-        llvmLicense.set(rewriterLicenseSources.llvm)
-        lz4Source.set(rewriterLicenseSources.lz4)
-        outputDirectory.set(rewriterAssets)
-    }
-}
 
 // 玩家包发布签名（10-31 维护者：玩家安卓包必须是正式发布构建）：密钥在本机生成、长期复用，不进仓库、不进发布物。
 //   放在 ANDROID_USER_HOME（docker 后端在持久缓存卷 /cache/android-user，本机构建缺省 ~/.android），按机器一份；
@@ -185,32 +242,47 @@ android {
         // One app per game, keyed by the stable title id (an application id segment starts with a letter).
         applicationId gameDir ? "org.s2arm.game.t${game.titleId.toLowerCase()}" : 'org.s2arm.android'
         manifestPlaceholders = [appLabel: gameDir ? '@string/game_name' : '@string/app_name',
-                                appIcon: gameDir ? '@drawable/ic_launcher' : '@drawable/ic_s2arm',
+                                appIcon: gameDir ? (game.launcherIcon == 'game' ? '@mipmap/game_icon' : '@drawable/ic_launcher') : '@drawable/ic_s2arm',
                                 screenOrientation: gameDir ? 'sensorLandscape' : 'unspecified']
         testInstrumentationRunner project.findProperty('s2arm.testRunner') ?: 'org.s2arm.android.GamepadMappingInstrumentation'
-        minSdk 29
+        // Same switch as the native S2A_ANDROID_EXPERIMENTAL_TOUCH below: the touch menu offers passthrough only when built in.
+        buildConfigField 'boolean', 'EXPERIMENTAL_TOUCH', project.findProperty('s2arm.experimentalTouch') == 'true' ? 'true' : 'false'
+        // 运行版本（12-03，起局日志「运行版本」一行，同 iOS S2ADisplayVersion / S2ACommit）：出包导出源码树时
+        //   pack/targets/android/package.py write_run_version 写 build/s2a-version.properties；开发机直接编（没有这份）→ 空串，日志写 ?
+        def runVersion = new Properties()
+        def runVersionFile = rootProject.file('../build/s2a-version.properties')
+        if (runVersionFile.isFile()) runVersionFile.withInputStream { runVersion.load(it) }
+        buildConfigField 'String', 'S2A_DISPLAY_VERSION', '"' + (runVersion.getProperty('displayVersion') ?: '').replaceAll('[^0-9A-Za-z.+-]', '') + '"'
+        buildConfigField 'String', 'S2A_COMMIT', '"' + (runVersion.getProperty('commit') ?: '').replaceAll('[^0-9a-f]', '') + '"'
+        minSdk 30
         targetSdk 36
-        versionCode gameDir ? Integer.parseInt(game.versionCode ?: '1') : 1   // game_apk.py --version-code
-        versionName gameDir ? "${game.version} (S2Arm 0.1.0-dev)" : '0.1.0-dev'
+        // 通用 App 的版本（12-05 D-79BG）：导出源码树时 write_run_version 按界面版本字算好写进同一份 s2a-version.properties
+        //   （package.py app_version：v0.7.1 → versionName 0.7.1、versionCode 7001）；开发机直接编（没有这份）→ 1 / 0.1.0-dev
+        def appVersionName = runVersion.getProperty('versionName') ?: '0.1.0-dev'
+        versionCode gameDir ? Integer.parseInt(game.versionCode ?: '1') : Integer.parseInt(runVersion.getProperty('versionCode') ?: '1')   // game_apk.py --version-code
+        versionName gameDir ? "${game.version} (S2Arm ${appVersionName})" : appVersionName
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake {
             arguments "-DS2A_ANDROID_NATIVE_MODE=${nativeMode}"
+            arguments "-DANDROID_PLATFORM=android-34"   // 原生编译目标钉 34、不跟 minSdk 30 走：编译命令与 minSdk 34 时逐字相同（原生强引用系统符号最高 API 30）
+            // Opt-in native PGO for the game provider. CMake validates the mode and profile.
+            if (pgoMode != null) arguments "-DS2A_ANDROID_PGO=${pgoMode}"
+            if (pgoProfile != null) arguments "-DS2A_ANDROID_PGO_PROFILE=${file(pgoProfile).absolutePath}"
             arguments "-DS2A_ANDROID_VAMM_LAYOUT=${vammLayout}"
-            arguments "-DS2A_ANDROID_REWRITER=${rewriterEnabled ? 'ON' : 'OFF'}"
-            if (rewriterEnabled) {
-                targets 's2arm_android', 's2arm_rewriter'
-                arguments "-DS2A_REWRITER_DEPS=${rewriterDeps}"
-            } else {
-                targets 's2arm_android'
-            }
+            targets 's2arm_android', 'adrenotools', 'hook_impl', 'main_hook'
+            // 游戏库链改写器（运行时现场改写 NRO）的固定依赖：给了 S2A_REWRITER_DEPS 就交 CMake，没给由 CMake 按 pack/rewriter.py 同一顺序找（core-link/Runtime.cmake）
+            def rewriterDeps = project.findProperty('s2arm.rewriterDeps') ?: System.getenv('S2A_REWRITER_DEPS')
+            if (rewriterDeps) arguments "-DS2A_REWRITER_DEPS=${file(rewriterDeps).canonicalPath}"
             // cs/build.sh mode; "static" links the NativeAOT service layer into the host library
             arguments "-DS2A_CS_SERVICES=${System.getenv('S2ARM_ANDROID_CS_SERVICES') ?: '0'}"
+            // 编解码静态库（android/codecs/build.sh 产出）；game 模式的链接必需
+            arguments "-DS2A_ANDROID_CODEC_LIBS=${System.getenv('S2ARM_ANDROID_CODEC_LIBS') ?: ''}"
             arguments "-DS2A_ANDROID_EXPERIMENTAL_TOUCH=${project.findProperty('s2arm.experimentalTouch') == 'true' ? 'ON' : 'OFF'}"
-            // 共享 NVN 前端 + 生产 direct provider + nvn_vk 后端的编译门（默认关闭；直连包用
-            // S2ARM_ANDROID_VK_ENGINE=1 打开）。名字是历史遗留，旧 d2r 引擎已删除。
-            arguments "-DS2A_ANDROID_VK_ENGINE=${System.getenv('S2ARM_ANDROID_VK_ENGINE') == '1' ? 'ON' : 'OFF'}"
-            // 前端 mtl_* 的后端只剩 nvn_vk（S2Arm 自己的 Vulkan 后端 + mtl_vk_shim.c）
-            arguments "-DS2ARM_ANDROID_VK_BACKEND=${System.getenv('S2ARM_ANDROID_VK_BACKEND') ?: 'nvn_vk'}"
+            // 共享 NVN 前端 + 生产 direct provider + 新回放层（nvk）的编译门：缺省开（旧回放层与只有它能链的
+            //   「引擎关」构建已删除，#1501）。名字是历史遗留；S2ARM_ANDROID_VK_ENGINE=0 会在 CMake 配置时报错，不静默降级。
+            arguments "-DS2A_ANDROID_VK_ENGINE=${System.getenv('S2ARM_ANDROID_VK_ENGINE') == '0' ? 'OFF' : 'ON'}"
+            // 后端只有新回放层 nvk（传别的值 CMake 报错）
+            arguments "-DS2ARM_ANDROID_VK_BACKEND=${System.getenv('S2ARM_ANDROID_VK_BACKEND') ?: 'nvk'}"
         } }
     }
     externalNativeBuild {
@@ -238,20 +310,29 @@ android {
     // nativeLibraryDir 方案要全包 extractNativeLibs=true，owner 否决）。
     packaging { jniLibs { useLegacyPackaging false } }
     def capprobeAssetTask = tasks.register('capprobeAssets', CapProbeAssetsTask) {
-        knownBadList.set(layout.file(provider { file("${rootDir}/runtime/capprobe/known-bad.txt") }))
+        knownBadList.set(layout.file(provider { file("${rootDir}/native/capprobe/known-bad.txt") }))
         outputDirectory.set(layout.buildDirectory.dir('generated/capprobe-assets'))
     }
     def capprobeJniTask = tasks.register('capprobeJniLibs', CapProbeJniLibsTask) {
-        packageScript.set(layout.file(provider { file("${rootDir}/runtime/capprobe/package.sh") }))
-        probeSource.set(layout.file(provider { file("${rootDir}/runtime/capprobe/capprobe.c") }))
-        spvHeader.set(layout.file(provider { file("${rootDir}/runtime/capprobe/capprobe_spv.h") }))
+        packageScript.set(layout.file(provider { file("${rootDir}/native/capprobe/package.sh") }))
+        probeSource.set(layout.file(provider { file("${rootDir}/native/capprobe/capprobe.c") }))
+        spvHeader.set(layout.file(provider { file("${rootDir}/native/capprobe/capprobe_spv.h") }))
         ndkToolchain.set(layout.file(provider { file("${rootDir}/tools/ndk_toolchain.sh") }))
         outputDirectory.set(layout.buildDirectory.dir('generated/capprobe-jnilibs'))
+    }
+    def gldbootJniTask = tasks.register('gldbootJniLibs', GldBootJniLibsTask) {
+        packageScript.set(layout.file(provider { file("${rootDir}/builder/execld/package.sh") }))
+        bootSource.set(layout.file(provider { file("${rootDir}/builder/execld/s2a_gldboot.c") }))
+        ndkToolchain.set(layout.file(provider { file("${rootDir}/tools/ndk_toolchain.sh") }))
+        outputDirectory.set(layout.buildDirectory.dir('generated/gldboot-jnilibs'))
     }
     androidComponents {
         onVariants(selector().all()) { variant ->
             variant.sources.assets.addGeneratedSourceDirectory(capprobeAssetTask) { task -> task.outputDirectory }
             variant.sources.jniLibs.addGeneratedSourceDirectory(capprobeJniTask) { task -> task.outputDirectory }
+            variant.sources.jniLibs.addGeneratedSourceDirectory(gldbootJniTask) { task -> task.outputDirectory }
+            variant.sources.assets.addGeneratedSourceDirectory(thirdPartyLicenseAssets) { task -> task.outputDirectory }
+            variant.sources.assets.addGeneratedSourceDirectory(payloadStampAssets) { task -> task.outputDirectory }
         }
     }
     signingConfigs {
@@ -272,11 +353,3 @@ android {
     }
 }
 
-
-if (rewriterEnabled) {
-    androidComponents {
-        onVariants(selector().all()) { variant ->
-            variant.sources.assets.addGeneratedSourceDirectory(rewriterLicenseTask) { task -> task.outputDirectory }
-        }
-    }
-}

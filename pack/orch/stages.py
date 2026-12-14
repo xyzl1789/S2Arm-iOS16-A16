@@ -7,6 +7,7 @@ the bash mechanism rows and add the orchestration sources (issue1100 contract).
 """
 from __future__ import annotations
 
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', 'tools')); from pool_workers import cores  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -17,13 +18,43 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 
-from .roots import REPO, Roots, copy_file, git, is_link, plain_entries, read, remove_owned, text
+from .bash import find_bash
+from .roots import REPO, Roots, copy_file, git, is_link, plain_entries, read, remove_owned, snapshot, text
+
+
+# 按身份缓存的工具目录（<运行根>/s2arm/bin/<前缀><身份>）只留在用的：每次取用给当前身份的目录记一次「最近用过」（改 mtime），
+#   并删掉同前缀下其他身份（含编到一半崩掉留下的 .tmp. 目录）中超过 TOOL_CACHE_GRACE_S 没用过的。
+#   原先从不淘汰：玩家每升级一次多一份（romfs_index 约 0.44 GB），一台出包机堆到 30 份。
+#   留宽限期不立即删：同一台机器上不同源码树（门禁 / 出包机多个工作树）可能同时在用别的身份，它们每次取用都会刷新 mtime。
+#   删不掉的（Windows 上正被别的进程加载）跳过，下次再删。
+TOOL_CACHE_GRACE_S = 24 * 3600
+
+
+def evict_tool_cache(dest, prefix, now=None):
+    now = time.time() if now is None else now
+    try:
+        os.utime(dest)
+    except OSError:
+        pass
+    removed = []
+    for old in sorted(dest.parent.glob(prefix + '*')):
+        if old.name == dest.name:
+            continue
+        try:
+            if is_link(old) or now - old.stat().st_mtime < TOOL_CACHE_GRACE_S:
+                continue
+            remove_owned(old)
+            removed.append(old.name)
+        except OSError:
+            continue
+    return removed
 
 ENTRY = {'rewrite': 'pack/stage_rewrite.sh', 'romfsidx': 'pack/stages/romfsidx.sh',
          'direct_profile': 'pack/stage_direct_profile.sh'}
@@ -40,14 +71,24 @@ MECHANISM = ('pack/stage_keyfiles.sh', 'tools/stage_deps.py',
 ROOT_HELPERS = ('pack/resource_input_key.py', 'tools/direct_shards.py', 'tools/clonedir.py')
 ORCH = ('pack/orch/__init__.py', 'pack/orch/roots.py', 'pack/orch/stages.py', 'pack/orch/refresh.py')
 REWRITE_OUTPUTS = tuple(('*.code_patch.tsv *.patched.bin *.fixups.tsv *.gates.tsv '
-    '*.sites.tsv *.gaps.tsv *.npdm *.widen.tsv widen_sites.tsv cpatch.tsv cpatch_rows.tsv '
-    'cpatch_plan.log cpatch_excluded.tsv widen_enable*.tsv widen_verified.tsv fps.tsv '
+    'degrade.rewrite.tsv *.sites.tsv *.gaps.tsv *.npdm *.widen.tsv widen_sites.tsv cpatch.tsv cpatch_rows.tsv '
+    'cpatch_plan.log cpatch_excluded.tsv cheat-src.*.txt fpslocker.json widen_enable*.tsv widen_verified.tsv fps.tsv '
     'nro_modules.tsv nro_to_nso.log widen_full*.tsv addr_need.tsv addr_need.log nro_exports.tsv '
     'nro_exports.log gpu_drivers.tsv widen_scan.log fps_generic.log *.rewrite.log '
     '.stage_rewrite .stage_rewrite.deps').split())
 
 
 LAYOUT_ZSTD = '1.5.7'   # 布局阶段要的 zstd 命令行钉版（Mac Homebrew 同版）；pack/orch/oneclick_win.py --check 起单前按它核
+
+def bfttf(folder):
+    """folder 里的共享字体 *.bfttf；「._」开头的是 exFAT 等盘上 macOS 给每个文件配的 AppleDouble 附属文件，不是字体（不然 7 份数成 14 份、拷进包、进字体身份）"""
+    return [p for p in Path(folder).glob('*.bfttf') if not p.name.startswith('._')]
+
+
+def _title_id(directory):
+    """目录里 unpack.tsv 记的程序号（大写）；读不出 → ''"""
+    return next((line.split('\t', 1)[1].strip().upper() for line in read(Path(directory) / 'unpack.tsv').splitlines() if line.startswith('title_id\t')), '')
+
 
 class StageError(RuntimeError):
     def __init__(self, message, code=1):
@@ -84,6 +125,9 @@ def run(args, *, env=None, log=None, allowed=(0,), timeout=600):
     flat that long), not a wall clock: 11-05 Tianyan census Trine 5 direct_profile
     was killed at 600 s while still scanning a large original."""
     command = [str(a) for a in args]
+    # 子进程里的 Python 崩在原生代码（Windows 0xC0000005 / 段错误）时把 Python 调用栈打到 stderr（D-FVSY：随包 python.exe 两次各崩在不同阶段、
+    #   日志「（无输出）」，定不了因）；对正常运行没有影响
+    env = dict(os.environ if env is None else env, PYTHONFAULTHANDLER='1')
     try:
         if os.name == 'nt':
             from pack.jobs import winproc
@@ -111,9 +155,12 @@ def run(args, *, env=None, log=None, allowed=(0,), timeout=600):
     elif err:
         sys.stderr.write(err.decode('utf-8', errors='replace'))
     if rc not in allowed:
-        # 日志写在本阶段事务目录里，阶段失败事务整个丢弃（roots.py abort），「详见 <日志>」事后找不到（11-06 Windows 出包机马力欧高尔夫只剩一句「详见 nro_to_nso.log」）：
+        # 日志写在本阶段事务目录里，阶段失败事务整个丢弃（roots.py abort），「详见 <日志>」事后找不到（11-06 Windows 出包机0100C9C00E25C000只剩一句「详见 nro_to_nso.log」）：
         #   把工具输出最后几行带进报红，light.log / 红日志包里就有原因
-        tail = [ln.strip() for ln in (out + err).decode('utf-8', errors='replace').splitlines() if ln.strip()][-4:]
+        lines = [ln.strip() for ln in (out + err).decode('utf-8', errors='replace').splitlines() if ln.strip()]
+        # 崩溃时 faulthandler 那段（「Windows fatal exception / Fatal Python error」起，最近的调用在前）比末尾几行（最外层调用）有用
+        crash = next((i for i, ln in enumerate(lines) if ln.startswith(('Windows fatal exception', 'Fatal Python error'))), None)
+        tail = lines[crash:crash + 6] if crash is not None else lines[-4:]
         raise StageError(f'{Path(command[0]).name} 退出 {rc}；{Path(log).name if log else "stderr"} 末尾：' + (' / '.join(tail)[-600:] or '（无输出）'),
                          3 if rc == 3 else 1)
     # Protocol stdout is text (JSON/TSV/keys); preserve the raw log above,
@@ -134,7 +181,8 @@ class Dependencies:
         self.env['PYTHONIOENCODING'] = 'utf-8'
         self.env['S2A_DEPS_OUT'] = str(self.raw)
         self.env['PYTHONPATH'] = str(REPO / 'tools/stage_deps_hook') + (os.pathsep + self.env['PYTHONPATH'] if self.env.get('PYTHONPATH') else '')
-        self.env.setdefault('S2A_DEPS_EXTERNAL', machine_cfg(self.env, 'S2A_COMMUNITY_DIR'))
+        if 'S2A_DEPS_EXTERNAL' not in self.env:   # 原先 setdefault 先求值：每个阶段的依赖记账都起一次 Git Bash 跑 machine.sh（11-16 极速出包定因）
+            self.env['S2A_DEPS_EXTERNAL'] = machine_cfg(self.env, 'S2A_COMMUNITY_DIR')
         self.py = self.env.get('S2A_PYTHON') or self.env.get('S2A_PY') or sys.executable
         self.inputs = set()
         # Retain the existing root-clone algorithm identity even on Windows,
@@ -154,7 +202,7 @@ class Dependencies:
             return base + '~d'
         stored = manifest.read_bytes()
         required = [ENTRY[self.stage], *MECHANISM, *ROOT_HELPERS, *ORCH]
-        if any(('f\tR:' + p + '\t').encode() not in stored for p in required):
+        if any(('f\tR:' + p + '\t').encode() not in stored for p in required) or b'\nh\thook\ton\n' not in b'\n' + stored:   # 没有钩子标记 = 本解释器装不上记账钩子、读入没记全（tools/stage_deps.py HOOKED）
             return base + '~d'
         clean = dict(self.env)
         clean.pop('S2A_DEPS_OUT', None)
@@ -173,7 +221,18 @@ class Dependencies:
         text(output / f'.stage_{self.stage}', base + '\n')
 
     def close(self):
-        self.temp.cleanup()
+        """收尾删掉阶段的临时依赖目录。Windows 上刚删的文件若还被别的进程开着（杀毒 / 索引），处于「删除挂起」，
+        紧接着删父目录报 WinError 145「目录不是空的」（诊断#8735d6 D-CFH5：阶段已做完，收尾这一下把整单出包判失败）。
+        短暂重试等挂起的删除落地；仍删不掉只说一句黄，不让收尾清理改变阶段结果"""
+        for wait in (0.1, 0.5, 2.0, None):
+            try:
+                self.temp.cleanup()
+                return
+            except OSError as e:
+                if wait is None:
+                    print(f'【黄】阶段临时目录没删干净 {self.work}：{e}', file=sys.stderr)
+                    return
+                time.sleep(wait)
 
 
 def romfs_walk(path):
@@ -181,18 +240,35 @@ def romfs_walk(path):
     return module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list').walk(path)
 
 
+def _own_romfs_list():
+    """本文件所在仓库的 graphics/nvn/tools/romfs_list.py（不随单测换掉的 REPO），进程内只载一次"""
+    lister = sys.modules.get('_orch_layout_romfs_list')
+    if lister is None:
+        spec = importlib.util.spec_from_file_location('_orch_layout_romfs_list', Path(__file__).resolve().parents[2] / 'graphics/nvn/tools/romfs_list.py')
+        lister = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lister)
+        sys.modules['_orch_layout_romfs_list'] = lister
+    return lister
+
+
+def romfs_file(top):
+    """RomFS 里按相对路径（/ 分隔）取单个文件 → (在不在, 读全部字节)。目录不在、旁边有 <top>.std（标准 RomFS 镜像）就从镜像取
+    （graphics/nvn/tools/romfs_list.py image_of 的约定）；目录在照旧按路径取，不盘点整棵。取本文件所在仓库的 romfs_list（同 layout_source_identity，不随单测换掉的 REPO）"""
+    lister = _own_romfs_list()
+    image = lister.image_of(top)
+    if image is None:
+        return (lambda rel: (Path(top) / rel).is_file()), (lambda rel: (Path(top) / rel).read_bytes())
+    im = lister._romfs_image(image)   # romfs_list 找 pack/romfs_img.py 的同一条路（随 Jobs 拷出去时与它同目录）
+    return (lambda rel: rel in im), im.read
+
+
 def layout_source_identity(original):
     """布局覆盖包的原版身份（审计 #1534 P1-54，同 pack/stage_uilayout.sh）：原版 Layout / UI / Pack 的盘点身份（romfs_list：相对路径 + 大小 + 修改时间纳秒，只 lstat）
     合成 12 位，进覆盖包目录名；原版变了构建号没变也重新生成。取本文件所在仓库的 romfs_list（不随单测换掉的 REPO）"""
-    walker = sys.modules.get('_orch_layout_romfs_list')
-    if walker is None:
-        spec = importlib.util.spec_from_file_location('_orch_layout_romfs_list', Path(__file__).resolve().parents[2] / 'graphics/nvn/tools/romfs_list.py')
-        walker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(walker)
-        sys.modules['_orch_layout_romfs_list'] = walker
+    walker = _own_romfs_list()
     h = hashlib.sha256()
     for name in ('Layout', 'UI', 'Pack'):
-        if (Path(original) / name).is_dir():
+        if walker.is_dir(Path(original) / name):   # 同 Path.is_dir；原版只有镜像 romfs.std 时看镜像里有没有这个目录
             identity = walker.scan(Path(original) / name).identity
             if identity is None:
                 raise StageError('布局盘点不了原版romfs的' + name)
@@ -203,17 +279,18 @@ def layout_source_identity(original):
 def rewrite_inputs(root):
     root = Path(root)
     paths = [p for p in (root / 'exefs').iterdir() if p.is_file()]
-    if (root / 'romfs').is_dir():
+    # RomFS 按路径读经 romfs_list（is_dir / open_file：romfs/ 不在、只有 romfs.std 镜像时从镜像盘点与读，键与目录形态相同）
+    walker = module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list')
+    if walker.is_dir(root / 'romfs'):
         def fail(error):
             raise error
-        walker = module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list')
         for directory, _, names in walker.walk(root / 'romfs', onerror=fail):
             paths.extend(Path(directory) / n for n in names if n.lower().endswith(('.nro', '.nrr')))
     h = hashlib.sha256(b'rewrite-inputs-v1\0')
     for path in sorted(paths, key=lambda p: os.fsencode(p.relative_to(root).as_posix())):
         rel = os.fsencode(path.relative_to(root).as_posix())
         content = hashlib.sha256()
-        with path.open('rb') as stream:
+        with walker.open_file(path) as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b''):
                 content.update(block)
         h.update(len(rel).to_bytes(8, 'little') + rel + content.digest())
@@ -233,16 +310,31 @@ def selected_tables(game, bid, env):
             else: os.environ[k] = v
 
 
+_MACHINE_CFG = {}   # 进程内只读一次 machine.local（每次都起 Git Bash，一单的轻阶段里要问十来次；machine.local 在一单之内不变）
+
+
 def machine_cfg(env, name):
     """本机配置一项：env 里非空用它，否则 tools/machine.local 的值（tools/machine.sh get，S2A_MACHINE_NO_LOCAL=1 不读；玩家作业恒设），都没有 = ''。
-    不在代码里写死开发机路径（11-07 启动器零配置）：开发机的数据目录在 machine.local 声明"""
+    不在代码里写死开发机路径（11-07 启动器零配置）：开发机的数据目录在 machine.local 声明。同一进程同一项只问一次"""
     if env.get(name):
         return env[name]
-    try:
-        return subprocess.run(['bash', str(REPO / 'tools/machine.sh'), 'get', name], env=env, capture_output=True,
-                              text=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+    cached = (name, env.get('S2A_MACHINE_NO_LOCAL', ''), env.get('S2A_BASH', ''))
+    if cached not in _MACHINE_CFG:
+        _MACHINE_CFG[cached] = _machine_cfg_read(env, name)
+    return _MACHINE_CFG[cached]
+
+
+def _machine_cfg_read(env, name):
+    bash = find_bash(env)
+    if not bash:
         return ''
+    try:
+        r = subprocess.run([bash, str(REPO / 'tools/machine.sh'), 'get', name], env=env, capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ''
+    out = r.stdout.strip()
+    return out if r.returncode == 0 and '\0' not in out else ''
 
 
 def community(env):
@@ -255,6 +347,29 @@ def community(env):
     selection = env.get('S2A_CPATCH', '')
     cv = REPO / 'graphics/cpatch/verified.tsv'
     return dirs, selection, cv
+
+
+def community_selection(env, pid, bid):
+    """社区补丁这一款打不打、打哪些（苹果改写阶段 rewrite_plan 与安卓 android/tools/make_pack.py 共用这一份，#48 D2）：
+    (索引目录, 缺省开的编号, 打不打)。缺省开 = graphics/cpatch/verified.tsv 本款「程序号 + main 构建号」的行 + S2A_CPATCH + 启动器玩家选择（同 stage_rewrite.sh CSEL）；
+    打 = 有索引目录且 S2A_CPATCH 不是 none（11-12 维护者：查到的全部进包、缺省关；10-30 的 S2A_COMMUNITY_PATCHES=1 门槛作废）"""
+    dirs, selection, cv = community(env)
+    verified_selection = ','.join(line.split('\t')[2] for line in read(cv).splitlines()
+                                  if not line.startswith('#') and len(line.split('\t')) >= 3
+                                  and line.split('\t')[0].upper() == pid and line.split('\t')[1].lower() == bid)
+    if not selection:
+        selection = verified_selection
+    elif verified_selection and selection not in ('all', 'none'):
+        # Same CSEL rule as stage_rewrite.sh: an explicit list augments the
+        # verified defaults; all/none remain complete selections.
+        selection = verified_selection + ',' + selection
+    if env.get('S2A_COMMUNITY_SELECT'):
+        selection_json = json.loads(Path(env['S2A_COMMUNITY_SELECT']).read_text(encoding='utf-8'))
+        extra = ','.join(sorted(k for k, v in (selection_json.get('enabled') or {}).items() if v is True and k != 'ws:verified'))
+        if extra:
+            selection = selection + ',' + extra if selection and selection != 'none' else extra
+    on = bool(dirs) and env.get('S2A_CPATCH') != 'none'   # 11-12：查到的补丁全部进包、缺省关（10-30 S2A_COMMUNITY_PATCHES=1 门槛作废）
+    return dirs, selection, on
 
 
 def rewrite_plan(game, current, deps):
@@ -272,27 +387,33 @@ def rewrite_plan(game, current, deps):
     verified = next((line for line in read(vt).splitlines() if not line.startswith('#')
                      and len(line.split('\t')) >= 4 and line.split('\t')[0].upper() == pid
                      and line.split('\t')[1].lower() == bid and line.split('\t')[3].lower() == 'apple'), '')   # F7 #1574：苹果路线只取 apple 行
-    fps = REPO / f'runtime/fps/{bid[:16]}.tsv'
-    dirs, selection, cv = community(env)
-    verified_selection = ','.join(line.split('\t')[2] for line in read(cv).splitlines()
-                                  if not line.startswith('#') and len(line.split('\t')) >= 3
-                                  and line.split('\t')[0].upper() == pid and line.split('\t')[1].lower() == bid)
-    if not selection:
-        selection = verified_selection
-    elif verified_selection and selection not in ('all', 'none'):
-        # Same CSEL rule as stage_rewrite.sh: an explicit list augments the
-        # verified defaults; all/none remain complete selections.
-        selection = verified_selection + ',' + selection
+    # 逐款表（pack/fn_match.py tables）：本构建号的精确表 runtime/{fix,fps}/<前 16 位>.tsv 优先；没有就按 runtime/{fix,fps}/match/<程序号>.tsv
+    #   的函数指纹在这一版 main 里定位、展开成精确行（写进本次工作目录）。改写器读的仍是精确行
+    if str(REPO / 'pack') not in sys.path:
+        sys.path.insert(0, str(REPO / 'pack'))
+    import fn_match
+    try:
+        fix, fps, fm_log = fn_match.tables(pid, main, deps.work / 'fn_match', REPO)
+    except fn_match.MatchError as e:
+        raise StageError(f'逐款表：{e}') from e
+    for line in fm_log:
+        print(line, file=sys.stderr)
+    # 我方帧率表（c 行改指令）只在内部对照口径 S2A_CAPS_OWN=1 进包，同 stage_rewrite.sh FT（11-18，#1607：60 帧关着游戏也被解锁）
+    #   只有 build / speed 行的表（实时步长表）不提高帧率、不改指令，只让宿主每次出图把实测帧时写进槽：缺省口径也进包，同 stage_rewrite.sh
+    fps = fps if fps and (env.get('S2A_CAPS_OWN') == '1' or fn_match.step_only(fps)) else None
+    # fix：游戏缺陷修补表（改写器 fix_rows）：仓库源表或展开结果，改写器直接读，不进产物根
+    dirs, selection, on = community_selection(env, pid, bid)
     if env.get('S2A_COMMUNITY_SELECT'):
-        selection_json = json.loads(Path(env['S2A_COMMUNITY_SELECT']).read_text(encoding='utf-8'))
-        extra = ','.join(sorted(k for k, v in (selection_json.get('enabled') or {}).items() if v is True and k != 'ws:verified'))
-        if extra:
-            selection = selection + ',' + extra if selection and selection != 'none' else extra
         deps.record(env['S2A_COMMUNITY_SELECT'])
     ck = ''
-    if env.get('S2A_COMMUNITY_PATCHES', '0') == '1' and dirs and env.get('S2A_CPATCH') != 'none':
+    # 金手指（11-12，同 stage_rewrite.sh CI / CK）：S2A_CHEATS_DIRS 里改代码的条目编进包；社区补丁没开时不带补丁索引目录
+    cheats = [Path(p) for p in env.get('S2A_CHEATS_DIRS', '').split(os.pathsep) if p]   # Windows 路径带盘符冒号：按系统分隔符
+    dirs = dirs if on else []
+    if (on or cheats) and env.get('S2A_CPATCH') != 'none':
         b = (selection + '\n').encode() + (REPO / 'pack/cpatch.py').read_bytes()
         b += b''.join((d / 'INDEX.tsv').read_bytes() for d in dirs if (d / 'INDEX.tsv').is_file())
+        b += b''.join(f.name.encode() + b'\n' + f.read_bytes() for d in cheats for f in (sorted(d.glob('*.txt')) if d.is_dir() else [])
+                   if f.is_file() and f.name not in ('enabled.txt', 'status.txt') and not f.name.startswith('._'))   # 开关与状态不进键：玩家开关不重跑改写
         ck = ' cpatch=' + digest(b)
     ad = deps.work / 'addr'
     ad.mkdir()
@@ -300,7 +421,7 @@ def rewrite_plan(game, current, deps):
     ak, _ = deps.python('tools/addr_need.py', bid, addr, '--npdm', npdm, '--key', '--main', main, log=ad / 'log')
     sd, _ = deps.python('pack/rewriter.py', 'source')
     kr = digest(sd.strip() + '\n' + (REPO / 'runtime/rewriter/nro_to_nso.py').read_text(encoding='utf-8'), 40)
-    ks = git('rev-parse', 'HEAD:graphics/widen/scan')
+    ks = scan_tree()
     rk, _ = deps.python('pack/rewriter.py', 'key')
     target = env.get('S2A_TARGET', 'apple')
     env.setdefault('S2A_REWRITE_SPIN', '1')
@@ -321,34 +442,88 @@ def rewrite_plan(game, current, deps):
     else:
         patch = None
     key = digest(f'{key} backend={rk.strip()}{ck}{code}' +
-                 (f' fps={digest(fps.read_bytes())}' if fps.is_file() else '') +
+                 (f' fps={digest(fps.read_bytes())}' if fps else '') +
+                 (f' fix={digest(fix.read_bytes())}' if fix else '') +
                  (f' verified={digest(verified)}' if verified else ''), 10)
     key = digest(f'{key} inputs={rewrite_inputs(current)}', 10)
     tag = f'rw-{key}' + (f'-{target}' if target != 'apple' else '') + ('-spin' if spin else '')
     deps.record('graphics/nvn/tools/romfs_list.py')
     return dict(key=key, tag=tag, bid=bid, tables=tables, verified=verified,
-                fps=fps if fps.is_file() else None, patch=patch, addr=addr,
+                fps=fps, fix=fix, patch=patch, addr=addr,
                 addr_log=ad / 'log', community=bool(ck), dirs=dirs, selection=selection)
 
 
+def scan_tree():
+    """graphics/widen/scan 的树对象号（改写阶段键；同 pack/stage_keyfiles.sh scan_tree）：发布快照读 engine.json，开发树走 git"""
+    return snapshot('scanTree') or git('rev-parse', 'HEAD:graphics/widen/scan')
+
+
+def romfs_writer_oids():
+    """RomFS 索引写法 4 个文件的对象号（同 pack/stage_keyfiles.sh romfs_writer_oids）"""
+    return snapshot('romfsIndexOids') or git('rev-parse', 'HEAD:services/S2A.Services/RomFsIndex.cs',
+                                             'HEAD:services/romfs_index', 'HEAD:services/romfs_index.sh',
+                                             'HEAD:compat/tree/Directory.Packages.props').splitlines()
+
+
 def romfsidx_key(current):
-    oids = git('rev-parse', 'HEAD:services/S2A.Services/RomFsIndex.cs',
-               'HEAD:services/romfs_index', 'HEAD:services/romfs_index.sh',
-               'HEAD:compat/tree/Directory.Packages.props').splitlines()
+    oids = romfs_writer_oids()
     if len(oids) != 4:
         raise StageError('RomFS 索引源码对象不完整')
     kt = digest('\n'.join(oids) + '\n')
     h = hashlib.sha256()
     base = current / 'romfs'
-    for directory, dirs, files in romfs_walk(base):
+    # 一次盘点（romfs_list.scan：每个条目 lstat 一次；镜像形态从镜像文件表取长度）拿大小，不再逐个文件 stat（11-16 实测：4.2 万个文件的款 3.4–4 秒 → 0.09 秒）；
+    #   遍历顺序与每行字节同原先（walk 同一棵盘点、目录名 / 文件名排序；普通文件 lstat 大小 = stat 大小），键逐字节不变（tests/romfsidx_key_test.py 对拍）。
+    #   不是普通文件的条目（软链等，产物根里本来没有）照旧按路径跟随取大小
+    lister = module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list')
+    tree = lister.scan(base)
+    sizes = {e.rel: e.lstat.st_size for e in tree.entries if e.lstat is not None and stat.S_ISREG(e.lstat.st_mode)}
+    for directory, dirs, files in tree.walk():
         dirs.sort()
         for name in sorted(files):
             p = Path(directory) / name
-            h.update(f'{p.relative_to(base).as_posix()}\t{p.stat().st_size}\n'.encode())
+            rel = p.relative_to(base).as_posix()
+            h.update(f'{rel}\t{sizes[rel] if rel in sizes else lister.file_size(p)}\n'.encode())
     over = overlay_sizes(current)
     if over:   # 界面布局覆盖层（_uilayout）：覆盖文件的大小也进键（没有覆盖层的版本键与原先相同）
         h.update(''.join(f'ui_overlay\t{n}\t{over[n]}\n' for n in sorted(over)).encode())
     return digest(f'{h.hexdigest()[:16]} {kt}')
+
+
+BUILD_PROPS = ('directory.build.props', 'directory.build.targets', 'directory.packages.props', 'global.json', 'nuget.config')
+
+
+def build_identity(project):
+    """.NET 工程的源码内容身份（12 位）：沿 ProjectReference 收齐闭包里的工程，每个工程目录下全部文件（跳过 bin / obj）按「仓库相对路径 + 字节」喂 SHA-256，
+    再加各工程目录到仓库根之间的 Directory.Build.* / Directory.Packages.props / global.json / NuGet.config（包版本、编译选项）。不用 git：玩家机的引擎快照不是 git 仓库"""
+    projects, todo = set(), [Path(project).resolve()]
+    while todo:
+        p = todo.pop()
+        if p in projects:
+            continue
+        projects.add(p)
+        todo.extend((p.parent / ref.replace('\\', '/')).resolve()
+                    for ref in re.findall(r'<ProjectReference\s+Include="([^"]+)"', p.read_text(encoding='utf-8-sig')))
+    repo, files = REPO.resolve(), set()
+    for p in projects:
+        files.update(_source_files(p.parent))
+        for d in (p.parent, *p.parent.parents):
+            if d == repo.parent:
+                break
+            files.update(f for f in d.iterdir() if f.is_file() and f.name.lower() in BUILD_PROPS)
+    h = hashlib.sha256(b'build-identity-v1\0')
+    for f in sorted(files, key=lambda f: f.relative_to(repo).as_posix()):
+        h.update(f.relative_to(repo).as_posix().encode() + b'\0' + f.read_bytes() + b'\0')
+    return h.hexdigest()[:12]
+
+
+def _source_files(top):
+    """工程目录下的源文件（跳过编译产物 bin / obj，任意层）"""
+    out = []
+    for directory, dirs, names in os.walk(top):
+        dirs[:] = [d for d in dirs if d.lower() not in ('bin', 'obj')]
+        out.extend(Path(directory) / n for n in names)
+    return out
 
 
 def overlay_sizes(version):
@@ -368,7 +543,14 @@ class Stages:
         target = w / 'romfs.s2aidx'
         target.unlink(missing_ok=True)
         listing = deps.work / 'romfs-list.tsv'
-        deps.python('graphics/nvn/tools/romfs_list.py', 'sizes', w / 'romfs', listing, log=w / 'romfs_index.log')
+        # 清单同 romfs_list.py sizes（盘点顺序、普通文件 lstat 大小），在本进程里写：原先为它另起一个 Python 进程（11-16 出包轻阶段定因）
+        tree = module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list').scan(w / 'romfs')
+        bad = [(rel, err) for rel, err in tree.errors.items()] + [(e.rel, e.lstat_error) for e in tree.entries if e.lstat_error is not None]
+        if bad:
+            raise StageError(f'RomFS 索引清单：读不开 {bad[0][0] or tree.top}：{bad[0][1]}')
+        with open(listing, 'w', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
+            f.writelines(f'{e.lstat.st_size}\t{e.rel}\n' for e in tree.entries if stat.S_ISREG(e.lstat.st_mode))
+        text(w / 'romfs_index.log', '')
         over = overlay_sizes(w)
         if over:   # 覆盖层优先：索引只认路径与大小（RomFsIndex --list 用 SizeOnlyFile），覆盖文件换成覆盖层那份的大小
             rows = listing.read_text(encoding='utf-8').splitlines()
@@ -378,27 +560,54 @@ class Stages:
                 raise StageError(f'界面布局覆盖层有底下 RomFS 没有的文件（{extra[:3]}）：覆盖层只许替换')
             listing.write_text(''.join(f'{over.get(r.split(chr(9), 1)[1], r.split(chr(9), 1)[0])}\t{r.split(chr(9), 1)[1]}\n'
                                        for r in rows if '\t' in r), encoding='utf-8', newline='\n')
-        dotnet = os.environ.get('DOTNET') or shutil.which('dotnet')
-        if not dotnet:
-            raise StageError('winenv：缺 .NET 命令；不下载', 75)
         prebuilt = os.environ.get('S2A_PREBUILT_TOOLS')
-        if prebuilt:
-            dll = Path(prebuilt) / 'romfs/romfs_index.dll'
+        if prebuilt:   # 发版件：NativeAOT 单文件，直接执行（玩家机不带 .NET；launchers/windows/bundle_prepare_win.py）
+            exe = Path(prebuilt) / ('romfs/romfs_index.exe' if os.name == 'nt' else 'romfs/romfs_index')
+            if not exe.is_file():
+                raise StageError(f'winenv：缺预编 RomFS 索引 {exe}', 75)
+            cmd = [exe]
         else:
-            # --no-restore avoids implicit NuGet/network downloads; missing
-            # restored inputs are an explicit environment failure.
-            dll = REPO / 'services/romfs_index/bin/Release/net10.0/romfs_index.dll'
-            try:
-                run([dotnet, 'build', REPO / 'services/romfs_index', '-c', 'Release',
-                     '-nologo', '-v', 'q', '--no-restore', '-m:2', '-nr:false',
-                     '-p:UseSharedCompilation=false'], env=deps.env, log=w / 'romfs_index_build.log', timeout=300)
-            except StageError as error:
-                raise StageError('winenv：RomFS 索引构建/已还原依赖未就绪；未运行旧 DLL', 75) from error
-        if not dll.is_file():
-            raise StageError('winenv：缺本次指定的 romfs_index.dll', 75)
-        run([dotnet, dll, w, '--list', listing], env=deps.env, log=w / 'romfs_index_core.log')
+            dotnet = os.environ.get('DOTNET') or shutil.which('dotnet')
+            if not dotnet:
+                raise StageError('winenv：缺 .NET 命令；不下载', 75)
+            dll = self._index_tool(dotnet, deps, w / 'romfs_index_build.log')
+            if not dll.is_file():
+                raise StageError('winenv：缺本次指定的 romfs_index.dll', 75)
+            cmd = [dotnet, dll]
+        run([*cmd, w, '--list', listing], env=deps.env, log=w / 'romfs_index_core.log')
         if not target.is_file() or target.stat().st_size == 0:
             raise StageError('RomFS 索引为空，拒绝提交')
+
+    def _index_tool(self, dotnet, deps, log):
+        """源码现编的 RomFS 索引工具：按构建闭包的源码内容身份编一次，放 <S2A_RUN_ROOT>/s2arm/bin/romfs_index_<身份>/，同身份复用（同 _nxu）。
+        原先每次都在仓库树里 dotnet build：工程引用整个服务层（26 个工程），已编过的树增量检查也要十几秒，Windows 出包机道每单新建工作树、每单全量编半分钟以上（11-16 出包轻阶段定因）。
+        身份 = 闭包里每个工程目录的全部源文件（不含 bin / obj）+ 上级目录的 Directory.* / global.json / NuGet.config：改了任何一处就重编，不会拿旧的顶上"""
+        project = REPO / 'services/romfs_index'
+        dest = self._run_root() / 's2arm/bin' / ('romfs_index_' + build_identity(project / 'romfs_index.csproj'))
+        if (dest / 'romfs_index.dll').is_file() and not is_link(dest):
+            text(log, f'复用 {dest}\n')
+            evict_tool_cache(dest, 'romfs_index_')
+            return dest / 'romfs_index.dll'
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=dest.name + '.tmp.', dir=dest.parent) as temporary:
+            output = Path(temporary) / 'build'
+            # --no-restore avoids implicit NuGet/network downloads; missing
+            # restored inputs are an explicit environment failure.
+            try:
+                run([dotnet, 'build', project, '-c', 'Release', '-o', output,
+                     '-nologo', '-v', 'q', '--no-restore', '-m:2', '-nr:false',
+                     '-p:UseSharedCompilation=false'], env=deps.env, log=log, timeout=300)
+            except StageError as error:
+                raise StageError('winenv：RomFS 索引构建/已还原依赖未就绪；未运行旧 DLL', 75) from error
+            if not (output / 'romfs_index.dll').is_file():
+                raise StageError('winenv：缺本次指定的 romfs_index.dll', 75)
+            try:
+                output.rename(dest)
+            except OSError as error:   # 别的作业同时编好了同一身份：用它的
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES) or is_link(dest) or not (dest / 'romfs_index.dll').is_file():
+                    raise
+        evict_tool_cache(dest, 'romfs_index_')
+        return dest / 'romfs_index.dll'
 
     def _direct_profile(self, tx, deps, plan):
         w = tx.path
@@ -411,7 +620,7 @@ class Stages:
         text(w / 'direct_profile.json', json.dumps(data, ensure_ascii=False, sort_keys=True) + '\n')
         deps.python('pack/direct_profile_stage.py', w, '--selected')
 
-    def _rewrite(self, tx, deps, plan, executable):
+    def _rewrite(self, tx, deps, plan, executable, game):
         w, env = tx.path, dict(deps.env)
         for pattern in REWRITE_OUTPUTS:
             for path in w.glob(pattern):
@@ -430,6 +639,10 @@ class Stages:
             env['S2A_FPS_TSV'] = str(w / 'fps.tsv')
         else:
             env.pop('S2A_FPS_TSV', None)
+        if plan.get('fix'):
+            env['S2A_FIX_TSV'] = str(plan['fix'])
+        else:
+            env.pop('S2A_FIX_TSV', None)
         if plan['patch']:
             env.update(S2A_CODE_PATCH=str(plan['patch']), S2A_CODE_BUILD=plan['bid'])
         else:
@@ -438,14 +651,18 @@ class Stages:
         modules = sorted(p for p in (w / 'exefs').iterdir() if p.is_file() and
                          (p.name in ('main', 'sdk') or len(p.name) == 7 and p.name.startswith('subsdk') and p.name[-1].isdigit()))
         modules += sorted(p for p in (w / 'nroexe').glob('nro*') if p.is_file())
-        jobs = int(env.get('S2A_JOBS') or os.cpu_count() or 0)
+        jobs = int(env.get('S2A_JOBS') or cores())
         if jobs < 1:
             raise StageError('无法确定正数并发度')
 
-        def rewrite_all(allow_gap=False):
+        # 退出码 3 = 有缺口、产物照出：降级继续（缺口点保持原指令，汇总进 degrade.rewrite.tsv），与 pack/stage_rewrite.sh 同口径（#893：原先这里只认 0，
+        #   Windows 上有缺口的款整包失败，Mac 同一款照出）。退出码 3 却没出产物 = 改写空间超过上限，物理上做不了，照旧停
+        def rewrite_all():
             def one(p):
                 _, code = run([executable, p, w, p.name, w / 'widen_sites.tsv'],
-                              env=env, log=w / f'{p.name}.rewrite.log', allowed=(0, 3) if allow_gap else (0,))
+                              env=env, log=w / f'{p.name}.rewrite.log', allowed=(0, 3))
+                if code == 3 and not (w / f'{p.name}.patched.bin').is_file():
+                    raise StageError(f'改写 {p.name}：这款有程序代码需要的改写空间超过了能放下的上限，出不了包（{p.name}.rewrite.log）', 3)
                 return p.name if code == 3 else ''
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 return [name for name in pool.map(one, modules) if name]
@@ -453,20 +670,18 @@ class Stages:
         rewrite_all()
         if plan['community']:
             text(w / 'cpatch_excluded.tsv', '')
-            gaps = []
             for _ in range(6):
                 deps.python('pack/cpatch.py', 'plan', w, plan['selection'].removeprefix('none'), *plan['dirs'], log=w / 'cpatch_plan.log')
                 if not (w / 'cpatch_rows.tsv').is_file() or not (w / 'cpatch_rows.tsv').stat().st_size:
                     break
                 env['S2A_CPATCH_TSV'] = str(w / 'cpatch_rows.tsv')
-                gaps = rewrite_all(True)
+                rewrite_all()
                 _, rc = deps.python('pack/cpatch.py', 'prune', w, log=w / 'cpatch_prune.log', allowed=(0, 10))
                 if rc != 10:
-                    if gaps:
-                        raise StageError('社区补丁以外的改写缺口：' + ','.join(gaps), 3)
-                    break
-            else:
-                raise StageError('社区补丁六轮仍有缺口', 3)
+                    break   # 剩下的是补丁以外的缺口：降级继续（同 stage_rewrite.sh）
+        said, _ = deps.python('pack/rewrite_degrade.py', w, game)
+        if said.strip():
+            print(said.strip(), file=sys.stderr)
         copy_file(w / 'exefs/main.npdm', w / 'main.npdm')
         copy_file(plan['addr'], w / 'addr_need.tsv')
         copy_file(plan['addr_log'], w / 'addr_need.log')
@@ -486,7 +701,8 @@ class Stages:
         if stage not in ENTRY:
             raise ValueError('仅支持 rewrite,romfsidx,direct_profile')
         current = self.roots.cur(game)
-        if not current or not (current / 'exefs').is_dir() or not (current / 'romfs').is_dir():
+        # RomFS 是目录 romfs/ 或镜像 romfs.std 都行（romfs_list.is_dir：目录不在、旁边有 .std 也算）
+        if not current or not (current / 'exefs').is_dir() or not module('graphics/nvn/tools/romfs_list.py', '_orch_romfs_list').is_dir(current / 'romfs'):
             raise StageError('缺现行 exefs/romfs；先 --from-extract 播种')
         self.roots._validate(current, game)
         deps = Dependencies(stage, current)
@@ -528,7 +744,7 @@ class Stages:
             tx = self.roots.begin(game, self.roots.tag(game, tag), env=deps.env)
             try:
                 if stage == 'rewrite':
-                    self._rewrite(tx, deps, plan, executable)
+                    self._rewrite(tx, deps, plan, executable, game)
                 elif stage == 'romfsidx':
                     self._romfsidx(tx, deps)
                 else:
@@ -544,6 +760,8 @@ class Stages:
                     deps.python('pack/direct_profile_stage.py', final, '--selected')
                 return result
             except BaseException:
+                if stage == 'rewrite':
+                    self._keep_failed_logs(tx.path, game)
                 tx.abort()
                 raise
         finally:
@@ -566,13 +784,14 @@ class Stages:
         deps = Dependencies(stage, current)
         try:
             base, plan = self._caps_plan(current, deps)
-            replay = ('s2a_caps.tsv', 's2a_caps.all.tsv', 'caps.log', '.stage_caps', '.stage_caps.deps')
+            replay = ('s2a_caps.tsv', 's2a_caps.all.tsv', 'caps.log', '.stage_caps', '.stage_caps.deps') + \
+                (('widen_verified.tsv',) if plan else ())   # 安卓标记是本阶段产物：重放到新现行时按它换（同 pack/stage_caps.sh）
             key = base
             if read(current / f'.stage_{stage}') == deps.key(base):
                 return self._result(stage, start, current, key, skipped=True)
             tx = self.roots.begin(game, self.roots.tag(game, stage + '-' + digest(key, 8)), env=deps.env)
             try:
-                self._caps(tx.path, deps)
+                self._caps(tx.path, deps, plan)
                 deps.save(tx.path, base)
                 text(tx.path / f'.stage_{stage}', key + '\n')
                 result = self._result(stage, start, tx.path, key)
@@ -587,10 +806,37 @@ class Stages:
             deps.close()
 
     @staticmethod
+    def _caps_target(deps):
+        """清单 / 失效键 / 验证行按平台分（同 pack/stage_caps.sh TGT）：S2A_PACK_PLAT=android → android，其余 apple"""
+        return 'android' if deps.env.get('S2A_PACK_PLAT', 'ios') == 'android' else 'apple'
+
+    @staticmethod
+    def _caps_android_rewrite(current, pid, deps):
+        """安卓（F7 #1574，同 pack/stage_caps.sh）：改写由 android/tools/make_pack.py 出包时跑、模块不进产物根，没有 .stage_rewrite——
+        键改按「宽屏已验证表的安卓行 + 安卓改写键（改写器源码指纹 + 后端键 + ABI / spin / sdkcut）」；返回 (改写键, 安卓验证行或 '')"""
+        bid = (current / 'exefs/main').read_bytes()[0x40:0x50].hex()
+        table = Path(deps.env.get('S2A_WIDEN_DIR') or REPO / 'graphics/widen/tables') / 'verified.tsv'
+        verified = ''
+        if table.is_file():
+            for line in read(table).splitlines():
+                cols = line.split('\t')
+                if not line.startswith('#') and len(cols) > 3 and cols[0].upper() == pid and cols[1].lower() == bid and cols[3].lower() == 'android':
+                    verified = line
+                    break
+        abi = re.search(r"^REWRITE_ABI = '([^']+)'", read(REPO / 'android/tools/make_pack.py'), re.M)
+        if not abi:
+            raise StageError('取不到安卓改写 ABI（android/tools/make_pack.py REWRITE_ABI）')
+        sd, _ = deps.python('pack/rewriter.py', 'source')
+        rk, _ = deps.python('pack/rewriter.py', 'key')
+        rwk = (f"target=android rewriter={sd.strip()}:{rk.strip()} abi={abi[1]} spin={deps.env.get('S2A_REWRITE_SPIN', '0')}"
+               f" sdkcut={deps.env.get('S2A_SDK_ADDR_CUT', '1')}")
+        if verified:
+            rwk += ' verified=' + hashlib.sha256(verified.encode()).hexdigest()[:16]
+        return rwk, verified
+
+    @staticmethod
     def _caps_plan(current, deps):
-        rewrite = read(current / '.stage_rewrite')
-        if not rewrite:
-            raise StageError('能力清单需要已完成的改写阶段')
+        target = Stages._caps_target(deps)
         pid = '-'
         try:
             npdm = (current / 'exefs/main.npdm').read_bytes()
@@ -599,24 +845,43 @@ class Stages:
                 pid = f'{struct.unpack_from("<Q", npdm, aci + 0x10)[0]:016X}'
         except (OSError, ValueError, struct.error):
             pass  # The bash key also uses '-' when metadata cannot identify a PID.
-        signals, _ = deps.python('tools/caps_policy.py', 'signal-files', '--target', 'apple')
+        verified = None
+        if target == 'android':
+            rewrite, verified = Stages._caps_android_rewrite(current, pid, deps)
+        else:
+            rewrite = read(current / '.stage_rewrite')
+            if not rewrite:
+                raise StageError('能力清单需要已完成的改写阶段')
+        signals, _ = deps.python('tools/caps_policy.py', 'signal-files', '--target', target)
         signals = signals.strip()
         if not signals:
             raise StageError('取不到能力实现文件清单')
         deps.env['S2A_DEPS_KEYED'] = os.pathsep.join(['docs/名单_验证账.tsv', *signals.split(':')])
-        signal_hash, _ = deps.python('tools/caps_policy.py', 'signal-hash', '--target', 'apple')
+        signal_hash, _ = deps.python('tools/caps_policy.py', 'signal-hash', '--target', target)
         # Like grep -i '^<PID>\t': keep exact matching row bytes and order.
         rows = ''.join(line + '\n' for line in read(REPO / 'docs/名单_验证账.tsv').splitlines()
                        if line.split('\t', 1)[0].upper() == pid.upper())
         deps.record('pack/gen_caps.sh')
-        return digest(rows + 'rewrite=' + rewrite + '\n' + signal_hash), None
+        return digest(rows + 'rewrite=' + rewrite + '\n' + signal_hash), verified   # 第二项：安卓 = 验证行（可为 ''），苹果 = None
 
     @staticmethod
-    def _caps(output, deps):
+    def _caps(output, deps, verified=None):
+        target = 'apple' if verified is None else 'android'
+        if target == 'android':   # 克隆根可能带别的平台或已撤销的旧标记：先清，再按当前安卓验证账重建（同 pack/stage_caps.sh）
+            (output / 'widen_verified.tsv').unlink(missing_ok=True)
+            if verified:
+                text(output / 'widen_verified.tsv', verified + '\n')
         lines, _ = deps.python('tools/caps_policy.py', 'decide',
-                               deps.env.get('S2A_CAPS_REPO') or REPO, output, '--both', '--target', 'apple',
+                               deps.env.get('S2A_CAPS_REPO') or REPO, output, '--both', '--target', target,
                                log=output / 'caps.log')
         Stages._light_log(output / 'caps.log')
+        for filename, content in Stages.caps_tables(lines, target):
+            text(output / filename, content)
+
+    @staticmethod
+    def caps_tables(lines, target):
+        """tools/caps_policy.py decide --both 的两行 → [(s2a_caps.tsv, 内容), (s2a_caps.all.tsv, 内容)]。能力阶段与安卓出包后重判
+        （android/tools/make_pack.py：改写出了社区补丁表再按同一张表判）共用这一份格式"""
         rows = [line.split('\t') for line in lines.splitlines()]
         if len(rows) != 2 or any(len(row) != 5 or row[0] not in ('0', '1')
                                  or row[2] not in ('0', '1') or row[4] not in ('0', '1') for row in rows):
@@ -624,16 +889,18 @@ class Stages:
         dual, direct = '1', '直连可用'   # 只有直连（11-07 拆通用模式）
         heads = ('发布包：60 帧默认开、强信号才关；满屏默认关、真机验过或有补丁才开（tools/caps_policy.py）',
                  '--all-caps 出包：有来源即开、不看强信号')
+        out = []
         for filename, head, row in zip(('s2a_caps.tsv', 's2a_caps.all.tsv'), heads, rows):
             fps, fps_reason, widen, widen_reason, display = row
-            content = ('plat\tapple\n'   # F7 #1574：清单首行标平台，安卓打包只收 plat android 头
+            content = (f'plat\t{target}\n'   # F7 #1574：清单首行标平台，安卓打包只收 plat android 头
                        f'# 包内能力清单（{head}）\n'
                        '# 格式：<能力>\\t<值>\\t# <原因>（1 = 开，0 = 显式关）；优先级：启动环境 > Settings.bundle（用户改过的设置）> 本文件\n'
                        f'widen\t{widen}\t# {widen_reason}\nfps60\t{fps}\t# {fps_reason}\n'
                        f'direct\t{dual}\t# {direct}\ngyro\t1\t# 宿主通用能力\nhaptics\t1\t# 宿主通用能力\n')
             if display == '1':
                 content += 'fps60_display\t1\t# 引擎通用：放开出图间隔（全引擎，同局 A/B 判红才关）\n'
-            text(output / filename, content)
+            out.append((filename, content))
+        return out
 
     def _light_current(self, game):
         current = self.roots.cur(game)
@@ -651,6 +918,21 @@ class Stages:
             raw.decode('utf-8')
             if b'\r\n' in raw:
                 path.write_bytes(raw.replace(b'\r\n', b'\n'))
+
+    def _keep_failed_logs(self, work, game):
+        """改写失败：事务回滚会连临时版本目录里的 <模块>.rewrite.log 一起删，先拷进 <产物根>/.failed/<款>_<模块>.rewrite.log
+        （同 pack/stage_rewrite.sh 的做法；作业层 library._keep_stage_logs 收进 <任务>-stages/，诊断包按任务带上）。
+        本款上一次失败留下的同类日志先清掉，留下的只有这一次的；拷不成不改变失败本身"""
+        try:
+            kept = self.roots.path / '.failed'
+            for old in kept.glob(f'{game}_*.rewrite.log'):
+                old.unlink()
+            for log in sorted(Path(work).glob('*.rewrite.log')):
+                if log.is_file() and not is_link(log):
+                    kept.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(log, kept / f'{game}_{log.name}')
+        except OSError:
+            pass
 
     def _light_commit(self, tx, stage, start, key, replay=()):
         result = self._result(stage, start, tx.path, key)
@@ -713,13 +995,28 @@ class Stages:
     def _uilayout(self, game):
         start = time.perf_counter()
         current = self._light_current(game)
-        if not (current / 'romfs').is_dir():
+        if not (current / 'romfs').is_dir() and not (current / 'romfs.std').is_file():   # RomFS 是目录或镜像 romfs.std 都行：本阶段不写 RomFS
             return self._result('uilayout', start, current, None, skipped=True)
-        source = next((line[4:] for line in read(current / 'seed.txt').splitlines() if line.startswith('src=')), '')
-        original = Path(source) / 'romfs'
-        if not source or not original.is_dir():
-            raise StageError('布局找不到seed.txt记的原版romfs')
-        plain_entries(original)
+        # 原版：seed.txt 记的解包目录 romfs——它在、而且是这一款的（unpack.tsv 程序号对得上）才用（旧格式版本就地改过 RomFS 时靠它还原，见下面 restore）；
+        #   否则用现行产物根的 romfs：本阶段只写覆盖层，Windows 别的阶段也不改 romfs，它一直联到播种时那份不可变的身份。
+        #   解包目录不可靠：从原件解时 romfs 被挪进共享存储、原处链接在播种那一版修剪后悬空；玩家实报还指到过别的款的解包目录，
+        #   原先照用，拿别的款的布局文件生成覆盖叠到这一款上（v0.3.0 Windows）
+        seed = read(current / 'seed.txt').splitlines()
+        source = next((line[4:] for line in seed if line.startswith('src=')), '')
+        # 播种把 RomFS 整目录挪进了产物根（refresh.py move_romfs，seed.txt romfs_moved=1）：产物根这份就是原版，解包目录原处没有 RomFS
+        original = current / 'romfs' if 'romfs_moved=1' in seed else Path(source) / 'romfs' if source else None
+        theirs, ours = _title_id(Path(source)) if source else '', _title_id(current)
+        lister = _own_romfs_list()   # RomFS 在不在、有没有 Layout / UI / Pack：目录或镜像 romfs.std 都认（romfs_list.is_dir）
+        if original is None or not lister.is_dir(original) or (theirs and ours and theirs != ours):
+            print(f'【黄】布局原版改用现行产物根的 RomFS（seed.txt 记的解包目录{"是另一款 " + theirs + " 的" if theirs and ours and theirs != ours else "不在或已失效"}）', file=sys.stderr)
+            original = current / 'romfs'
+        # 散文件目录要核没有链接 / 特殊文件；镜像 romfs.std 里只有文件和目录，没有可核的。
+        # 只校验生成器真正读的三处（graphics/widen/scan/ui_lyt.py 缺省子目录 Layout,UI,Pack；王国之泪的字典包 Pack/ZsDic 也在其内）：
+        #   原先对整份原版 RomFS 逐文件 lstat / stat，结果不用，大款每单十几到几十秒（11-16 极速出包定因）；整份 RomFS 播种时已校验过（refresh.py）
+        if original.is_dir():
+            for name in ('Layout', 'UI', 'Pack'):
+                if (original / name).is_dir():
+                    plain_entries(original / name)
         generator = REPO / 'graphics/widen/scan/ui_lyt.py'
         # Current repository import closure, including both on-demand C codecs.
         # Decoder fixes must invalidate overlays as well as the stage stamp.
@@ -732,7 +1029,7 @@ class Stages:
         overlay = Path(os.environ.get('S2A_WIDEN_DIR', self._run_root() / 's2arm/widen')) / (game + '_' + bid) / f'ui_w{width}_{tv}_{layout_source_identity(original)}'
         if is_link(overlay) or is_link(overlay.parent):
             raise StageError('布局覆盖缓存不能是链接')
-        if not overlay.is_dir() and any((original / p).is_dir() for p in ('Layout', 'UI', 'Pack')):
+        if not overlay.is_dir() and any(lister.is_dir(original / p) for p in ('Layout', 'UI', 'Pack')):
             overlay.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=overlay.name + '.tmp.', dir=overlay.parent) as temporary:
                 work = Path(temporary)
@@ -773,23 +1070,28 @@ class Stages:
             return self._result('uilayout', start, current, key, skipped=True)
         # 覆盖层（11-06 出包速度线，维护者批）：现行 RomFS 不动（仍联到存储里那份不可变的身份），改动的布局文件只写进
         #   <版本>/ui_overlay/romfs/<路径>，读方（RomFS 索引、资源包 pack/pkg_srcs.py）按「覆盖层优先」叠上去。
-        #   原先为改几十个文件独占克隆整份 RomFS、提交时整份封存、修剪时再整份解封删除（王国之泪 30.5 万个文件，Windows 出包机 uilayout 1283 秒）。
+        #   原先为改几十个文件独占克隆整份 RomFS、提交时整份封存、修剪时再整份解封删除（0100F2C0115B6000 30.5 万个文件，Windows 出包机 uilayout 1283 秒）。
         tx = self.roots.begin(game, self.roots.tag(game, 'ui-w' + str(width) + '-' + key[:8]))
         try:
             base = tx.path / 'romfs'
             previous = [self._layout_name(p) for p in read(tx.path / 'ui_overlay.tsv').splitlines() if p]
-            missing = {p for p in set(files + previous) if not (original / p).is_file() or not (base / p).is_file()}
+            (in_original, read_original), (in_base, read_base) = romfs_file(original), romfs_file(base)
+            missing = {p for p in set(files + previous) if not in_original(p) or not in_base(p)}
             if missing:
                 print(f'【黄】布局原版/现行没有{len(missing)}项，只许替换、跳过', file=sys.stderr)
             files = [p for p in files if p not in missing]
             # 上一版覆盖过、这一版不覆盖的：底下 RomFS 若不是原版（旧格式版本就地改过 RomFS）就把原版放进覆盖层；清单记覆盖层里的全部文件，下一版照样核
-            restore = [p for p in sorted(set(previous) - set(files) - missing) if (base / p).read_bytes() != (original / p).read_bytes()]
+            restore = [p for p in sorted(set(previous) - set(files) - missing) if read_base(p) != read_original(p)]
             layer = tx.path / 'ui_overlay'
             remove_owned(layer)
-            for name, source in [(p, overlay / 'romfs' / p) for p in files] + [(p, original / p) for p in restore]:
+            for name in files + restore:
                 target = layer / 'romfs' / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                copy_file(source, target)
+                source = overlay / 'romfs' / name if name in files else original / name
+                if source.is_file():
+                    copy_file(source, target)
+                else:   # 原版是镜像 romfs.std（romfs_file）：没有散文件可克隆，按字节写
+                    target.write_bytes(read_original(name))
             text(tx.path / 'ui_overlay.tsv', ''.join(p + '\n' for p in sorted(set(files) | set(restore), key=lambda p: p.encode('utf-8'))))
             text(tx.path / '.stage_uilayout', key + '\n')
             (tx.path / '.stage_romfsidx').unlink(missing_ok=True)
@@ -807,22 +1109,20 @@ class Stages:
             selected = Path(os.environ['S2A_FONTS'])
         else:
             selected = next((Path(p) for p in os.environ.get('S2A_APP_FONTS_DIRS', '').split(os.pathsep)
-                             if p and list(Path(p).glob('*.bfttf'))), None)
+                             if p and bfttf(p)), None)
         if selected is not None:
-            if is_link(selected) or not selected.is_dir() or not list(selected.glob('*.bfttf')):
+            if is_link(selected) or not selected.is_dir() or not bfttf(selected):
                 raise StageError('共享字体目录缺失/非法；配置S2A_FONTS', 75)
-            plain_entries(selected)
-            return selected
+            return selected   # v0.2.3 清理：玩家选的字体目录只认 *.bfttf，里面别的条目（软链、.DS_Store）不管、不拒
         run_root = Path(os.environ.get('S2A_RUN_ROOT', Path.home() / '.s2arm/run'))
         dest = Path(os.environ.get('S2A_OPENFONTS_DIR', run_root / 's2arm/openfonts'))
         generator = REPO / 'pack/fonts/make_open_fonts.py'
         stamp = hashlib.sha256(generator.read_bytes()).hexdigest()
         def ready():
             return (dest.is_dir() and not is_link(dest)
-                    and read(dest / '.generator.sha256') == stamp and len(list(dest.glob('*.bfttf'))) == 7)
+                    and read(dest / '.generator.sha256') == stamp and len(bfttf(dest)) == 7)
         if ready():
-            plain_entries(dest)
-            return dest
+            return dest   # 自家生成的缓存：ready() 已核生成器指纹与 7 份字体，不再递归扫链接（v0.2.3 清理）
         if is_link(dest) or is_link(dest.parent):
             raise StageError('开源字体缓存路径不能是链接')
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -844,7 +1144,7 @@ class Stages:
                         or ('版本' in message and 'requirements.txt' in message)):
                     raise StageError('开源字体固定依赖/离线数据未就绪；不下载，或配置S2A_FONTS', 75) from error
                 raise
-            if len(list(temp.glob('*.bfttf'))) != 7:
+            if len(bfttf(temp)) != 7:
                 raise StageError('开源字体生成器没有产出7份字体')
             text(temp / '.generator.sha256', stamp + '\n')
             # The shared file lock protects replacement of this exact cache;
@@ -925,7 +1225,7 @@ class Stages:
                 synth.append(fields[1])
         def font_rows(folder, algorithm):
             return [(p.name, hashlib.new(algorithm, p.read_bytes()).hexdigest())
-                    for p in sorted(folder.glob('*.bfttf'), key=lambda p: os.fsencode(p.name))]
+                    for p in sorted(bfttf(folder), key=lambda p: os.fsencode(p.name))]
         already = (font_rows(fonts, 'sha1') == font_rows(current / 'systemdata/fonts', 'sha1')
                    and zone is not None and zone.name == '010000000000080E' and not stale
                    and not copies and not synth and (read(current / '.stage_sysdata') == key
@@ -940,7 +1240,7 @@ class Stages:
             target.mkdir(exist_ok=True)
             remove_owned(target / 'fonts')
             (target / 'fonts').mkdir()
-            for source in fonts.glob('*.bfttf'):
+            for source in bfttf(fonts):
                 copy_file(source, target / 'fonts' / source.name)
             zone = self._timezone(tx.path)
             if stale and zone:
@@ -996,13 +1296,14 @@ class Stages:
                 raise StageError('S2A_NX_UNPACK未就绪', 75)
             return tool
         source = REPO / 'pack/nx_unpack'
-        inputs = [*sorted(source.glob('*.cs')), *sorted(source.glob('*.csproj'))]
+        inputs = [p for p in [*sorted(source.glob('*.cs')), *sorted(source.glob('*.csproj'))] if not p.name.startswith('._')]
         if not inputs:
             raise StageError('缺nx_unpack源码')
+        inputs.append(REPO / 'Directory.Build.props')   # 仓根共用编译属性（同 oneclick_win.nx_unpack_id：身份规则两处一致，预编件 .src_digest 才对得上）
         identity = hashlib.sha256(b''.join(p.read_bytes() for p in inputs)).hexdigest()[:12]
         dest = self._run_root() / 's2arm/bin' / ('nx_unpack_' + identity)
         name = 'nx_unpack.exe' if os.name == 'nt' else 'nx_unpack'
-        pre = os.environ.get('S2A_PREBUILT_TOOLS')   # 启动器随发版预编（同 oneclick_win.nx_unpack，身份相同才用）：玩家机只带 .NET 运行时、现编不了
+        pre = os.environ.get('S2A_PREBUILT_TOOLS')   # 启动器随发版预编（同 oneclick_win.nx_unpack，身份相同才用；NativeAOT 单文件）：玩家机没有 .NET、现编不了
         if pre:
             tool = Path(pre, 'nx_unpack', name)
             try:
@@ -1011,6 +1312,7 @@ class Stages:
             except OSError:
                 pass
         if (dest / name).is_file() and not is_link(dest):
+            evict_tool_cache(dest, 'nx_unpack_')
             return dest / name
         dotnet = os.environ.get('DOTNET') or shutil.which('dotnet')
         if not dotnet or not (source / 'obj/project.assets.json').is_file():
@@ -1028,11 +1330,16 @@ class Stages:
             except OSError as error:
                 if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or is_link(dest) or not (dest / name).is_file():
                     raise
+        evict_tool_cache(dest, 'nx_unpack_')
         return dest / name
 
     @staticmethod
     def _source_files():
-        directory = Path(os.environ.get('S2A_GAME_SRC', Path.home() / 'Downloads'))
+        # 只认调用方给的原件目录（Mac 出包与一键出包都设 S2A_GAME_SRC）。v0.2.3 清理：去掉没设时退回扫 ~/Downloads 的兜底——
+        #   10-26 扫 Downloads 弹出访问授权框（build.py 注释），玩家流程用不上它
+        if not os.environ.get('S2A_GAME_SRC'):
+            return []
+        directory = Path(os.environ['S2A_GAME_SRC'])
         if not directory.is_dir():
             return []
         found = []
@@ -1043,19 +1350,26 @@ class Stages:
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in ('$RECYCLE.BIN', 'System Volume Information')) if depth < 3 else []
             for name in names:
                 p = Path(parent) / name
-                if p.suffix.lower() in ('.xci', '.nsp', '.nsz', '.xcz') and p.is_file():
+                if p.suffix.lower() in ('.xci', '.nsp', '.nsz', '.xcz') and not name.startswith('._') and p.is_file():   # ._ = exFAT 上的访达附属文件
                     if '\n' in str(p) or '\t' in str(p):
                         raise StageError('原件路径不能含TAB/换行', 3)
                     found.append(p.absolute())
         return sorted(found, key=lambda p: os.fsencode(str(p)))
 
     @staticmethod
-    def _source_identity(paths):
-        rows = []
-        for p in paths:
-            st = p.stat()
-            rows.append(f'{st.st_size} {st.st_mtime_ns} {st.st_ctime_ns} {st.st_ino}')
-        return '\n'.join(rows)
+    def _source_content(path, block=64 * 1024):
+        """原件的内容身份：大小 + 首尾各 64 KiB 的 SHA-256（≤128 KiB 读全文）；同 pack/resource_input_key.py 的首尾抽样口径。
+        不含路径 / 修改时间 / ctime / inode：同一份原件换盘、换路径、换机器键不变；NSP / XCI 头部列着各内容的哈希，换了内容头部就变"""
+        size = path.stat().st_size
+        h = hashlib.sha256()
+        with path.open('rb') as stream:
+            if size <= 2 * block:
+                h.update(stream.read())
+            else:
+                h.update(stream.read(block))
+                stream.seek(size - block)
+                h.update(stream.read(block))
+        return f'{size} {h.hexdigest()}'
 
     def _source_rows(self, tool, work, env):
         cache = Path(env.get('S2A_SRC_IDS', Path(env.get('S2A_ICONS', self._run_root() / 's2arm/icons')) / '.ids.tsv'))
@@ -1064,7 +1378,7 @@ class Stages:
         keys = env.get('S2A_KEYS', str(Path.home() / '.switch/prod.keys'))
         for number, path in enumerate(self._source_files()):
             st = path.stat()
-            identity = [str(path), str(st.st_size), str(int(st.st_mtime))]
+            identity = [str(path), str(st.st_size), f'{st.st_mtime_ns // 10**9}.{st.st_mtime_ns % 10**9:09d}']   # 纳秒，同 pack/srcs.sh（审计 P1-54）
             # Same contract as pack/srcs.sh src_ids: one container may hold several
             # base programs (a game plus a bundled art-book app); each program id
             # gets its own row, and a cached multi-base file has several rows.
@@ -1122,9 +1436,8 @@ class Stages:
 
     @staticmethod
     def _aoc_base(current, rows, tool):
-        paths = [Path(row[0]) for row in rows]
-        raw = '\n'.join('\t'.join(row) for row in rows) + '\n'
-        raw += Stages._source_identity(paths) + '\n'
+        # 原件按内容进键（程序号 + 内容身份，按内容排序），不带路径：两台出包机原件放在不同目录，同一份原件命中同一份追加内容缓存
+        raw = ''.join(f'{pid}\t{ident}\n' for pid, ident in sorted((row[3], Stages._source_content(Path(row[0]))) for row in rows))
         dll = Path(str(tool) + '.dll') if tool.suffix.lower() != '.exe' else tool.with_suffix('.dll')
         for binary in (dll, tool):
             if binary.is_file():
@@ -1157,13 +1470,16 @@ class Stages:
             for row in rows:
                 if row[3] != '-':
                     context.append(row[0]); continue
-                inspected, code = run([tool, keys, '--inspect', row[0]], env=env, allowed=(0, 1, 3))
+                inspect_log = output / 'inspect.log'   # 读不出时把 nx_unpack 的输出末几行带进缺件说明（缺密钥 / 密钥代数不够 / 文件损坏，#2790 原先一字不留）
+                inspected, code = run([tool, keys, '--inspect', row[0]], env=env, log=inspect_log, allowed=(0, 1, 3))
                 try:
                     kinds = {p['type'] for p in json.loads(inspected)['packages']} if code == 0 else None
                 except (ValueError, KeyError, TypeError):
                     kinds = None
+                why = [ln.strip() for ln in (inspect_log.read_bytes() if inspect_log.is_file() else b'').decode('utf-8', errors='replace').splitlines() if ln.strip()][-3:]   # 不按 UTF-8 严格读：Windows 工具输出可能是 GBK
+                inspect_log.unlink(missing_ok=True)
                 if kinds is None:
-                    missing.append((Path(row[0]).name, '读不出内容清单（nx_unpack --inspect）'))
+                    missing.append((Path(row[0]).name, '读不出内容清单（nx_unpack --inspect' + ('：' + ' / '.join(why)[-300:] if why else '') + '）'))
                 elif kinds == {'dlc'}:
                     dlc.append(row[0])
                 else:
@@ -1269,9 +1585,9 @@ class Stages:
                     copy_file(source / 'aoc.log', tx.path / 'aoc.log')
                     if keep:
                         return self._light_commit(tx, 'aoc', start, None, ('aoc.log',))
-                    remove_owned(tx.path / 'aoc')
+                    remove_owned(tx.path / 'aoc'); tx.replaced('aoc')   # 整目录替换（roots.Transaction.replaced：提交时不按原地改核这棵）
                     if (source / 'aoc').is_dir():
-                        self.roots._copy_tree(source / 'aoc', tx.path / 'aoc')
+                        self.roots._copy_tree(source / 'aoc', tx.path / 'aoc', hardlink=True)   # 缓存同样不原地改（roots.SHARED_TREES）
                     (tx.path / 'aoc.tsv').unlink(missing_ok=True)
                     copy_file(source / 'aoc.tsv', tx.path / 'aoc.tsv')
                     deps.save(tx.path, base)

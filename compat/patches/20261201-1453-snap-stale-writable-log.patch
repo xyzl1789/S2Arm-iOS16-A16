@@ -1,0 +1,38 @@
+diff --git a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+index 74130e5c3068e39bf83502f8cd7cffa895406b08..034cb44029abd261623968fb070a5f4a9ca50a1d 100644
+--- a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
++++ b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+@@ -197,6 +197,8 @@ namespace Ryujinx.HLE.FileSystem
+         //   号没被别的对象再用过时日志里没有任何东西能认出它。恢复后认得出：真机上开着写模式文件时提交必被拒，游戏自己的流程是写完、关、再提交——
+         //   来提交（或回滚）了还没碰过它，就是多出来的 → 不算开着。之后游戏真再用它，回错误，不许写进换出的旧树悄悄丢掉
+         private readonly HashSet<WritableFile> _replayOpened = new();
++        private static int _staleTotal;
++        internal static string LastStaleLine;   // 单测读
+         private void DropStaleReplayOpens()
+         {
+             if (Volatile.Read(ref _openWritable) == 0) return;
+@@ -210,7 +212,10 @@ namespace Ryujinx.HLE.FileSystem
+                     (dropped ??= new List<string>()).Add(f.OpenKey);
+                 }
+             }
+-            if (dropped != null) Logger.Warning?.Print(LogClass.ServiceFs, $"【黄】即时存档恢复：{dropped.Count} 个写模式文件是旧快照多带的打开（恢复后游戏没用过它），提交 / 回滚时不算开着：{string.Join("；", dropped)}");
++            if (dropped == null) return;
++            // 一行一次认定，按「多余写文件」数（每份日志 = 一局）：个数、本进程累计、快照是哪份、文件名
++            LastStaleLine = $"【黄】即时存档恢复：多余写文件 +{dropped.Count}（本进程累计 {Interlocked.Add(ref _staleTotal, dropped.Count)}），恢复后游戏没用过、提交 / 回滚时不算开着｜{S2AHooks.SnapFrom}｜{string.Join("；", dropped)}";
++            Logger.Warning?.Print(LogClass.ServiceFs, LastStaleLine);
+         }
+         // 上次提交（或挂载、回滚）以来游戏对每个文件的最后一次写入：偏移 + 头 64 字节，按游戏的实际调用记（WritableFile）。提交前把这些文件刷到盘再克隆，
+         //   克隆后逐个核对新版本里这段字节就是游戏写的；对不上就不提交（已提交版本不动、报红）。一款游戏（iPhone）写成功的 2 字节存档被提交成了 2 个零字节，
+diff --git a/src/Ryujinx.HLE/S2AHooks.cs b/src/Ryujinx.HLE/S2AHooks.cs
+index 83ba50c583cb8cd4679978d7abd66fb4b080d6c6..99b989b037075ce5a81130871be2558aa3988bfb 100644
+--- a/src/Ryujinx.HLE/S2AHooks.cs
++++ b/src/Ryujinx.HLE/S2AHooks.cs
+@@ -79,6 +79,8 @@ namespace Ryujinx.HLE
+         //   such path now (the file was deleted later, before the snapshot) gets an empty placeholder so the object numbering stays the
+         //   same; each placeholder registers its removal here and the replayer runs them once the log is done.
+         public static bool SnapReplaying;
++        // S2Arm instant snapshot: which snapshot this run was restored from, for log lines (services SnapLog.Replay sets it)
++        public static string SnapFrom = "";
+         public static readonly System.Collections.Generic.List<System.Func<bool>> SnapReplayUndo = new();
+         // S2Arm instant snapshot: domain object ids a replayed request must hand out (the ids it got when it was logged). Requests of
+         //   several threads on one domain finish in a different order than they were logged, so allocating lowest-free on replay can

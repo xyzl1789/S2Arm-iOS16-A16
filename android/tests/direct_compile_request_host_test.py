@@ -34,7 +34,7 @@ DIRECT = NATIVE / 'direct'
 TEST = ANDROID / 'tests/direct_compile_request_test.c'
 REQUEST_SOURCE = DIRECT / 'compile_request.c'
 # 被测源之外的固定链接单元（变异副本会替换 compile_request.c 本身）。
-LIBS = [DIRECT / name for name in ('compiler_bind.c', 'sha256.c', 's2a_direct_abi.c')]
+LIBS = [DIRECT / name for name in ('compiler_bind.c', 's2a_direct_abi.c')] + [ROOT / 'runtime/src/s2a_sha256.c']
 CC = os.environ.get('CC', 'cc')
 # 宿主 glibc 在 -std=c11 下默认藏起 POSIX 声明；回退负控会用到 setenv，统一打开 POSIX 面，
 # 让回退“编得过但跑红”，而不是只剩一个隐式声明编译错误。

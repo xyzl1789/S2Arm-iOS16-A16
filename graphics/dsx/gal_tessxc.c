@@ -278,9 +278,20 @@ char *gal_tessxc_post(spvc_compiler c, spvc_resources res, const char *src, int 
 //   + 本文件的曲面选项与改写（tess_modes / tess_options / tess_post：规范布局、曲面前顶点计算核、TES 转普通顶点函数）出 MSL。
 //   vt = 1：顶点着色器按「曲面细分前的顶点」翻成计算核；否则按执行模型：TCS → 计算核、TES → 普通顶点函数。base：曲面接口缓冲起始槽号（GAL_TESS_AT；渲染器用 GAL_TESS_SLOT_IN）。
 //   *flags = 记录位（域 / 分区 / 绕序 / 点模式 / 每片属性 / 顶点自取，同离线索引），*ocp = TCS 的输出控制点数（其余阶段 0）。返回 0 成功、*out 为 malloc 的文本（nxgal_dmsh_xc_free）；非 0 失败、err 写原因
-NXGAL_API int32_t nxgal_dmsh_xc_tess(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen) {
+static int32_t xc_tess(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen, int msl30) {
     *out = NULL; *flags = 0; *ocp = 0; if (errlen) err[0] = 0;
     if (len < 20 || (len & 3) || *(const uint32_t *)spv != 0x07230203) { snprintf(err, errlen, "不是 SPIR-V（长 %llu）", (unsigned long long)len); return 1; }
+    if (msl30) {
+        const uint32_t *words = spv;
+        for (uint64_t i = 5; i < len / 4;) {
+            uint32_t n = words[i] >> 16;
+            if (!n || n > len / 4 - i) { snprintf(err, errlen, "SPIR-V 指令长度无效"); return 1; }
+            if ((words[i] & 0xffff) == SpvOpImageTexelPointer) {
+                snprintf(err, errlen, "MSL 3.0 不支持原生图像原子操作（OpImageTexelPointer）"); return 1;
+            }
+            i += n;
+        }
+    }
     spvc_context ctx = NULL; char cberr[512] = "", why[256] = ""; int rc = 1; uint32_t fl = 0, oc = 0;
     if (spvc_context_create(&ctx) != SPVC_SUCCESS) { snprintf(err, errlen, "SPIRV-Cross 上下文建不出"); return 1; }
     spvc_context_set_error_callback(ctx, xc_err_cb, cberr);
@@ -295,7 +306,7 @@ NXGAL_API int32_t nxgal_dmsh_xc_tess(const void *spv, uint64_t len, int32_t vt, 
     if (!gal_tessxc_modes(c, stage, vt, &fl, &oc, why)) { snprintf(err, errlen, "%s", why); goto out; }
     spvc_compiler_create_compiler_options(c, &o);
     spvc_compiler_options_set_uint(o, SPVC_COMPILER_OPTION_MSL_PLATFORM, SPVC_MSL_PLATFORM_MACOS);
-    spvc_compiler_options_set_uint(o, SPVC_COMPILER_OPTION_MSL_VERSION, SPVC_MAKE_MSL_VERSION(3, 1, 0));   // 同直连非曲面（nxgal_dmsh_xc）与通用层曲面（gal_prog.m）：图像原子走原生（审计 #1534 P1-43）
+    spvc_compiler_options_set_uint(o, SPVC_COMPILER_OPTION_MSL_VERSION, msl30 ? SPVC_MAKE_MSL_VERSION(3, 0, 0) : SPVC_MAKE_MSL_VERSION(3, 1, 0));
     spvc_compiler_options_set_bool(o, SPVC_COMPILER_OPTION_MSL_ARGUMENT_BUFFERS, SPVC_TRUE);
     spvc_compiler_options_set_bool(o, SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, SPVC_TRUE);
     spvc_compiler_options_set_bool(o, SPVC_COMPILER_OPTION_MSL_PAD_FRAGMENT_OUTPUT_COMPONENTS, SPVC_TRUE);
@@ -311,7 +322,16 @@ out:
     return rc;
 }
 #else
-NXGAL_API int32_t nxgal_dmsh_xc_tess(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen) {
-    (void)spv; (void)len; (void)vt; (void)base; *out = NULL; *flags = 0; *ocp = 0; snprintf(err, errlen, "本构建没有 SPIRV-Cross（NXGAL_NO_XC）"); return 1;
+static int32_t xc_tess(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen, int msl30) {
+    (void)spv; (void)len; (void)vt; (void)base; (void)msl30; *out = NULL; *flags = 0; *ocp = 0; snprintf(err, errlen, "本构建没有 SPIRV-Cross（NXGAL_NO_XC）"); return 1;
 }
 #endif
+
+// 保留 3.1 入口的既有 ABI。不能用进程环境选择版本，同一宿主可同时翻译两个目标。
+NXGAL_API int32_t nxgal_dmsh_xc_tess(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen) {
+    return xc_tess(spv, len, vt, base, out, flags, ocp, err, errlen, 0);
+}
+
+NXGAL_API int32_t nxgal_dmsh_xc_tess_msl30(const void *spv, uint64_t len, int32_t vt, uint32_t base, char **out, uint32_t *flags, uint32_t *ocp, char *err, uint64_t errlen) {
+    return xc_tess(spv, len, vt, base, out, flags, ocp, err, errlen, 1);
+}

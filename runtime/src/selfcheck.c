@@ -3,7 +3,7 @@
 // 10-23 E01（PR #81，iPad mini 6，4 GB 物理内存）：权限签了，可用内存仍只有 2865 MB、窗口申请 ENOMEM，旧提示一律说「缺权限」，与事实不符。
 //   4500 MB 门槛原本只是「有没有签权限」的分界（6144 与 3376 之间），不是游戏的需求；所以现在先照实读权限、物理内存、地址上限，
 //   提示按读到的事实给：真没签才叫重签；签了仍不够就说本机型的系统上限不够。读数一行「自检：…」进 host.log 供健康表读。
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 #include "../../android/native/runtime/platform/selfcheck_android.inc"
 #else
 #include "native.h"
@@ -65,15 +65,26 @@ void s2a_selfcheck_explain(char *out, size_t cap, int win_ok, int mem_ok, int en
 void s2a_selfcheck_screen(int win_ok, int mem_ok, int ent, uint64_t need_mb, int as_type, const char **title, const char **body) {
     if (win_ok && mem_ok) { *title = "自检通过"; *body = ""; return; }
     if (as_unsupported(win_ok, need_mb, as_type)) { *title = S2A_SELFCHECK_AS_TITLE; *body = S2A_SELFCHECK_AS32_BODY; return; }
-    if (ent == 0) { *title = S2A_SELFCHECK_ENT_TITLE; *body = S2A_SELFCHECK_ENT_BODY; return; }
+    if (ent == 0) { *title = S2A_SELFCHECK_ENT_TITLE; *body = win_ok ? S2A_SELFCHECK_MEM_BODY : S2A_SELFCHECK_ENT_BODY; return; }   // 窗口占到 = 只差内存上限：可以「仍要启动」
     if (!win_ok && !need_mb) { *title = S2A_SELFCHECK_PKG_TITLE; *body = S2A_SELFCHECK_PKG_BODY; return; }
     *title = S2A_SELFCHECK_DEVICE_TITLE; *body = S2A_SELFCHECK_DEVICE_BODY;
 }
+// 独立 App（一 App 一游戏：包里只有一款且程序在包里，launchctx.c s2a_launch_ctx_single_game）没有「续签 S2Arm」那一格：缺权限的两句换成独立 App 的说法，其余原样
+const char *s2a_selfcheck_app_body(const char *b) {
+    return !strcmp(b, S2A_SELFCHECK_ENT_BODY) ? S2A_SELFCHECK_ENT_BODY_APP : !strcmp(b, S2A_SELFCHECK_MEM_BODY) ? S2A_SELFCHECK_MEM_BODY_APP : b;
+}
+// 内存门槛只拦没签权限的（#29：4500 MB 是「有没有签权限」的分界，不是游戏的需求；6 GB 机型签了权限也可能不到，不能因此把所有游戏挡住）
+int s2a_selfcheck_mem_blocks(int mem_ok, int ent) { return !mem_ok && ent == 0; }
 static const char *g_scr_title = "", *g_scr_body = "";
+// 这次自检不过能不能让玩家「仍要启动」（v0.3.1）：只有地址窗口占到、单是内存上限不够（没签权限）时可以——内存偏少是玩家能理解、能自己选的风险
+//   （大游戏可能被系统结束）；窗口占不到 / 32 位 / 资源不完整是物理上起不来，照旧停
+static int g_can_continue;
+int s2a_selfcheck_can_continue(void) { return g_can_continue; }
 void s2a_selfcheck_page(const char **title, const char **body) { *title = g_scr_title; *body = g_scr_body; }
 
 #ifndef S2A_UNIT_TEST
 #include <sys/sysctl.h>
+#include "s2a_launch_ctx.h"
 #include <unistd.h>
 #include <stdlib.h>
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -92,8 +103,13 @@ static uint64_t phys_mb(void) { uint64_t m = 0; size_t s = sizeof m; return sysc
 int s2a_selfcheck(void) {
     uint64_t wb, ws; s2a_window_get(&wb, &ws); int ok = 1;
     int ent = ent_state(k_key_iml); uint64_t top = s2a_va_top(), pm = phys_mb();
+#if TARGET_OS_TV
+    ent = -1;   // tvOS 没有「提高内存上限」这项权限（Xcode 能力表只列 iOS / visionOS）：不适用，按读不到处理，不拿它解释自检、不提示重签（#1456）
+#endif
     const char *es = ent == 1 ? "已签" : ent == 0 ? "未签" : "读不到";
 #if TARGET_OS_IPHONE
+    // 扩展寻址权限只记进日志（不拦、不改窗口）：地址上限低的设备要分清是权限没签还是机型给不出
+    int eva = ent_state("com.apple.developer.kernel.extended-virtual-addressing"); const char *xs = eva == 1 ? "已签" : eva == 0 ? "未签" : "读不出";
     uint64_t avail = os_proc_available_memory() >> 20;
     // 系统给本 App 的内存上限 = 本进程物理占用（phys_footprint，iOS 判杀同口径）+ os_proc_available_memory（同 hud.c）。11-05 时之笛：带「提高内存上限」权限的测试设备2
     //   上限约 7.5 GB，进游戏场景加载时顶到上限被系统终止；把上限写进自检行，开局就看得到
@@ -101,12 +117,17 @@ int s2a_selfcheck(void) {
     uint64_t need, fit; s2a_window_need(&need, &fit);   // 本款要的跨度（包里 main.npdm 定）、本机 2^39 以下最大能放的一块（vawin.c 起局时量）
     int win_ok = s2a_window_ok(), mem_ok = avail >= MEM_NEED_MB;
     // 「自检：窗口 <状态>（」格式下游在解析（tools/health_table.py、score_cells.py）：占到 / 不够
-    LOG("自检：窗口 %s（%#llx +%llu MB，本款要 %llu MB，本机最多 %llu MB）｜可用内存 %llu MB（需 ≥ %d MB）｜物理内存 %llu MB｜地址上限 %#llx｜『提高内存上限』权限 %s｜系统给本 App 的上限约 %llu MB（占用 %llu + 可用 %llu）",
-        win_ok ? "占到" : "不够", (unsigned long long)wb, (unsigned long long)(ws >> 20), (unsigned long long)(need >> 20), (unsigned long long)(fit >> 20), (unsigned long long)avail, MEM_NEED_MB, (unsigned long long)pm, (unsigned long long)top, es, (unsigned long long)(foot + avail), (unsigned long long)foot, (unsigned long long)avail);
-    if (!win_ok || !mem_ok) {
+    LOG("自检：窗口 %s（%#llx +%llu MB，本款要 %llu MB，本机最多 %llu MB）｜可用内存 %llu MB（需 ≥ %d MB）｜物理内存 %llu MB｜地址上限 %#llx｜『提高内存上限』权限 %s｜扩展寻址权限 %s｜系统给本 App 的上限约 %llu MB（占用 %llu + 可用 %llu）",
+        win_ok ? "占到" : "不够", (unsigned long long)wb, (unsigned long long)(ws >> 20), (unsigned long long)(need >> 20), (unsigned long long)(fit >> 20), (unsigned long long)avail, MEM_NEED_MB, (unsigned long long)pm, (unsigned long long)top, es, xs, (unsigned long long)(foot + avail), (unsigned long long)foot, (unsigned long long)avail);
+    int mem_block = s2a_selfcheck_mem_blocks(mem_ok, ent);
+    if (!mem_ok && !mem_block)
+        LOG("【黄】这台手机内存偏小（系统给本 App 约 %llu MB，可用 %llu MB），大游戏可能被系统结束；已放行起局", (unsigned long long)(foot + avail), (unsigned long long)avail);
+    if (!win_ok || mem_block) {
         int ast = s2a_window_astype();   // main.npdm 的地址空间类型（跨度为 0 时 vawin.c 读的，-1 = 没读到）
-        s2a_selfcheck_explain(g_hint, sizeof g_hint, win_ok, mem_ok, ent, avail, pm, top, fit >> 20, need >> 20, ast);
-        s2a_selfcheck_screen(win_ok, mem_ok, ent, need >> 20, ast, &g_scr_title, &g_scr_body);
+        s2a_selfcheck_explain(g_hint, sizeof g_hint, win_ok, !mem_block, ent, avail, pm, top, fit >> 20, need >> 20, ast);
+        s2a_selfcheck_screen(win_ok, !mem_block, ent, need >> 20, ast, &g_scr_title, &g_scr_body);
+        { char g[17]; if (s2a_launch_ctx_single_game(s2a_launch_ctx_bundle_dir(), g, sizeof g)) g_scr_body = s2a_selfcheck_app_body(g_scr_body); }
+        g_can_continue = win_ok && mem_block;
         LOG("【红】自检不过：%s", g_hint); ok = 0;
     }
 #else

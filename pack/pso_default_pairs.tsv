@@ -1,0 +1,16 @@
+# 常见机型表（pack/jobs/ipa.py default_pairs）：tools/pso_default_pairs.py --pick 27:10 --pick 26:4 由近 30 天玩家诊断计数生成，每对只给正好这个系统大版本的设备用，覆盖 8133/9738 局（84%）
+# 列：GPU 架构	系统大版本	芯片	能用的局占比
+applegpu_g19p	27	A20	18.3%
+applegpu_g18p	27	A19	12.1%
+applegpu_g16p	27	A17 Pro	8.3%
+applegpu_g17p	27	A18	8.1%
+applegpu_g16g	27	M4	5.4%
+applegpu_g14g	27	M2	5.1%
+applegpu_g13g	27	M1	4.4%
+applegpu_g17g	27	M5	4.1%
+applegpu_g15p	27	A16	3.7%
+applegpu_g15g	27	M3	3.2%
+applegpu_g18p	26	A19	5.3%
+applegpu_g16p	26	A17 Pro	2.2%
+applegpu_g15p	26	A16	1.9%
+applegpu_g14g	26	M2	1.6%

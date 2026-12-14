@@ -4,13 +4,14 @@
 # 步骤：① gal_xc：每支 SPIR-V → <键>.metal + gal.idx（与运行时现编同一份翻译代码）；② 并行 xcrun metal -c → .air；③ 按键序分片，每片 xcrun metallib → gal.<片号>.metallib。
 # 产物：<输出目录>/gal.<片号>.metallib、gal.shards（每行「首键 16 位十六进制<TAB>文件名」，按键升序）、gal.idx（运行时 nxgal_prog_lib_open(目录)）；中间 .metal / .air 留在 <输出目录>/msl 供排查。
 # 分片（10-20）：整库一块要几百 MB 连续地址，iPhone 低区空洞被 C# 初始化与线程栈打碎（巫师3 365 MB 开不了）；每片 ≤64 MB（切片目标 GAL_SHARD_MB）。
+import os as _pw_os, sys as _pw_sys; _pw_sys.path.append(_pw_os.path.join(_pw_os.path.dirname(_pw_os.path.abspath(__file__)), '..', '..', '..', 'tools')); from pool_workers import env_jobs  # noqa: E402  核数 / 进程池路数唯一来源（tools/pool_workers.py，#1332）
 import bisect, os, re, subprocess, sys, threading, concurrent.futures as cf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '../../..'))
 src, out, plat = sys.argv[1], sys.argv[2], sys.argv[3]
 sdk = {'ios': 'iphoneos', 'macos': 'macosx'}[plat]
-J = max(1, int(os.environ.get('J', str(os.cpu_count() or 8))))
+J = env_jobs('J')
 xc = os.environ.get('GAL_XC', os.path.join(ROOT, 'build/gal/gal_xc'))
 os.makedirs(out, exist_ok=True)
 if os.environ.get('GAL_XC_DONE') == '1' and os.path.exists(os.path.join(out, 'gal.idx')):   # ① 已由调用方跑过（graphics/tools/shbake 出包时为拼宿主程序二进制先跑了 gal_xc）：不重翻
@@ -39,8 +40,33 @@ TC = dict(l.strip().split('=', 1) for l in open(os.path.join(os.path.dirname(os.
 MINV = {'ios': f"-mios-version-min={TC['IPHONEOS_DEPLOYMENT_TARGET']}", 'macos': f"-mmacosx-version-min={TC['MACOSX_DEPLOYMENT_TARGET']}"}[plat]
 # 与运行时 gal_msl_opts（gal_prog.m）同口径：relaxed 不许编译器假设没有 NaN / Inf（翻译后的 isnan 选择要留住，#807），preserve-invariance 给 [[invariant]] 位置
 MATH = ['-fmetal-math-mode=relaxed', '-fpreserve-invariance']
+cache_target = plat
+if plat == 'ios' and os.environ.get('S2A_IOS_COMPAT_MIN') == '16.3':
+    sys.path.insert(0, os.path.join(ROOT, 'graphics/nvn/ios/tools'))
+    from ios_metal import compat_requested, COMPAT_FLAGS
+    if compat_requested():
+        std, MINV, math_mode = COMPAT_FLAGS
+        MATH = [std, math_mode, '-fpreserve-invariance']
+        cache_target = 'ios16.3-metal3.0'
+        # gal_xc 也可能由上游提前调用。检查实际输入，避免命中旧 AIR 或把图像原子交给 3.0。
+        # SPIRV-Cross 3.1 调用 texture.atomic_*，3.0 模拟会声明额外的 *_atomic 缓冲。
+        atomic = re.compile(rb'\.\s*atomic_\w+\s*\(')
+        emulated = re.compile(rb'\batomic_\w+\s*\*\s*(\w+)_atomic\b')
+        textures = re.compile(rb'\btexture\w*\s*<[^;{}]+?>\s+(\w+)\b')
+        unsupported = []
+        for f in mets:
+            with open(os.path.join(msl_dir, f), 'rb') as source:
+                text = source.read()
+            # 额外的模拟缓冲以对应纹理名命名。普通原子缓冲也可能碰巧以 _atomic 结尾。
+            if atomic.search(text) or (b'_atomic' in text and set(emulated.findall(text)).intersection(textures.findall(text))):
+                unsupported.append(f)
+        if unsupported:
+            why = 'MSL 3.0 不支持原生图像原子操作，宿主未绑定模拟缓冲'
+            with open(os.path.join(out, 'metal_failed.txt'), 'w') as failed:
+                for f in unsupported: failed.write(f'{f}\t{why}\n')
+            sys.exit(f'【红】{why}，共 {len(unsupported)} 支，首例 {unsupported[0]}')
 MATHK = ('\0' + '\0'.join(MATH)).encode()   # 编译旗进 .air 缓存键（11-01 审计 P2-41：只改旗时旧 .air 照样命中）
-cache = os.path.join(os.environ.get('GAL_AIR_CACHE', os.path.join((os.environ.get('S2A_RUN_ROOT') or os.path.expanduser('~/.s2arm/run')), 'gal_air_cache')), plat); os.makedirs(cache, exist_ok=True)
+cache = os.path.join(os.environ.get('GAL_AIR_CACHE', os.path.join((os.environ.get('S2A_RUN_ROOT') or os.path.expanduser('~/.s2arm/run')), 'gal_air_cache')), cache_target); os.makedirs(cache, exist_ok=True)
 hits = [0]
 def hit_cache(ca, dst):
     """缓存命中：克隆进 dst 并刷新条目修改时间（克隆不读数据、本机读文件也不更新访问时间，不刷新的话 gc 只能按写入先后删、常用条目先删）；
@@ -247,4 +273,6 @@ with open(os.path.join(out, 'gal.shards'), 'w') as fh:
 print(f'gal_offline：MSL {len(mets)} 支（缓存命中 {hits[0]}，现编 {len(mets) - hits[0]}），metal 编译失败 {len(bad)}，入库 {len(airs)} → {len(shards)} 片，最大 {max((b for _, b in big), default=0) / 1048576:.1f} MB；'
       f'链接内存预算 {budget / (1 << 30):.1f} GB（每片峰值估 ≤{max(est, default=0) / (1 << 30):.1f} GB），最多同时 {peak_par[0]} 片')
 if any(b > MB for _, b in big): sys.exit(f'【红】分片超上限 {MB >> 20} MB：' + ', '.join(f'第 {i} 片 {b / 1048576:.1f} MB' for i, b in big if b > MB))
-if bad: print(f'【红】metal 编译失败首例：{bad[0][0]}：{bad[0][1].strip()[:300]}')
+# 有支编不过 = 库缺支：走红通道非 0 退出（审计 P2-208：原先只打一行红照退 0，tests/visual/widen_gate.sh 只看退出码会把缺支的库装上）。
+#   metal_failed.txt 照写（shader_pack.sh 的红计数、pso_gen.py 跳过缺的函数都读它）
+if bad: sys.exit(f'【红】metal 编译失败 {len(bad)} 支，首例：{bad[0][0]}：{bad[0][1].strip()[:300]}')

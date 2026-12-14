@@ -27,6 +27,9 @@ static _Atomic int g_wd_enabled;
 static _Thread_local int g_wd_source_svc;
 #ifdef S2A_UNIT_TEST
 static _Thread_local int g_wd_test_source_svc;
+// 单测：flush 打出即出环，另存一份打出过的记录（持 G 追加），夹具按「历史 + 环里未打出的」数
+enum { WD_TEST_HIST = WD_CAP * 4 };
+static wait_diag_record_t g_wd_test_hist[WD_TEST_HIST]; static size_t g_wd_test_hist_n;
 #endif
 static unsigned g_wd_reports;
 static uint64_t g_wd_pause_cond_suppressed;
@@ -206,6 +209,9 @@ static void wait_diag_flush(int finish) {
         size_t count=g_wd_used; if (count>WD_BATCH) count=WD_BATCH;
         for (size_t i=0; i<count; ++i) batch[i]=g_wd[(g_wd_read+i)%WD_CAP];
         g_wd_read=(g_wd_read+count)%WD_CAP; g_wd_used-=count; g_wd_emitted+=count;
+#ifdef S2A_UNIT_TEST
+        for (size_t i=0; i<count && g_wd_test_hist_n<WD_TEST_HIST; ++i) g_wd_test_hist[g_wd_test_hist_n++]=batch[i];
+#endif
         pthread_mutex_unlock(&G);
         if (!count) break;
         for (size_t i=0; i<count; ++i) {

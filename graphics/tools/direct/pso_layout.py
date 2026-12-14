@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """管线键 pso_skey 布局（#1100 W6，11-04 Windows 出包线）：读 pso_layout.json（graphics/tools/direct/pso_layout_gen.m 在 Mac 上导出、提交进仓库），
 给出库的 Python 工具按运行时结构体 nvn_pso_skey.h 解 R 行，Mac / Windows 同一份（原先 pso_skey_size.m / fout_want.m 要现编 Objective-C）。
-  pso_layout.py skey-size        打印 pso_skey 字节数（原 pso_skey_size.m；direct_lib.sh 交 pso_seed.py 核 R 行长度）
+  pso_layout.py skey-size        打印 pso_skey 字节数（原 pso_skey_size.m；direct_lib.py 交 pso_seed.py 核 R 行长度）
 """
 import json
 import os
@@ -42,6 +42,17 @@ def parse(hexs):
     if len(hexs) != 2 * load()['skey_size']: return None
     try: return Skey(bytes.fromhex(hexs))
     except ValueError: return None
+
+
+def fmt_bad(raw):
+    """= nvn_pso_skey.h pso_key_fmt_bad（D-HA7S）：一条 pso_skey（字节）的附件格式 Metal 会不会当场中止。→ None = 能建；否则说明。
+    颜色槽是深度 / 模板格式、深度槽不是深度格式、模板槽不是带模板的格式 → 不合法。表由 pso_layout_gen.m 从同一判据导出；比布局短的字节串缺的字段按 0"""
+    L = load(); dep, sten = set(L['depth_formats']), set(L['stencil_formats'])
+    u = lambda o: int.from_bytes(raw[o:o + 4], 'little')
+    if any(u(L['cfmt'] + 4 * i) in dep | sten for i in range(8)): return 'a colour attachment has a depth / stencil format'
+    if u(L['dfmt']) and u(L['dfmt']) not in dep: return 'the depth attachment has a non-depth format'
+    if u(L['sfmt']) and u(L['sfmt']) not in sten: return 'the stencil attachment has a non-stencil format'
+    return None
 
 
 def int_kind(fmt):   # = nvn_pfkind.h pf_int_kind：1 无符号整数、2 有符号整数、0 其余

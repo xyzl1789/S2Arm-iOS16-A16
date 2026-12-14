@@ -9,19 +9,41 @@ targets:
     sources:
       - ios/lab/Lab.m
       - ios/vpad.m
+      - ios/play_layout.m
+      - ios/play_reflection.m
       - ios/vpad_layout.m
       - ios/vpad_settings.m
+      - ios/vpad_cheats.m
+      - ios/vpad_mods.m   # 资源 Mod 页（设置页组 11）
+      - ios/cheats_parse.m
+      - ios/game_options.m   # 单款补丁 / 金手指选项与崩溃询问（diag.m 调）
       - ios/app_settings.m
       - ios/cpatch_settings.m
       - ios/cpatch_model.m
+      - ios/sgrade_style.m   # S 级优化金色样式（s2a_sgrade_gold / header / image；设置页、齿轮菜单、金手指页都用）
+      - ios/sgrade_line.m   # S 级状态句（设置页满屏 / 帧率行）
+      - ios/warm_line.m   # 齿轮菜单的后台预热行（#502；工作台取不到 s2a_warm_progress，这一行不出）
+      - ios/l10n   # 宿主界面字符串表（<语言>.lproj/S2ArmHost.strings，ios/s2a_l10n.h S2AL，#316）
       - ios/settings.m
       - ios/controller.m
+      - ios/keyboard.m            # iPad 外接键盘（#1869）：GCKeyboard 采键，controller.m 照 Mac 选源
+      - ios/keyboard_settings.m   # 外接键盘改键页（齿轮菜单第一层）
+      - ios/keyboard_store.m      # 键位两层存取（本款 / 所有游戏的默认，#1987）
+      - ios/player_assign.m      # 分配玩家（齿轮菜单第一层，#1606 ④）
+      - ios/mouse.m               # 触控板 / 鼠标（#1869 PR 2）：GCMouse 采键与位移、指针锁定
+      - ios/input_config.m        # 键位：起局点名的 S2A_INPUT_CONFIG（keyboard.m 读）
+      - runtime/src/input_config.c   # schema 1 解析与共用缺省键位
+      - ios/slot_feedback.m
+      - ios/ea_rumble.m
       - ios/phone_motion.m
       - ios/diag.m
       - ios/diagzip.m
       - ios/diagredact.m
+      - ios/diagcollect.m
       - runtime/src/pad.c
       - runtime/src/caps.c
+      - runtime/src/gdefaults.c
+      - runtime/src/motion_pick.c
       - runtime/src/sesdiag.c
       - runtime/src/patch.c
       - runtime/src/launchctx.c
@@ -32,8 +54,10 @@ targets:
       - sdk: GameController.framework
       - sdk: CoreMotion.framework
       - sdk: CoreHaptics.framework
+      - sdk: ExternalAccessory.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: MetricKit.framework
+      - sdk: CoreTelephony.framework
       - sdk: Metal.framework
       - sdk: libz.tbd
     info:
@@ -45,8 +69,8 @@ targets:
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false

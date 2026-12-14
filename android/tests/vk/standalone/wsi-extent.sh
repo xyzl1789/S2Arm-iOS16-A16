@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 S2Arm contributors
+# 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑（run.sh 末段 for 循环），单独跑用 run.sh --<名>
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+mode=${1:-}
+case "$mode" in ''|--negative-size|--negative-zero|--negative-transform|--negative-revoke|--negative-single-flip) ;; *) exit 64 ;; esac
+out="$repo/build/vk-wsi-extent"
+mkdir -p "$out"
+: "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
+[ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }
+inc=(-I "$repo/build/c883-ndk")
+for d in android/tests/vkhost graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn \
+         graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do
+    inc+=(-I "$repo/$d")
+done
+src=("$repo/android/tests/vk/t_wsi_extent.c")
+for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c \
+         android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c \
+         android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c \
+         android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c graphics/nvn/replay/nvn_unimpl.c; do
+    src+=("$repo/$f")
+done
+binary="$out/test"; log="$out/run.log"
+if [ -n "$mode" ]; then
+    python3 - "$repo/android/native/nvn" "$out" "$mode" <<'PY'
+import pathlib, sys
+root, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+source = (root / 'backend_vulkan_wsi.inc').read_text()
+if mode == '--negative-size':
+    before = 'ext.width != s->extent.width || ext.height != s->extent.height;'
+    after = '0;'
+elif mode == '--negative-zero':
+    before = 'if (!ext.width || !ext.height || !caps->maxImageExtent.width || !caps->maxImageExtent.height)'
+    after = 'if (0 && (!ext.width || !ext.height || !caps->maxImageExtent.width || !caps->maxImageExtent.height))'
+elif mode == '--negative-single-flip':
+    before = '(float)(d->flip_y ? r.sy + r.sh : r.sy)'
+    after = '(float)r.sy'
+    step = '(float)(d->flip_y ? -r.sh : r.sh) / r.dh'
+    assert source.count(step) == 1
+    source = source.replace(step, '(float)r.sh / r.dh')
+elif mode == '--negative-revoke':
+    before = 'int unavailable = s->gen ? NVN_GPU_E_OUTDATED : NVN_GPU_E_REVOKED;'
+    after = 'int unavailable = NVN_GPU_E_REVOKED;'
+else:
+    before = 'const uint32_t transform = (uint32_t)s->pretransform;'
+    after = 'const uint32_t transform = s->pretransform == 2u ? 8u : s->pretransform == 8u ? 2u : 1u;'
+assert source.count(before) == 1, 'WSI mutation anchor changed'
+(out / 'wsi_mutant.inc').write_text(source.replace(before, after))
+backend = (root / 'backend_vulkan.c').read_text()
+anchor = '#include "backend_vulkan_wsi.inc"'
+assert backend.count(anchor) == 1
+(out / 'backend_mutant.c').write_text(backend.replace(anchor, '#include "wsi_mutant.inc"'))
+PY
+    src[1]="$out/backend_mutant.c"
+    binary="$out/test-${mode#--}"; log="$out/${mode#--}.log"
+fi
+cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
+    -Wl,--wrap=vkGetPhysicalDeviceSurfaceCapabilitiesKHR -Wl,--wrap=vkCreateSwapchainKHR \
+    -Wl,--wrap=vkQueuePresentKHR -Wl,--wrap=vkGetSwapchainImagesKHR \
+    -Wl,--wrap=vkCmdBlitImage -Wl,--wrap=vkCmdClearColorImage \
+    -Wl,--wrap=vkCmdCopyImage -Wl,--wrap=vkCmdBeginRenderPass -Wl,--wrap=vkGetDeviceProcAddr -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
+export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
+export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+. "$repo/android/tests/vk/profile_env.sh"
+cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
+khronos_validation.validate_sync = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+SETTINGS
+export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
+args=()
+if [ "$mode" = --negative-single-flip ]; then args=(--single-on); fi
+set +e
+timeout 120 "$binary" "${args[@]}" > "$log" 2>&1
+rc=$?
+set -e
+if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-|fixture failure' "$log"; then cat "$log"; exit 1; fi
+if [ "$mode" = --negative-single-flip ]; then
+    [ "$rc" = 1 ] && grep -qx 'wsi-single-pass enabled=1 cases=20 pixel_bad=13824 clear=0 blit=0 copy=0 passes=20 route_ok=1' "$log" ||
+        { cat "$log"; exit 1; }
+    echo 'wsi-extent --negative-single-flip: PASS (4 flipped crop frames rejected, validation clean)'
+    exit 0
+fi
+if [ "$mode" = --negative-transform ]; then
+    [ "$rc" = 1 ] && grep -q 'wsi-extent cases=20 failures=0' "$log" || { cat "$log"; exit 1; }
+    [ "$(grep -c '^wsi-pixels transform=0x1 .*bad=0$' "$log")" = 2 ] &&
+    [ "$(grep -c '^wsi-pixels transform=0x10 .*bad=0$' "$log")" = 2 ] &&
+    [ "$(grep -c '^wsi-pixels transform=0x8 crop=2 .*bad=0$' "$log")" = 2 ] &&
+    [ "$(grep -cE '^wsi-pixels transform=0x[248] .*bad=[1-9][0-9]*$' "$log")" = 7 ] || { cat "$log"; exit 1; }
+    echo 'wsi-extent --negative-transform: PASS (7 wrong rotated frames, 6 controls, validation clean)'
+    exit 0
+fi
+if [ -n "$mode" ]; then
+    expected=2; names=(zero-extent zero-restore)
+    if [ "$mode" = --negative-size ]; then expected=3; names=(undefined-resize clamped-resize fixed-resize); fi
+    if [ "$mode" = --negative-revoke ]; then names=(zero-restore zero-window-restore); fi
+    if [ "$rc" != 1 ] || ! grep -q "wsi-extent cases=20 failures=$expected" "$log" ||
+       ! grep -q 'wsi-pixels cases=13 bad=0' "$log"; then cat "$log"; exit 1; fi
+    for name in "${names[@]}"; do grep -q "wsi-extent case=$name bad=1" "$log" || { cat "$log"; exit 1; }; done
+    echo "wsi-extent $mode: PASS (expected $expected behavior failures; remaining controls pass; validation clean)"
+    exit 0
+fi
+cat "$log"
+[ "$rc" = 0 ] || exit "$rc"
+grep -q 'wsi-extent cases=20 failures=0' "$log"
+grep -q 'wsi-pixels cases=13 bad=0' "$log"
+echo '【绿】WSI extent: 20 cases, 13 readbacks, validation 0 errors'
+for arm in off on auto; do
+    log="$out/single-$arm.log"
+    timeout 120 "$binary" "--single-$arm" >"$log" 2>&1 || { cat "$log"; exit 1; }
+    if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-|fixture failure' "$log"; then cat "$log"; exit 1; fi
+    grep -E '^wsi-single-pass .* cases=20 pixel_bad=0 .* route_ok=1$' "$log"
+done
+log="$out/single-no-color-attachment.log"
+timeout 120 "$binary" --single-no-color-attachment >"$log" 2>&1 || { cat "$log"; exit 1; }
+if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-|fixture failure' "$log"; then cat "$log"; exit 1; fi
+grep -x 'wsi-single-pass enabled=-1 cases=5 pixel_bad=0 clear=5 blit=5 copy=2 passes=0 route_ok=1' "$log"
+for mutant in size zero transform revoke single-flip; do bash "$0" "--negative-$mutant"; done

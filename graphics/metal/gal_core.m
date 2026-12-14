@@ -511,7 +511,8 @@ NXGAL_API void nxgal_va_note(char *o, size_t n) {   // 地址账（诊断）：�
              g_ndead, g_gres.allocatedSize / 1048576.0, g_gdev.currentAllocatedSize / 1048576.0, ca[0] / 1048576.0, ca[1] / 1048576.0, ca[2] / 1048576.0, (unsigned long long)g_seg_n[0], (unsigned long long)g_seg_n[1], (unsigned long long)g_ca_cap_refuse, g_ca_max, cad, (unsigned long long)g_gfence, (unsigned long long)g_idle_commits, bn);
 }
 // ---------- 只给 GPU 用的临时数据：私有存储成块，按提交栅栏回收（同上，CPU 不读不写）----------
-// 共享缓冲映射进进程地址空间；iPhone 上 VAMM 款（窗口 64 GB 全占）宿主只剩低区约 2 GB 地址，Metal 共享缓冲、GC、malloc、线程栈都挤在那里。
+// 共享缓冲映射进进程地址空间。iPhone 上宿主能用的地址 = 低区约 1.8 GB + 窗口下方的宿主段（放不下标准布局的款：3 / 6 GB，
+//   按本款已知跨度收窄窗口时更多；runtime/src/vawin.c s2a_window_host_below），Metal 共享缓冲、GC、malloc、线程栈都在这里，仍要省着用。
 // 私有存储不映射进进程（本机探针：8×32 MB 私有缓冲进程标签 100 增长 0 MB，共享 +256 MB；巫师3 真机 Metal 已分配 898 MB 而低区 IOAccelerator 483 MB）。
 // 曲面展开（点 / 索引上限各 16 MB）、索引转换输出这类只由 GPU 读写的大块走这里（10-21 巫师3 真机共享临时块 35 块 320 MB 吃空低区）。
 // 选块用最合身的空闲块（不把大块耗在小请求上，免得大请求总找不到空闲块而新建）；块按 4 MB 起、大请求按 4 MB 取整
@@ -1190,7 +1191,9 @@ void gal_gpu_stall_exit(id<MTLSharedEvent> ev, const char *what, uint64_t want, 
 static char g_err_head[1200];
 static void *gpu_victim_wait(void *a) {
     (void)a; extern atomic_int g_gpu_errs;
-    for (int i = 0; i < 20 && atomic_load(&g_gpu_errs) < 2; i++) usleep(50000);
+    // 按单调钟截止判「1 秒」，不按次数（11-25：原先 20 × usleep(50 ms)，低 QoS（门禁 taskpolicy -c utility）下系统给每次睡眠加定时器松弛，
+    //   20 次叠加把 1 秒拉到 2–3 秒，本机门禁 metal 子项 t_buf「连坐丢弃、本进程无肇事者」13 次全红（实得 3.01–3.71 秒）；截止判法松弛至多叠一次）
+    for (uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 1000000000ull; atomic_load(&g_gpu_errs) < 2 && clock_gettime_nsec_np(CLOCK_MONOTONIC) < end; ) usleep(50000);
     if (atomic_load(&g_gpu_errs) < 2) GLOG("【红】GPU 连坐丢弃后 1 秒内没收到本进程别的命令缓冲出错回执：肇事者不在主队列 / 上屏队列（别的进程或系统组件）");
     gal_gpu_exit(g_err_head); return NULL;
 }
@@ -1771,8 +1774,12 @@ static void ca_trim(uint64_t done, int pick) {
         if (b <= CA_CB_BYTES) continue;   // 空的 / 只剩一个命令缓冲的量：放了也省不下多少
         id a = ca_new(), p = ca_new();
         if (!a || !p) return;   // 建不出来就留着旧的（下次再试）
+        // 先补记它上次被挑中之后长出来的量（ca_note 只在挑中时记、记的是挑中那一刻，这一帧编码长出的要等下次挑中才进账）：
+        //   只被挑中过一次就闲置的分配器，账上一直是挑中前的量（常为 0），换掉时账面减不掉它真占的。12-11 单测 t_nobreak ⑦ 在 GPU 慢的机器偶发
+        //   「放掉 7 组 57770776 B、账面增减 0」：哪个分配器被挑中几次取决于 GPU 完成时机。补记算正常记账，不算放掉这一动作
+        ca_note(i);
         g_galloc[i] = a; g_palloc[i] = p; g_xalloc[i] = nil; g_ca_hw[i] = 0;
-        g_ca_trim_noted += ca_note(i);   // 账面按新分配器（0）销掉这组记过的量
+        g_ca_trim_noted += ca_note(i);   // 账面按新分配器（0）销掉这组的全部实占
         g_ca_trim_n++; g_ca_trim_bytes += b; g_galloc_used[i] = g_gp_frame;
     }
 }
@@ -1829,6 +1836,30 @@ static void pa_open_publish(int n, id o, int bad, uint64_t b) {
 }
 // 同片只有一个线程申请和开片；热片只拿表锁，不等其他片的 I/O / 低区账本。
 // 数组可在等待 / 开片期间增长，所以解锁后只保留槽号、字节数和路径强引用。
+// 限时打开一片归档（Metal 4）。11-14 macOS 27.2.1 实测：系统打开 Xcode 27.1 编的、含图形与计算管线的归档时在 MTL4ArchiveImpl::loadFromURL 里死循环、
+//   永不返回（采样栈全在系统代码里；只含顶点函数的能开，旧系统版本编的报「不兼容」不卡）——游戏卡在第一次建管线。打开放到后台线程，
+//   等 S2A_PSO_OPEN_TIMEOUT_MS（缺省 8000）毫秒；到点没回来：本局不再开任何出包归档（以后每片直接返回空、按首遇现建），报红一次。
+//   卡住的那条后台线程停不下来，会一直占一个核到退出（系统调用里没有取消点），日志写明；比整局卡死好
+static _Atomic int g_pa_hung;
+__attribute__((weak)) void gal_pso_test_open_stall(void) {}   // 单测注入：模拟系统打开卡住（tests/t_psoopen.m）
+static id pa_open_timed(NSString *path, NSError **err);
+int gal_pso_open_timed_probe(const char *path, int *hung) {   // 单测入口：限时打开一次，返回 1 = 得到归档对象；*hung = 本局是否已停用
+    NSError *e = nil; id o = pa_open_timed(@(path), &e); if (hung) *hung = atomic_load(&g_pa_hung); return o != nil;
+}
+static id pa_open_timed(NSString *path, NSError **err) {
+    if (atomic_load(&g_pa_hung)) { if (err) *err = [NSError errorWithDomain:@"s2a.gal" code:-4 userInfo:@{NSLocalizedDescriptionKey: @"本局出包归档已停用（之前一片打开卡死）"}]; return nil; }
+    static int ms = -1; if (ms < 0) { const char *v = getenv("S2A_PSO_OPEN_TIMEOUT_MS"); ms = v && atoi(v) > 0 ? atoi(v) : 8000; }
+    __block id got = nil; __block NSError *ge = nil; dispatch_semaphore_t done = dispatch_semaphore_create(0); NSString *p = [path copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ gal_pso_test_open_stall(); NSError *e2 = nil; id o = [g_gdev newArchiveWithURL:[NSURL fileURLWithPath:p] error:&e2]; got = o; ge = e2; dispatch_semaphore_signal(done); });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000))) {
+        atomic_store(&g_pa_hung, 1);
+        GLOG("【红】管线归档 %s：系统打开 %d ms 没返回（Metal 载入卡死），本局停用全部出包归档、按首遇现建；卡住的后台线程会一直占一个核到退出", p.lastPathComponent.UTF8String, ms);
+        if (err) *err = [NSError errorWithDomain:@"s2a.gal" code:-5 userInfo:@{NSLocalizedDescriptionKey: @"系统打开归档超时"}];
+        return nil;
+    }
+    if (err) *err = ge;
+    return got;
+}
 static id pa_get(int n) {
     pthread_mutex_lock(&g_pa_mu);
     while (1) {
@@ -1860,7 +1891,7 @@ static id pa_get(int n) {
     }
     // pso_open：开一片归档的墙钟（10-22 马车8 场景切换首帧建管线 196 次 124.5 ms、全是归档命中，拆「开片」与「从归档取」）
     GP_SCOPE(GP_PSO_OPEN);
-    NSError *e = nil; id o = gal_be_kind() == GAL_BE_MTL3 ? binary_archive3(path, &e) : [g_gdev newArchiveWithURL:[NSURL fileURLWithPath:path] error:&e];
+    NSError *e = nil; id o = gal_be_kind() == GAL_BE_MTL3 ? binary_archive3(path, &e) : pa_open_timed(path, &e);
     if (!o) {
         NSError *u = e.userInfo[NSUnderlyingErrorKey];
         GLOG("【红】管线归档 %s 载入失败：%s（域 %s 码 %ld；底层 %s 码 %ld：POSIX 24 = 句柄用尽、12 = 内存 / 地址不够）", what, e.localizedDescription.UTF8String, e.domain.UTF8String, (long)e.code,
@@ -1969,8 +2000,24 @@ void gal_compile_bg(void (^blk)(id comp)) {
         if (ser) pthread_rwlock_unlock(&g_ser_rw);
         dispatch_semaphore_signal(g_bgc_sem); });
 }
+// 设备归档缺省根：Application Support/S2A/pso_dev；老位置 Caches/S2A/pso_dev 在而新位置不在 → 整个挪过来；S2A 目录标不进 iCloud 备份
+static NSString *pso_dev_default_root(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *home = NSHomeDirectory(), *s2a = [home stringByAppendingPathComponent:@"Library/Application Support/S2A"];
+    NSString *dir = [s2a stringByAppendingPathComponent:@"pso_dev"], *old = [home stringByAppendingPathComponent:@"Library/Caches/S2A/pso_dev"];
+    NSError *e = nil;
+    if (![fm createDirectoryAtPath:s2a withIntermediateDirectories:YES attributes:nil error:&e]) GLOG("【红】设备归档根建不出：%s", e.localizedDescription.UTF8String);
+    if (![[NSURL fileURLWithPath:s2a] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) GLOG("【红】设备归档根标不进备份失败：%s", e.localizedDescription.UTF8String);
+    if (![fm fileExistsAtPath:dir] && [fm fileExistsAtPath:old]) {
+        if ([fm moveItemAtPath:old toPath:dir error:&e]) GLOG("设备归档：老位置 Library/Caches/S2A/pso_dev 挪到 Application Support");
+        else GLOG("【红】设备归档从老位置挪不过来（%s），这次从空归档开始", e.localizedDescription.UTF8String);
+    }
+    return dir;
+}
 // ---------- 设备归档（10-22 维护者：设备上现编的完整版与特化结果进 App 自己的持久归档，下次启动先读它；不靠系统 Metal 编译缓存——它被我们设了 64 MB 上限，会挤掉）----------
-// 目录：$HOME/Library/Caches/S2A/pso_dev/<包键>.<GPU 架构>.<系统内部版本>/（换包 / 系统升级 = 新目录，旧条目自然不用；NXGAL_PSO_DEV_DIR 换根）。
+// 目录：$HOME/Library/Application Support/S2A/pso_dev/<包键>.<GPU 架构>.<系统内部版本>/（换包 / 系统升级 = 新目录，旧条目自然不用；NXGAL_PSO_DEV_DIR 换根）。
+//   v0.3.0 起不放 Library/Caches：系统空间紧时会清 Caches，玩家下次进局又得现编；Application Support 不被清，整个 S2A 目录标「不进 iCloud 备份」（可再生、不占玩家备份）。
+//   老版本留在 Library/Caches/S2A/pso_dev 的归档：新位置还没有时整个挪过来（同一容器内改名，不拷数据），已编过的不丢。
 //   包键 = 着色器目录的 shader_pack.key（出包 stage_shaders.sh 写），没有就用 gal_pso.idx 的大小 + 修改时间。
 // 收：登记着色器包时另建一个挂序列化器（只收二进制）的编译器，后台编的（gal_compile_bg：链接版背后的完整版、特化结果按完整描述、桩、函数体）都用它、都收；
 //   渲染线程上阻塞现编的那条走主编译器（不挂序列化器，不等写盘），编完另交后台再编一次收进来（dev_capture）。
@@ -2064,9 +2111,11 @@ static void dev_write3(const char *why) {
         BOOL ok = [entry[@"compute"] boolValue] ? [writing addComputePipelineFunctionsWithDescriptor:d error:&e] : [writing addRenderPipelineFunctionsWithDescriptor:d error:&e];
         if (!ok) { atomic_store(&g_archive_write_error, 1); GLOG("【红】Metal 3 设备归档写盘批次重建失败：%s", e.localizedDescription.UTF8String); dev_remove3(itmp); return; }
     }
-    if (![writing serializeToURL:[NSURL fileURLWithPath:tmp] error:&e]) {
+    // error 给真槽位、永不读、不经 ARC（同 graphics/nvn/gfx/nvn/pso_archive.h par_serialize）：给 nil，Metal 失败分支不判空就读；给 NSError *，老系统交回的指针已失效，ARC 写回 retain 即崩（#756）
+    void *unread = NULL; BOOL (*ser)(id, SEL, NSURL *, void **) = (void *)[(NSObject *)writing methodForSelector:@selector(serializeToURL:error:)];
+    if (!ser(writing, @selector(serializeToURL:error:), [NSURL fileURLWithPath:tmp], &unread)) {
         atomic_store(&g_archive_write_error, 1);
-        GLOG("【红】Metal 3 设备归档序列化失败（%s）：%s", why, e.localizedDescription.UTF8String);
+        GLOG("【红】Metal 3 设备归档序列化失败（%s；Metal 的 error 不读）", why);
         writing = nil; dev_remove3(tmp); dev_remove3(itmp); return;
     }
     if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation)) {
@@ -2210,7 +2259,7 @@ static void dev_open(const char *dir) {
     if (key.length > 40) key = [key substringToIndex:40];
     char osv[64] = ""; size_t ol = sizeof osv; sysctlbyname("kern.osversion", osv, &ol, NULL, 0);
     const char *root = getenv("NXGAL_PSO_DEV_DIR");
-    NSString *base = root && *root ? @(root).stringByExpandingTildeInPath : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/S2A/pso_dev"];
+    NSString *base = root && *root ? @(root).stringByExpandingTildeInPath : pso_dev_default_root();
     NSString *name = [NSString stringWithFormat:@"%@.xc%u.%@.%s", key, NXGAL_XC_VERSION, g_gdev.architecture.name, osv];
     if (gal_be_kind() == GAL_BE_MTL3) name = [name stringByAppendingString:@".mtl3"];
     NSString *d = [base stringByAppendingPathComponent:name];
@@ -2743,7 +2792,9 @@ id<MTLLibrary> gal_helper_lib(int k, NSError **e) {
 static void dev_caps(uint64_t out[4]) {
     id<MTLDevice> d = g_gdev; memset(out, 0, 4 * sizeof *out); if (!d) return;
     int apple1 = [d supportsFamily:MTLGPUFamilyApple1], apple2 = [d supportsFamily:MTLGPUFamilyApple2];
-    out[0] = (d.supportsBCTextureCompression ? NXGAL_CAP_BC : 0) | (apple2 ? NXGAL_CAP_ASTC : 0) | (apple1 ? NXGAL_CAP_ETC2 | NXGAL_CAP_PACKED16 : 0)
+    // BC：设备原生支持，或设备不支持而 BC 贴图经 ASTC 预转包（NXGAL_ASTC_PACK，gal_tex.m「BC → ASTC」）——后者让 Gpu 层交来原始 BC、由渲染器查包传 ASTC，不在 CPU 上整张解压
+    int bce = gal_bce_on();   // 先判：它读 NXGAL_ASTC_FORCE（Mac 上把本机当成不支持 BC）
+    out[0] = ((d.supportsBCTextureCompression && !gal_bce_test_nobc) || bce ? NXGAL_CAP_BC : 0) | (apple2 ? NXGAL_CAP_ASTC : 0) | (apple1 ? NXGAL_CAP_ETC2 | NXGAL_CAP_PACKED16 : 0)
            | ([d supportsFamily:MTLGPUFamilyApple6] ? NXGAL_CAP_ASTC_HDR : 0);
     out[1] = d.maxThreadgroupMemoryLength; out[2] = d.recommendedMaxWorkingSetSize;
 }
@@ -2824,7 +2875,7 @@ NXGAL_API int nxgal_init(int debug_level) { GAL_API_LOCK();
         thermal_start();   // 热状态记录（初始化 / 每 10 秒 / 变化）
         { uint64_t c[4]; dev_caps(c);
           GLOG("初始化：设备 %s；能力（MTLDevice 当场查询）：BC 压缩贴图 %s，ASTC %s（HDR %s），ETC2 %s，16 位紧凑格式 %s，计算共享内存 %llu KB，建议工作集 %.2f GB",
-               g_gdev.name.UTF8String, c[0] & NXGAL_CAP_BC ? "原生支持" : "不支持", c[0] & NXGAL_CAP_ASTC ? "支持" : "不支持", c[0] & NXGAL_CAP_ASTC_HDR ? "支持" : "不支持",
+               g_gdev.name.UTF8String, !(c[0] & NXGAL_CAP_BC) ? "不支持" : gal_bce_on() ? "设备不支持、经 ASTC 包" : "原生支持", c[0] & NXGAL_CAP_ASTC ? "支持" : "不支持", c[0] & NXGAL_CAP_ASTC_HDR ? "支持" : "不支持",
                c[0] & NXGAL_CAP_ETC2 ? "支持" : "不支持", c[0] & NXGAL_CAP_PACKED16 ? "支持" : "不支持", (unsigned long long)(c[1] >> 10), c[2] / 1073741824.0); }
     }
     return 0;

@@ -11,5 +11,6 @@
     <!-- Exercise the exact NativeAOT C-ABI shim on the host as well. -->
     <Compile Include="../../../../../android/core-runtime/DirectAbi.cs" Link="Android/DirectAbi.cs" />
     <Compile Include="../../../../../android/core-runtime/DirectCompileNative.cs" Link="Android/DirectCompileNative.cs" />
+    <!-- NVN 高级混合公式（S2AAdvancedBlend.cs）经 S2A.DirectCompiler 引用进来（那边链进安卓片元后处理），这里不再重复编：同一类型两份会冲突 -->
   </ItemGroup>
 </Project>

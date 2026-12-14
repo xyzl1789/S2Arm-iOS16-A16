@@ -38,6 +38,8 @@
     <!-- 求值期的 @(Compile) 只有上面静态登记的源码（SDK 在目标里生成的 obj 下 AssemblyInfo 等不在内，免得指纹随配置 / RID 变） -->
     <!-- DshVk.cs 除外：安卓 Vulkan 导出（XGS / _b.spv）独立一支，Metal 出库路径不引用它（tests/dshvk_fp_exclude_test.sh 断言），改它不该让各款 Metal 冷翻译；
          安卓离线包身份走 ShaderPackManifest 的程序集 MVID，不靠本指纹。哪天 Metal 路径调用它，删掉这个 Exclude（断言会先红） -->
+    <!-- 拉取式顶点输入变体 _bp（DshPull）不在本程序集：它在 pull/S2A.Dsh.Pull.csproj（引用本程序集、本程序集引用不了它），出库层 Build.cs PullBuild 拿翻译产物 _b.metal 现生成；
+         本程序集编译上调不到它，它的源码也就不在 @(Compile)、不进 Xfp（12-06：原先同在本程序集、进 Xfp，改一次拉取版一款全部着色器重译 19612 支、558 秒） -->
     <DshXfpInput Include="@(Compile)" Exclude="DshVk.cs" />
     <!-- 直连出库进程里影响翻译产物的那段（包记录切片、交给 DshCompiler 的参数与开关、配对顶点读片元 MSL 的来源）：dsh_batch 编它、本工程不编，只进指纹。
          Build.cs 等其余 batch 源码是编排，不进（改它们只让直连阶段热重跑）。这份 DshXfpInput 是翻译器指纹输入的唯一来源：dmsh_chain.py xlate_fp 用
@@ -48,6 +50,8 @@
     <!-- 加固算法（#1204 T1）：Compile 交 SPIRV-Cross 前经 libnxgal 调它改写 SPIR-V，改了它出库结果就变 -->
     <!-- 11-02 #783：加固代码挪进不引 Metal 的 gal_spvx.c（+ gal_spvx.h），gal_spvx.m 只剩 #include；三份都进指纹，改哪份都刷新 -->
     <DshXfpInput Include="$(Nx)../dsx/gal_spvx.c;$(Nx)../dsx/gal_spvx.h" />
+    <!-- 颜色出口改写（gal_colorround.c，经 libdsx 的 nxgal_dmsh_color_round 被 SpvCross.ColorRound 调）同样改变每支片元的翻译输出：进指纹（#674 可编程混合） -->
+    <DshXfpInput Include="$(Nx)../dsx/gal_colorround.c;$(Nx)../dsx/gal_colorround.h" />
     <DshXfpInput Include="$(Ryu)Ryujinx.Graphics.Shader/**/*;$(Ryu)Spv.Generator/**/*;$(Nx)../widen/shader/**/*" Exclude="$(Ryu)Ryujinx.Graphics.Shader/bin/**;$(Ryu)Ryujinx.Graphics.Shader/obj/**;$(Ryu)Spv.Generator/bin/**;$(Ryu)Spv.Generator/obj/**;$(Nx)../widen/shader/bin/**;$(Nx)../widen/shader/obj/**;$(Ryu)Ryujinx.Graphics.Shader/**/.*;$(Ryu)Spv.Generator/**/.*;$(Nx)../widen/shader/**/.*" />
   </ItemGroup>
   <UsingTask TaskName="DshXfpHash" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
@@ -62,12 +66,24 @@
       <Using Namespace="System.Security.Cryptography" />
       <Code Type="Fragment" Language="cs"><![CDATA[
         // 任务按 netstandard 编：没有 Path.GetRelativePath / SHA256.HashData / Convert.ToHexString，用老接口
-        string root = Path.GetFullPath(Root).Replace('\\', '/').TrimEnd('/') + "/";
+        var resolveLink = (System.Func<FileSystemInfo, bool, FileSystemInfo>)typeof(FileSystemInfo)
+            .GetMethod("ResolveLinkTarget", new[] { typeof(bool) })
+            .CreateDelegate(typeof(System.Func<FileSystemInfo, bool, FileSystemInfo>));
+        string CanonicalPath(FileSystemInfo entry)
+        {
+            string path = entry.FullName;
+            string parent = Path.GetDirectoryName(path);
+            if (parent == null) return path;
+            var target = resolveLink(entry, true);
+            return target != null ? CanonicalPath(target) :
+                Path.Combine(CanonicalPath(new DirectoryInfo(parent)), Path.GetFileName(path));
+        }
+        string root = CanonicalPath(new DirectoryInfo(Root)).Replace('\\', '/').TrimEnd('/') + "/";
         using (var sha = SHA256.Create())
         {
             System.Func<byte[], string> hex = h => System.BitConverter.ToString(h).Replace("-", "").ToLowerInvariant();
             var rows = new System.Collections.Generic.List<string>();
-            foreach (var p in Files.Select(f => Path.GetFullPath(f.ItemSpec).Replace('\\', '/')).Distinct())
+            foreach (var p in Files.Select(f => CanonicalPath(new FileInfo(f.GetMetadata("FullPath"))).Replace('\\', '/')).Distinct())
             {
                 if (!p.StartsWith(root, System.StringComparison.Ordinal)) { Log.LogError("翻译器指纹输入不在仓库里：" + p); return false; }
                 rows.Add(p.Substring(root.Length) + "\t" + hex(sha.ComputeHash(File.ReadAllBytes(p))) + "\n");

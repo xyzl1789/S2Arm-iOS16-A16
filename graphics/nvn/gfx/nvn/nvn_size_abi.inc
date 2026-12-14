@@ -67,7 +67,7 @@ static void size_abi_begin(const NvShader *sh, int stage) {
     c->base = sb_base_cpu(sh, stage);
     // exact=false is a legal legacy_1x program. Zero entries select its legacy
     // helpers; it is not a claim that arbitrary resolution scaling is exact.
-    if (sh->size_exact && stage != 5 && g_enc) memcpy(c->tgt, g_size_target, sizeof c->tgt);
+    if (size_abi_exact_now(sh) && stage != 5 && g_enc) memcpy(c->tgt, g_size_target, sizeof c->tgt);
 }
 
 // Caller holds g_rmu. Capture at the binding site, after all substitutions:
@@ -75,7 +75,7 @@ static void size_abi_begin(const NvShader *sh, int stage) {
 // Never acquire g_wd_mu or recompute a widen request from this path.
 static void size_abi_texture(const NvShader *sh, int stage,
                              const nvn_rbind *b, int tid, id<MTLTexture> view, id<MTLTexture> bound) {
-    if (!sh->size_abi || !sh->size_exact || !view || !bound || tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok) return;
+    if (!size_abi_exact_now(sh) || !view || !bound || tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok) return;
     if (b->kind != NVN_RB_TEX && b->kind != NVN_RB_IMG) return;
     int image = b->kind == NVN_RB_IMG;
     for (unsigned i = 0; i < sh->nts; i++) {

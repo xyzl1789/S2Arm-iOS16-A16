@@ -1,18 +1,28 @@
 name: 问题回报
 description: 游戏打不开、画面不对、卡顿发热、出包失败……都用这个模板。填得越全，修得越快。
-title: "[问题] 游戏名：一句话现象"
+title: "[问题] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
         感谢反馈！提交前请注意：**不要上传 prod.keys、游戏文件（NSP / XCI）或资源包**，它们涉及版权和你的个人密钥。上传日志和截图前，请检查并遮盖个人信息。
+
+        **已知问题（Windows）**：在启动器里自动更新时，如果 Impactor 开着，更新会失败，按钮又回到「更新并重启」。先在任务管理器里结束 Impactor 再点「更新并重启」；也可以直接从 s2arm.com 下载安装程序装新版，装到新位置不受影响。遇到这个不用另开问题。
   - type: input
     id: game
     attributes:
       label: 游戏名与版本
       description: 游戏名 + 版本号（Mac 前端游戏详情里能看到，例如「1.0.34.0」）。知道 Title ID（16 位，例如 0100726014352000）也请填上。
       placeholder: 暗黑破坏神 2 重制版 1.0.34.0（0100726014352000）
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: S2Arm 版本
+      description: 电脑上启动器「关于」里的版本号（例如 0.2.2）；只用一键出包命令的，填出包结束时打印的包号。
+      placeholder: 0.2.2
     validations:
       required: true
   - type: dropdown
@@ -23,31 +33,34 @@ body:
         - iPhone
         - iPad
         - Mac（前端里打包或启动）
+        - 安卓（Beta）
         - 出包的电脑（一键出包命令）
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: 诊断包（最重要，工具自动脱敏）
+      label: 诊断码或诊断包
       description: |
-        **先导出诊断包再填别的。** 诊断包由工具生成、自动去掉本机路径 / 设备号 / 账号等私有信息，里面已带设备型号、系统版本、包号和日志，下面这几项诊断包有的就不用手填。
-        **iPhone / iPad**：游戏中四指同时长按屏幕 1.5 秒 →「导出诊断包」（或在 iPhone「设置 → 这款游戏」里打开「打开 App 时导出诊断包」），把得到的 `s2a_diag_….zip` 拖进这里。导不出来时，打开「文件」App →「我的 iPhone」→ 这款游戏的 App 文件夹，把 `host.log`、`host.prev.log`、`unpack.log` 拖进来。
-        **Mac 前端**：菜单栏「S2Arm → 导出诊断包…」，把导出的文件拖进这里；或在出错的提示里点「复制错误摘要」粘贴进来。
+        **最省事：** 启动器 / App 里点「上传给开发者」拿到的 `D-` 开头的码，贴在这里就行（例：`D-7K3Q`）。诊断由工具自动去掉本机路径 / 设备号 / 账号等私有信息，里面已带设备型号、系统版本、包号和日志，下面这几项诊断里有的就不用手填。
+        **上传不了时（没网 / 上传失败）** 改用诊断包：上传失败的提示里点「导出诊断包」，把得到的 `S2Arm-诊断-<月日>-<时分>.zip`（英文界面是 `S2Arm-diag-….zip`）拖进这里。
+        **iPhone / iPad 导不出来时**：打开「文件」App →「我的 iPhone」→ 这款游戏的 App 文件夹，把 `host.log`、`host.prev.log`、`unpack.log` 拖进来。
         **一键出包命令**：输出目录里的 `logs` 文件夹打包上传。
-      placeholder: 把日志文件拖到这里，或粘贴错误摘要
+      placeholder: 贴诊断码（D-XXXX），或把诊断包拖到这里
     validations:
       required: true
   - type: input
     id: device
     attributes:
       label: 设备型号与系统版本
-      description: 诊断包里已带，导不出诊断包时再填。iPhone / iPad 在「设置 → 通用 → 关于本机」查看；Mac 在「 → 关于本机」查看。
+      description: 诊断包里也有，但请在这里写一句方便分诊。iPhone / iPad 在「设置 → 通用 → 关于本机」查看；Mac 在「 → 关于本机」查看；安卓在「设置 → 关于手机」查看，请写上处理器（例如骁龙 8 Gen 3）和 Android 版本。
       placeholder: iPhone 17 Pro Max，iOS 27.0.1
+    validations:
+      required: true
   - type: dropdown
     id: install
     attributes:
-      label: iPhone / iPad 用什么装的包（Mac 问题可不填）
+      label: iPhone / iPad 用什么装的包（Mac、安卓问题可不填）
       options:
         - AltStore Classic
         - Xcode（个人团队）

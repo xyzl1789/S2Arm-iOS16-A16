@@ -621,7 +621,7 @@ static void usage(void) {
             "       capprobe all [--badlist FILE]\n");
 }
 
-int main(int argc, char **argv) {
+static int capprobe_main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
 
     if (!strcmp(argv[1], "fingerprint"))
@@ -710,5 +710,15 @@ int main(int argc, char **argv) {
 
     usage();
     return 2;
+}
+/* Leave without running static destructors: the vendor driver's
+ * background threads (Adreno's perfetto producer) are still alive and
+ * lock mutexes those destructors have just destroyed — FORTIFY aborts
+ * the helper after the contract line is out, the parent sees signal:6
+ * and throws the answer away. Output is flushed first. */
+int main(int argc, char **argv) {
+    int rc = capprobe_main(argc, argv);
+    fflush(NULL);
+    _exit(rc);
 }
 #endif /* S2A_CAPPROBE_STANDALONE */

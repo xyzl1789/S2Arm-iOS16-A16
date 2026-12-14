@@ -99,6 +99,32 @@ for left in (True, False):
                          inp, body, want, '64位整数字段独立期望；零值缺陷/非零正控；默认32位clamp端点另待规格裁决')
 
 
+# ---- #798 Maxwell FMUL / FFMA .FMZ（InstEmitFloatArithmetic EmitFmz，不走 Ampere AFmz）：积里有一个因子是 0，积就是 0（D3D9 规则，Inf / NaN × 0 = 0）----
+#   编码按 Ryujinx 解码器（InstDecoders.cs InstFmulR / InstFfmaR）：FMUL R = 0101110001101…（0x5c68 << 48），Rd 0..8、Ra 8..16、Rb 20..28、守卫 16..19 = PT、
+#   .FMZ = 44..46 取 2、乘数缩放 41..44 = 0（不缩放）；FFMA R = 010110011…（0x5980 << 48），Rc 39..47、.FMZ = 53..55 取 2。期望按规则手算，不跑翻译器
+def maxwell_load(rd, word): return 0x4c40000000000000 | 7 << 48 | 3 << 41 | 3 << 34 | word << 20 | 7 << 16 | 255 << 8 | rd   # LOP.PASS_B Rd, RZ, c[3][4·word]（同上 SHF 例）
+def maxwell_fmul_fmz(rd, ra, rb): return 0x5c68000000000000 | 2 << 44 | rb << 20 | 7 << 16 | ra << 8 | rd
+def maxwell_ffma_fmz(rd, ra, rb, rc): return 0x5980000000000000 | 2 << 53 | rc << 39 | rb << 20 | 7 << 16 | ra << 8 | rd
+INF, NAN = float('inf'), float('nan')
+fm = [(0.0, INF), (INF, 0.0), (NAN, 0.0), (2.0, 3.0)]   # 车道 3 是非零正控
+case('Maxwell FMUL.FMZ（0 × Inf / Inf × 0 / NaN × 0 = 0）', True, [f32(v) for a in fm for v in a],
+     maxwell_shader([maxwell_load(4 + 2 * i, 2 * i) for i in range(4)] + [maxwell_load(5 + 2 * i, 2 * i + 1) for i in range(4)]
+                    + [maxwell_fmul_fmz(i, 4 + 2 * i, 5 + 2 * i) for i in range(4)]),
+     [0, 0, 0, f32(6.0)], 'D3D9 乘零规则（FMZ）：因子有一个是 0 → 积为 +0；车道 3 = 2 × 3')
+ff = [(0.0, INF, 5.0), (INF, 0.0, -1.0), (NAN, 0.0, 2.0), (2.0, 3.0, 1.0)]
+case('Maxwell FFMA.FMZ（0 × Inf + c = c）', True, [f32(v) for a in ff for v in a],
+     maxwell_shader([maxwell_load(4 + 3 * i + k, 3 * i + k) for i in range(4) for k in range(3)]
+                    + [maxwell_ffma_fmz(i, 4 + 3 * i, 5 + 3 * i, 6 + 3 * i) for i in range(4)]),
+     [f32(5.0), f32(-1.0), f32(2.0), f32(7.0)], 'FMZ：积为 0 → 结果 = 加数 c；车道 3 = 2 × 3 + 1')
+
+# ---- #2868 Maxwell PIXLD（InstEmitMove.Pixld）：编码按 Ryujinx 解码器（InstTable 1110111111101…＝0xefe8 << 48；InstPixld：Rd 0..8、Ra 8..16、守卫 16..19、Imm8 20..28、
+#   PixMode 31..34、谓词结果 45..48）。PixMode 1 COVMASK、2 COVERED、5 MY_INDEX。画的是一个覆盖到的像素（不是辅助调用）、单采样目标、宿主按像素着色：
+#   覆盖掩码只有采样 0 一位 → 1；「覆盖到了」→ 1；本次调用的采样号 → 0。期望按这三条手写，不跑翻译器
+def maxwell_pixld(rd, mode): return 0xefe8000000000000 | 7 << 45 | mode << 31 | 7 << 16 | 255 << 8 | rd
+case('Maxwell PIXLD.COVMASK / COVERED / MY_INDEX（覆盖到的像素：1 / 1 / 0）', True, [],
+     maxwell_shader([maxwell_pixld(0, 1), maxwell_pixld(1, 2), maxwell_pixld(2, 5), maxwell_pixld(3, 5)]),
+     [1, 1, 0, 0], '单采样、按像素着色：覆盖掩码 = 采样 0 一位，覆盖 = 1，采样号 = 0（同 Ampere 0x925 #2049 口径）')
+
 # ---- BMSK / UBMSK（0x01b / 0x09b；位置 A、宽度第二源、.W = 75）：PTX bmsk —— .wrap 两者取模 32，.clamp 两者封顶 32；宽 0 → 0；超出 31 位的截掉 ----
 def bmsk(pos, width, wrap):
     if wrap: pos &= 31; width &= 31
@@ -111,6 +137,12 @@ for wrap in (1, 0):
     case(f'BMSK{".W" if wrap else ""} 寄存器形式', True, [v for p in ins for v in p], body, [bmsk(p, w, wrap) for p, w in ins], 'PTX bmsk.wrap / .clamp')
 case('BMSK.W 立即数宽度（形式 4：宽度在 32..64）', True, [12], [MOVC(4, 0), alu(0x01b, 4, 0, 4, w=(75, 1), imm=(32, 4)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
      [bmsk(12, 4, 1), 0, 0, 0], 'PTX bmsk.wrap')
+# ---- S2UR URd, SR 0x84（0x9c3，SR 号 72..80）：Switch 2 片元着色器读它、UPRMT 取第 1 / 2 字节（0x7771 / 0x7772）后当除数（04008E001F098000 有 611 支）----
+#   看作粗粒度着色（可变着色率）的片元宽 / 高：宿主按全速率着色 = 1 × 1。原先 SReg 表没有 0x84、走 default 给 0，着色器算出 1 / 0（海面 Inf / NaN，自动曝光被拖垮）
+UPRMT = lambda urd, ura, sel: alu(0x096, 4, urd, ura, imm=(32, sel), rc=(64, URZ))   # UPRMT URd, URa, imm32, URc（形式 4，同反汇编 0x896：选择子在 32..64，第三源 URc 在 64..70）
+case('S2UR SR 0x84（片元粗着色尺寸：第 1 / 2 字节 = 1 × 1）', True, [],
+     [inst(0x9c3, urd=(16, 4), sr=(72, 0x84)), UPRMT(5, 4, 0x7771), UPRMT(6, 4, 0x7772), MOVU(0, 4), MOVU(1, 5), MOVU(2, 6), MOVI(3, 0)],
+     [0x00010100, 1, 1, 0], '宿主全速率着色：宽 = 高 = 1（游戏的 611 支只取这两个字节；其余字节没有读者，按 0）')
 case('UBMSK（统一数据通路，UR 6 位寄存器号）', True, [3, 7], [ULDC(4, 0), ULDC(5, 1), alu(0x09b, 1, 6, 4, w=(75, 1), **R(5)), MOVU(0, 6), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
      [bmsk(3, 7, 1), 0, 0, 0], 'PTX bmsk.wrap')
 
@@ -184,6 +216,15 @@ for mem, cmp, new, old, after, why in [(5, 5, 9, 5, 9, '相等：写入新值'),
     case(f'ATOMG.CAS 内存 {mem} 比较 {cmp} 新值 {new}', True, [mem, cmp, new],
          [LDC64(8, 0x510), MOVC(4, 1), MOVC(5, 2), CAS(6, 8, 4, 5), LDG(7, 8), MOVR(0, 6), MOVR(1, 7), MOVI(2, 0), MOVI(3, 0)], [old, after, 0, 0], why)
 
+# ---- ATOMG.ADD.F16x2.FTZ.RN（0x3a8，同 ATOMG 字段：.E 72、类型 73..76 = 4（NAK sm70 AtomType：U32 0 / S32 1 / U64 2 / F32 3 / F16x2 4 / S64 5）、操作 87..91 = 0 ADD）：
+#   内存字的低 / 高半各加值的低 / 高半，就近取偶；Rd = 旧值（PTX atom.global.add.noftz.f16x2）。原先「Invalid reduction type」整条丢掉：Rd 读 0、内存不变
+ATOMG_F16X2_ADD = lambda rd, ra, rb: inst(0x3a8, rd=(16, rd), ra=(24, ra), rb=(32, rb), e=(72, 1), t=(73, 4), p=(81, PT))
+h2 = lambda lo, hi: f16(lo) | f16(hi) << 16
+for mem, val, after, why in [(h2(1.5, -2.0), h2(0.25, 3.0), h2(1.75, 1.0), '两半各加'),
+                             (h2(2048.0, -0.0), h2(1.0, 0.0), h2(2048.0, 0.0), '2048 + 1 半精度表示不了：就近取偶回 2048；-0 + 0 = +0')]:
+    case(f'ATOMG.ADD.F16x2 {why}', True, [mem, val],
+         [LDC64(8, 0x510), MOVC(4, 1), ATOMG_F16X2_ADD(6, 8, 4), LDG(7, 8), MOVR(0, 6), MOVR(1, 7), MOVI(2, 0), MOVI(3, 0)], [mem, after, 0, 0], why)
+
 # ---- F2IP.U8.F32.NTZ（0x243，PTX cvt.rni.s32.f32 两次 + cvt.pack.sat.u8.s32.b32 融成一条：NVIDIA 论坛 255571 的 sm_89 编译读数）：
 #   d = { c[15:0] → 高 16 位，sat_u8(rni(a)) → 字节 1，sat_u8(rni(b)) → 字节 0 }（PTX cvt.pack 的位次）；NaN 读 0（NTZ），就近取偶；修饰位只认塞尔达 10 条里那一种（72..92 = 只有位 74）
 F2IP = lambda rd, ra, rb, rc: alu(0x043, 1, rd, ra, rb=(32, rb), rc=(64, rc), u8=(74, 1))
@@ -227,9 +268,10 @@ def ftz_case(name, new, inputs, cmps, want, why):
     for i, c in enumerate(cmps): body.append(FSETP(i, *c))
     body += [SEL(i, 9, 0x22, i) for i in range(len(cmps))] + [MOVI(i, 0) for i in range(len(cmps), 4)]
     case(name, new, inputs + [0x11], body, [0x11 if w else 0x22 for w in want] + [0] * (4 - len(want)), why)
-# ---- .FTZ 比较（84dea6983 不追的依据）：NVIDIA 带 .FTZ 时非规格化操作数按 0 比。Apple GPU 自己就把 fp32 非规格化数冲成 0（11-05 M5 Max 实测 safe / relaxed / fast 三种数学模式，
-#      比较与算术都冲；Metal 规范允许），翻译器照原样比就对，不加冲刷运算（加了 500 支抽样语句 +1.5%）。这几例守的是这条硬件前提：哪台设备不冲刷，它们就红，届时再议。
-#      标「旧」（修前修后都过）；不带 .FTZ（NVIDIA 保留非规格化数）在这类硬件上翻不出，不设例（docs/坑记录.md） ----
+# ---- .FTZ 比较：NVIDIA 带 .FTZ 时非规格化操作数按 0 比。原先（84dea6983）不追，依据是 Apple GPU 自己把 fp32 非规格化数冲成 0（11-05 M5 Max 实测）；
+#      11-29 M6（macOS 27、Metal 4）在载入端用的 relaxed 数学模式下保留非规格化数，这几例在 main 上红 5 处（2^-130 != 0 判成真）。
+#      Vulkan 设备也不保证冲刷。现在翻译器自己冲：带 .FTZ 的 FSET / FSETP，|操作数| 小于最小规格化数的按 0 比（InstEmitAmpereAlu.AFtz）。
+#      标「旧」：在会冲刷的硬件上修前修后都过，在不冲刷的硬件（M6）上修前红、修后绿；不带 .FTZ（NVIDIA 保留非规格化数）在会冲刷的硬件上翻不出，不设例 ----
 ftz_case('FSETP.FTZ 与 0 比（NE / GT / LT / EQ）', False, [DEN, NDEN], [(4, NE, 1, RZ), (4, GT, 1, RZ), (5, LT, 1, RZ), (4, EQ, 1, RZ)], [0, 0, 0, 1],
          '2^-130 当 0：≠0 假、>0 假；-2^-130 当 0：<0 假；==0 真')
 ftz_case('FSETP.FTZ 与 0 比（GE / LE / NEU）及 NaN', False, [NDEN, DEN, 0x7fc00000], [(4, GE, 1, RZ), (5, LE, 1, RZ), (5, NEU, 1, RZ), (6, NEU, 1, RZ)], [1, 1, 0, 1],
@@ -243,6 +285,29 @@ FSET = lambda rd, ra, cmp, ftz, rb: alu(0x00a, 1, rd, ra, cmp=(76, cmp), ftz=(80
 case('FSET.NEU.FTZ（非规格化数 / 1.0）', False, [DEN, ONE], [MOVC(4, 0), MOVC(5, 1), FSET(0, 4, NEU, 1, RZ), FSET(1, 5, NEU, 1, RZ), MOVI(2, 0), MOVI(3, 0)], [0, ONE, 0, 0],
      '2^-130 当 0：≠0 假写 0；1.0 ≠ 0 真写 1.0')
 
+
+# ---- Maxwell（Switch 1）FSETP / FSET 带 .FTZ：同上，非规格化操作数按 0 比（InstEmitFloatComparison 的 Fsetp* / Fset*，不走 Ampere AFsetp）。
+#   编码按 Ryujinx 解码器（InstDecoders.cs InstFsetpR / InstFsetR / InstSelR）：FSETP R = 010110111011…（0x5bb << 52），比较 48..52、.FTZ 47、逻辑 45..47 = AND、
+#   累加谓词 39..42 = PT、Pd 3..6、Pdn 0..3 = PT；FSET R = 01011000…（0x58 << 56），.FTZ 55、.BF 52（真写 1.0）；SEL R = 0101110010100…（<< 51），谓词 39..42。
+#   期望按 FTZ 语义手算；在会自己冲刷的硬件上修前修后都过（标「旧」），在不冲刷的 M6 上修前红
+def mw_fsetp(pd, ra, rb, cmp): return 0x5bb << 52 | cmp << 48 | 1 << 47 | 7 << 39 | rb << 20 | 7 << 16 | ra << 8 | pd << 3 | 7
+def mw_fset_bf(rd, ra, rb, cmp): return 0x58 << 56 | 1 << 55 | 1 << 52 | cmp << 48 | 7 << 39 | rb << 20 | 7 << 16 | ra << 8 | rd
+def mw_sel(rd, ra, rb, pred): return 0b0101110010100 << 51 | pred << 39 | rb << 20 | 7 << 16 | ra << 8 | rd
+def mw_ftz_case(name, inputs, cmps, want, why):
+    """inputs 进 R4..；0x11 / 0x22 进 R10 / R11；第 i 个比较写 Pi，再 SEL Ri = Pi ? R10 : R11"""
+    n = len(inputs)
+    body = [maxwell_load(4 + k, k) for k in range(n)] + [maxwell_load(10, n), maxwell_load(11, n + 1)]
+    body += [mw_fsetp(i, a, b, c) for i, (a, b, c) in enumerate(cmps)] + [mw_sel(i, 10, 11, i) for i in range(len(cmps))]
+    case(name, False, inputs + [0x11, 0x22], maxwell_shader(body), [0x11 if w else 0x22 for w in want], why)
+mw_ftz_case('Maxwell FSETP.FTZ 与 0 比（NE / GT / LT / EQ）', [DEN, NDEN], [(4, RZ, NE), (4, RZ, GT), (5, RZ, LT), (4, RZ, EQ)], [0, 0, 0, 1],
+            '2^-130 当 0：≠0 假、>0 假；-2^-130 当 0：<0 假；==0 真')
+mw_ftz_case('Maxwell FSETP.FTZ 与 0 比（GE / LE / NEU）及 NaN', [NDEN, DEN, 0x7fc00000], [(4, RZ, GE), (5, RZ, LE), (5, RZ, NEU), (6, RZ, NEU)], [1, 1, 0, 1],
+            '-2^-130 当 0：>=0 真；2^-130 当 0：<=0 真、≠0（无序）假；NaN 无序比较为真')
+mw_ftz_case('Maxwell FSETP.FTZ 两边都是寄存器', [DEN, NDEN, f32(2.0 ** -129)], [(4, 5, EQ), (4, 6, LT), (6, 4, GT), (4, 5, NE)], [1, 0, 0, 0],
+            '三个非规格化数都当 0：相等真，小于 / 大于 / 不等都假')
+case('Maxwell FSET.BF.NEU.FTZ（非规格化数 / 1.0）', False, [DEN, ONE, 0],
+     maxwell_shader([maxwell_load(4, 0), maxwell_load(5, 1), maxwell_load(2, 2), maxwell_load(3, 2), mw_fset_bf(0, 4, RZ, NEU), mw_fset_bf(1, 5, RZ, NEU)]),
+     [0, ONE, 0, 0], '2^-130 当 0：≠0 假写 0；1.0 ≠ 0 真写 1.0')
 # ---- VOTEU 写统一谓词（95f9a6a92）：VOTEU.ANY URZ, UP1, P0 之后 UP2UR 读 UP1；P1（车道谓词）不该被动。P0 = 1.0 > 0 真，P1 = 1.0 < 0 假 ----
 VOTEU = lambda pd, p, mode: inst(0x886, urd=(16, URZ), mode=(72, mode), pd=(81, pd), p=(87, p))
 UP2UR = lambda urd, mask: inst(0x883, urd=(16, urd), ura=(24, URZ), imm=(32, mask), u=(91, 1))
@@ -251,6 +316,9 @@ case('VOTEU.ANY 写 UP1、不写 P1', True, [ONE, 0x11], [MOVC(4, 0), MOVC(9, 1)
 
 # ---- 0x925 覆盖像素读（7bccfc88a）：画到的像素读 1（辅助调用读 0，1 像素的画无从读邻居，未测） ----
 case('0x925 覆盖到的像素读 1', True, [], [inst(0x925, rd=(16, 0), f=(78, 1), p=(81, PT)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)], [1, 0, 0, 0], '画到的像素不是辅助调用')
+# 0x925 78..80 = 3 是 MY_INDEX（Mesa NAK sm70_encode.rs OpPixLd：0 MSCOUNT、1 COVMASK、2 CENTROID_OFFSET、3 MY_INDEX、4 INNER_COVERAGE）：单采样目标的采样号 0。
+#   R0 先放 7，读出 0 才说明真写了（#2049：6 支片元整支拒翻）
+case('0x925 MY_INDEX 单采样读 0', True, [], [MOVI(0, 7), inst(0x925, rd=(16, 0), f=(78, 3), p=(81, PT)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)], [0, 0, 0, 0], '单采样目标只有采样 0')
 
 # ---- 带守卫的可变延迟写（9507c221c）：@P4 MUFU.EX2 R17（写屏障 0）发出后、等屏障前 @!P4 MOV R17 自己写；守卫假时 EX2 什么都不写，R17 留 @!P4 那次的值 ----
 EX2 = lambda rd, rb: alu(0x108, 1, rd, rb=(32, rb), op=(74, 2))
@@ -294,8 +362,10 @@ for x0, dx, y0 in [(2, 3, 9), (11, 2, 4)]:
 #   u · 16 − 0.5 = x0 + 0.5 → i0 = x0、j0 = y0（最近点、边缘夹取，偏移后都在界内）
 TLD4P = lambda rd, ra, rb, comp: inst(0xb63, rd=(16, rd), ra=(24, ra), rb=(32, rb), h=(40, 0x28), bank=(54, 2), dim=(61, 1), mask=(72, 0xf), rc=(64, RZ), res=(81, PT), off=(76, 2), comp=(87, comp))
 def pack_off(a, b): return (a[0] & 63) | (a[1] & 63) << 8 | (b[0] & 63) << 16 | (b[1] & 63) << 24
-for x0, y0, offs in [(6, 7, [(-1, 2), (3, 0), (0, -2), (2, 1)]), (4, 10, [(0, 0), (1, 0), (0, 1), (-3, -4)])]:
-    case(f'TLD4.PTP 四个立即数偏移（{x0}, {y0}）{offs}', True, [f32((x0 + 1) / TW), f32((y0 + 1) / TW)],
+# 后两组是 2x2 方块（乱序、负角）：Dsh.cs GatherQuad 改成一次 gather + 换序（照 nxnative 0c8a3ac0），期望同四次 gather 的规格值；改前（四次 gather）也该对，不标新
+for x0, y0, offs in [(6, 7, [(-1, 2), (3, 0), (0, -2), (2, 1)]), (4, 10, [(0, 0), (1, 0), (0, 1), (-3, -4)]),
+                     (5, 8, [(1, 1), (0, 0), (1, 0), (0, 1)]), (9, 6, [(-2, 0), (-1, -1), (-2, -1), (-1, 0)])]:
+    case(f'TLD4.PTP 四个立即数偏移（{x0}, {y0}）{offs}', x0 in (6, 4), [f32((x0 + 1) / TW), f32((y0 + 1) / TW)],
          [MOVC(4, 0), MOVC(5, 1), MOVI(8, pack_off(offs[0], offs[1])), MOVI(9, pack_off(offs[2], offs[3])), TLD4P(0, 4, 8, 1)],
          [f32(float(texel(x0 + ox, y0 + oy)[1])) for ox, oy in offs], '纹素 (x0 + ox, y0 + oy).y = (y0 + oy)·16 + x0 + ox + 1，按偏移次序', ('tex2d', TW))
 
@@ -306,13 +376,14 @@ def refl(name, new, body, check, why): REFL.append((name, new, body, check, why)
 def refl_job(body):
     """body：指令表（片元，shader() 拼）或现成的 (阶段, 代码区, 控制段)"""
     return body if isinstance(body, tuple) else ('ps',) + shader(body)
-def cs_shader(body, push=0, ubos=0, ssbos=0, tex=0, sep_tex=0, sep_samp=0, images=0):
+def cs_shader(body, push=0, ubos=0, ssbos=0, tex=0, sep_tex=0, sep_samp=0, images=0, pb1=0):
     """NVN2 计算着色器：代码区 = 指令（无 SPH），补齐到 0x80；控制段 0x760 字节：魔数、版本 0xc9、+0x38 指令区长、+0x40 / +0x44 c1 起止（空）、
     c[0] 布局 +0xa9 推送常量字数、+0xb1..+0xb5 uniform / storage / 纹理 / 分离纹理 / 分离采样器项数、+0xba 大小（Dsh.cs Nvn2Job nvn2_cs），+0x748 线程组 1×1×1"""
     code = b''.join((i if isinstance(i, int) else i).to_bytes(16, 'little') for i in body + [EXIT]); code += bytes(-len(code) % 0x80)
     ctl = bytearray(0x760); struct.pack_into('<II', ctl, 0, 0x98761234, 0xc9); struct.pack_into('<I', ctl, 0x38, len(code)); struct.pack_into('<II', ctl, 0x40, len(code), len(code))
-    ctl[0x56] = 5; ctl[0xa9] = push; ctl[0xb1:0xb6] = bytes((ubos, ssbos, tex, sep_tex, sep_samp))
-    struct.pack_into('<H', ctl, 0xba, 0x10 + 4 * push + 0x10 * (ubos + ssbos) + 8 * (tex + sep_tex + sep_samp + images)); struct.pack_into('<III', ctl, 0x748, 1, 1, 1)
+    #   pb1：推常量块 1 的 16 字节项数（+0xaa = 4 × pb1 字，排在推常量块 0（按 16 字节取整）之后、uniform 项之前）
+    ctl[0x56] = 5; ctl[0xa9] = push; ctl[0xaa] = 4 * pb1; ctl[0xb1:0xb6] = bytes((ubos, ssbos, tex, sep_tex, sep_samp))
+    struct.pack_into('<H', ctl, 0xba, 0x10 + (4 * push + 0xf & ~0xf) + 0x10 * (pb1 + ubos + ssbos) + 8 * (tex + sep_tex + sep_samp + images)); struct.pack_into('<III', ctl, 0x748, 1, 1, 1)
     return ('cs', code, bytes(ctl))
 ULDC2 = lambda urd, off: inst(0xab9, urd=(16, urd), off=(38, off), bank=(54, 2), size=(73, 4))   # ULDC.32 URd, c[2][off]
 ULOP3_OR = lambda urd, ura, urb: alu(0x092, 1, urd, ura, rb=(32, urb), rc=(64, URZ), lut=(72, 0xfc), pd=(81, PT), q=(87, PT))   # ULOP3.LUT URd = URa | URb
@@ -365,6 +436,16 @@ refl('追不到槽的句柄读整个池（Switch2 线 63）', True,
      [LDC64(8, 0x510), LDG(6, 8), MOVC(4, 2), MOVC(5, 3), TEXR(6, lod=(87, 1)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
      pool_read, '句柄 = 存储缓冲 0 的第 0 个字：池指针 + 置位，Metal 能编（修前 32 项数组）')
 
+LDC3 = lambda rd, ra, off: inst(0xb82, rd=(16, rd), ra=(24, ra), off=(38, off), bank=(54, 3), size=(73, 4))
+refl('Ampere 动态材质句柄在常量缓冲第 32 项以后（#1956）', True,
+     [MOVC(7, 0), LDC3(6, 7, 224), MOVC(4, 1), MOVC(5, 2), TEXR(6, lod=(87, 1)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     pool_read, '例如动态偏移 256，硬件从 c[3][480] 读第 60 项的句柄，不能取第 31 项代替')
+maxwell_ldc3 = 0xef90000000000000 | 4 << 48 | 3 << 36 | 224 << 20 | 7 << 16 | 7 << 8 | 6  # LDC R6, c[3][R7 + 224]
+maxwell_texb = 0xde80000000000000 | 2 << 28 | 0xf << 31 | 6 << 20 | 7 << 16 | 4 << 8  # TEX.B R0, R4, R6 (2D RGBA)
+refl('Maxwell 动态材质句柄在常量缓冲第 32 项以后（#1956）', True,
+     maxwell_shader([maxwell_load(7, 0), maxwell_ldc3, maxwell_load(4, 1), maxwell_load(5, 2), maxwell_texb]),
+     pool_read, '同一动态常量缓冲读取在 Maxwell 上也保留实读的句柄')
+
 # 无绑定 TMML（11-06，上游参考实现（MIT）8feddfee）：0xf69 句柄在统一寄存器（其余字段同 0xb69）、0x36a 句柄在 Rb（同 0x367 / 0x364 一族）。TMML = 取样会用的细节层级，
 #   Metal 是 calculate_(un)clamped_lod。修前两种编码都不认（「unknown opcode」拒翻整支）
 def has_lod(msl, j): return None if re.search(r'\.calculate_(?:un)?clamped_lod\(', msl) else 'MSL 里没有细节层级查询 calculate_*_lod'
@@ -374,6 +455,44 @@ refl('TMML 句柄在统一寄存器（0xf69）', True,
 refl('TMML 句柄在寄存器（0x36a）', True,
      [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), inst(0x36a, rd=(16, 0), ra=(24, 4), rb=(32, 6), dim=(61, 1), mask=(72, 0x3), rc=(64, RZ), res=(81, PT)), MOVI(2, 0), MOVI(3, 0)],
      has_lod, '同上，句柄在第二源块第一个寄存器')
+
+# 句柄在寄存器的另一批写法（#2049，0400DDB020648000 直连现编 168 支里 100 支被拒，九成是计算着色器）：TLD / TXQ 句柄在统一寄存器（0xf66 / 0xf6f，40..46，同 0xf60 一族）；
+#   TXD 句柄在寄存器（0x36d）却排在第一源块最前（Mesa NAK nak_nir_lower_tex：TXD 的句柄进 src0，其余进 src1），这里梯度用立即数、句柄单独从 c[3] 字 0x10 读，
+#   取错块就追不到常量缓冲；存储图像四条（0x998 SULD、0x99c SUST、0x394 SUATOM、0x3a0 SURED = 各自绑定式减 0x1ff）句柄在 64..71 的寄存器，40..59 为 0
+#   （CuAssembler sm_86 SULD_R_ARI_R / SUST_ARI_R_R 样本、玩家报告里 74 条原指令字）。期望：翻得出，图像四条反射里有 img_ubo 槽 0（c3）字节 0x40、MSL 有对应读 / 写 / 原子
+def tex_cbuf(fn, what):
+    def f(msl, j):
+        b = binds(j)
+        if fn not in msl: return f'MSL 里没有 {what}'
+        return None if b and not any(k in ('tex_pool', 'samp_pool') for k, _ in b) else f'绑定 {b}（期望追到常量缓冲里的句柄，不是整个池）'
+    return f
+refl('TLD 句柄在统一寄存器（0xf66）', True,
+     [MOVC(4, 0), MOVC(5, 0), ULDC2(4, 0x20 + 8), inst(0xf66, rd=(16, 0), ra=(24, 4), rb=(32, RZ), ur=(40, 4), dim=(61, 1), mask=(72, 0xf), rc=(64, RZ), res=(81, PT), lod=(87, 1)),
+      MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)], has('.read(', '整数坐标读'), 'TLD = 整数坐标读，其余字段同 0xb66')
+refl('TXD 句柄在寄存器、排第一源块最前（0x36d）', True,
+     [MOVC(4, 0x10), MOVC(5, 0), MOVC(6, 1), MOVI(8, 0), MOVI(9, 0), MOVI(10, 0), MOVI(11, 0), inst(0x36d, rd=(16, 0), ra=(24, 4), rb=(32, 8), dim=(61, 1), mask=(72, 0xf), rc=(64, RZ), res=(81, PT)),
+      MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)], tex_cbuf('gradient2d', '带梯度的取样'), 'A = (句柄 R4, 坐标 R5、R6)，B = 四个梯度；句柄错取 B 的第一个（立即数 0）就追不到 c[3]')
+refl('TXQ 句柄在统一寄存器（0xf6f）', True,
+     [ULDC2(4, 0x20 + 8), MOVI(5, 0), inst(0xf6f, rd=(16, 0), ra=(24, 5), ur=(40, 4), mask=(72, 0x3), rc=(64, RZ)), MOVI(2, 0), MOVI(3, 0)],
+     has('get_width(', '尺寸查询'), 'TXQ 尺寸（查询 0），Ra = 细节层级')
+IMG = lambda op, **f: inst(op, ra=(24, 4), dim=(61, 3), hreg=(64, 8), **f)   # 二维，坐标 R4、R5，句柄 R8 ← c[3] 字 0x10（字节 0x40）
+def img_ubo_has(fn):
+    def f(msl, j):
+        b = [(x.get('kind'), x.get('reg'), x.get('off')) for x in json.loads(j).get('bindings', [])]
+        return None if ('img_ubo', 0, 0x40) in b and fn in msl else f'绑定 {b}，MSL 里 {fn}：{fn in msl}'
+    return f
+refl('SULD 句柄在寄存器（0x998）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(8, 0x10), IMG(0x998, rd=(16, 0), mask=(72, 0xf)), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_has('.read('), '格式化读（0xb97 的句柄在寄存器形式）')
+refl('SUST 句柄在寄存器（0x99c）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(8, 0x10), MOVI(0, 1), MOVI(1, 2), MOVI(2, 3), MOVI(3, 4), IMG(0x99c, rb=(32, 0), mask=(72, 0xf)), MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_has('.write('), '格式化写（0xb9b 的句柄在寄存器形式）')
+refl('SUATOM.ADD 句柄在寄存器（0x394）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), MOVC(8, 0x10), inst(0x394, rd=(16, 7), ra=(24, 4), rb=(32, 6), dim=(61, 3), w2=(64, 0x001ee000 | 8)), MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_has('atomic_fetch_add'), '0x593 的句柄在寄存器形式，字 2 低 8 位 = 句柄寄存器')
+refl('SURED.OR 句柄在寄存器（0x3a0）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), MOVC(8, 0x10), inst(0x3a0, ra=(24, 4), rb=(32, 6), dim=(61, 3), w2=(64, 0x0010e000 | 6 << 23 | 8)), MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_has('atomic_fetch_or'), '0x59f 的句柄在寄存器形式')
 
 # 0x80d 守卫带剔除（11-06，上游参考实现（MIT）8feddfee）：顶点着色器位置之后两条，立即数 0xc4321111（无谓词结果）、立即数 0x80000000 比较 6（结果守卫一个 EXIT）。
 #   宿主不知道硬件凭什么丢，按「从不丢」翻：谓词恒假、EXIT 不走，顶点照常写输出。期望：顶点着色器翻得过；同一指令放在片元着色器里（不是这一式）照旧拒翻
@@ -399,12 +518,38 @@ refl('TLD4.PTP 立即数偏移：四次常量偏移 gather（时之笛 NDSR b106
      [MOVC(4, 0), MOVC(5, 1), MOVI(8, pack_off((-1, 2), (3, 0))), MOVI(9, pack_off((0, -2), (2, 1))), TLD4P(0, 4, 8, 1)], gather_const,
      'SPIR-V ConstOffsets 第 k 个分量取偏移 k 处的纹素；Metal gather 偏移只认常量表达式')
 
+# 四个偏移是 2x2 方块（11-13，照 nxnative 0c8a3ac0）：一次 gather 在方块角 b、按 Metal 次序 x (i0, j1)、y (i1, j1)、z (i1, j0)、w (i0, j0) 换成偏移次序，不再有 s2a_gather4
+def gather_quad(msl, j):
+    if 's2a_gather4(' in msl: return 'MSL 仍是四次 gather（s2a_gather4）'
+    got = re.findall(r'\.gather\([^;]*?, (int2\([^()]*\)), component::y\)\.(\w+)\)', msl)
+    return None if got == [('int2(-2, -1)', 'xywz')] else f'方块 gather {got}，应为一次 int2(-2, -1) 处 gather、换序 xywz'
+refl('TLD4.PTP 偏移是 2x2 方块：一次 gather + 换序（nxnative 0c8a3ac0）', True,
+     [MOVC(4, 0), MOVC(5, 1), MOVI(8, pack_off((-2, 0), (-1, 0))), MOVI(9, pack_off((-2, -1), (-1, -1))), TLD4P(0, 4, 8, 1)], gather_quad,
+     '整数偏移下每个偏移取的 (i0, j0) 角正好是方块角足迹的四个纹素')
+
 # SURED 的操作取 87..91（9507c221c）：原先只认 ADD。SURED [R4], R6（0x59f）：坐标 R4、R5，值 R6，句柄 c[2] 0x120（图像槽 0，字偏移 0x48 在 40..54、库 2 在 54..59），
 # 维度 61..64 = 3（SuDim 二维），字 2 = 0x0010e000 | 操作 << 23（MAX 2、OR 6，RedOp 同 SUATOM 的次序）
 SURED = lambda op: inst(0x59f, ra=(24, 4), rb=(32, 6), h=(40, 0x48), bank=(54, 2), dim=(61, 3), w2=(64, 0x0010e000 | op << 23))
 refl('SURED.MAX / SURED.OR（9507c221c）', True,
      [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), SURED(2), SURED(6), MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
      lambda msl, j: None if 'atomic_fetch_max' in msl and 'atomic_fetch_or' in msl else 'MSL 里没有图像原子 max / or', '修前只认 ADD，别的操作拒翻')
+
+# 句柄在游戏自己的 uniform 缓冲（库 3，字偏移 0x10 = 字节 0x40，避开输入用的 c[3] 前几个字）：原先 SUATOM / SURED 见非 c[2] 库就拒翻（「SUATOM handle in bank 3」，
+# 一款 Switch 2 游戏 7 支计算着色器）；SULD / SUST 早已带库号下去、宿主按 uniform 字绑图像（img_ubo / NVN_RB_IMGU，可做原子）。期望：反射有 img_ubo 槽 0（c3）字节 0x40、
+# MSL 有图像原子。SUATOM 字 2 = 0x001ee000 | 操作 << 23（= SURED 的 0x0010e000 加 Pu 81..83 = PT，同玩家那支原指令字 001ea400001ee000_20c0000100017593）
+SUATOM = lambda op, bank, h: inst(0x593, rd=(16, 7), ra=(24, 4), rb=(32, 6), h=(40, h), bank=(54, bank), dim=(61, 3), w2=(64, 0x001ee000 | op << 23))
+def img_ubo_atomic(fn):
+    def f(msl, j):
+        b = [(x.get('kind'), x.get('reg'), x.get('off')) for x in json.loads(j).get('bindings', [])]
+        return None if ('img_ubo', 0, 0x40) in b and fn in msl else f'绑定 {b}，MSL 里 {fn}：{fn in msl}'
+    return f
+refl('SUATOM.ADD 句柄在 c[3]（带库号，同 SULD / SUST）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), SUATOM(0, 3, 0x10), MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_atomic('atomic_fetch_add'), '修前 ASuatom 见库 3 抛「SUATOM handle in bank 3」')
+refl('SURED.OR 句柄在 c[3]（带库号，同 SULD / SUST）', True,
+     [MOVC(4, 0), MOVC(5, 0), MOVC(6, 0), inst(0x59f, ra=(24, 4), rb=(32, 6), h=(40, 0x10), bank=(54, 3), dim=(61, 3), w2=(64, 0x0010e000 | 6 << 23)),
+      MOVI(0, 0), MOVI(1, 0), MOVI(2, 0), MOVI(3, 0)],
+     img_ubo_atomic('atomic_fetch_or'), '修前 ASured 见库 3 抛「SURED handle in bank 3」')
 
 # 时之笛 d17eefaff4f0bc23（计算，真机现编报 SURED form 0310e000）那条原样：0001e2000310e000600084000400159f = SURED [R0], R4，二维（61..64 = 3），句柄 c[0] 字 0x84（0x210），
 # 字 2 = 0x0010e000 | 6 << 23（OR）。c[0] 布局按控制段：推送 0、uniform 0、storage 0、纹理 64 项（0x10..0x210）、图像 1 项 → 0x210 是图像槽 0（AMapC0 → c[2] 0x120）
@@ -425,6 +570,43 @@ def c0_dims(msl, j):
 refl('计算 c[0] 0x4 / 0x8 / 0xc 线程组数映到宿主 0x200（时之笛 21d9f83e6027c565）', True,
      cs_shader([ULDC0(4, 0x4), ULDC0(5, 0x8), ULDC0(6, 0xc), LDC64(8, 0x10), MOVU(0, 4), MOVU(1, 5), MOVU(2, 6), STG32(8, 0, 0), STG32(8, 1, 4), STG32(8, 2, 8)], ssbos=1),
      c0_dims, '宿主只在 c[0] + 0x200 放派发的线程组数；修前原地读 0x4..0xc 得 0，21d9 除以 0、天空辐照度和成 inf / NaN')
+
+# NVN2 计算着色器的推常量块 1（控制段 +0xaa 字数）：游戏把 {地址, 大小} 存储缓冲项推进这一块，它在 c[0] 里排在推常量块 0 之后、uniform 项之前（上游参考实现（MIT）
+#   nvn2_cs[7]）。翻译器把这段映到推常量槽 1 = c[25]，反射给 sbuf_push（宿主 nvn_refl.h SBUFQ：从推常量槽 1 + 偏移读地址）。
+#   修前布局里没有这一块：一款 Switch 2 游戏 21 支计算着色器（+0xb2 = 0、+0xaa = 4 × 1..7）的项落进 uniform / 句柄表的位置，存储缓冲解不出槽、整支不载
+#   期望（按布局手算）：① 只有块 1 一项，地址读 c[0] 0x10 → sbuf_push 槽 1 偏移 0；② 块 1 一项 + 一个 uniform，读 c[0] 0x20 = uniform 0 → ubo_ptr 0（uniform 在块 1 之后）；
+#   ③ 推常量块 0 一个字（取整 0x10）+ 块 1 两项，读 c[0] 0x30 = 块 1 第二项 → sbuf_push 槽 1 偏移 0x10
+def sbuf_from(kind, reg, off=None):
+    def f(msl, j):
+        b = json.loads(j).get('bindings', [])
+        return None if any(x.get('kind') == kind and x.get('reg') == reg and (off is None or x.get('off') == off) for x in b) else f'绑定 {[(x.get("kind"), x.get("reg"), x.get("off")) for x in b]}'
+    return f
+refl('NVN2 计算推常量块 1 的存储缓冲项 → 推常量槽 1（+0xaa）', True,
+     cs_shader([LDC64(8, 0x10), MOVI(0, 7), STG32(8, 0, 0)], pb1=1), sbuf_from('sbuf_push', 1, 0),
+     '块 1 从 0x10 起（推常量块 0 空），第一项 = c[25] + 0；修前这里当成 uniform 0 的位置（ubo_ptr 0）或解不出槽')
+refl('NVN2 计算推常量块 1 之后是 uniform 项', True,
+     cs_shader([LDC64(8, 0x20), MOVI(0, 7), STG32(8, 0, 0)], ubos=1, pb1=1), sbuf_from('ubo_ptr', 0),
+     '块 1 占 0x10..0x20，uniform 0 在 0x20 → 宿主 c[0] + 0x210（ubo_ptr 0）；修前 0x20 被当成句柄表')
+refl('NVN2 计算推常量块 0 之后才是块 1', True,
+     cs_shader([LDC64(8, 0x30), MOVI(0, 7), STG32(8, 0, 0)], push=1, pb1=2), sbuf_from('sbuf_push', 1, 0x10),
+     '块 0 一个字取整到 0x10（0x10..0x20），块 1 两项 0x20..0x40，0x30 = 块 1 第二项 → c[25] + 0x10')
+
+# D-94H2（#2049）：Ampere 的 c1 是着色器自带常量段（编进程序的常数，nvn_refl NVN_RB_C1），里面没有 GPU 地址。游戏把推常量槽里的指针加上 c1 里的偏移再访存，
+#   修前 GlobalToStorage 两个源都不是 c0 时按「常量缓冲在第二源」把 c1:0 当基址，反射出 sbuf reg 空，宿主「has no resolved slot number」整支拒载（两支着色器各 27 / 87 次）。
+#   期望（按布局手算）：指针在推常量块 1 第一项（c[0] 0x10 → c[25] + 0），c1 只是偏移 → 反射 sbuf_push 槽 1 偏移 0，没有 reg 为空的 sbuf
+def c1_offset_job():
+    st, code, ctl = cs_shader([LDC64(8, 0x10), IADD3C1(10, 8, 0), MOVR(11, 9), MOVI(0, 7), STG32(10, 0, 0)], pb1=1)
+    code = code + struct.pack('<QQ', 0x70, 0xb0)   # c1 段 16 字节：偏移 0x70 / 0xb0（同那两支着色器的 c1 开头）
+    ctl = bytearray(ctl); struct.pack_into('<II', ctl, 0x40, len(code) - 16, len(code)); return (st, code, bytes(ctl))
+IADD3C1 = lambda rd, ra, word: alu(0x010, 5, rd, ra, off=(38, 4 * word), bank=(54, 1), rc=(64, RZ), p0=(81, PT), p1=(84, PT), q0=(87, PT), q1=(77, PT))   # IADD3 Rd = Ra + c[1][4·word] + RZ
+def no_unslotted_sbuf(kind, reg, off):
+    def f(msl, j):
+        b = json.loads(j).get('bindings', [])
+        bad = [x.get('msl_name') for x in b if x.get('kind') == 'sbuf' and x.get('reg') is None]
+        return sbuf_from(kind, reg, off)(msl, j) or (f'没有槽号的 sbuf {bad}' if bad else None)
+    return f
+refl('Ampere 推常量指针 + c1 偏移：基址是推常量槽、不是 c1（D-94H2）', True, c1_offset_job(), no_unslotted_sbuf('sbuf_push', 1, 0),
+     'c1 是编进程序的常量段、不放地址；修前反射 sbuf（c1:0）reg 空，宿主拒载整支')
 
 # ATOMS.ADD.F32.FTZ.RN（0x38c，大小 73..76 = 3、操作 87..91 = 0 加）：共享内存上的浮点加（11-06，上游参考实现（MIT）b1d7c707 的比较交换循环扩到所有存储种类；
 #   我方 a83499002 只做了全局内存，共享内存走「Invalid reduction type」记一行丢掉）。期望：MSL 里有线程组内存上的比较交换（atomic_compare_exchange 落在 threadgroup atomic_uint*），
@@ -472,6 +654,23 @@ refl('ISBERD.b8 读回任务自己写的载荷字（时之笛 5d3a096025e375a1�
      lambda msl, j: (lambda m: None if m and re.search(r'= (?:as_type<\w+>\()?%s\[%s\]' % (m.group(1), m.group(2)), msl) and re.search(r'%s\[%d\] = ' % (m.group(1), int(m.group(2)) + 1), msl)
                      else '读回的不是刚写的那个阶段内存字（或没写到 +0x14）')(re.search(r'(\w+)\[(\d+)\] = 4660u;', msl)),
      '写 [+0x10] = 0x1234、读回同一个字、再写 [+0x14]（下一个字）；修前「ISBERD mode b8 in a task or mesh shader」拒翻')
+
+# 投票的位掩码留在原处（04008E001F098000 近海任务着色器 8acb4308：最低活动车道之外都 return 之后才写 popcount(ballot)）：任务着色器 32 线程，
+#   S2R R0 = 车道号，P1 = 车道号 != 0，VOTE.ANY R5 ← ballot(P1)（31 个车道置位），全体车道先写 POPC(R5) 到载荷 +0x10，@P1 EXIT，剩下的车道 0 再写 POPC(R5) 到 +0x14。
+#   期望（手推）：位掩码在 return 之前就取（硬件上 VOTE 执行时 32 车道都在：两处 POPC 都是 31）。修前 AST 优化把位掩码（一元运算、源是变量，用两次也挪）
+#   复制到每个使用处，第二处落在其他车道 return 之后，只剩车道 0 自己（它的 P1 假，POPC = 0；近海每组 32 块只画 1 块）。
+#   用任务着色器：计算着色器这条单测链不做表达式传播，测不出来；谓词要是车道变量：常量 ballot(true) 修前也不挪
+VOTE_ANY = lambda rd, p: inst(0x806, rd=(16, rd), mode=(72, 1), pd=(81, PT), p=(87, p))
+POPC = lambda rd, rb: alu(0x109, 1, rd, RZ, rb=(32, rb))
+def at_p1(v): return v & ~(0xf << 12) | 1 << 12   # 守卫 @P1
+def ballot_before_return(msl, j):
+    body = msl[msl.find('dm_stage_body'):] if 'dm_stage_body' in msl else msl
+    r = body.find('return;'); bs = [m.start() for m in re.finditer(r'spvSubgroupBallot\(', body)]
+    if not bs: return 'MSL 里没有 spvSubgroupBallot'
+    return None if r < 0 or max(bs) < r else '位掩码在其他车道 return 之后才取'
+refl('投票位掩码不挪过提前返回（近海 8acb4308）', True,
+     ts_shader([S2R(0, 0x00), ISETP_NE(1, 0, RZ), VOTE_ANY(5, 1), POPC(7, 5), STO(0x10, 7), at_p1(EXIT), POPC(6, 5), STO(0x14, 6)]),
+     ballot_before_return, 'VOTE 在全体车道都在时取位掩码，车道 0 之后才 POPC：位掩码不能等到 POPC 处才算')
 
 # 多处池表读（11-05 时之笛慢编；11-07 时之笛主遍顶点）：地址从内存里读出来的全局读，翻译器追不到具体存储缓冲，走查内存池表。11-05 把整个查表函数改成不内联（每处一份展开时
 # 3d0d6d61bb9076e7 253 处、IR 6.5 万条），可函数带线程私有字（上次命中项）的引用，调用点按调用约定存栈取栈：时之笛主遍顶点着色器每顶点 253 次调用、主遍六成时间。
@@ -639,18 +838,25 @@ def main():
         err = f'翻不过 {v[1:] if isinstance(v, list) else r}' if not isinstance(v, list) or v[0] == 'fail' else check(v[0], v[1])
         bad += err is not None
         print(f'{"✓" if err is None else "✗"} {name}：{"符合" if err is None else err}（{why}）')
+    # 全部 GPU 用例交给一个 frag_run 进程（--batch，一行一例）：每个用 Metal 的进程退出都会永久漏掉 1 个 IOSurface 名额（macOS 26.4.1 驱动），原先每例一个进程
     with tempfile.TemporaryDirectory() as t:
-        for (name, new, inputs, body, want, why, tex), r in zip(CASES, res):
+        lines, todo = [], []
+        for i, ((name, new, inputs, body, want, why, tex), r) in enumerate(zip(CASES, res)):
             v = r.get('ok')
             if not isinstance(v, list) or v[0] == 'fail':
                 bad += 1; print(f'✗ {name}：翻不过 {v[1:] if isinstance(v, list) else r}'); continue
-            mp = os.path.join(t, 'f.metal'); open(mp, 'w').write(v[0])
+            mp = os.path.join(t, f'f{i}.metal'); open(mp, 'w').write(v[0])
             pool = tex and tex[0] == 'pool'
-            texarg = ['-P', f'{tex[1]}:{tex[2]:x}:{tex[3]}' + ''.join(f':{x}' for x in tex[4:])] if pool else ['-T', f'{os.environ.get("TBUF_FORM", tex[0]) if tex[0] not in ("tex1d", "tex2d") else tex[0]}:{tex[1]}'] if tex else []   # TBUF_FORM=fixed：负对照，宿主按固定 16384 列的行绑
-            p = subprocess.run([run, mp, *arg_spec(v[0], v[1] if pool else None), *texarg, *[f'{w:08x}' for w in inputs]], capture_output=True, text=True, timeout=60)
-            got = [int(w, 16) for w in p.stdout.split()] if p.returncode == 0 else None
+            texarg = ['-P', f'{tex[1]}:{tex[2]:x}:{tex[3]}' + ''.join(f':{x}' for x in tex[4:])] if pool else ['-T', f'{os.environ.get("TBUF_FORM", tex[0]) if tex[0] not in ("tex1d", "tex2d") else tex[0]}:{tex[1]}'] if tex else []   # TBUF_FORM=fixed：负对照
+            lines.append('\t'.join([mp, *arg_spec(v[0], v[1] if pool else None), *texarg, *[f'{w:08x}' for w in inputs]])); todo.append((name, want, why))
+        p = subprocess.run([run, '--batch'], input='\n'.join(lines) + '\n', capture_output=True, text=True, timeout=60 + 5 * len(lines))
+        outs = p.stdout.splitlines()
+        if len(outs) != len(todo): bad += 1; print(f'✗ frag_run 批量只回了 {len(outs)} / {len(todo)} 行（退出 {p.returncode}）：{p.stderr.strip()[:300]}')
+        for (name, want, why), o in zip(todo, outs):
+            f = o.split('\t')
+            got = [int(w, 16) for w in f[1].split()] if f[0] == 'ok' else None
             ok = got == want; bad += not ok
-            print(f'{"✓" if ok else "✗"} {name}：期望 {" ".join(f"{w:08x}" for w in want)} → 真结果 {" ".join(f"{w:08x}" for w in got) if got else p.stderr.strip()[:200]}（{why}）')
+            print(f'{"✓" if ok else "✗"} {name}：期望 {" ".join(f"{w:08x}" for w in want)} → 真结果 {" ".join(f"{w:08x}" for w in got) if got else f[-1][:200]}（{why}）')
     n = len(CASES) + len(REFL)
     print(f'Ampere 指令单测：{n - bad}/{n} 例过（GPU 读回 {len(CASES)} 例 + 只看翻译结果 {len(REFL)} 例；标「新」的 {sum(c[1] for c in CASES) + sum(c[1] for c in REFL)} 例）')
     return 1 if bad or ir_bad else 0

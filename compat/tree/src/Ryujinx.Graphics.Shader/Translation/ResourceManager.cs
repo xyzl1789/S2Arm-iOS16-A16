@@ -68,8 +68,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             _stage = stage;
             _stagePrefix = GetShaderStagePrefix(stage);
 
-            // Constant buffer banks 0-17 (Maxwell's), and 24: NVN2's push constants (c[24])
-            _cbSlotToBindingMap = new SetBindingPair[25];
+            // Constant buffer banks 0-17 (Maxwell's), and 24-31: NVN2's push constant slots (c[24 + k]; S2Arm: compute push block 1 is slot 1 = c[25], InstEmitAmpere AMapC0)
+            _cbSlotToBindingMap = new SetBindingPair[32];
             // Storage buffers the global-to-storage pass found: the stage's storage buffer table and, for compute, its uniform buffer address table (NVN 16 + 16 slots)
             _sbSlotToBindingMap = new SetBindingPair[32];
             _cbSlotToBindingMap.AsSpan().Fill(new(-1, -1));
@@ -131,11 +131,18 @@ namespace Ryujinx.Graphics.Shader.Translation
         // workgroup, made the first time an HMMA needs it
         public int HmmaScratchMemoryId { get; private set; } = -1;
 
-        public int GetHmmaScratchMemoryId(int subgroups)
+        public int GetHmmaScratchMemoryId(int subgroups, bool vectorRows)
         {
             if (HmmaScratchMemoryId < 0)
             {
-                HmmaScratchMemoryId = Properties.AddSharedMemory(new MemoryDefinition("hmma_scratch", AggregateType.Array | AggregateType.U32, 256 * subgroups));
+                AggregateType type = AggregateType.Array | AggregateType.U32;
+                if (vectorRows)
+                {
+                    type |= AggregateType.Vector4;
+                }
+
+                HmmaScratchMemoryId = Properties.AddSharedMemory(
+                    new MemoryDefinition("hmma_scratch", type, (vectorRows ? 64 : 256) * subgroups));
             }
 
             return HmmaScratchMemoryId;
@@ -456,6 +463,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 sampledType = _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
             }
+            else if (!isImage && type != SamplerType.None && arrayLength == 1)
+            {
+                // S2A: sampled images require the bound view's numeric type (VUID-07753).
+                // An array shares one declaration across its descriptors and cannot use one element's format.
+                sampledType = _gpuAccessor.QueryS2ASampledTextureFormat(handle, cbufSlot).GetComponentType();
+            }
 
             // S2A：存储 texel buffer 的 Image Format 与数值型分开（VUID-08737）：宿主支持无格式读
             // （写时还要求无格式写）时保持 Unknown——R16ui 等扩展格式要求 StorageImageExtendedFormats
@@ -473,6 +486,20 @@ namespace Ryujinx.Graphics.Shader.Translation
                     (!mergedFlags.HasFlag(TextureUsageFlags.ImageStore) ||
                         _gpuAccessor.QueryHostSupportsImageStoreFormatted());
                 if (formatless)
+                {
+                    declaredFormat = TextureFormat.Unknown;
+                }
+            }
+            else if (isImage && info.Format != TextureFormat.Unknown)
+            {
+                // S2A：非缓冲存储图像的按位读（SULD.D：格式只按读的大小定，如 B32 → R32Uint，见 InstEmitSurface.EmitSuld）。
+                //   贴图本身常是别的格式（空轨 2nd 的曝光 1x1 RG32F 按 R32ui 读上一帧的位），声明 R32ui 而视图是 R32G32_SFLOAT 属未定义行为，
+                //   Adreno 830 上读出的值与 Mali 不同（曝光钉在下限）。宿主支持无格式读、且这个绑定只读（无存储、无原子）时声明 Unknown，
+                //   Sampled Type 仍按读的大小（uint / sint），宿主按贴图字节数绑该数值类的视图（安卓直连 rp_draw.c image_view_format）。
+                //   写和原子照旧具体格式（无格式写的能力还没进 profile）。
+                TextureUsageFlags mergedFlags = dict[info].UsageFlags;
+                if (!mergedFlags.HasFlag(TextureUsageFlags.ImageAtomic) && !mergedFlags.HasFlag(TextureUsageFlags.ImageStore) &&
+                    _gpuAccessor.QueryHostSupportsImageLoadFormattedRaw())
                 {
                     declaredFormat = TextureFormat.Unknown;
                 }

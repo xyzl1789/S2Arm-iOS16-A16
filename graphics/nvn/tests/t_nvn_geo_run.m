@@ -22,9 +22,15 @@
 //   ⑬ 原始池表写的预测生效后（11-07 金刚：iOS 缺省开池表、片元带池表写的几何绘制一律不入段，整局几何段 0、帧时 80 ms）：片元带池表写也入段，写区间 = 学到的池；
 //      预测没生效 / 已记满 → 仍不入段；段里前一笔片元池表写与后一笔抓顶点读 / 几何核读写重叠 → 先结束段，不重叠不结束；之后学到的新池补进段里的记录；预测中途失效 → 结束段；
 //      段里有按预测记的写，段末把段里的读写区间交给 g_gsr（预测漏学时 gml_read 按同一口径查）。反证：geo_run_hazard_fw 去掉重叠查 → ⑬ ③ 红；geo_fs_writes 恢复 GMEM 一律排除 → ⑬ ① 红
+//   ⑭ 段内遮挡查询上报（#1449：0100B8E016F76000 每笔几何绘制后报一次 SAMPLES_PASSED，每笔断段、断主遍）：[上报 SAMPLES_PASSED][结束] 段不结束；
+//      [上报 时间戳][结束] 照旧结束段、原因记「状态之外的操作」操作码 5。反证：执行循环去掉 SAMPLES_PASSED 例外 → ⑭ 第一条红
+//   ⑮ 段内事件信号 / 写值（#1449 0.6.7 D-CQG6：同款每次遮挡上报后跟一笔 ReportValue，⑭ 之后改成每笔都被它断段）：[信号 写值][结束] 段不结束、
+//      收尾后事件按写值落地（提交完成后由 CPU 写）；[等事件][结束] 照旧结束段、原因记操作码 4。反证：执行循环去掉信号例外 → ⑮ 第一条红
+//   ⑯ 段内遮挡查询重置（#1449 主线 11-22 尼尔 Mac 局：⑭⑮ 之后每笔几何绘制前的 SAMPLES_PASSED 重置断段，429 万段每段 1.008 笔）：[重置 SAMPLES_PASSED][结束] 段不结束、
+//      开始计数；[重置 时间戳][结束] 照旧结束段、原因记操作码 36。反证：执行循环去掉重置例外 → ⑯ 第一条红
 //   ⑨ 直通几何快路选择（geo_pt_pick）：几何核标直通（json geometry.passthrough）、单实例、单次调用、三角 → 换成 <键>_bgs3 与 <键>_bgc；
 //      没标直通 → 不走、一次表都不查；两实例 / 邻接三角（拓扑 4）/ 开变换反馈 / 几何核两次调用 / DM_NVN_GEO_PT=0 → 不走；缺 _bgc → 不走、几何核与读取器保持原样
-#include "../gfx/nvn/nvn_mtl.m"
+#include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 
 static unsigned checks, fails;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "SETUP FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(2); } } while (0)
@@ -105,17 +111,63 @@ int main(void) { @autoreleasepool {
     finish();
     CHECK(still && count() == 1 && outv(0) == 1, "① [混合色][结束] 之后段仍开着（%d，期望 1）；收尾后几何核照常执行（计数 %u、标签 %u，期望 1、1）", still, count(), outv(0));
 
+    // ⑭ 段内遮挡查询上报：不结束段；别的计数器上报照旧结束段
+    {   uint64_t rq[2] = {NVN_COUNTER_TYPE_SAMPLES_PASSED, (uint64_t)(uintptr_t)(mem + 0x8000)};
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1); g_vis_on = g_vis_counting = 0;
+        g_on = 0; put(OP_REPORT_COUNTER, rq, sizeof rq); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int kept = g_gr.active, counting = g_vis_counting; finish(); g_vis_on = g_vis_counting = 0;   // 后面各项按没开遮挡计数写
+        // 从没重置就上报（#2486：真机计数器一直累加，游戏只报告、取差）：从这次上报开始计数，之后的绘制要挂槽位
+        CHECK(kept && counting && count() == 1 && outv(0) == 1, "⑭ [上报 SAMPLES_PASSED][结束] 之后段仍开着（%d，期望 1）、没重置过也开始计数（%d，期望 1）；收尾后几何核照常执行（计数 %u，期望 1）", kept, counting, count());
+        uint64_t rt[2] = {NVN_COUNTER_TYPE_TIMESTAMP, (uint64_t)(uintptr_t)(mem + 0x8000)};
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
+        uint64_t e_op = g_gr_end[GEO_END_OP], e_rc = g_gr_end_op[OP_REPORT_COUNTER];
+        g_on = 0; put(OP_REPORT_COUNTER, rt, sizeof rt); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int ended = !g_gr.active, why = g_gr_end[GEO_END_OP] - e_op == 1 && g_gr_end_op[OP_REPORT_COUNTER] - e_rc == 1; finish();
+        CHECK(ended && why, "⑭ [上报 时间戳][结束] 照旧结束段（%d，期望 1），原因记「状态之外的操作」操作码 5（%d，期望 1）", ended, why); }
+
+    // ⑮ 段内事件信号 / 写值：不结束段、完成后照写；等事件照旧结束段
+    {   static volatile uint32_t ev15; ev15 = 7; volatile uint32_t *evp = &ev15;
+        uint8_t rs[16]; uint32_t mw = NVN_EVENT_SIGNAL_MODE_WRITE, v15 = 42; memcpy(rs, &evp, 8); memcpy(rs + 8, &mw, 4); memcpy(rs + 12, &v15, 4);
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
+        g_on = 0; put(OP_SIGNAL_EVENT, rs, sizeof rs); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int kept = g_gr.active; finish();
+        CHECK(kept && count() == 1 && outv(0) == 1 && ev15 == 42, "⑮ [信号 写值][结束] 之后段仍开着（%d，期望 1）；收尾后几何核照常执行（计数 %u，期望 1）、事件写成 42（%u）", kept, count(), (unsigned)ev15);
+        ev15 = 1; uint32_t mwait = NVN_EV_WAIT | 0u, v1 = 1; memcpy(rs + 8, &mwait, 4); memcpy(rs + 12, &v1, 4);   // 等「等于 1」：已满足，不停队列
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
+        uint64_t e_op = g_gr_end[GEO_END_OP], e_se = g_gr_end_op[OP_SIGNAL_EVENT];
+        g_on = 0; put(OP_SIGNAL_EVENT, rs, sizeof rs); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int ended = !g_gr.active, why = g_gr_end[GEO_END_OP] - e_op == 1 && g_gr_end_op[OP_SIGNAL_EVENT] - e_se == 1; finish();
+        CHECK(ended && why, "⑮ [等事件][结束] 照旧结束段（%d，期望 1），原因记「状态之外的操作」操作码 4（%d，期望 1）", ended, why); }
+
+    // ⑯ 段内遮挡查询重置：不结束段；别的计数器重置照旧结束段
+    {   uint64_t rq[1] = {NVN_COUNTER_TYPE_SAMPLES_PASSED};
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1); g_vis_counting = 0;
+        g_on = 0; put(OP_RESET_COUNTER, rq, sizeof rq); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int kept = g_gr.active, counting = g_vis_counting; finish(); g_vis_on = g_vis_counting = 0;   // 后面各项按没开遮挡计数写
+        CHECK(kept && counting && count() == 1 && outv(0) == 1, "⑯ [重置 SAMPLES_PASSED][结束] 之后段仍开着（%d，期望 1）、开始计数（%d，期望 1）；收尾后几何核照常执行（计数 %u，期望 1）", kept, counting, count());
+        uint64_t rt[1] = {NVN_COUNTER_TYPE_TIMESTAMP};
+        reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
+        uint64_t e_op = g_gr_end[GEO_END_OP], e_rs = g_gr_end_op[OP_RESET_COUNTER];
+        g_on = 0; put(OP_RESET_COUNTER, rt, sizeof rt); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
+        int ended = !g_gr.active, why = g_gr_end[GEO_END_OP] - e_op == 1 && g_gr_end_op[OP_RESET_COUNTER] - e_rs == 1; finish();
+        CHECK(ended && why, "⑯ [重置 时间戳][结束] 照旧结束段（%d，期望 1），原因记「状态之外的操作」操作码 36（%d，期望 1）", ended, why); }
+
     // ② 段外工作：先结束段，几何核排在它前面
     reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
+    uint64_t e_op0 = g_gr_end[GEO_END_OP], e_dp0 = g_gr_end_op[OP_DISPATCH], e_ot0 = g_gr_end[GEO_END_OTHER];
     bind_tagged(2); g_on = 0; put(OP_DISPATCH, &dp, sizeof dp); put(OP_END, NULL, 0); nvn_be_exec(g_ops);
     int after = g_gr.active;
+    int why2 = g_gr_end[GEO_END_OP] - e_op0 == 1 && g_gr_end_op[OP_DISPATCH] - e_dp0 == 1 && g_gr_end[GEO_END_OTHER] == e_ot0;
     finish();
     CHECK(!after && count() == 2 && outv(0) == 1 && outv(1) == 2, "② [派发 标签 2] 先结束段（段开着 %d，期望 0）：执行顺序 [%u %u]（期望 [1 2]），计数 %u（期望 2）", after, outv(0), outv(1), count());
+    CHECK(why2, "② 结束原因记成「状态之外的操作」一次、操作码是派发（%d，期望 1），没记成「结束主遍 / 其他」", why2);
 
     // ③ 遍结束：段结束
     reset_mem(); nvn_be_sub_begin(); geo_run_begin(); lane_kernel(1);
-    rp_end(); int ended = !g_gr.active;
+    uint64_t e_ot3 = g_gr_end[GEO_END_OTHER];
+    rp_end(); int ended = !g_gr.active, why3 = g_gr_end[GEO_END_OTHER] - e_ot3 == 1;
     finish();
+    CHECK(why3, "③ rp_end 结束的段记成「结束主遍 / 其他」一次（%d，期望 1）", why3);
     CHECK(ended && count() == 1 && outv(0) == 1, "③ rp_end 之后段已结束（%d，期望 1），几何核执行了（计数 %u，期望 1）", ended, count());
 
     // ④ 段末压缩排在全部几何核之后
@@ -251,7 +303,9 @@ int main(void) { @autoreleasepool {
         rec_lane(2); g_game_barrier = 1; rp_begin(); rec_lane(0); REQUIRE(g_enc);   // 段里的主遍：开在道 2
         uint64_t c0 = nvn_be_cut_count(); g_arena_seg = ARENA_CUT / 2; geo_scratch_cut(1, 1024);
         int below = g_gr.active && nvn_be_cut_count() == c0;
+        uint64_t e_cut8 = g_gr_end[GEO_END_CUT];
         g_arena_seg = ARENA_CUT; geo_scratch_cut(1, 1024);
+        CHECK(g_gr_end[GEO_END_CUT] - e_cut8 == 1 && g_gr_why == 0, "⑧ 切段结束的段记成「切暂存」一次（%llu，期望 1），原因用完清零（%d，期望 0）", (unsigned long long)(g_gr_end[GEO_END_CUT] - e_cut8), g_gr_why);
         int ended = !g_gr.active, cut = nvn_be_cut_count() == c0 + 1, reset = g_arena_seg < ARENA_CUT;
         finish();
         CHECK(below && ended && cut && reset && count() == 1, "⑧ 没到阈值不动（%d，期望 1）；到阈值段结束 %d、切一刀 %d、本段暂存归零 %d（期望 1 1 1），几何核照常执行（计数 %u，期望 1）", below, ended, cut, reset, count());

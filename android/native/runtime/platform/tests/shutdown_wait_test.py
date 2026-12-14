@@ -59,7 +59,7 @@ int main(void) {
         adapter.write_text(adapter_fixture)
         binary = out/'adapter'
         subprocess.run([os.environ.get('CC','cc'),'-std=c11','-Wall','-Wextra','-Werror',str(adapter),'-o',str(binary)],check=True)
-        subprocess.run([str(binary)],check=True,timeout=5)
+        subprocess.run([str(binary)],check=True,timeout=30)
         print('PASS terminal writer adapter: stop gate, memory scope, error propagation',flush=True)
         for name, production, cases in [
             ('positive',helper,[('normal',0),('busy',0),('hung',124),('fatal',125),('unready',125)]),
@@ -71,7 +71,7 @@ int main(void) {
             subprocess.run([os.environ.get('CC','cc'),'-std=c11','-D_POSIX_C_SOURCE=200809L','-Wall','-Wextra','-Werror','-pthread',str(c),'-o',str(binary)],check=True)
             print('SHUTDOWN_WAIT_COMPILED',name,flush=True)
             for mode, expected in cases:
-                result = subprocess.run([str(binary),mode],capture_output=True,text=True,timeout=5)
+                result = subprocess.run([str(binary),mode],capture_output=True,text=True,timeout=30)
                 assert result.returncode==expected,(name,mode,result.returncode,result.stdout,result.stderr)
                 if name=='positive' and expected==0: assert 'PASS shutdown wait' in result.stdout
                 print(name,mode,'PASS',result.returncode,flush=True)

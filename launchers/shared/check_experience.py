@@ -6,14 +6,16 @@
 2. 覆盖：issue #187 要求的状态机六态 + 失败 / 恢复分支必须在；
 3. 唯一来源：errors 的码集合 == pack/jobs/errors.py 的 RECOVERY 键集合（外加 artifact_invalid），
    「下一步」只写来源指针，不写第二份文案；
-4. 一致性：prompts 的横幅文案与 runtime/include/s2a_direct_prompt.h 的宏**逐字**相同；条目带 en 时头文件要有 <宏>_EN 且与 en 逐字相同（游戏内中英同屏的文案）；
+4. 一致性：prompts 的横幅文案与 runtime/include/s2a_direct_prompt.h 的宏**逐字**相同；每条都带 en，头文件要有 <宏>_EN 且与 en 逐字相同
+   （宿主按 App 语言取中 / 英，ios/s2a_l10n.h S2APICK，#316）；
 5. 一致性：stage_labels 的键与 pack/contracts/protocol.py 的 STAGES 右值集合相同；
 6. 一致性：出包画面模式两句与 ios/settings.m 逐字相同；Mac 消费共享标签与资源，
    Localizable.json 不再复制共享文本；
-7. 一致性：init_fail_page（iOS 初启失败页）的文案与 runtime/include/s2a_init_fail.h 的宏逐字相同、
-   codes 与头文件 S2A_INIT_FAIL_CODES 一一对应（码 id、枚举名、话术归类），每句带中英文且不进 Localizable.json；
+7. 一致性：init_fail_page（iOS 初启失败页）的文案只在 iOS 字符串表 initFail.*（六语齐、带数字句有两个占位；tv 为真的另有电视版 <键>.tv，
+   六语齐、不含 iPhone / iPad、app.m 经 S2AL_TV 取），头文件不再有文案宏、
+   codes 与头文件 S2A_INIT_FAIL_CODES 一一对应（码 id、枚举名），每个码归的原因键 ios/app.m 都按码 id 取到；
 8. 一致性：selfcheck_page（iOS 起局自检不过的提示页）的文案与 runtime/include/s2a_selfcheck_page.h 的宏逐字相同、
-   宏集合一一对应，每句带中英文且不进 Localizable.json。
+   宏集合一一对应，每句带中英文且不进 Localizable.json；英文落在头文件 <宏>_EN，与 en 逐字相同。
 
 所有比对都从源文件读，不在本脚本里手抄字符串。
 
@@ -35,6 +37,8 @@ INIT_FAIL_H = ROOT / "runtime" / "include" / "s2a_init_fail.h"
 SELFCHECK_H = ROOT / "runtime" / "include" / "s2a_selfcheck_page.h"
 PROTOCOL = ROOT / "pack" / "contracts" / "protocol.py"
 ERRORS_PY = ROOT / "pack" / "jobs" / "errors.py"
+L10N = ROOT / "launchers" / "shared" / "l10n"
+TITLE_OVERLAYS = ("zh-Hant", "ja", "fr", "es")   # 简中 / 英文就是 title 的两列
 IOS_SETTINGS_M = ROOT / "ios" / "settings.m"
 MAC_PACK_MODE_SWIFT = ROOT / "launchers" / "macos" / "Sources" / "S2ArmLauncher" / "PackMode.swift"
 ADAPTER = ROOT / "launchers" / "macos" / "adapter"
@@ -43,6 +47,9 @@ LOCALIZABLE = ADAPTER / "Sources" / "S2ArmAppleAdapter" / "Resources" / "Localiz
 REQUIRED_STATES = ["idle", "keys_missing", "importing", "preparing", "ready", "running", "failed", "recovering"]
 REQUIRED_LANGS = ["zh-Hans", "en"]
 ERROR_KEYS = {"code", "title", "detail", "severity", "retryable", "recoverable", "next_action"}
+# 可选：玩家确认后续跑的参数（确认码唯一来源，两端都读这一处）；accept_ui 标由专门页面处理、不进通用确认；
+#   alternate = 确认界面上与「仍然继续」并列的另一条路 {action: install_landing.actions 里的动作, label: launcher 文案键}，点了不重发、走那个动作的落点
+ERROR_OPT_KEYS = {"accept", "accept_ui", "accept_label", "alternate"}
 # 不是 RECOVERY 的键，但确实是出包链抛出的码（pack/targets/ios/adapter.py），恢复口径在 pack/contracts/README.md
 EXTRA_CODES = {"artifact_invalid"}
 EXTRA_CODE_SOURCES = {"artifact_invalid": "pack/contracts/README.md"}
@@ -82,15 +89,40 @@ def load_recovery() -> dict:
     return dict(module.RECOVERY)
 
 
+IOS_STRINGS = {lang: ROOT / "ios" / "l10n" / f"{lang}.lproj" / "S2ArmHost.strings" for lang in ("zh-Hans", "en")}
+
+
+def ios_strings(lang: str) -> dict:
+    """iOS 宿主字符串表（ios/l10n/<语言>.lproj/S2ArmHost.strings，#316）：键 → 值"""
+    text = IOS_STRINGS[lang].read_text(encoding="utf-8")
+    return {k: v.replace('\\"', '"') for k, v in re.findall(r'^"([^"]+)"\s*=\s*"((?:[^"\\]|\\.)*)";', text, re.M)}
+
+
 def ios_pack_labels(src: str) -> dict:
-    """从 s2a_ios_publish_bundle_info 里按分支结构取两句，不做字面匹配。"""
+    """从 s2a_ios_publish_bundle_info 里按分支结构取两句的本地化键（S2AL，#316），再到中英两张字符串表取值，不做字面匹配。"""
     body = re.search(r"void\s+s2a_ios_publish_bundle_info\s*\([^)]*\)\s*\{(.*?)\n\}", src, re.S)
     assert body is not None, "ios/settings.m 里找不到 s2a_ios_publish_bundle_info"
     fn = body.group(1)
-    direct = re.search(r'isEqual:@"direct"\]\)\s*text\s*=\s*@"([^"]*)"', fn)
-    unknown = re.search(r'\belse\s+text\s*=\s*@"([^"]*)"', fn)
+    direct = re.search(r'isEqual:@"direct"\]\)\s*text\s*=\s*S2AL\(@"([^"]+)"\)', fn)
+    unknown = re.search(r'\belse\s+text\s*=\s*S2AL\(@"([^"]+)"\)', fn)
     assert direct and unknown, "settings.m 出包画面模式的分支结构变了，自检要跟着改"
-    return {"direct": direct.group(1), "unknown": unknown.group(1)}
+    tables = {lang: ios_strings(lang) for lang in IOS_STRINGS}
+    return {lid: {lang: tables[lang].get(m.group(1)) for lang in tables} for lid, m in (("direct", direct), ("unknown", unknown))}
+
+
+def c_macros(text: str, prefix: str) -> dict:
+    """头文件里 #define <prefix>… "字面" 的宏 → 字面（按 C 转义还原 \" 与 \\，英文句里有引号）。"""
+    found = re.findall(r'#define\s+(' + prefix + r'[A-Z0-9_]+)\s+"((?:[^"\\]|\\.)*)"', text)
+    return {name: re.sub(r'\\(.)', r'\1', value) for name, value in found}
+
+
+def check_en_macros(section: str, item: dict, macros: dict, names: set) -> None:
+    """规格条目的 en 与头文件 <宏>_EN 逐字一致（宿主按 App 语言选中英的实现来源）；names 收集规格覆盖到的宏名"""
+    en_name = item["macro"] + "_EN"
+    names.add(en_name)
+    ok(bool(str(item.get("en", "")).strip()), f"{section} {item.get('id')}: 缺英文")
+    ok(macros.get(en_name) == item.get("en"),
+       f"{section}: {en_name} 与规格 en 不一致（或头文件缺）\n  头文件: {macros.get(en_name)}\n  规格:   {item.get('en')}")
 
 
 def main() -> int:
@@ -140,6 +172,11 @@ def main() -> int:
     ok(errors_block.get("code_source") == "pack/jobs/errors.py#RECOVERY",
        "errors.code_source 必须指向 pack/jobs/errors.py#RECOVERY")
     items = errors_block["items"]
+    # 六语都要有标题：Mac BackendText.errorTitle 与 Windows SharedText 都按简中原句查叠加文案；缺了就回落成别的语言
+    for lang in TITLE_OVERLAYS:
+        table = json.loads((L10N / f"{lang}.json").read_text(encoding="utf-8"))["text"]
+        lost = [i["code"] for i in items if not str(table.get(i["title"]["zh-Hans"], "")).strip()]
+        ok(not lost, f"errors 标题缺 {lang} 译文 {len(lost)} 条（补进 launchers/shared/l10n/{lang}.json 的 text）：{lost[:8]}")
     codes = [e["code"] for e in items]
     ok(len(codes) == len(set(codes)), "errors 里有重复 code")
     ok(set(codes) == set(recovery) | EXTRA_CODES,
@@ -148,9 +185,24 @@ def main() -> int:
     for code in TERMINAL_CODES:
         ok(code not in codes, f"{code} 是任务终态，不是错误码，应放 event_map.terminal_results")
 
+    landing_actions = set((spec.get("install_landing") or {}).get("actions") or {})
+    launcher_ids = {it.get("id") for it in (spec.get("launcher") or {}).get("items") or []}
     for e in items:
         code = e["code"]
-        ok(set(e) == ERROR_KEYS, f"error {code}: 字段只能是 {sorted(ERROR_KEYS)}，实际 {sorted(e)}")
+        ok(ERROR_KEYS <= set(e) <= ERROR_KEYS | ERROR_OPT_KEYS, f"error {code}: 字段只能是 {sorted(ERROR_KEYS)} + 可选 {sorted(ERROR_OPT_KEYS)}，实际 {sorted(e)}")
+        ok(e.get("accept") is None or re.fullmatch(r"accept[A-Z][A-Za-z]+", e["accept"]) is not None, f"error {code}: accept 必须是 acceptXxx 参数名")
+        ok("accept_ui" not in e or ("accept" in e and e["accept_ui"] == "drive_picker"), f"error {code}: accept_ui 只认 drive_picker，且要带 accept")
+        if "accept_label" in e:   # 通用确认页「继续」按钮按码改的文案（12-01 下游旧包「仍装旧版」），两端没写就用「仍然继续」
+            ok("accept" in e and "accept_ui" not in e, f"error {code}: accept_label 只在通用确认（带 accept、不带 accept_ui）上用")
+            label = e["accept_label"]
+            ok(label in launcher_ids, f"error {code}: accept_label {label} 不是 launcher 文案键")
+        alt = e.get("alternate")
+        if "alternate" in e:
+            ok(isinstance(alt, dict) and set(alt) == {"action", "label"}, f"error {code}: alternate 只能是 {{action, label}} 两个键")
+            ok("accept" in e and "accept_ui" not in e, f"error {code}: alternate 只在通用确认（带 accept、不带 accept_ui）上画")
+            if isinstance(alt, dict):
+                ok(alt.get("action") in landing_actions, f"error {code}: alternate.action {alt.get('action')} 不在 install_landing.actions 里")
+                ok(alt.get("label") in launcher_ids, f"error {code}: alternate.label {alt.get('label')} 不是 launcher 文案键")
         ok(re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", code) is not None, f"错误码格式不对：{code}")
         text_field(e, f"error {code}")
         ok(e.get("severity") in {"info", "warn", "error"}, f"error {code}: severity 不认识")
@@ -228,12 +280,14 @@ def main() -> int:
        f"pack_graphics_mode.values 与 PackMode.swift 的取值不一致：{sorted(swift_values)}")
     ok(set(ios_labels) == set(pack["labels"]), "pack_graphics_mode.labels 的键应是 direct / unknown")
     for lid, label in pack["labels"].items():
-        ok(ios_labels.get(lid) == label["zh-Hans"],
-           f"pack_graphics_mode.{lid} 与 settings.m 不一致\n  settings.m: {ios_labels.get(lid)}\n  规格:       {label['zh-Hans']}")
+        for lang in ("zh-Hans", "en"):   # iOS 取自字符串表（#316）：中英两种都要和规格逐字一致
+            got = (ios_labels.get(lid) or {}).get(lang)
+            ok(got == label[lang],
+               f"pack_graphics_mode.{lid}（{lang}）与 iOS 字符串表不一致\n  S2ArmHost.strings: {got}\n  规格:              {label[lang]}")
 
     # ---------- 横幅文案：C 头文件逐字 ----------
     header = HEADER.read_text(encoding="utf-8")
-    macros = dict(re.findall(r'#define\s+(S2A_DPROMPT_[A-Z0-9_]+)\s+"([^"]*)"', header))
+    macros = c_macros(header, "S2A_DPROMPT_")
     spec_macros = set()
     for item in spec["prompts"]["items"]:
         macro = item["macro"]
@@ -242,46 +296,54 @@ def main() -> int:
         if macro in macros:
             ok(macros[macro] == item["zh-Hans"],
                f"prompts: {macro} 与头文件不一致\n  头文件: {macros[macro]}\n  规格:   {item['zh-Hans']}")
-        if "en" in item:   # 游戏内中英同屏的文案：英文宏 <宏>_EN 是实现来源，与规格 en 逐字一致
-            en = macro + "_EN"
-            spec_macros.add(en)
-            ok(macros.get(en) == item["en"], f"prompts: {en} 与规格 en 不一致（或头文件缺）\n  头文件: {macros.get(en)}\n  规格:   {item['en']}")
+        check_en_macros("prompts", item, macros, spec_macros)   # 每条都核：英文宏 <宏>_EN 是实现来源
     ok(spec_macros == set(macros),
        "prompts.items 与头文件的宏不是一一对应\n  只在头文件: %s\n  只在规格: %s"
        % (sorted(set(macros) - spec_macros), sorted(spec_macros - set(macros))))
 
-    # ---------- 初启失败页：C 头文件逐字 + 错误码归类一一对应 ----------
+    # ---------- 初启失败页：文案只在 iOS 字符串表（六语）+ 错误码归类一一对应（12-02 起，原先中英两份 C 宏） ----------
     ifp = spec["init_fail_page"]
     ok(ifp.get("source") == "runtime/include/s2a_init_fail.h", "init_fail_page.source 应指向 runtime/include/s2a_init_fail.h")
     ih = INIT_FAIL_H.read_text(encoding="utf-8")
-    imacros = dict(re.findall(r'#define\s+(S2A_INIT_FAIL_[A-Z0-9_]+)\s+"([^"]*)"', ih))
+    ok(not re.search(r'#define\s+S2A_INIT_FAIL_(?:TITLE|NEXT|MSG_)', ih), "s2a_init_fail.h 里不该再有上屏文案宏（文案只在 iOS 字符串表 initFail.*，不留两套）")
+    tables = {}
+    for t in sorted((ROOT / "ios" / "l10n").glob("*.lproj/S2ArmHost.strings")):
+        tables[t.parent.name[:-len(".lproj")]] = dict(re.findall(r'^"([^"]+)"\s*=\s*"((?:[^"\\]|\\.)*)";', t.read_text(encoding="utf-8"), re.M))
+    ok(len(tables) >= 6, f"ios/l10n 下应有六种语言的 S2ArmHost.strings（实得 {sorted(tables)}）")
+    appm = (ROOT / "ios" / "app.m").read_text(encoding="utf-8")
     by_id = {}
     for item in ifp["items"]:
-        macro = item["macro"]
         by_id[item["id"]] = item
-        ok(macro in imacros, f"init_fail_page: 头文件里没有宏 {macro}")
-        if macro in imacros:
-            ok(imacros[macro] == item["zh-Hans"],
-               f"init_fail_page: {macro} 与头文件不一致\n  头文件: {imacros[macro]}\n  规格:   {item['zh-Hans']}")
-        ok(bool(item.get("en", "").strip()), f"init_fail_page {item['id']}: 缺英文")
-        ok(item["zh-Hans"] not in localizable, f"Localizable.json 重复共享文本：{item['zh-Hans']}")
-    spec_imacros = {i["macro"] for i in ifp["items"]}
-    ok(spec_imacros == set(imacros),
-       "init_fail_page.items 与头文件的文案宏不是一一对应\n  只在头文件: %s\n  只在规格: %s"
-       % (sorted(set(imacros) - spec_imacros), sorted(spec_imacros - set(imacros))))
-    # 头文件码表：X(枚举名, "码 id", "内部摘要", 话术宏)；unknown（码表外）不在 X 表里，固定用通用句
-    hcodes = {(e, cid, msg) for e, cid, msg in
-              re.findall(r'X\((S2A_INIT_FAIL_E_[A-Z0-9_]+),\s*"([a-z0-9_]+)",\s*"[^"]*",\s*(S2A_INIT_FAIL_MSG_[A-Z0-9_]+)\)', ih)}
+        tv = item.get("tv") is True   # 有电视版 <键>.tv（#1758），app.m 经 S2AL_TV 取
+        call = "S2AL_TV" if tv else "S2AL"
+        for kk in [item["key"]] + ([item["numbers_key"]] if "numbers_key" in item else []):
+            for k2 in [kk] + ([kk + ".tv"] if tv else []):
+                for lang, tab in tables.items():
+                    ok(tab.get(k2, "").strip() != "", f"init_fail_page {item['id']}: {lang} 字符串表缺键 {k2} 或为空")
+            if tv:
+                for lang, tab in tables.items():
+                    ok(not re.search(r"iPhone|iPad", tab.get(kk + ".tv", "")), f"init_fail_page {item['id']}: {lang} 的电视版 {kk}.tv 不该出现 iPhone / iPad")
+            ok(f'{call}(@"{kk}")' in appm, f"init_fail_page {item['id']}: ios/app.m 没用 {call} 取键 {kk}")
+        if "numbers_key" in item:
+            for lang, tab in tables.items():
+                for k2 in [item["numbers_key"]] + ([item["numbers_key"] + ".tv"] if tv else []):
+                    v = tab.get(k2, "")
+                    ok("%1$@" in v and "%2$@" in v, f"init_fail_page {item['id']}: {lang} 的带数字句 {k2} 要有 %1$@（给了多少）和 %2$@（要多少）")
+    # 头文件码表：X(枚举名, "码 id", "内部摘要")；unknown（码表外）不在 X 表里，固定用通用句
+    hcodes = set(re.findall(r'X\((S2A_INIT_FAIL_E_[A-Z0-9_]+),\s*"([a-z0-9_]+)",\s*"[^"]*"\)', ih))
     ok(len(hcodes) > 0, "s2a_init_fail.h 里找不到 S2A_INIT_FAIL_CODES 码表")
     scodes = set()
     for c in ifp["codes"]:
         msg = by_id.get(c["message"])
-        ok(msg is not None and msg["macro"].startswith("S2A_INIT_FAIL_MSG_"),
-           f"init_fail_page.codes {c['id']}: message {c['message']} 不是一句原因话术")
+        ok(msg is not None and msg["key"].startswith("initFail.reason."), f"init_fail_page.codes {c['id']}: message {c['message']} 不是一句原因话术")
         if c["id"] == "unknown":
             ok(c["enum"] == "S2A_INIT_FAIL_E_UNKNOWN" and c["message"] == "msg_generic", "init_fail_page.codes unknown 应是 S2A_INIT_FAIL_E_UNKNOWN + msg_generic")
-        elif msg is not None:
-            scodes.add((c["enum"], c["id"], msg["macro"]))
+            continue
+        scodes.add((c["enum"], c["id"]))
+        if msg is not None and c["message"] != "msg_generic":
+            # app.m 按码 id 取句：码 id 与它归的键都要在 init_fail_reason 里（通用句是兜底，码 id 可以不写）
+            m = re.search(r'@"' + re.escape(c["id"]) + r'"[^\n]*\n?[^\n]*S2AL(?:_TV)?\(@"' + re.escape(msg["key"]) + r'"\)', appm)
+            ok(m is not None, f"init_fail_page.codes {c['id']}: ios/app.m init_fail_reason 里没把它归到 {msg['key']}")
     ok(scodes == hcodes,
        "init_fail_page.codes 与头文件 S2A_INIT_FAIL_CODES 不一致\n  只在头文件: %s\n  只在规格: %s"
        % (sorted(hcodes - scodes), sorted(scodes - hcodes)))
@@ -289,7 +351,7 @@ def main() -> int:
     # ---------- 起局自检提示页：C 头文件逐字、宏集合一一对应 ----------
     scp = spec["selfcheck_page"]
     ok(scp.get("source") == "runtime/include/s2a_selfcheck_page.h", "selfcheck_page.source 应指向 runtime/include/s2a_selfcheck_page.h")
-    smacros = dict(re.findall(r'#define\s+(S2A_SELFCHECK_[A-Z0-9_]+)\s+"([^"]*)"', SELFCHECK_H.read_text(encoding="utf-8")))
+    smacros = c_macros(SELFCHECK_H.read_text(encoding="utf-8"), "S2A_SELFCHECK_")
     ok(len(smacros) > 0, "s2a_selfcheck_page.h 里找不到 S2A_SELFCHECK_* 文案宏")
     for item in scp["items"]:
         macro = item["macro"]
@@ -297,9 +359,10 @@ def main() -> int:
         if macro in smacros:
             ok(smacros[macro] == item["zh-Hans"],
                f"selfcheck_page: {macro} 与头文件不一致\n  头文件: {smacros[macro]}\n  规格:   {item['zh-Hans']}")
-        ok(bool(item.get("en", "").strip()), f"selfcheck_page {item['id']}: 缺英文")
         ok(item["zh-Hans"] not in localizable, f"Localizable.json 重复共享文本：{item['zh-Hans']}")
     spec_smacros = {i["macro"] for i in scp["items"]}
+    for item in scp["items"]:
+        check_en_macros("selfcheck_page", item, smacros, spec_smacros)
     ok(spec_smacros == set(smacros),
        "selfcheck_page.items 与头文件的文案宏不是一一对应\n  只在头文件: %s\n  只在规格: %s"
        % (sorted(set(smacros) - spec_smacros), sorted(spec_smacros - set(smacros))))

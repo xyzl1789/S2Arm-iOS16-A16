@@ -190,13 +190,29 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
+        // .FTZ (bit 80 of FSET and FSETP): a denormal operand compares as zero (NVIDIA's rule). S2Arm: this used to be left to the GPU, on the premise that
+        // Apple GPUs flush fp32 denormals themselves (measured on an M5 Max, 11-05); an M6 (macOS 27, Metal 4) keeps them, in the relaxed math mode the
+        // loaders use, so 2^-130 != 0 came out true there (tests/ampere_isa FTZ cases red). Vulkan devices are not bound to flush either. Flush explicitly:
+        // |v| below the smallest normal becomes 0 (the zero's sign does not matter to a comparison; NaN stays NaN, as |NaN| < x is false)
+        private static Operand AFtz(EmitterContext context, AmpereOp x, Operand v)
+        {
+            if (!x.Bit(80))
+            {
+                return v;
+            }
+
+            Operand denormal = context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f));
+
+            return context.ConditionalSelect(denormal, ConstF(0), v);
+        }
+
         // FSET Rd, a, b: 1.0 where (a cmp b) bop P (87..90) holds, else 0.0
         public static void AFset(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
 
-            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFloat(context, a), AFloat(context, b));
+            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
             res = GetPredLogicalOp(context, (BoolOp)x.Bits(74, 76), res, APred(context, x, 87, 90));
 
             ASet(context, x, context.ConditionalSelect(res, ConstF(1), Const(0)));
@@ -208,7 +224,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
 
-            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFloat(context, a), AFloat(context, b));
+            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
             Operand p = APred(context, x, 87, 90);
             BoolOp bop = (BoolOp)x.Bits(74, 76);
 
@@ -1611,16 +1627,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res, u);
         }
 
-        // 0x925 Rd（78..80 = 1，无谓词结果）：覆盖到的像素读 1，辅助调用（helper invocation）读 0（上游参考实现（MIT）7bccfc88a 按两支四元组效率视图着色器反推：
-        // 它们经 SHFL / FSWZADD 把这个值在四元组里求和，一支拿和 - 1 当 4 项调色板的下标，一支画 0.03125 + 0.15625·和）。手头没有表给出名字；别的形式照旧拒。
+        // 0x925 PIXLD Rd（无谓词结果）。78..80 的取值按 Mesa NAK 的 SM70 编码表（src/nouveau/compiler/nak/sm70_encode.rs OpPixLd，MIT）：
+        //   0 MSCOUNT、1 COVMASK、2 CENTROID_OFFSET、3 MY_INDEX、4 INNER_COVERAGE。
+        //   1 COVMASK：单采样目标上覆盖到的像素读 1，辅助调用（helper invocation）读 0（上游参考实现（MIT）7bccfc88a 按两支四元组效率视图着色器反推出同值）；
+        //   3 MY_INDEX：本次调用的采样号（gl_SampleID）。宿主按像素着色、不开逐采样着色，单采样目标上它恒为 0，多采样目标上也只跑采样 0 那一次（#2049：6 支片元开头读它）；
+        //   别的形式照旧拒。
         // 读辅助调用用 Ryujinx 已有的 IoVariable.ThreadKill（S2R SR_THREAD_KILL 同一内建量：SPIR-V HelperInvocation，MSL simd_is_helper_thread()），不另加枚举
         public static void APixelCovered(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
 
-            if (x.Bits(78, 81) != 1 || x.Bits(81, 84) != 7 || x.Bits(24, 32) != 0 || x.Bits(32, 48) != 0 || context.TranslatorContext.Definitions.Stage != ShaderStage.Fragment)
+            int form = x.Bits(78, 81);
+
+            if ((form != 1 && form != 3) || x.Bits(81, 84) != 7 || x.Bits(24, 32) != 0 || x.Bits(32, 48) != 0 || context.TranslatorContext.Definitions.Stage != ShaderStage.Fragment)
             {
-                throw AFail(context, $"0x925 form {x.Bits(78, 81)} outside a covered pixel's read in a pixel shader");
+                throw AFail(context, $"0x925 form {form} outside a coverage mask / sample index read in a pixel shader");
+            }
+
+            if (form == 3)
+            {
+                ASet(context, x, Const(0), false);
+                return;
             }
 
             Operand helper = context.Load(StorageKind.Input, IoVariable.ThreadKill);

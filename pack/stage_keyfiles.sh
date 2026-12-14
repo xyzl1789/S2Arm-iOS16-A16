@@ -2,16 +2,61 @@
 # 阶段源码键（维护者 10-26 20:3x：直连库 / 抽取键收窄）：source 后 stage_files_key <阶段> [<仓库根>] → 打印 16 位键，取不到退出 1 并打【红】。
 # 键 = pack/stage_inputs/<阶段>.tsv 里「入」那些文件在 HEAD 上的路径 + 对象号；「外」不进键。改了本表没列的文件（宿主运行时代码等）键不变，
 #   改了「入」里任一文件键就变。表漏没漏由 tests/stage_keys_test.sh 用 tools/stage_inputs.py 扫依赖闭包核（闭包里有表外文件 → 红）
+# 发布快照（App 内置引擎）不带 .git：出包要的 git 值在打包时算好写进 engine.json（launchers/macos/bundle_engine.py snapshot_fields，打包自检核过与 git 算法逐项相等）。
+#   engine_snap <仓库根> <字段[.子键]> → 打印值（列表一行一项），返回 0；没有 engine.json 或没有这个字段（开发树、旧快照）→ 返回 1，调用方走 git
+engine_snap() {
+  [ -f "$1/engine.json" ] || return 1
+  "${S2A_PYTHON:-${S2A_PY:-python3}}" -B -I -c 'import json, sys
+v = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in sys.argv[2].split("."):
+    v = v.get(k) if isinstance(v, dict) else None
+if not v: sys.exit(1)
+print("\n".join(v) if isinstance(v, list) else v)' "$1/engine.json" "$2"
+}
+# 本树提交号前 9 位（包键 / 包号，pack/ipa.sh）
+src_commit9() {
+  local c; if c=$(engine_snap "$1" commit); then printf '%s\n' "${c:0:9}"; else git -C "$1" rev-parse --short=9 HEAD; fi
+}
+# graphics/widen/scan 的树对象号（改写阶段键，pack/stage_rewrite.sh）
+scan_tree() { engine_snap "$1" scanTree || git -C "$1" rev-parse HEAD:graphics/widen/scan 2> /dev/null; }
+# RomFS 索引写法 4 个文件的对象号（一行一个，pack/stages/romfsidx.sh）
+romfs_writer_oids() {
+  engine_snap "$1" romfsIndexOids \
+    || git -C "$1" rev-parse HEAD:services/S2A.Services/RomFsIndex.cs HEAD:services/romfs_index HEAD:services/romfs_index.sh HEAD:compat/tree/Directory.Packages.props 2> /dev/null
+}
 stage_files_key() {
   local st=${1:?阶段} r=${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)} t f out
+  engine_snap "$r" "stageFilesKeys.$st" && return 0
+  local -a sha256
+  if command -v shasum > /dev/null 2>&1; then
+    sha256=(shasum -a 256)
+  elif command -v sha256sum > /dev/null 2>&1; then
+    sha256=(sha256sum)
+  else
+    echo "【红】算不出 $st 阶段键：缺少 SHA-256 工具（shasum 或 sha256sum）" >&2
+    return 1
+  fi
   t=$r/pack/stage_inputs/$st.tsv; [ -f "$t" ] || { echo "【红】没有输入声明表 $t" >&2; return 1; }
   f=$(LC_ALL=C awk -F'\t' '$1 == "入" { print $2 }' "$t") || return 1
   [ -n "$f" ] || { echo "【红】$t 里没有「入」的文件" >&2; return 1; }
   # shellcheck disable=SC2086
-  out=$(git -C "$r" ls-tree HEAD -- $f) || { echo "【红】取不到 $st 输入文件的对象号（git ls-tree）" >&2; return 1; }
+  # 账本调用不吃工具链 env：上游解析后 DEVELOPER_DIR 指构建用的 Xcode，坏/假值会让 /usr/bin/git 垫片 xcrun 报红（stage_direct_test 夹具曾给 mktemp 目录复现）
+  out=$(env -u DEVELOPER_DIR git -C "$r" ls-tree HEAD -- $f) || { echo "【红】取不到 $st 输入文件的对象号（git ls-tree）" >&2; return 1; }
   [ "$(printf '%s\n' "$out" | grep -c .)" = "$(printf '%s\n' "$f" | grep -c .)" ] \
     || { echo "【红】$t 里有文件不在 HEAD：$(printf '%s\n' "$f" | while read -r p; do grep -qF "	$p" < <(printf '%s\n' "$out") || printf '%s ' "$p"; done)（改名 / 删除要同笔改本表）" >&2; return 1; }
-  printf '%s\n' "$out" | awk '{ print $3, $4 }' | shasum -a 256 | cut -c1-16
+  # 产物等价（pack/stage_inputs/equiv.tsv，11-11）：「入」文件当前内容登记过「≡ 旧版本」就按旧版本的对象号进键——只提速 / 重构、不改产物的改动不让老游戏重跑
+  local eq=$r/pack/stage_inputs/equiv.tsv mode typ obj path h
+  out=$(
+    set -o pipefail
+    printf '%s\n' "$out" | while IFS=$' \t' read -r mode typ obj path; do
+      if [ -f "$eq" ] && grep -q "^$path	" "$eq"; then
+        h=$("${sha256[@]}" < "$r/$path" | cut -c1-16) || exit 1
+        obj=$(LC_ALL=C awk -F'\t' -v p="$path" -v h="$h" -v o="$obj" '$1 == p && $2 == h { o = $3 } END { print o }' "$eq")
+      fi
+      printf '%s %s\n' "$obj" "$path"
+    done | "${sha256[@]}" | cut -c1-16
+  ) || { echo "【红】算不出 $st 阶段键（SHA-256）" >&2; return 1; }
+  printf '%s\n' "$out"
 }
 
 # 实际读入进判跳过（10-30 出包线根修，tools/stage_deps.py）：声明的输入算阶段键（各阶段原样，存进 .stage_<阶段>），实际读入另存清单 .stage_<阶段>.deps
@@ -24,10 +69,13 @@ stage_files_key() {
 #   S2A_DEPS_KEYED（冒号分隔、仓库相对路径）= 阶段已经更细地进键的文件（如验证账只取本款行），不再整份记
 stage_deps_on() {
   local base d
-  base=${TMPDIR:-/tmp}; base=${base%/}/s2a_stage_deps
+  # 记录放在本款产物根旁（游戏库卷上，同 refresh.sh 的 $S2A_ROOTS/.refresh），不放系统临时目录：macOS 盘紧时会清 ${TMPDIR}，
+  #   #265 怪猎崛起直连库编了 880 秒，收尾时记录目录已被清掉，整阶段判失败。没给产物根（单测单独 source）才退回 $TMPDIR
+  #   作业临时目录 S2A_JOB_TMP（<游戏所在存放位置>/temp/<任务号>，和游戏数据同卷，作业开始建、结束删；启动器线游戏库 v3 定的接口）有就用它
+  if [ -n "${S2A_JOB_TMP:-}" ]; then base=${S2A_JOB_TMP%/}/stage_deps; else base=${S2A_ROOTS:-${TMPDIR:-/tmp}}; base=${base%/}/.stage_deps; fi
   mkdir -p "$base" || return 1
   # 只清本机制自己的记录目录：名字全是数字（进程号）且进程已经不在的（跳过 / 只算键的路径不收尾）
-  case $base in */s2a_stage_deps) for d in "$base"/*; do [ -d "$d" ] || continue; case ${d##*/} in *[!0-9]*) continue;; esac; kill -0 "${d##*/}" 2> /dev/null || rm -rf "$d"; done;; esac
+  case $base in */.stage_deps|*/stage_deps) for d in "$base"/*; do [ -d "$d" ] || continue; case ${d##*/} in *[!0-9]*) continue;; esac; kill -0 "${d##*/}" 2> /dev/null || rm -rf "$d"; done;; esac
   _SD_DIR=$base/$$; rm -rf "$_SD_DIR"; mkdir -p "$_SD_DIR" || return 1
   export S2A_DEPS_OUT=$_SD_DIR PYTHONPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/tools/stage_deps_hook${PYTHONPATH:+:$PYTHONPATH}"
 }
@@ -40,6 +88,7 @@ stage_deps_key() {
     f=$(cd -P "$(dirname "$f")" 2> /dev/null && pwd)/$(basename "$f"); case $f in "$r"/*) rel=R:${f#"$r"/};; *) rel=$f;; esac
     grep -q "^f	$rel	" "$m" || { echo "$base~d"; return 0; }
   done
+  grep -q "^h	hook	on$" "$m" || { echo "$base~d"; return 0; }   # 没有钩子标记 = 本解释器装不上记账钩子、读入没记全（tools/stage_deps.py HOOKED，#2883）
   cmp -s <(env -u S2A_DEPS_OUT "$(_sd_py)" "$r/tools/stage_deps.py" rehash "$m" "$r") "$m" && echo "$base" || echo "$base~d"
 }
 stage_deps_save() {

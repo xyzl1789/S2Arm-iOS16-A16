@@ -5,25 +5,29 @@
 # 源码按固定版本 + sha256 取，不进仓库；源码包按 sha256 缓存在 ${S2A_BUILD_CACHE:-~/.cache/s2arm-build}/sources/（android/tools/fetch_source.sh）。
 set -euo pipefail
 RID=${1:-osx-arm64}
-VER=1.15.0; SHA=e935eded7d81631a538bfae703fd1e293aad1c7fd3407ba00440c95105d2011e
+VER=1.17.0; SHA=1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+# S2Arm 对 libvpx 的补丁（Nvdec 的 VP9 作业接口 vpx/s2a_vp9_nvdec.h，设计 docs/设计_原生VP9/design_phase2_B.md）。
+#   S2A_VPX_VARIANT=ship（缺省，打补丁）/ nopatch（不打补丁，只出 libvpx.a，给 tests/vpx_patch_identity_test.sh 对拍）；变体名与补丁内容都进 H1
+PATCH=$ROOT/services/vpx/patches/0001-s2a-vp9-nvdec-hook.patch; VARIANT=${S2A_VPX_VARIANT:-ship}
+case $VARIANT in ship|nopatch) ;; *) echo "🔴 vpx：不认识的 S2A_VPX_VARIANT=${VARIANT}（ship / nopatch）" >&2; exit 1 ;; esac
 source "$ROOT/android/tools/fetch_source.sh"   # 源码包按 sha256 进本机共享缓存（S2A_BUILD_CACHE/sources），命中不联网；下载按进展判挂死
-TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE")   # 产物下限只取统一工具链那两行
+TCE=$ROOT/tools/toolchain.env; MMAC=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET=//p' "$TCE"); MIOS=$(sed -n 's/^IPHONEOS_DEPLOYMENT_TARGET=//p' "$TCE"); MTVOS=$(sed -n 's/^TVOS_DEPLOYMENT_TARGET=//p' "$TCE")   # 产物下限只取统一工具链那两行
 [ -n "$MMAC" ] && [ -n "$MIOS" ] || { echo "🔴 $(basename "$(dirname "$0")")：$TCE 里没有部署目标" >&2; exit 1; }
 # 构建键：版本 + 本脚本与系统下限 + 垫片，只按内容算、不含路径（发版机与玩家机引擎路径不同；缓存目录、预编库都按它认）；--key 只打印它（发版打包 bundle_engine.py 记进 build.txt）
-H1=$( { cat "$0"; echo "$MMAC $MIOS"; } | shasum -a 256 | cut -c1-12); K=$(cat "$ROOT/services/vpx/s2a_vp8.c" "$ROOT/services/vpx/s2a_vp9.c" "$0" | shasum -a 256 | cut -c1-12); KEY=$VER-$H1-$K
+H1=$( { cat "$0"; echo "$MMAC $MIOS $VARIANT"; [ "$VARIANT" = nopatch ] || cat "$PATCH"; } | shasum -a 256 | cut -c1-12); K=$(cat "$ROOT/services/vpx/s2a_vp8.c" "$ROOT/services/vpx/s2a_vp9.c" "$0" | shasum -a 256 | cut -c1-12); KEY=$VER-$H1-$K
 [ "${2:-}" = --key ] && { echo "$KEY"; exit 0; }
 # 出包作业（S2A_PREBUILT_TOOLS）用 App 里的预编库，不构建（services/prebuilt_lib.sh）
-source "$ROOT/services/prebuilt_lib.sh"; s2a_prebuilt_lib vpx "$RID" "$KEY" libs2a_vpx.a
+[ "$VARIANT" = ship ] && { source "$ROOT/services/prebuilt_lib.sh"; s2a_prebuilt_lib vpx "$RID" "$KEY" libs2a_vpx.a; }
 C=${S2A_VPX_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/vpx}; mkdir -p "$C"   # 整机级缓存（10-20 出包提速）：键 = 本脚本内容（含版本与 sha256）+ 平台，各工作树共用
 OUT=$C/$RID-$VER-$H1
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT   # 几棵树同时编同一键时排队（.tmp 名字不撞）
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 vpx：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 ARCH=arm64
 case $RID in
   osx-arm64) TARGET=arm64-darwin20-gcc; MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;
   osx-x64) TARGET=generic-gnu; ARCH=x86_64; MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;
   ios-arm64) TARGET=arm64-darwin-gcc; MIN=-miphoneos-version-min=$MIOS; SDK=iphoneos ;;
+  tvos-arm64) TARGET=arm64-darwin20-gcc; MIN=-mtvos-version-min=$MTVOS; SDK=appletvos ;;   # Apple TV（11-15）：不用 arm64-darwin-gcc（它硬加 -miphoneos-version-min，与 tvOS 下限冲突）；darwin20 只加 -arch，SDK 由下面的 xcrun --sdk 给
   *) echo "🔴 vpx：不认识的平台 $RID" >&2; exit 1 ;;
 esac
 # 本机缓存跟编译器走（审计 #1534 P1-107）：构建键不含编译器（发版机与玩家机的预编库按它认，不能带本机版本），本机缓存目录名另带 clang 版本行的哈希，toolchain.txt 记原文备查
@@ -37,11 +41,19 @@ if [ ! -s "$OUT/libvpx.a" ]; then
   TGZ=$(s2a_source_fetch "libvpx-$VER.tar.gz" "https://github.com/webmproject/libvpx/archive/refs/tags/v$VER.tar.gz" "$SHA") || { echo "🔴 vpx：取不到源码包" >&2; exit 1; }
   W=$OUT.tmp; rm -rf "$W"; mkdir -p "$W/src" "$W/obj"
   tar xzf "$TGZ" -C "$W/src" --strip-components 1
+  if [ "$VARIANT" != nopatch ]; then patch -p1 -s -d "$W/src" < "$PATCH" || { echo "🔴 vpx：补丁打不上（${PATCH}）" >&2; exit 1; }; fi
   # 缓存在带空格目录（启动器：~/Library/Application Support）时 configure / make 拆路径：走无空格别名（tools/nospace.sh）
   source "$ROOT/tools/nospace.sh"; WN=$(s2a_nospace "$W")
   ( cd "$WN/obj" &&
     # Intel 只用于出包机上的服务测试；通用 C 后端不要求额外安装汇编器。
     if [ "$RID" = osx-x64 ]; then export CC="xcrun --sdk macosx clang -arch x86_64" CXX="xcrun --sdk macosx clang++ -arch x86_64"; fi
+    # Apple TV：darwin20 目标按 Mac 处理、不给 sysroot，编译器要显式指到 tvOS SDK（否则 g++ 落到 macOS SDK，报 incompatible-sysroot）
+    #   配置脚本对 darwin2x 目标还会自己 xcrun --sdk macosx --show-sdk-path 再加 -isysroot：PATH 前放一个 xcrun 垫片，只把这一问答成 tvOS SDK，其余原样交系统 xcrun
+    if [ "$RID" = tvos-arm64 ]; then
+      export CC="xcrun --sdk appletvos clang" CXX="xcrun --sdk appletvos clang++" LD="xcrun --sdk appletvos clang $MIN"
+      unset MACOSX_DEPLOYMENT_TARGET   # 出壳走 tools/toolchain.sh 时导出了它：配置脚本的链接检查用 gcc 会按 macOS 目标链、和 tvOS 目标文件冲突
+      mkdir -p "$W/shim" && printf '#!/bin/sh\n[ "$*" = "--sdk macosx --show-sdk-path" ] && exec /usr/bin/xcrun --sdk appletvos --show-sdk-path\nexec /usr/bin/xcrun "$@"\n' > "$W/shim/xcrun" && chmod +x "$W/shim/xcrun" && export PATH="$W/shim:$PATH"
+    fi
     CFLAGS="$MIN -ffile-prefix-map=$WN/src=libvpx" CXXFLAGS="$MIN -ffile-prefix-map=$WN/src=libvpx" "$WN/src/configure" --target=$TARGET \
       --disable-vp8-encoder --enable-vp8-decoder --disable-vp9-encoder --enable-vp9-decoder --disable-examples --disable-tools --disable-docs \
       --disable-unit-tests --disable-webm-io --disable-libyuv --enable-pic --enable-static --disable-shared --size-limit=8192x8192 \
@@ -50,6 +62,8 @@ if [ ! -s "$OUT/libvpx.a" ]; then
   printf '%s\n' "$TCV" > "$W/out/toolchain.txt"
   rm -rf "$OUT"; mv "$W/out" "$OUT"; rm -rf "$W"
 fi
+# 不打补丁的变体只给对拍用 libvpx.a（垫片 s2a_vp9.c 要补丁里的 vpx/s2a_vp9_nvdec.h）
+if [ "$VARIANT" = nopatch ]; then touch "$OUT"; echo "$OUT/libvpx.a"; exit 0; fi
 # 垫片与 libvpx 合成一个静态库（DirectPInvoke s2a_vpx 链它）
 L=$OUT/s2a-$K/libs2a_vpx.a
 if [ ! -s "$L" ]; then
@@ -60,5 +74,5 @@ if [ ! -s "$L" ]; then
   [[ $RID = osx-* ]] && xcrun clang -arch "$ARCH" $MIN -dynamiclib -o "$OUT/s2a-$K.tmp/libs2a_vpx.dylib" "$OUT/s2a-$K.tmp/s2a_vp8.o" "$OUT/s2a-$K.tmp/s2a_vp9.o" "$OUT/libvpx.a"
   rm -rf "$OUT/s2a-$K"; mv "$OUT/s2a-$K.tmp" "$OUT/s2a-$K"
 fi
-touch "$OUT"   # 取用即更新目录时间：tools/gc.sh 每平台留 2 份、30 分钟内动过的不删，在用的这份不被别的键挤掉
+touch "$OUT"   # 取用即更新目录时间：维护方 gc.sh（${S2A_PRIVATE_TOOLS}，公开仓没有）每平台留 2 份、30 分钟内动过的不删；公开检出没有清理方，旧键目录要手动删
 echo "$L"

@@ -10,12 +10,24 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__ANDROID__)
+#if defined(__OHOS__)
+#define S2A_MODULE_TARGET "ohos"
+#define S2A_MODULE_ABI "ohos-sp-safe-v1"
+#else
+#define S2A_MODULE_TARGET "android"
+#define S2A_MODULE_ABI "android-sp-safe-v1"
+#endif
+#if defined(__ANDROID__) || defined(__OHOS__)
 #include "../../runtime/src/native.h"
 int s2a_key_page_writable(module_t *m) {
     if (!m || !m->base || !m->key_page_size) return -1;
     return mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ | PROT_WRITE);
 }
+#endif
+#if defined(__OHOS__)
+#include "../../ohos/native/tsd_ohos.h"
+#include "../../ohos/native/signed_module.h"
+#include <dlfcn.h>
 #endif
 
 #define PAGE16 0x4000ull
@@ -49,6 +61,9 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     char line[256], key[32];
     unsigned seen = 0, target = 0, abi = 0;
     int has_data_off = 0;
+#if defined(__OHOS__)
+    unsigned tsdoff = 0, fps_abi = 0, fps_sha = 0, code_sha = 0;
+#endif
     for (size_t at = 0; at < len;) {
         size_t end = at;
         while (end < len && text[end] != '\n') end++;
@@ -62,26 +77,52 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
         if (!tab || sscanf(line, "# %31s", key) != 1) return fail(err, n, EINVAL, "%s: malformed fixups header", path);
         const char *v = tab + 1;
         if (!strcmp(key, "TARGET")) {
-            if (target++ || strcspn(v, "\r\n") != 7 || memcmp(v, "android", 7))
-                return fail(err, n, ENOEXEC, "%s: expected one TARGET android", path);
+            if (target++ || strcspn(v, "\r\n") != sizeof(S2A_MODULE_TARGET) - 1 || memcmp(v, S2A_MODULE_TARGET, sizeof(S2A_MODULE_TARGET) - 1))
+                return fail(err, n, ENOEXEC, "%s: expected one TARGET " S2A_MODULE_TARGET, path);
             continue;
         }
         if (!strcmp(key, "REWRITE_ABI")) {
-            static const char expected[] = "android-sp-safe-v1";
+            static const char expected[] = S2A_MODULE_ABI;
             if (abi++ || strcspn(v, "\r\n") != sizeof expected - 1 || memcmp(v, expected, sizeof expected - 1))
-                return fail(err, n, ENOEXEC, "%s: expected one REWRITE_ABI android-sp-safe-v1", path);
+                return fail(err, n, ENOEXEC, "%s: expected one REWRITE_ABI " S2A_MODULE_ABI, path);
             continue;
         }
-        if (!strcmp(key, "BUILD_ID") || !strcmp(key, "TRAP")) continue;   // TRAP 行（brk 兜底点）由 runtime/src/loader.c 读
+        // TRAP / FAR 是表行（每个兜底点 / 远跳各一行，键可重复、值是多列），由 runtime/src/loader.c 按 TRAP_SITES / FAR_JUMPS 计数读
+        if (!strcmp(key, "BUILD_ID") || !strcmp(key, "TRAP") || !strcmp(key, "FAR")) continue;
+#if defined(__OHOS__)
+        // Enhancement headers are authenticated with the signed carrier's
+        // complete fixups bytes. They are strings, not layout integers.
+        if (!strcmp(key, "FPS_ABI")) {
+            static const char expected_fps[] = "s2a.ohos.fps.v1";
+            if (fps_abi++ || strcspn(v, "\r\n") != sizeof expected_fps - 1 ||
+                memcmp(v, expected_fps, sizeof expected_fps - 1))
+                return fail(err, n, ENOEXEC, "%s: invalid or duplicate FPS_ABI", path);
+            continue;
+        }
+        if (!strcmp(key, "FPS_SHA256") || !strcmp(key, "CODE_PATCH_SHA256")) {
+            unsigned *seen_digest = !strcmp(key, "FPS_SHA256") ? &fps_sha : &code_sha;
+            if ((*seen_digest)++ || strcspn(v, "\r\n") != 64)
+                return fail(err, n, EINVAL, "%s: invalid or duplicate digest %s", path, key);
+            for (unsigned i = 0; i < 64; ++i)
+                if (!((v[i] >= '0' && v[i] <= '9') || (v[i] >= 'a' && v[i] <= 'f')))
+                    return fail(err, n, EINVAL, "%s: invalid digest %s", path, key);
+            continue;
+        }
+#endif
         char *value_end;
         errno = 0;
         if (!strcmp(key, "PATCH_OFF") || !strcmp(key, "PATCH2_OFF")) (void)strtoll(v, &value_end, 16);
         else (void)strtoull(v, &value_end, !strncmp(key, "KEY_", 4) && strstr(key, "_IDX") ? 10 : 16);
         if (errno || value_end == v || (*value_end && strcmp(value_end, "\r")))
             return fail(err, n, EINVAL, "%s: invalid numeric header %s", path, key);
-        if (!strcmp(key, "LOAD_BIAS")) {
-            if (strtoull(v, NULL, 16)) return fail(err, n, ENOEXEC, "%s: Android mapper does not support nonzero LOAD_BIAS", path);
+#if defined(__OHOS__)
+        if (!strcmp(key, "KEY_TSDOFF_IDX")) {
+            if (tsdoff++ || strtoul(v, NULL, 10) != S2A_OHOS_TSDOFF_IDX)
+                return fail(err, n, ENOEXEC, "%s: expected one KEY_TSDOFF_IDX 4", path);
+            continue;
         }
+#endif
+        if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
         else if (!strcmp(key, "PATCH_OFF")) l->patch_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_OFF")) l->patch2_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_LEN")) l->patch2_len = strtoull(v, NULL, 16);
@@ -96,15 +137,26 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
             snprintf(want, sizeof want, "KEY_%s_IDX", key_name[k]);
             if (!strcmp(key, want)) {
                 unsigned long index = strtoul(v, NULL, 10);
-                if ((seen & (1u << k)) || index >= PAGE16 / 8)
+                if ((seen & (1u << k)) || index >= PAGE16 / 8
+#if defined(__OHOS__)
+                    || index == S2A_OHOS_TSDOFF_IDX
+#endif
+                )
                     return fail(err, n, EINVAL, "%s: duplicate or invalid key index", path);
                 l->key_idx[k] = (unsigned)index; seen |= 1u << k;
             }
         }
     }
     if (!target || !abi)
-        return fail(err, n, ENOEXEC, "%s: missing Android target or rewrite ABI", path);
-    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || l->key_page_off % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
+        return fail(err, n, ENOEXEC, "%s: missing " S2A_MODULE_TARGET " target or rewrite ABI", path);
+#if defined(__OHOS__)
+    if (!tsdoff) return fail(err, n, ENOEXEC, "%s: missing KEY_TSDOFF_IDX", path);
+    if (fps_abi != fps_sha) return fail(err, n, ENOEXEC, "%s: incomplete FPS ABI/digest binding", path);
+#endif
+    // 装载偏置（同 runtime/src/loader.c 苹果近布局）：只给近布局，4 KB 的整数倍、小于一页；键页、补丁区按「基址 − 偏置」的宿主页网格对齐
+    if (l->load_bias % 0x1000 || l->load_bias >= PAGE16 || (l->load_bias && l->patch_off < 0))
+        return fail(err, n, EINVAL, "%s: invalid LOAD_BIAS", path);
+    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || (l->key_page_off + l->load_bias) % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
         || !l->text_end || l->text_end > l->key_page_off || !has_data_off || l->data_off < l->text_end)
         return fail(err, n, EINVAL, "%s: incomplete header (PATCH_OFF / key page / four keys / TEXT_END / DATA_OFF)", path);
     for (unsigned k = 0; k < S2A_KEY_N; k++)
@@ -117,7 +169,7 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
         return fail(err, n, EINVAL, "%s: patch area overlaps the key page", path);
     // Dual patch islands: the second island sits on the other side of the base
     // (before it for the near layout, after the key page for FAR), page aligned.
-    if (l->patch2_off && ((l->patch2_off < 0) == (l->patch_off < 0) || l->patch2_off == INT64_MIN || l->patch2_off % (int64_t)PAGE16
+    if (l->patch2_off && ((l->patch2_off < 0) == (l->patch_off < 0) || l->patch2_off == INT64_MIN || (l->patch2_off + (int64_t)l->load_bias) % (int64_t)PAGE16
                           || l->patch2_len % 4 || l->patch2_len > SIZE_MAX - PAGE16
                           || (l->patch2_off > 0 && (uint64_t)l->patch2_off < l->image_size)))
         return fail(err, n, EINVAL, "%s: PATCH2_OFF / PATCH2_LEN invalid", path);
@@ -141,6 +193,19 @@ static int slurp(const char *path, uint8_t **out, size_t *size, char *err, size_
     if (!p || got != (size_t)st.st_size) { free(p); return fail(err, n, EIO, "short read of %s", path); }
     *out = p; *size = got;
     return 0;
+}
+
+// 可写区间（数据段与 bss，避开键页、到补丁区或映像末）：映射与「卸了再装」复原共用。按「基址 − 偏置」的宿主页网格取整（偏置 0 时与原式相同）：
+//   代码段末所在的页属于代码（只读可执行），数据从它之后的整页起
+static void writable_parts(const struct s2a_module_layout *l, uint64_t size, uint64_t parts[4]) {
+    const uint64_t lb = l->load_bias, d = (l->data_off + lb) & ~(PAGE16 - 1);
+    uint64_t shared_lo = d > lb ? d - lb : 0;
+    uint64_t text_end = UP16(l->text_end + lb) - lb;
+    if (shared_lo < text_end) shared_lo = text_end;
+    uint64_t shared_hi = l->patch_off < 0 ? size : (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
+    uint64_t key_end = l->key_page_off + PAGE16;
+    parts[0] = shared_lo; parts[1] = l->key_page_off < shared_hi ? l->key_page_off : shared_hi;
+    parts[2] = key_end > shared_lo ? key_end : shared_lo; parts[3] = shared_hi;
 }
 
 // Code pages: copy is done, so publish it to the instruction side, then drop write.
@@ -177,6 +242,9 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     int e = s2a_module_layout_mem(fixups, fixups_len, what, &m->l, err, n);
     if (e) return e;
     if (!raw || !sz || sz > SIZE_MAX - (PAGE16 - 1)) return fail(err, n, EINVAL, "%s: invalid image size", path);
+#if defined(__OHOS__)
+    return s2a_ohos_signed_module_map(what, fixups, fixups_len, raw, sz, slot_off, m, err, n);
+#else
     const struct s2a_module_layout *l = &m->l;
     // Dual patch islands: the last PATCH2_LEN bytes of the file are the second island.
     uint64_t l2 = l->patch2_len, up2 = UP16(l2);
@@ -194,29 +262,26 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     } else {
         size = UP16(sz);
         if (l->patch2_off < 0) {   // near dual: the front island lies FRONT bytes before the base
-            pre = (uint64_t)-l->patch2_off;
+            pre = (uint64_t)-l->patch2_off - l->load_bias;   // 前岛在映射起点（base − 偏置）前
             if (up2 > pre) return fail(err, n, EINVAL, "%s: front island does not fit before the base", path);
         }
         span = size;
-        if (l->key_page_off + PAGE16 > size || (uint64_t)l->patch_off >= size)
+        // 补丁区可以是空的：改写不需要补丁的模块（多见于小 NRO）PATCH_OFF 正好等于文件长度
+        if (l->key_page_off + PAGE16 > size || (uint64_t)l->patch_off > size)
             return fail(err, n, EINVAL, "%s: key page or patch area outside the file", path);
     }
-    if (span > SIZE_MAX - pre) return fail(err, n, EOVERFLOW, "%s: mapping size overflow", path);
+    const uint64_t lb = l->load_bias;
+    if (span > SIZE_MAX - pre - lb) return fail(err, n, EOVERFLOW, "%s: mapping size overflow", path);
     if (l->data_off > size) return fail(err, n, EINVAL, "%s: DATA_OFF outside image", path);
     // Reserve the complete contiguous image privately. Only writable data/bss
     // backing is remapped shared, excluding the text, key and patch pages.
     // Replacing mappings is safe here: this range was just reserved by us and
     // no bytes, pointers or executable pages have been published yet.
-    uint8_t *a = mmap(NULL, pre + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (a == MAP_FAILED) { e = errno; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + span)); }
-    m->map = a; m->map_size = pre + span; m->base = a + pre;
-    uint64_t shared_lo = l->data_off & ~(PAGE16 - 1);
-    uint64_t text_end = UP16(l->text_end);
-    if (shared_lo < text_end) shared_lo = text_end;
-    uint64_t shared_hi = l->patch_off < 0 ? size : (uint64_t)l->patch_off & ~(PAGE16 - 1);
-    uint64_t key_end = l->key_page_off + PAGE16;
-    uint64_t parts[4] = {shared_lo, l->key_page_off < shared_hi ? l->key_page_off : shared_hi,
-                         key_end > shared_lo ? key_end : shared_lo, shared_hi};
+    uint8_t *a = mmap(NULL, pre + lb + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) { e = errno; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + lb + span)); }
+    m->map = a; m->map_size = pre + lb + span; m->base = a + pre + lb;   // 映射从 base − 偏置起：base + DATA_OFF 落在宿主页边界
+    uint64_t parts[4];
+    writable_parts(l, size, parts);
     for (int i = 0; i < 4; i += 2) {
         if (parts[i] >= parts[i + 1]) continue;
         size_t length = (size_t)(parts[i + 1] - parts[i]);
@@ -236,14 +301,20 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, PAGE16);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
+#if defined(__OHOS__)
+    int64_t tsd_offset;
+    e = s2a_ohos_tsd_pointer_offset(&tsd_offset);
+    if (e) { s2a_module_unmap(m); return fail(err, n, e, "OHOS TSD probe is not ready"); }
+    page[S2A_OHOS_TSDOFF_IDX] = (uint64_t)tsd_offset;
+#endif
     if (mprotect(page, PAGE16, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
-    if (!e) e = seal_rx(m->base, UP16(l->text_end), "text", err, n);
+    if (!e) e = seal_rx(m->base - lb, UP16(l->text_end + lb), "text", err, n);   // [base − 偏置, 宿主页网格上的代码段末)
     if (!e && far) {
         if (patch_len) e = seal_rx(a, patch_len, "patch area", err, n);
         if (!e && pre > patch_len && mprotect(a + patch_len, pre - patch_len, PROT_NONE)) e = fail(err, n, errno, "mprotect gap");
     } else if (!e) {
-        uint64_t po = (uint64_t)l->patch_off & ~(PAGE16 - 1);
-        e = seal_rx(m->base + po, size - po, "patch area", err, n);
+        uint64_t po = (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
+        if (size > po) e = seal_rx(m->base + po, size - po, "patch area", err, n);
     }
     if (!e && l->patch2_off) {   // second island R|X; the rest of its reserved side stays inaccessible
         uint8_t *i2 = m->base + l->patch2_off;
@@ -254,6 +325,44 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     }
     if (e) s2a_module_unmap(m);
     return e;
+#endif
+}
+
+// 卸了再装同一个 NRO（runtime/src/loader.c 安卓 nro_reset_android）：映像仍在 base，代码 / 补丁区 / 键页不动；
+//   可写的数据段与 bss（与 s2a_module_map_mem 同一组区间：DATA_OFF 起、避开键页、到补丁区或映像末）先放开读写，再按文件内容拷回、超出文件的部分清零。
+//   等同真机 ro 重新映射一份干净的数据段（iOS 的 remap_writable 是换块，同语义）
+int s2a_module_reset_writable(const char *what, const char *fixups, size_t fixups_len, const uint8_t *raw, size_t sz,
+                              uint8_t *base, char *err, size_t n) {
+#if defined(__OHOS__)
+    (void)fixups; (void)fixups_len; (void)raw; (void)sz; (void)base;
+    return fail(err, n, ENOTSUP, "%s: signed modules are not reset in place", what);
+#else
+    struct s2a_module_layout l;
+    int e = s2a_module_layout_mem(fixups, fixups_len, what, &l, err, n);
+    if (e) return e;
+    if (!raw || !sz || !base) return fail(err, n, EINVAL, "%s: invalid reset input", what);
+    if (sz < l.patch2_len) return fail(err, n, EINVAL, "%s shorter than PATCH2_LEN", what);
+    sz -= l.patch2_len;
+    uint64_t size, file_len;
+    if (l.patch_off < 0) {
+        if (sz < l.file_image_len) return fail(err, n, EINVAL, "%s shorter than FILE_IMAGE_LEN", what);
+        size = l.image_size; file_len = l.file_image_len;
+    } else {
+        size = UP16(sz); file_len = sz;
+    }
+    uint64_t parts[4];
+    writable_parts(&l, size, parts);
+    for (int i = 0; i < 4; i += 2) {
+        uint64_t lo = parts[i], hi = parts[i + 1];
+        if (lo >= hi) continue;
+        if (mprotect(base + lo, (size_t)(hi - lo), PROT_READ | PROT_WRITE)) return fail(err, n, errno, "%s: mprotect data for reset", what);
+        uint64_t copy_hi = hi < file_len ? hi : file_len;
+        if (lo < copy_hi) memcpy(base + lo, raw + lo, (size_t)(copy_hi - lo));
+        uint64_t zero_lo = lo > copy_hi ? lo : copy_hi;
+        if (zero_lo < hi) memset(base + zero_lo, 0, (size_t)(hi - zero_lo));
+    }
+    return 0;
+#endif
 }
 
 int s2a_module_map_path(const char *image, const uint64_t slot_off[S2A_KEY_N],
@@ -282,6 +391,11 @@ int s2a_module_map_path(const char *image, const uint64_t slot_off[S2A_KEY_N],
 }
 
 void s2a_module_unmap(struct s2a_module *m) {
+#if defined(__OHOS__)
+    if (m->platform_owner) { dlclose(m->platform_owner); m->platform_owner = NULL; }
+    else if (m->map) munmap(m->map, m->map_size);
+#else
     if (m->map) munmap(m->map, m->map_size);
+#endif
     m->map = m->base = NULL; m->map_size = m->patch_size = 0;
 }

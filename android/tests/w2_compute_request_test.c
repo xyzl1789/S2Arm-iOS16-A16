@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #include "nvn/nvn_vk_compute_request.h"
-#include "direct/sha256.h"
+#include "../../runtime/src/s2a_sha256.h"
+#include "nvn2.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -73,6 +74,28 @@ int main(void) {
         // 无头源：不剥，原样交给编译器。
         keep(ctl, code, s.keys[0]);
     }
+    // Switch 2（NVN2）计算源：控制段 0xd8 字节（魔数 0x98761234 / 版本 0xc9），线程组 +0x58、共享 +0x64、c1 [+0x40, +0x44)、代码区长 +0x44。
+    //   代码区直接是指令（这里故意让头 4 字节等于图形魔数 78 56 34 12：NVN2 不认头、不剥、不拒），整段原样交编译器（它按 +0x38 取指令区）；
+    //   本地内存取 0x1000（与苹果出库链同口径）。期望的 base64 在 Python 里独立算出。改动前：控制段不足 0x75c 字节被拒（missing complete pinned CS source）
+    {
+        uint8_t v2ctl[0xd8] = {0}, v2code[0x30], v2key_ctl[NVN2_KEY_CTL], v2digest[32];
+        wr(v2ctl, 0x98761234u); wr(v2ctl + 4, 0xc9); wr(v2ctl + 0x38, 0x20); wr(v2ctl + 0x40, 0x20); wr(v2ctl + 0x44, 0x30); v2ctl[0x56] = 5;
+        wr(v2ctl + 0x58, 8); wr(v2ctl + 0x5c, 2); wr(v2ctl + 0x60, 1); wr(v2ctl + 0x64, 17);
+        v2code[0] = 0x78; v2code[1] = 0x56; v2code[2] = 0x34; v2code[3] = 0x12;
+        for (int i = 4; i < 0x20; i++) v2code[i] = (uint8_t)(i - 3);
+        for (int i = 0x20; i < 0x30; i++) v2code[i] = (uint8_t)(0xc0 + i - 0x20);
+        nvn2_key_ctl(v2key_ctl, v2ctl);
+        s2a_sha256 vh; s2a_sha256_init(&vh); s2a_sha256_update(&vh, v2key_ctl, sizeof v2key_ctl); s2a_sha256_update(&vh, v2code, sizeof v2code);
+        s2a_sha256_final(&vh, v2digest); memcpy(s.keys[0], v2digest, 8);
+        CHECK(!s2a_source_keep(s.keys[0], 5, v2code, sizeof v2code, v2ctl, sizeof v2ctl), "NVN2 compute source fixture");
+        CHECK(!PREP(), "NVN2 compute request prepared (0xd8-byte control)");
+        CHECK(r.cs.local[0] == 8 && r.cs.local[1] == 2 && r.cs.local[2] == 1 && r.cs.shared_bytes == 32, "NVN2 local size / shared from +0x58 / +0x64");
+        CHECK(r.local_memory_bytes == 0x1000, "NVN2 local memory = translator default 0x1000");
+        CHECK(r.json && strstr(r.json, "\"code\":\"eFY0EgECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxzAwcLDxMXGx8jJysvMzc7P\"") != NULL, "NVN2 code area goes to the compiler unstripped");
+        CHECK(r.json && strstr(r.json, "\"c1\":\"wMHCw8TFxsfIycrLzM3Ozw==\"") != NULL, "NVN2 c1 from +0x40..+0x44");
+        nvk_compute_request_release(&r);
+        keep(ctl, code, s.keys[0]);
+    }
     c.session=42;c.generation=63;CHECK(!PREP(),"new transport");
     CHECK(!memcmp(identity,r.identity,32),"transport excluded from content identity");nvk_compute_request_release(&r);
     known=0;BAD("unknown alignment rejected");known=1;
@@ -118,7 +141,7 @@ int main(void) {
     s.tex_pool_seen=0;BAD("unknown pool");s.tex_pool_seen=1;
     s.tex_pool_n=0;BAD("zero pool");s.tex_pool_n=7;
     tex.complete=0;BAD("unknown texture facts");tex.complete=1;
-    tex.count=65;BAD("texture limit");tex.count=0;
+    tex.count=S2A_COMPILE_TEXTURE_MAX+1;BAD("texture limit");tex.count=0;
     c.profile_json="{}junk";c.profile_bytes=6;BAD("malformed profile");
     c.profile_json=profile_json;c.profile_hash=profile_hash;c.profile_bytes=strlen(c.profile_json);
     c.profile_hash="sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";BAD("provider profile mismatch");c.profile_hash=profile_hash;

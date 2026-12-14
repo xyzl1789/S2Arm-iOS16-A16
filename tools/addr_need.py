@@ -5,7 +5,7 @@
 alias region out first; 0 otherwise. 普通堆MB is always the application pool, the bound SetHeapSize can never exceed.
 """
 import argparse
-import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '.')); from nso_plain import plain as _nso_plain   # ZBIC（NSO 标志 0x80）先经 nx_unpack 规整成不压缩段，不各写一份解码（tools/nso_plain.py）
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', 'graphics', 'nvn', 'tools'))   # NSO 映像共用加载器 nso_image.py（按段现读；ZBIC 在那里经 tools/nso_plain.py 规整）
 import hashlib
 from pathlib import Path
 import re
@@ -16,11 +16,12 @@ ALGORITHM_VERSION = 2   # 11-03 识别面扩大不升号：表头进改写阶段
 GIB = 1 << 30
 ALIAS_MAX_GB = 63      # Switch 39-bit address spaces give the alias region at most 64 GiB
 APP_POOL_MB = 3284     # Switch application pool (3285 MiB), 2 MiB aligned: SetHeapSize can never legally exceed it (native.h S2A_HEAP_DEFAULT)
+OUNCE_POOL_MB = 9216   # Switch 2（Ounce）应用池 9 GiB（runtime/src/svc_mem.c s2a_ounce_pool 缺省 0x240000000）：Switch 2 款堆上限按它，不按 Switch 1 的 3284
 SDK_META = 0x3FE00000  # VammManager metadata at the start of the alias region; regions >= 1 GiB are GiB aligned after it
 ADDRESS_REGION = "_ZN2nn2os21AllocateAddressRegionEPmm"
 # 开局在别名区占大块地址的入口：AllocateAddressRegion，和 VAMM 开着时地址传空的 nn::mem::StandardAllocator 初始化（sdk 里
 #   CentralHeap::Init(nullptr, size) → nnmem_nlib_virtual_alloc → AllocateAddressRegion(size)，只占地址、用到才提交）。
-#   超级马力欧派对 main+0x981fc0 的 56 GiB 走的就是后者（0x981f9c → 0x981ccc → 0x98205c → 0x9820e8 → 0x98212c → Initialize）。
+#   一款第一方派对游戏 main+0x981fc0 的 56 GiB 走的就是后者（0x981f9c → 0x981ccc → 0x98205c → 0x9820e8 → 0x98212c → Initialize）。
 #   ≥ 4 GiB 的常量传给分配器初始化只能是空地址的 VAMM 预留：应用池 3285 MiB，带缓冲初始化给不出这么大的缓冲。
 #   nnmem_nlib_virtual_alloc 是导出的中间层（参数同 AllocateAddressRegion：x0 出参、x1 尺寸），游戏直接调它也认
 #   （瓦力欧制造 舞动 010045B018EC2000 的 60 GiB 走 StandardAllocator::Initialize(nullptr, 60 GiB, true)，11-05）
@@ -48,21 +49,13 @@ def npdm_program(path):
 
 
 def _nso_image(path):
-    import lz4.block
-    raw = Path(path).read_bytes()
-    if raw[:4] != b"NSO0":
-        raise ValueError("不是 NSO：" + str(path))
-    raw = _nso_plain(raw, str(path))
-    flags, image, segments = struct.unpack_from("<I", raw, 0xC)[0], bytearray(), []
-    for k, (header, csize) in enumerate(((0x10, 0x60), (0x20, 0x64), (0x30, 0x68))):
-        offset, memory, size = struct.unpack_from("<III", raw, header)
-        data = raw[offset:offset + struct.unpack_from("<I", raw, csize)[0]]
-        data = lz4.block.decompress(data, uncompressed_size=size) if flags & (1 << k) else data
-        if len(image) < memory + size:
-            image.extend(bytes(memory + size - len(image)))
-        image[memory:memory + size] = data
-        segments.append((memory, size))
-    return image, segments
+    """原版 NSO → (映像 bytearray, [(内存偏移, 大小)]×3)；按段现读的共用加载器（graphics/nvn/tools/nso_image.py，ZBIC 也在那里规整）"""
+    import nso_image
+    try:
+        image, h = nso_image.load(path)
+    except nso_image.NotNso:
+        raise ValueError("不是 NSO：" + str(path)) from None
+    return image, [(memory, size) for _, memory, size, _ in h.segs]
 
 
 def _import_stubs(image, text, name):
@@ -144,19 +137,41 @@ def _register_constants(block):
             yield value
 
 
+class _Callers:
+    """B / BL 反查：目标地址 → 调用点（升序）。全部分支打包成 array('Q')（目标 << 32 | 调用点）排序一次、按目标二分取，
+    不建「每个目标一个 int 键 + 一个 list」的字典（几百万条分支时字典常驻几百 MB）。get 的口径同原字典：没有调用者回 default。"""
+
+    def __init__(self, words, lo):
+        import array
+        pairs = array.array("Q")
+        for i, word in enumerate(words):
+            if (word & 0x7C000000) == 0x14000000:   # B / BL
+                offset = word & 0x3FFFFFF
+                offset -= (1 << 26) if offset & (1 << 25) else 0
+                target = lo + 4 * (i + offset)
+                if 0 <= target < 1 << 32:   # 跳出 32 位映像的不可能是映像里的函数起点（原字典收了也永远查不到）
+                    pairs.append(target << 32 | (lo + 4 * i))
+        self.pairs = array.array("Q", sorted(pairs))
+
+    def get(self, target, default=None):
+        import bisect
+        p, k = self.pairs, target << 32
+        i = bisect.bisect_left(p, k)
+        out = []
+        while i < len(p) and p[i] >> 32 == target:
+            out.append(p[i] & 0xFFFFFFFF); i += 1
+        return out if out else default
+
+
 class _Code:
     """main 的代码段：按地址取字、B / BL 反查调用者、函数起点（序言 / 尾调用小桩）。识别大区与判上限共用。"""
 
     def __init__(self, main):
         self.image, self.segments = _nso_image(main)
         self.lo, size = self.segments[0]
-        self.words = struct.unpack_from("<%dI" % (size // 4), self.image, self.lo)
-        self.callers = {}
-        for i, word in enumerate(self.words):
-            if (word & 0x7C000000) == 0x14000000:   # B / BL
-                offset = word & 0x3FFFFFF
-                offset -= (1 << 26) if offset & (1 << 25) else 0
-                self.callers.setdefault(self.lo + 4 * (i + offset), []).append(self.lo + 4 * i)
+        # 代码段按字取的零拷贝视图（不展开成元组：一款 100 MB 代码段的元组是 2500 万个 int 对象、约 1 GB，手机改写段峰值 1639 MB 就是它）
+        self.words = memoryview(self.image)[self.lo:self.lo + size // 4 * 4].cast("I")
+        self.callers = _Callers(self.words, self.lo)
 
     def word_at(self, address):
         return self.words[(address - self.lo) // 4]
@@ -172,7 +187,7 @@ class _Code:
             or (word & 0xFF000010) == 0x54000000 or (word & 0xFE1FFC1F) == 0xD61F0000
 
     def function_start(self, address):
-        # 尾调用小桩（马力欧派对 0x98212c：mov w3, #1; b Initialize）：B 之前几条都不是分支、再往前是 ret / b / udf，桩从那之后起
+        # 尾调用小桩（一款第一方派对游戏 0x98212c：mov w3, #1; b Initialize）：B 之前几条都不是分支、再往前是 ret / b / udf，桩从那之后起
         if (self.word_at(address) & 0xFC000000) == 0x14000000:
             for k in range(0, 4):
                 at = address - 4 * k
@@ -201,11 +216,22 @@ def static_alias_gb(main, depth=6, window=16, wrapper_max=96, code=None):
     through short wrappers and tail-call thunks that pass the size on (UE4 FSwitchPlatformMemory 62 GiB, Xenoblade 3 60 GiB
     through three levels, Super Mario Party Jamboree 56 GiB through five). Budget = size + VammManager metadata, GiB
     rounded, at most ALIAS_MAX_GB; 0 when no such call is found."""
+    return static_claim(main, depth, window, wrapper_max, code)[0]
+
+
+ALLOCATOR_ENTRIES = frozenset(n for n in CLAIM_ENTRIES if n.startswith("_ZN2nn3mem17StandardAllocator"))
+
+
+def static_claim(main, depth=6, window=16, wrapper_max=96, code=None):
+    """(别名预算 GB, 大区是否经 StandardAllocator 初始化申请)：同 static_alias_gb，另记最大那个常量是顺着哪类入口找到的
+    （包装函数继承它所调入口的类别）。经分配器初始化的大区宿主开局闸门压得了（runtime/src/svc_mem.c s2a_sainit_gate），
+    直接 AllocateAddressRegion / nnmem_nlib_virtual_alloc 的不能压；两类同为最大时按不能压记。"""
     c = code or _Code(main)
-    members, seen, largest = _import_stubs(c.image, c.segments[0], CLAIM_ENTRIES), set(), 0
+    members = {at: name in ALLOCATOR_ENTRIES for at, name in _import_stub_names(c.image, c.segments[0], CLAIM_ENTRIES).items()}
+    seen, largest, alloc = set(), 0, False
     for _ in range(depth):
-        wrappers = set()
-        for member in members:
+        wrappers = {}
+        for member, via_alloc in members.items():
             for site in c.callers.get(member, ()):
                 if site in seen:
                     continue
@@ -218,15 +244,18 @@ def static_alias_gb(main, depth=6, window=16, wrapper_max=96, code=None):
                     block.insert(0, word)
                 found = max((v for v in _register_constants(block) if v >= 4 * GIB and v % GIB == 0 and v < (1 << 39)), default=0)
                 if found:
-                    largest = max(largest, found)
+                    if found > largest:
+                        largest, alloc = found, via_alloc
+                    elif found == largest:
+                        alloc = alloc and via_alloc
                     continue
                 start = c.function_start(site)
                 if start is not None and (site - start) // 4 <= wrapper_max:
-                    wrappers.add(start)
+                    wrappers[start] = wrappers.get(start, True) and via_alloc
         members = wrappers
         if not members:
             break
-    return min(ALIAS_MAX_GB, (largest + SDK_META + GIB - 1) // GIB) if largest else 0
+    return (min(ALIAS_MAX_GB, (largest + SDK_META + GIB - 1) // GIB), alloc) if largest else (0, False)
 
 
 # ---------- 上限不定（11-03 维护者：证明不了就不收窗口，宁慢不崩）----------
@@ -395,6 +424,16 @@ def alias_unbounded(main, depth=6, code=None):
     return reasons
 
 
+def npdm_ounce(path):
+    """Switch 2（Ounce）进程：ACID 用 RSA-3072 签名，魔数在 ACID +0x300（Switch 1 在 +0x200）；与 runtime/src/svc_mem.c npdm_read 同一判法（META +0x78 = ACID 偏移）。
+    D-3XCK：表里普通堆恒写 Switch 1 的池 3284 MB，安卓按它开堆区，Switch 2 款开局要 7.9 GB 堆 → 0xD001 起局即崩"""
+    data = Path(path).read_bytes()
+    if len(data) < 0x80 or data[:4] != b"META":
+        raise ValueError(f"{path} 不是 NPDM（缺 META 头）")
+    acid = int.from_bytes(data[0x78:0x7c], "little")
+    return data[acid + 0x300:acid + 0x304] == b"ACID"
+
+
 def npdm_system_resource(path):
     """SystemResourceSize from exefs/main.npdm (META +0x14, same field runtime/src/svc_mem.c npdm_read reads). 0 = the
     process has no system resource, so nn::os virtual address memory (VAMM) is off: AllocateAddressRegion and the
@@ -406,21 +445,24 @@ def npdm_system_resource(path):
     return int.from_bytes(data[0x14:0x18], "little")
 
 
-def collect(program, build, main=None, vamm=True):
+def collect(program, build, main=None, vamm=True, heap_mb=APP_POOL_MB):
     """The table of one identity: alias = the static claim of main (0 without main or claim, or with VAMM off),
-    heap = APP_POOL_MB. With a claim, address requests whose size has no static bound add 别名区上限 = 不定 and the
+    heap = the application pool (APP_POOL_MB; OUNCE_POOL_MB for a Switch 2 NPDM). With a claim, address requests whose size has no static bound add 别名区上限 = 不定 and the
     reasons (call site, source kind): the host then keeps the 64 GiB promise instead of fitting the alias region into
     its window (runtime/src/layout.c). Tables without such requests are byte-identical to before."""
     program, build = identity(program, build)
-    alias, reasons = 0, []
+    alias, reasons, via_alloc = 0, [], False
     if main and vamm:
         code = _Code(main)
-        alias = static_alias_gb(main, code=code)
+        alias, via_alloc = static_claim(main, code=code)
         reasons = alias_unbounded(main, code=code) if alias else []
     if alias:
         print(f"地址需求静态来源：{main} 开局在别名区申请大块地址区，别名预算 {alias} GB（别名优先，堆在宿主按窗口预算让位）", file=sys.stderr)
     table = (f"# 地址需求采集算法 {ALGORITHM_VERSION}\n版本\t2\n程序号\t{program}\n构建号\t{build}\n"
-             f"别名区GB\t{alias}\n普通堆MB\t{APP_POOL_MB}\n")
+             f"别名区GB\t{alias}\n普通堆MB\t{heap_mb}\n")
+    if alias and via_alloc:
+        # 大区经分配器初始化申请：宿主闸门放不下时压小、不弹「地址不够」页（svc_mem.c）。只有这类款的表多这一行，其余逐字节同前
+        table += "大区来源\t分配器初始化\n"
     if reasons:
         # 一行不超过 400 字节（安卓读表单行上限 511，layout_android.inc）：放得下几处列几处，其余计数
         items = [f"main+{site:#x} {kind}（{detail}）" for site, kind, detail in reasons]
@@ -449,7 +491,8 @@ def main():
     args = parser.parse_args()
     try:
         table = collect(args.program_id or npdm_program(args.npdm), args.build, args.main,
-                        vamm=npdm_system_resource(args.npdm) > 0 if args.npdm else True)
+                        vamm=npdm_system_resource(args.npdm) > 0 if args.npdm else True,
+                        heap_mb=OUNCE_POOL_MB if args.npdm and npdm_ounce(args.npdm) else APP_POOL_MB)
     except (OSError, ValueError, struct.error) as error:
         parser.exit(1, "【红】地址需求采集失败：" + str(error) + "\n")
     args.output.parent.mkdir(parents=True, exist_ok=True)

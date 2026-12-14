@@ -1,4 +1,10 @@
 // 时钟与熵源。游戏能读到的系统计数器（mrs cntpct 门、svc GetSystemTick）都经 guest_ns；新架构不做时间倍率 / 确定时钟（旧库测试专用，删）。
+// glibc 2.34 之前 RTLD_DEFAULT（<dlfcn.h>）只在 _GNU_SOURCE 下声明；本文件 dlsym(RTLD_DEFAULT, …) 与
+//   pthread_setname_np 都属 GNU 扩展，安卓 bionic / macOS 无 _GNU_SOURCE 也声明。放在第一个 include 之前：glibc 的 features.h
+//   只在首次展开前读它。宿主编译入口（android/core-link 的 test_audit.py 等）不必各自加 -D_GNU_SOURCE。
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <pthread.h>
 #include <dlfcn.h>
 #include "native.h"
@@ -14,9 +20,16 @@
 #include <sys/stat.h>
 #include <time.h>
 #endif
-#if defined(__ANDROID__)
+#if (defined(__ANDROID__) || defined(__OHOS__))
 #include <limits.h>
 #include <time.h>
+#include <string.h>
+#if __has_include(<sys/system_properties.h>)
+#include <sys/system_properties.h>
+#define S2A_SESSION_UUID_PROP 1
+#else
+#define PROP_VALUE_MAX 92   /* 替身头缺失的同长缓冲；bionic 恒 92（svc_mem.c 同款 has_include 模式） */
+#endif
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -102,9 +115,9 @@ void s2a_log_session_start(void) {
 #endif
 }
 // 开发设施总开关（11-07 质量线，维护者：壳里为开发测试集成的设施是能耗来源；方案见 cmdr/壳内开发设施盘点.md）。
-//   判定只此一处：环境变量 S2A_DEV_FACILITIES（0 / 1，排查玩家问题时强制打开）> Info.plist 的 S2ADevFacilities（启动器给玩家出包 S2A_PACK_PURPOSE=user 时
-//   pack/ipa_tail.py 写 "0"）> 缺省开（开发包 / Mac 开发局 / 普查都没有这个键）。管：停住现场看门（ap_host.c）、地址走势（vawin.c va_watch）、
-//   C# 的 MemDiag 周期账与 AudioDiag。不管安全网：崩溃现场、直连异常看门、低区腾退、GPU 看门狗、帧率表写入照起
+//   判定只此一处：环境变量 S2A_DEV_FACILITIES（0 / 1，排查玩家问题 / 开发局时显式打开）> Info.plist 的 S2ADevFacilities（pack/ipa_tail.py：
+//   只有 S2A_PACK_PURPOSE=dev 写 "1"，其余一律 "0"）> 缺省关（11-17：原先缺省开，漏写的出包路径就漏开，玩家手机 padrec 一小时长 3 GB）。管：iOS 录手柄（ios/vpad.m padrec，#845）。11-17 起停住现场 / 地址走势 /
+//   MemDiag / AudioDiag 周期账归「诊断读数」，不再看本开关（见 dev_facilities.h）。不管安全网：崩溃现场、直连异常看门、低区腾退、GPU 看门狗、帧率表写入照起
 int s2a_dev_on(void) {
     static _Atomic int v = -1; int r = atomic_load(&v); if (r >= 0) return r;
     const char *e = getenv("S2A_DEV_FACILITIES"); int on = 1, has = 0;
@@ -125,7 +138,7 @@ __attribute__((constructor(100))) static void logfd_init(void) {
     int fd = dup(2); if (fd >= 0) g_s2a_logfd = fd;
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 // Android 私有启动接缝：runtime 单次准入后、loader / NativeAOT 服务启动前调用。
 // constructor 尚不知道 app 私有目录；此处不替换 LOG，也不在信号处理里调用 Android logger。
 __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const char *state_dir, uint64_t session) {
@@ -148,8 +161,16 @@ __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const ch
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_APPEND) < 0) {
         error = errno; goto done;
     }
-    if (dprintf(fd, "[s2a] Android 会话日志：session=%llu pid=%d file=%s\n",
-        (unsigned long long)session, (int)getpid(), path) < 0) { error = errno; goto done; }
+    // 本局身份：运行器起局前 setprop debug.s2a.session_uuid <uuid>，写进首行供取证
+    // 按内容绑本局（文件名/PID/mtime 都证明不了「这局」——同 PID 旧文件全靠它区分）。
+    // 属性没置上/读到空 → uuid=-（取证端判 unproven，不冒充 bound）。
+    char uuid[PROP_VALUE_MAX];
+#ifdef S2A_SESSION_UUID_PROP
+    if (__system_property_get("debug.s2a.session_uuid", uuid) <= 0)
+#endif
+        strcpy(uuid, "-");
+    if (dprintf(fd, "[s2a] Android 会话日志：session=%llu pid=%d uuid=%s file=%s\n",
+        (unsigned long long)session, (int)getpid(), uuid, path) < 0) { error = errno; goto done; }
     // stdout 收 Ryujinx ConsoleLogTarget；stderr 收 Console.Error；native fd 保留原始行。
     for (size_t i = 0; i < sizeof targets / sizeof targets[0]; i++) {
         if (dup2(fd, targets[i]) < 0) { error = errno; goto done; }
@@ -162,6 +183,11 @@ done:
     }
     if (fd >= 0) close(fd);
     for (size_t i = 0; i < sizeof saved / sizeof saved[0]; i++) if (saved[i] >= 0) close(saved[i]);
+#if defined(__ANDROID__)
+    // 宿主日志直取口（android/native/logpull.c）：有的机型 logd 整局吞掉应用日志，测量 / 诊断经本机套接字直接取这份文件。
+    //   弱引用：只编本文件的会话日志单测夹具没有它；起不来只打一行，不影响起局
+    { extern int s2a_android_logpull_start(void) __attribute__((weak)); if (!error && s2a_android_logpull_start) (void)s2a_android_logpull_start(); }
+#endif
     return error;
 }
 #endif
@@ -175,6 +201,7 @@ static _Atomic unsigned g_clk_fz;       // 冻结原因位图；非 0 = 冻结�
 static _Atomic uint64_t g_clk_lost;     // 壁钟 − 游戏时间
 static _Atomic uint64_t g_clk_fv;       // 冻结期间读到的游戏时间（冻结那一刻）；0 = 冻结方还没写好
 static pthread_mutex_t g_clk_mu = PTHREAD_MUTEX_INITIALIZER;   // 冻结 / 解冻串行（读不加锁）
+static uint64_t g_clk_since;           // 当前映射区间的宿主起点；只在 g_clk_mu 下读写，不保留历史映射
 // 单调：冻结先置位、后写冻结值，读者算完壁钟再看一次位——看到没冻结的那次读，壁钟一定早于冻结时刻；
 //   解冻先改 lost（= 现在 − 冻结值，接着冻结值走）、后清位，读者前后两次读到的 lost 不同就重来
 uint64_t guest_ns(void) {
@@ -189,13 +216,15 @@ void guest_clock_freeze_for(int reason, int on) {
     unsigned bit = 1u << (reason > 0 && reason < 32 ? reason : 1);
     pthread_mutex_lock(&g_clk_mu);
     unsigned prev = atomic_load(&g_clk_fz);
-    if (on && !prev) { atomic_store(&g_clk_fv, 0); atomic_store(&g_clk_fz, bit); atomic_store(&g_clk_fv, now_ns() - atomic_load(&g_clk_lost)); }
+    if (on && !prev) { atomic_store(&g_clk_fv, 0); atomic_store(&g_clk_fz, bit); g_clk_since = now_ns(); atomic_store(&g_clk_fv, g_clk_since - atomic_load(&g_clk_lost)); }
     else if (on) atomic_store(&g_clk_fz, prev | bit);
-    else if ((prev & bit) && !(prev & ~bit)) { atomic_store(&g_clk_lost, now_ns() - atomic_load(&g_clk_fv)); atomic_store(&g_clk_fz, 0); }
+    else if ((prev & bit) && !(prev & ~bit)) { g_clk_since = now_ns(); atomic_store(&g_clk_lost, g_clk_since - atomic_load(&g_clk_fv)); atomic_store(&g_clk_fz, 0); }
     else atomic_store(&g_clk_fz, prev & ~bit);
     pthread_mutex_unlock(&g_clk_mu);
 }
 void guest_clock_freeze(int on) { guest_clock_freeze_for(1, on); }
+// 即时存档恢复：游戏线程放行前把游戏时间设成快照那一刻的值（之后照常随宿主钟走；冻结中不改）
+void s2a_guest_clock_set(uint64_t gns) { pthread_mutex_lock(&g_clk_mu); if (!atomic_load(&g_clk_fz)) atomic_store(&g_clk_lost, now_ns() - gns); pthread_mutex_unlock(&g_clk_mu); }
 // 前后台 / 焦点与底座（缺口扫描族 1 / 族 2，维护者 11-01 派体验线）：平台壳是唯一写者（iOS 前后台、Mac 失焦），
 //   服务层每拍读它们、变了就转成游戏的焦点消息 / ChangeDockedModeState；游戏要不要「失焦就暂停」由服务层按 SetOutOfFocusSuspendingEnabled
 //   写回，平台壳失焦时按它冻结（iOS 后台本来就整体冻结，不看它）
@@ -211,6 +240,11 @@ int s2a_console_mode(void) { return atomic_load(&g_console_mode); }         // �
 static _Atomic int g_host_sleep;
 void s2a_host_sleep_set(int sleeping) { atomic_store(&g_host_sleep, sleeping ? 1 : 0); }
 int s2a_host_sleeping(void) { return atomic_load(&g_host_sleep); }         // 导出给 C#（接口 v2.15）
+// 系统小程序开着（接口 v2.18）：系统键盘、错误弹窗、手柄设置等小程序占着画面时游戏本来就不出新帧（D-Z96G：输名字 53 秒被停帧看门判成卡住、弹「卡住」提示）。
+//   服务层是唯一写者：小程序拉起 +1、结束 -1（Ryujinx.HLE S2AHooks.AppletOpenAdd，含宿主输入框）；停帧看门（ap_host.c、直连 host_adapt.m）读它，开着期间暂停计时
+static _Atomic int g_applet_open;
+void s2a_applet_open_add(int d) { int v = atomic_load(&g_applet_open), n; do { n = v + d < 0 ? 0 : v + d; } while (!atomic_compare_exchange_weak(&g_applet_open, &v, n)); }
+int s2a_applet_open(void) { return atomic_load(&g_applet_open); }
 // 系统计数器：Switch 19.2 MHz；Switch 2 31.25 MHz（svc_mem.c 按 NPDM 起局时设，游戏线程起来前只设一次）
 static uint64_t g_tick_hz = 19200000;
 void s2a_guest_tick_hz_set(uint64_t hz) { g_tick_hz = hz; }
@@ -218,6 +252,22 @@ uint64_t s2a_guest_tick_hz(void) { return g_tick_hz; }       // 导出给 C#（�
 uint64_t s2a_ns_to_tick(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * g_tick_hz / 1000000000u); }
 uint64_t guest_tick(void) { return s2a_ns_to_tick(guest_ns()); }
 uint64_t s2a_guest_tick(void) { return guest_tick(); }       // 导出给 C#（接口 v2.8）：与 cntpct 门 / GetSystemTick 同一个计数器
+// #653：转换后端给的采样时刻，不是完成回调当前时刻。仅当前映射区间有完整信息；
+// 冻结/解冻之前的延迟结果不能减「现在的 lost」冒充历史时钟，明确无效交调用者处理。
+int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out) {
+    if (!out) return 0;
+    pthread_mutex_lock(&g_clk_mu);
+    uint64_t now = now_ns(), lost = atomic_load(&g_clk_lost), ns = 0;
+    int valid = host_ns >= g_clk_since && host_ns <= now;
+    if (valid && atomic_load(&g_clk_fz)) ns = atomic_load(&g_clk_fv);
+    else if (valid && host_ns >= lost) ns = host_ns - lost;
+    else valid = 0;
+    unsigned __int128 ticks = (unsigned __int128)ns * g_tick_hz / 1000000000u;
+    if (!g_tick_hz || ticks > UINT64_MAX) valid = 0;
+    if (valid) *out = (uint64_t)ticks;
+    pthread_mutex_unlock(&g_clk_mu);
+    return valid;
+}
 // 含睡眠的单调钟（#863）：苹果 CLOCK_MONOTONIC 睡眠照走（plat_now_ns 的 mach_absolute_time 不走），Linux / 安卓用 CLOCK_BOOTTIME。弱定义：单测换成假钟
 __attribute__((weak)) uint64_t s2a_cont_ns(void) {
     struct timespec ts;
@@ -241,8 +291,9 @@ static _Atomic uint64_t g_rng = 0x5357444554524e47ull;
 // 但不继承旧局累计暂停时长或固定熵流的游标。
 void s2a_os_session_reset(void) {
     pthread_mutex_lock(&g_clk_mu);
+    g_clk_since = now_ns();  // 新局不接受旧局采样，且与冻结基点取同一时刻
     atomic_store(&g_clk_lost, 0);
-    atomic_store(&g_clk_fv, atomic_load(&g_clk_fz) ? now_ns() : 0);
+    atomic_store(&g_clk_fv, atomic_load(&g_clk_fz) ? g_clk_since : 0);
     pthread_mutex_unlock(&g_clk_mu);
     atomic_store(&g_rng, 0x5357444554524e47ull);
 }

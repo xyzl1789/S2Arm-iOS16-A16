@@ -3,6 +3,8 @@ using Ryujinx.Common.Logging;
 using Ryujinx.Graphics.Gpu.Memory;
 using Ryujinx.Memory;
 using System;
+using System.Collections.Generic;
+using System.IO;
 
 namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
 {
@@ -20,7 +22,26 @@ namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
 
         private static readonly NvMapIdDictionary _maps = new();
 
-        internal static void S2AReset() => _maps.Clear();
+        internal static void S2AReset()
+        {
+            _maps.Clear();
+
+            lock (_s2aGuest)
+            {
+                _s2aGuest.Clear();
+                _s2aPending.Clear();
+                _s2aPendingCount = 0;
+            }
+        }
+
+        // S2A：即时存档。句柄号按 +4 顺序分配，恢复时按序重放游戏的 Create，靠「编号与存档时一致」对上游戏内存里记着的句柄号。
+        //   S2AFromGuest（直连层）也占号，却不是服务请求、不进日志：不补的话恢复后它的号空着、之后 Create 的号全错一位
+        //   （GetId 0x7c / Alloc 0x80… Invalid handle，影片解码拿错位句柄 NvBlit 崩在 sdk 内，#29347a）。
+        //   存档时存下它占过的每个号（含后来被游戏 Free 掉的：重放里那条 Free 照样删它），重放时编号一走到这些号就按原号放回
+        private static readonly List<(int Id, ulong Address, uint Size)> _s2aGuest = new();
+        private static readonly SortedDictionary<int, (ulong Address, uint Size)> _s2aPending = new();
+        private static volatile int _s2aPendingCount;
+        private const uint S2AGuestMagic = 0x3147564Eu;   // "NVG1"
 
         public NvMapDeviceFile(ServiceCtx context, IVirtualMemoryManager memory, ulong owner) : base(context, owner)
         {
@@ -247,9 +268,16 @@ namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
             // _maps.TryRemove(GetOwner(), out _);
         }
 
-        private int CreateHandleFromMap(NvMapHandle map)
+        internal static int CreateHandleFromMap(NvMapHandle map)
         {
-            return _maps.Add(map);
+            int handle = _maps.Add(map);
+
+            if (_s2aPendingCount != 0)
+            {
+                S2AFillPending();
+            }
+
+            return handle;
         }
 
         private static bool DeleteMapWithHandle(ulong pid, int handle)
@@ -296,7 +324,124 @@ namespace Ryujinx.HLE.HOS.Services.Nv.NvDrvServices.NvMap
         {
             uint aligned = BitUtils.AlignUp(size, (uint)MemoryManager.PageSize);
 
-            return _maps.Add(new NvMapHandle(aligned) { Allocated = true, Align = (int)MemoryManager.PageSize, Address = address });
+            lock (_s2aGuest)
+            {
+                int handle = _maps.Add(S2AGuestMap(address, aligned));
+                _s2aGuest.Add((handle, address, aligned));
+
+                return handle;
+            }
+        }
+
+        private static NvMapHandle S2AGuestMap(ulong address, uint aligned) => new(aligned) { Allocated = true, Align = (int)MemoryManager.PageSize, Address = address };
+
+        // 存档：直连层占过的号（号、客体地址、页对齐尺寸），回个数
+        internal static int S2AGuestSave(BinaryWriter w)
+        {
+            lock (_s2aGuest)
+            {
+                w.Write(S2AGuestMagic);
+                w.Write(_s2aGuest.Count);
+
+                foreach ((int id, ulong address, uint size) in _s2aGuest)
+                {
+                    w.Write(id);
+                    w.Write(address);
+                    w.Write(size);
+                }
+
+                return _s2aGuest.Count;
+            }
+        }
+
+        // 恢复、重放前：读回要放回的号，编号已走到的先放；之后每次 Create 分完号接着放（CreateHandleFromMap）。格式不对回 -1
+        internal static int S2AGuestBegin(BinaryReader r)
+        {
+            if (r.ReadUInt32() != S2AGuestMagic)
+            {
+                return -1;
+            }
+
+            int n = r.ReadInt32();
+            var list = new List<(int Id, ulong Address, uint Size)>(n);
+
+            for (int i = 0; i < n; i++)
+            {
+                int id = r.ReadInt32();
+                ulong address = r.ReadUInt64();
+                uint size = r.ReadUInt32();
+                list.Add((id, address, size));
+            }
+
+            return S2AGuestBegin(list);
+        }
+
+        // 同上，号表来自别处（旧快照没有 nvmap.bin：从恢复好的游戏内存里直连层池对象读，SnapLog.BeginNvGuest）；尺寸按页对齐（同 S2AFromGuest）
+        internal static int S2AGuestBegin(IReadOnlyList<(int Id, ulong Address, uint Size)> list)
+        {
+            lock (_s2aGuest)
+            {
+                _s2aPending.Clear();
+
+                foreach ((int id, ulong address, uint size) in list)
+                {
+                    _s2aPending[id] = (address, BitUtils.AlignUp(size, (uint)MemoryManager.PageSize));
+                }
+
+                _s2aPendingCount = _s2aPending.Count;
+            }
+
+            S2AFillPending();
+
+            return list.Count;
+        }
+
+        // 重放完：还没放的（存档时最后一次 Create 之后才占的号）按号放回。回 (放了几个, 其中号与顺序接不上的几个：两边状态分岔)
+        internal static (int Placed, int OutOfOrder) S2AGuestEnd()
+        {
+            lock (_s2aGuest)
+            {
+                int placed = 0, off = 0;
+
+                foreach ((int id, (ulong address, uint size)) in _s2aPending)
+                {
+                    if (id != _maps.S2ANext)
+                    {
+                        off++;
+                    }
+
+                    if (_maps.S2AAddAt(id, S2AGuestMap(address, size)))
+                    {
+                        _s2aGuest.Add((id, address, size));
+                        placed++;
+                    }
+                    else
+                    {
+                        off++;
+                    }
+                }
+
+                _s2aPending.Clear();
+                _s2aPendingCount = 0;
+
+                return (placed, off);
+            }
+        }
+
+        private static void S2AFillPending()
+        {
+            lock (_s2aGuest)
+            {
+                int id;
+
+                while (_s2aPending.Remove(id = _maps.S2ANext, out (ulong Address, uint Size) g))
+                {
+                    _maps.S2AAddAt(id, S2AGuestMap(g.Address, g.Size));
+                    _s2aGuest.Add((id, g.Address, g.Size));
+                }
+
+                _s2aPendingCount = _s2aPending.Count;
+            }
         }
     }
 }

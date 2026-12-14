@@ -13,6 +13,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+def cur_of(roots, game):
+    """产物根里 game 的现行版本目录：<款>@现行 是指针文件，内容 = 版本目录名（pack/orch/current.py）"""
+    return (Path(roots) / (Path(roots) / f"{game}@现行").read_text(encoding="utf-8").strip()).resolve()
+
+
 class CloneTests(unittest.TestCase):
     def test_clone_links_skip_collision_and_source_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -48,11 +53,11 @@ class RootsTests(unittest.TestCase):
             tmp = os.path.realpath(tmp)
             env = dict(os.environ, S2A_ROOTS=tmp + "/private/worker",
                        S2A_ROOTS_PRIV=tmp + "/private", S2A_ROOTS_SHARED=tmp + "/shared")
-            subprocess.run(["bash", "-eu", "-c", r'''source "$1/pack/roots.sh"
+            subprocess.run(["bash", "-eu", "-c", r'''source "$1/pack/roots.sh"; source "$1/tests/lib/as_owner.sh"; as_owner_ready
 mkdir -p "$S2A_ROOTS_SHARED/fixture@seed/shaders/direct"
 printf original > "$S2A_ROOTS_SHARED/fixture@seed/shaders/common"
 printf old > "$S2A_ROOTS_SHARED/fixture@seed/shaders/direct/keys"
-ln -s fixture@seed "$S2A_ROOTS_SHARED/fixture@现行"
+printf '%s\n' fixture@seed > "$S2A_ROOTS_SHARED/fixture@现行"
 cur=$(root_cur fixture)
 [ "$cur" = "$S2A_ROOTS/fixture@seed" ]
 a=$(root_begin fixture direct)
@@ -66,18 +71,18 @@ cur=$(root_cur fixture)
 [ "$(cat "$cur/shaders/common")" = new-common ]
 [ "$(cat "$S2A_ROOTS_SHARED/fixture@seed/shaders/direct/keys")" = old ]
 [ "$(cat "$S2A_ROOTS_SHARED/fixture@seed/shaders/common")" = original ]
-[ "$(readlink "$S2A_ROOTS_SHARED/fixture@现行")" = fixture@seed ]
+[ "$(cat "$S2A_ROOTS_SHARED/fixture@现行")" = fixture@seed ]
 ''', "crosshost-private-roots", str(ROOT)], env=env, check=True)
 
     def test_clone_commit_replay_and_source_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = os.path.realpath(tmp)
-            env = dict(os.environ, S2A_ROOTS=tmp + "/roots", S2A_ROOTS_SHARED=tmp + "/unused")
-            subprocess.run(["bash", "-eu", "-c", r'''source "$1/pack/roots.sh"
+            env = dict(os.environ, S2A_ROOTS=tmp + "/roots", S2A_ROOTS_SHARED=tmp + "/unused", S2A_ROMFS_SEAL="1")   # 下面断言 RomFS 只读：那是开发 / 门禁机语义（bd70d1f4 起玩家机缺省不封，同 roots_romfs_store_test）
+            subprocess.run(["bash", "-eu", "-c", r'''source "$1/pack/roots.sh"; source "$1/tests/lib/as_owner.sh"; as_owner_ready
 mkdir -p "$S2A_ROOTS/fixture@seed/romfs/sub"
 printf original > "$S2A_ROOTS/fixture@seed/romfs/sub/data"
 chmod 555 "$S2A_ROOTS/fixture@seed/romfs/sub"
-ln -s fixture@seed "$S2A_ROOTS/fixture@现行"
+printf '%s\n' fixture@seed > "$S2A_ROOTS/fixture@现行"
 a=$(root_begin fixture first)
 b=$(root_begin fixture second)
 printf first > "$a/first"
@@ -89,7 +94,8 @@ cur=$(root_cur fixture)
 [ "$(cat "$cur/second")" = second ]
 [ "$(cat "$cur/romfs/sub/data")" = original ]
 # RomFS 是共享只读存储（pack/roots.sh）：版本里写 RomFS 响亮失败，别的版本读到的仍是原样
-if printf changed 2> /dev/null > "$cur/romfs/sub/data"; then exit 1; fi
+#   写的探针经 as_owner 跑：root 无视权限位，不降权就写得进去（tests/lib/as_owner.sh）
+if as_owner sh -c 'printf changed > "$1"' _ "$cur/romfs/sub/data" 2> /dev/null; then exit 1; fi
 [ "$(cat "$S2A_ROOTS/fixture@first/romfs/sub/data")" = original ]
 [ ! -e "$cur/fixture@second" ]
 # Top-level links follow clonefile semantics and become independent entities.
@@ -244,9 +250,9 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual((out / name).read_bytes(), expected, name)
             self.assertTrue((out / ".stage_unpack").is_file())
             checkpoint(out, "extract")
-            (t / "roots/fixture@现行").symlink_to("fixture@seed")
+            (t / "roots/fixture@现行").write_text("fixture@seed" + '\n')
             run("bash", str(ROOT / "pack/stage_rewrite.sh"), "fixture")
-            current = (t / "roots/fixture@现行").resolve()
+            current = cur_of(t / "roots", "fixture")
             gates = [line.split("\t") for line in (current / "main.gates.tsv").read_text().splitlines()]
             self.assertEqual([row[1:] for row in gates], [["svc", "1", "0x108"]])
             if widen:
@@ -259,7 +265,7 @@ class ProducerTests(unittest.TestCase):
             self.assertTrue((current / ".stage_rewrite").is_file())
             checkpoint(current, "rewrite")
             run("bash", str(ROOT / "pack/stages/romfsidx.sh"), "fixture")
-            current = (t / "roots/fixture@现行").resolve()
+            current = cur_of(t / "roots", "fixture")
             # This is a nonempty data-interval table, not the directory table.
             # Zero-length files remain in RomFS metadata and in the extracted tree.
             self.assertEqual(index_entries((current / "romfs.s2aidx").read_bytes()),
@@ -270,7 +276,7 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual((current / name).read_bytes(), expected, name)
             before = current
             run("bash", str(ROOT / "pack/stages/romfsidx.sh"), "fixture")
-            self.assertEqual((t / "roots/fixture@现行").resolve(), before)
+            self.assertEqual(cur_of(t / "roots", "fixture"), before)
             print("REAL PRODUCERS: synthetic RomFS extraction adapter + rewrite + source-built index; NOT encrypted NCA or Mac comparison", flush=True)
 
 

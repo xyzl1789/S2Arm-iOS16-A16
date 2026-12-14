@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# 安卓 Vulkan 夹具的 cc 垫片（android/tests/vk/run.sh 放进 PATH）。夹具都用一条「cc 后端 13～19 个 .c + 用例 .c -o 可执行」直接出可执行文件，
+#   26 个独立夹具把同一套后端各从头编一遍：一次默认档 114 次编译、其中 90 次编 backend_vulkan.c（宏组合只有 10 种），占整步 70%（12-02 影子跑 1090 秒里 772 秒）。
+# 这里只接「多个 .c、带 -o、出可执行文件」的调用：逐个源文件经 ccache -c 并行编，再按原命令行顺序原样链接、只把 .c 换成 .o（Ubuntu gcc 默认 --as-needed，-l 的位置不能动）。
+#   复用全交给 ccache：它的键含所有被 include 的文件内容，同一次运行内与跨次都对（12-02 第一版自己按「参数 + .c 路径 + .c 内容」复用目标文件，
+#   feedback-image 的 sticky / noskip 两个改坏项拷同一份 backend_vulkan.c、只改它 include 的 .inc，noskip 拿到 sticky 的目标文件、改坏项没生效）。
+# 没有 ccache、或其余调用（-c / -E / -S / -x / -M*、-flto / -fwhole-program / -combine、-include 某个 .c、只有一个 .c、不出可执行文件）原样交给真 cc。S2A_VK_CC_REUSE=0 整个关掉（run.sh 不放垫片）。
+set -u
+real=${S2A_VK_REAL_CC:?垫片需要 S2A_VK_REAL_CC（真 cc 路径，run.sh 设）}
+objs=${S2A_VK_OBJDIR:?垫片需要 S2A_VK_OBJDIR（本次运行的临时目标文件目录，run.sh 设）}
+args=("$@"); n=${#args[@]}; out=; srcs=0; i=0
+while [ $i -lt $n ]; do
+    a=${args[$i]}
+    case $a in
+        -c|-E|-S|-M|-MM|-x|-x*|-|-flto|-flto=*|-fwhole-program|-combine) exec "$real" "$@" ;;   # 整体编（拆开就变语义）也原样交真 cc
+        -include) case ${args[$((i + 1))]:-} in *.c) exec "$real" "$@" ;; esac; i=$((i + 2)); continue ;;   # 把 .c 当 -include：拆开会多编它一遍
+        -o) out=${args[$((i + 1))]:-}; i=$((i + 2)); continue ;;
+        -I|-D|-U|-L|-l|-isystem|-iquote|-idirafter|-MF|-MT|-MQ|-Xlinker|-Xpreprocessor) i=$((i + 2)); continue ;;
+        -*) ;;
+        *.c) srcs=$((srcs + 1)) ;;
+    esac
+    i=$((i + 1))
+done
+[ -n "$out" ] && [ $srcs -ge 2 ] && [ "${S2A_VK_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null 2>&1 || exec "$real" "$@"
+# 编译参数：去掉 -o 对、只管链接的 -l / -L / -Wl, / -Xlinker 对、源文件与其它输入文件
+comp=(); i=0
+while [ $i -lt $n ]; do
+    a=${args[$i]}
+    case $a in
+        -o|-L|-l|-Xlinker) i=$((i + 2)); continue ;;
+        -I|-D|-U|-include|-isystem|-iquote|-idirafter|-MF|-MT|-MQ|-Xpreprocessor) comp+=("$a" "${args[$((i + 1))]}"); i=$((i + 2)); continue ;;
+        -L*|-l*|-Wl,*) ;;
+        -*) comp+=("$a") ;;
+        *) ;;
+    esac
+    i=$((i + 1))
+done
+mkdir -p "$objs"; tmpo=$(mktemp -d "$objs/call.XXXXXX"); trap 'rm -rf "$tmpo"' EXIT
+jobs_max=$(nproc 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 4)
+link=(); pids=(); fail=0; k=0
+for a in "${args[@]}"; do
+    case $a in
+        -*) link+=("$a"); continue ;;
+    esac
+    if [[ $a != *.c ]] || [ ! -f "$a" ]; then link+=("$a"); continue; fi
+    k=$((k + 1)); o=$tmpo/$k.o; link+=("$o")
+    # 预处理模式（CCACHE_NODIRECT=1）：键按预处理后的完整内容算。直接模式只核上次记下的那些头文件有没有变，看不出构建目录里后来拷进的同名文件
+    #   已把原 include 遮住（ccache 文档写明的局限）：bc1-astc-scratch 先编原版、再把改坏的 .inc 拷进同一目录重编，直接模式命中原版目标文件，
+    #   改坏项从没编进去，负对照在原生 Linux 上恒「未命中」（12-12 main 6757930ae 起 android_vk_test 连红）
+    CCACHE_NODIRECT=1 ccache "$real" "${comp[@]}" -c "$a" -o "$o" &
+    pids+=($!)
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do sleep 0.05; done
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
+[ $fail = 0 ] || exit 1
+"$real" "${link[@]}"

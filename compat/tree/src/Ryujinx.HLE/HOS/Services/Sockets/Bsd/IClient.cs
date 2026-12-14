@@ -1,4 +1,5 @@
 using Ryujinx.Common;
+using Ryujinx.Common.Configuration.Multiplayer;
 using Ryujinx.Common.Logging;
 using Ryujinx.HLE.HOS.Services.Sockets.Bsd.Impl;
 using Ryujinx.HLE.HOS.Services.Sockets.Bsd.Types;
@@ -125,7 +126,13 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
 
             try
             {
-                newBsdSocket = new ManagedSocket(netDomain, (SocketType)type, protocol, context.Device.Configuration.MultiplayerLanInterfaceId, !context.Device.Configuration.EnableInternetAccess)
+                // ldn_mitm assigns each peer a real LAN address and the game exchanges its payload
+                // through ordinary BSD sockets. Keep internet/NIFM semantics off, but do not route
+                // this mode's data sockets into the loopback-only offline network.
+                bool offline = !context.Device.Configuration.EnableInternetAccess &&
+                               context.Device.Configuration.MultiplayerMode != MultiplayerMode.LdnMitm;
+
+                newBsdSocket = new ManagedSocket(netDomain, (SocketType)type, protocol, context.Device.Configuration.MultiplayerLanInterfaceId, offline)
                 {
                     Blocking = !creationFlags.HasFlag(BsdSocketCreationFlags.NonBlocking),
                 };
@@ -137,6 +144,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
             }
 
             int newSockFd = Context(context).RegisterFileDescriptor(newBsdSocket);
+
+            // S2Arm: the fd and the table it went into (see BsdContext.RetrieveSocket)
+            Logger.Info?.Print(LogClass.ServiceBsd, $"bsd socket {netDomain}/{type} -> fd {newSockFd} in table #{Context(context).Id} (pid {Context(context).Pid})");
 
             if (newSockFd == -1)
             {
@@ -152,8 +162,16 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
             return WriteBsdResult(context, newSockFd, errno);
         }
 
-        private void WriteSockAddr(ServiceCtx context, ulong bufferPosition, ISocket socket, bool isRemote)
+        // S2Arm: returns the bytes written (the addrlen the caller reports). A null or short addr buffer is not written
+        //   (Horizon / BSD: accept / getpeername / getsockname with addr NULL leave it alone): writing 16 bytes to a
+        //   zero-length buffer raised InvalidMemoryRegionException and the game aborted in nn::socket::Accept
+        private int WriteSockAddr(ServiceCtx context, ulong bufferPosition, ulong bufferSize, ISocket socket, bool isRemote)
         {
+            if (bufferPosition == 0 || bufferSize < (ulong)Unsafe.SizeOf<BsdSockAddr>())
+            {
+                return 0;
+            }
+
             IPEndPoint endPoint = isRemote ? socket.RemoteEndPoint : socket.LocalEndPoint;
 
             if (endPoint != null)
@@ -164,6 +182,8 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
             {
                 context.Memory.Write(bufferPosition, new BsdSockAddr());
             }
+
+            return Unsafe.SizeOf<BsdSockAddr>();
         }
 
         [CommandCmif(0)]
@@ -763,9 +783,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
         {
             int socketFd = context.RequestData.ReadInt32();
 
-#pragma warning disable IDE0059 // Remove unnecessary value assignment
             (ulong bufferPos, ulong bufferSize) = context.Request.GetBufferType0x22();
-#pragma warning restore IDE0059
 
             LinuxError errno = LinuxError.EBADF;
             ISocket socket = Context(context).RetrieveSocket(socketFd);
@@ -782,18 +800,20 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
                 {
                     int newSockFd = Context(context).RegisterFileDescriptor(newSocket);
 
+                    int addrLen = 0;
+
                     if (newSockFd == -1)
                     {
                         errno = LinuxError.EBADF;
                     }
                     else
                     {
-                        WriteSockAddr(context, bufferPos, newSocket, true);
+                        addrLen = WriteSockAddr(context, bufferPos, bufferSize, newSocket, true);
                     }
 
                     WriteBsdResult(context, newSockFd, errno);
 
-                    context.ResponseData.Write(0x10);
+                    context.ResponseData.Write(addrLen);
 
                     return ResultCode.Success;
                 }
@@ -854,9 +874,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
         {
             int socketFd = context.RequestData.ReadInt32();
 
-#pragma warning disable IDE0059 // Remove unnecessary value assignment
             (ulong bufferPosition, ulong bufferSize) = context.Request.GetBufferType0x22();
-#pragma warning restore IDE0059
 
             LinuxError errno = LinuxError.EBADF;
             ISocket socket = Context(context).RetrieveSocket(socketFd);
@@ -868,9 +886,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
                 {
                     errno = LinuxError.SUCCESS;
 
-                    WriteSockAddr(context, bufferPosition, socket, true);
+                    int addrLen = WriteSockAddr(context, bufferPosition, bufferSize, socket, true);
                     WriteBsdResult(context, 0, errno);
-                    context.ResponseData.Write(Unsafe.SizeOf<BsdSockAddr>());
+                    context.ResponseData.Write(addrLen);
                 }
             }
 
@@ -883,9 +901,7 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
         {
             int socketFd = context.RequestData.ReadInt32();
 
-#pragma warning disable IDE0059 // Remove unnecessary value assignment
             (ulong bufferPos, ulong bufferSize) = context.Request.GetBufferType0x22();
-#pragma warning restore IDE0059
 
             LinuxError errno = LinuxError.EBADF;
             ISocket socket = Context(context).RetrieveSocket(socketFd);
@@ -894,9 +910,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
             {
                 errno = LinuxError.SUCCESS;
 
-                WriteSockAddr(context, bufferPos, socket, false);
+                int addrLen = WriteSockAddr(context, bufferPos, bufferSize, socket, false);
                 WriteBsdResult(context, 0, errno);
-                context.ResponseData.Write(Unsafe.SizeOf<BsdSockAddr>());
+                context.ResponseData.Write(addrLen);
             }
 
             return WriteBsdResult(context, 0, errno);
@@ -1305,7 +1321,9 @@ namespace Ryujinx.HLE.HOS.Services.Sockets.Bsd
         //   宿主不按配置调资源：收下、回 0。Pokopia 首帧后发它，原先未实现回错（命令号与形状来自 Eden-NS2 bsd.cpp，GPL，只借事实，代码自写）
         public ResultCode InitializeSessionS2(ServiceCtx context)
         {
-            context.RequestData.ReadUInt32();
+            // 审计 P2-223：配置首字原先读掉不留痕。宿主没有可按它调的套接字资源，照旧回 0，但把收到的值打一行（每会话一次，SDK 每会话只发一次）
+            uint config = context.RequestData.ReadUInt32();
+            Logger.Info?.Print(LogClass.ServiceBsd, $"bsd 命令 36（Switch 2 套接字会话初始化）：配置首字 0x{config:X8}，宿主不按它限制套接字资源，收下回 0");
             BindByPid(context);   // 本会话从此用本进程的描述符表（Switch 2 SDK 只在一条会话上 RegisterClient）
             context.ResponseData.Write(0u);
 

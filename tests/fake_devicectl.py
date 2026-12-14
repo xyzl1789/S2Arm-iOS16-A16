@@ -3,7 +3,9 @@
 # 硬件 UDID 按测试设备名单对应（FAKE_HW_UDID 给了就用它，模拟 devicectl 报错设备）。
 # 只实现执行器用到的子命令；copy to 以目录为源 = 把目录内容合并进目标目录（与真机 10-19 实测一致）。
 # 起局时以 $FAKE_APP（缺省 tests/fake_app.py）起假 App，环境 = 本进程环境 + --environment-variables。
-import time, json, os, plistlib, shutil, signal, subprocess, sys, uuid, zipfile
+import time, json, os, shutil, signal, sys
+# plistlib / zipfile / uuid 只有装包用、subprocess 只有起局用：放进各自分支按需导入（11-14 慢单测提速：执行器每 0.2 秒轮询就起一次本脚本，
+#   dev_run_test 一份要起几千次；顶层全导入每次多约 8 毫秒解释器启动）
 A = sys.argv[1:]
 TO = None
 if '--timeout' in A:   # 执行器把 devicectl 自带的 --timeout 加在命令末尾；先摘掉，下面「最后一个参数 = 包路径 / 包名」照旧
@@ -13,6 +15,26 @@ def opt(k, d=None):
     return A[A.index(k) + 1] if k in A else d
 R = os.path.join(os.environ['FAKE_DEV'], opt('--device', 'nodev')); os.makedirs(R, exist_ok=True)   # 每台设备一个目录
 HW = os.environ.get('FAKE_HW_UDID') or {'00000000-0000-0000-0000-000000000001': '00000000-0000000000000001', '00000000-0000-0000-0000-000000000002': '00000000-0000000000000002'}.get(opt('--device'), '')
+# 虚拟时钟（12-11 去墙钟，同 tools/dev_run.sh / tests/fake_app.py 的 S2A_DR_CLOCK）：拉 host.log / frames.tsv 前等当前假 App（<设备目录>/app.pid）的回执
+#   <时钟>.ack.<pid> 晚于当前时钟（= 它已产出到这一刻、正等下一件事），执行器读到的是「虚拟第 t 秒」的确定状态；没起过 App / App 已不在不等；回执还没出现 = 刚起、等；真实上限 120 秒只防异常
+CLK = os.environ.get('S2A_DR_CLOCK')
+def vnow():
+    if not CLK: return time.time()
+    try: return float(open(CLK).read().strip() or 0)
+    except (OSError, ValueError): return 0.0
+def vgate():
+    if not CLK: return
+    try: pid = open(os.path.join(R, 'app.pid')).read().strip(); clk = open(os.path.join(R, 'app.clk')).read().strip()
+    except OSError: return
+    if clk != CLK: return   # 当前 App 是上一局起的（别的时钟）：它的回执不在本局时钟名下，不等（alt 组第 2 局 T0 判红没结束 App，第 3 局开局探针因此干等 60 秒）
+    t0 = time.time()
+    while time.time() - t0 < 120:   # 上限只防异常；正确性靠锁步：App 活着就等它追上（全套 8 组并行时假 App 被饿住，原先 5 秒上限放行后执行器读到过时状态，pso / livef 红）
+        try: a = float(open(f'{CLK}.ack.{pid}').read().strip())
+        except (OSError, ValueError): a = None
+        if a is not None and a > vnow(): return
+        try: os.kill(int(pid), 0)
+        except (OSError, ValueError): return   # App 已不在：不等
+        time.sleep(0.002)
 def app_dir(b): return os.path.join(R, 'apps', b)
 def log(s):
     with open(os.path.join(R, 'calls.log'), 'a') as f: f.write(s + '\n')
@@ -57,6 +79,7 @@ if A[:3] == ['device', 'info', 'files']:   # 只列一层：每行「名字  属
     for n in sorted(os.listdir(d)) if os.path.isdir(d) else []: print(f'{n}   Writable, Readable')
     sys.exit(0)
 if A[:3] == ['device', 'install', 'app']:
+    import plistlib, uuid, zipfile
     z = zipfile.ZipFile(A[-1]); pl = [n for n in z.namelist() if n.endswith('.app/Info.plist')][0]
     b = plistlib.loads(z.read(pl))['CFBundleIdentifier']; os.makedirs(os.path.join(app_dir(b), 'Documents'), exist_ok=True)
     open(os.path.join(app_dir(b), 'url'), 'w').write(f'file:///fake/{uuid.uuid4().hex[:8]}/')   # 每次安装路径都变（与真机一致）
@@ -99,12 +122,13 @@ if A[:2] == ['device', 'copy']:
     s = os.path.join(root, src)
     if os.path.isdir(s): shutil.copytree(s, dst, dirs_exist_ok=True); sys.exit(0)   # 拉整个目录（同真 devicectl：11-06 测试设备1 实拉 Documents/wire/<程序号>/shaders 整目录）
     if not os.path.isfile(s): print(f'no such file {src}', file=sys.stderr); sys.exit(1)
+    if src.endswith('host.log') or src.endswith('frames.tsv'): vgate()
     # 拉取不新鲜（11-06 性能线 A：Duo 上 live 副本 30 秒没更新，判红前重读也没拿到新内容）：从第一次拉 host.log 起第 FAKE_STALE_FROM_S 秒开始、持续 FAKE_STALE_S 秒，
     #   拉 host.log / frames.tsv 返回时段开头那一刻的快照（rc=0）；FAKE_STALE_MODE=fail 改为直接失败（rc=1）
     if os.environ.get('FAKE_STALE_S') and (src.endswith('host.log') or src.endswith('frames.tsv')):
         t0f = os.path.join(R, 'stale_t0')
-        if not os.path.exists(t0f): open(t0f, 'w').write(str(time.time()))
-        el = time.time() - float(open(t0f).read()); a0 = float(os.environ.get('FAKE_STALE_FROM_S', '0'))
+        if not os.path.exists(t0f): open(t0f, 'w').write(str(vnow()))
+        el = vnow() - float(open(t0f).read()); a0 = float(os.environ.get('FAKE_STALE_FROM_S', '0'))
         if a0 <= el < a0 + float(os.environ['FAKE_STALE_S']):
             if os.environ.get('FAKE_STALE_MODE') == 'fail': print('fake: copy timed out', file=sys.stderr); sys.exit(1)
             snap = os.path.join(R, 'stale_' + os.path.basename(src))
@@ -118,7 +142,7 @@ if A[:2] == ['device', 'copy']:
     shutil.copyfile(s, dst)
     # 拉取记录（事件信号）：执行器每轮轮询拉一次 host.log；假 App 按「拉了几次、什么时候拉的」推进，不靠固定 sleep 竞速（gpuslow，10-23 负载下偶发红）
     if src.endswith('host.log'):
-        with open(os.path.join(root, 'pulls.log'), 'a') as f: f.write(f'{time.time()}\n')
+        with open(os.path.join(root, 'pulls.log'), 'a') as f: f.write(f'{vnow()}\n')
     sys.exit(0)
 if A[:3] == ['device', 'process', 'launch']:
     if opt('--environment-variables') is not None and not json.loads(opt('--environment-variables')):   # 真 devicectl 拒收空对象（10-22 实测）
@@ -130,8 +154,9 @@ if A[:3] == ['device', 'process', 'launch']:
     env = dict(os.environ); env.update(json.loads(opt('--environment-variables', '{}'))); env['FAKE_DOCS'] = os.path.join(root, 'Documents')
     app = os.environ.get('FAKE_APP', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fake_app.py'))
     con = '--console' in A
+    import subprocess
     p = subprocess.Popen([sys.executable, app], env=env, stdout=subprocess.PIPE if con else subprocess.DEVNULL, stderr=open(os.path.join(R, 'app.err'), 'a'), start_new_session=True)
-    open(pf, 'w').write(str(p.pid))
+    open(pf, 'w').write(str(p.pid)); open(os.path.join(R, 'app.clk'), 'w').write(CLK or '')   # 这个 App 跟哪个时钟（vgate 只等本局时钟起的 App）
     with open(os.path.join(R, 'launches.log'), 'a') as f: f.write(opt('--environment-variables', '{}') + '\n')
     if env.get('S2A_PACK_APPLY_ONLY') != '1': open(os.path.join(R, 'launched'), 'w').write('1')
     lg = os.environ.get('FAKE_LINGER', '').split(None, 1)   # 起局这一刻 FAKE_LINGER 的进程才出现（之前被开局清残留结束过也重新算活）

@@ -7,16 +7,15 @@
     "requires": {
       "os": [
         "macos",
-        "linux"
+        "linux",
+        "windows"
       ],
       "arch": [
         "arm64",
         "x64"
       ],
       "tools": [
-        "dotnet-sdk-10",
-        "python3",
-        "android-sdk"
+        "python3"
       ]
     }
   },
@@ -39,7 +38,7 @@
         "direct",
         "rewrite",
         "shaders",
-        "bundle.apk"
+        "bundle.s2arm"
       ]
     }
   ],
@@ -91,8 +90,8 @@
       "execution": "build",
       "startsGame": false,
       "observation": "declared",
-      "enabled": false,
-      "condition": "S2A_PACK_PLAT=android（#783）：出库 / 发布目标 android，产物根 shaders/direct/b-<链>-vk/；本段之前先跑抽取阶段（pack/stage_extract.sh，抽取没成就不跑本段）。enabled=false（11-04）：安卓运行时未读这份 LibPack，出包跳过它专用的抽取与本段，进度 / 汇总标 skipped、不伪称预编；已存在的有效 shaders/vulkan/direct 离线库照常纳入与校验，独立出库 / 诊断入口照留。恢复条件写死：#1434 接上运行时读库的同一个 PR 把 enabled 改回 true（默认开）；开着时抽取与本段任何非 0 都打黄、照常出包（安卓运行时现编）。"
+      "enabled": true,
+      "condition": "S2A_PACK_PLAT=android（#783）：出库 / 发布目标 android，产物根 shaders/direct/b-<链>-vk/；本段之前先跑抽取阶段（pack/stage_extract.sh，抽取没成就不跑本段）。enabled=true（11-13 恢复：#1434 运行时已读库，make_pack 收 shaders/direct/b-*-vk 进包）；原 11-04 关闭理由「安卓运行时未读这份 LibPack」已不成立；已存在的有效 shaders/vulkan/direct 离线库照常纳入与校验，独立出库 / 诊断入口照留。恢复条件写死：#1434 接上运行时读库的同一个 PR 把 enabled 改回 true（默认开）；开着时抽取与本段任何非 0 都打黄、照常出包（安卓运行时现编）。"
     },
     {
       "id": "rewrite",
@@ -105,19 +104,74 @@
     {
       "id": "shaders",
       "description": "离线 Vulkan 着色器包（VKPB）",
-      "implementation": "android/tools/bake_shaders.py（package.py 出包期执行；同共享流水线的 nxsh_extract / 程序表读取器 / S2A.ShBake bake --vulkan-profile），产物经 android/tools/attach_shaders.py 挂进资源包并经 game_apk.py --shader-pack 打成 APK assets/game/shaders.zip",
+      "implementation": "android/tools/bake_shaders.py（package.py 出包期执行；同共享流水线的 nxsh_extract / 程序表读取器 / S2A.ShBake bake --vulkan-profile），产物经 android/tools/attach_shaders.py 挂进资源包（随 .s2arm 的 pack/ 交付）",
       "execution": "build",
       "startsGame": false,
       "observation": "declared",
-      "condition": "S2A_VULKAN_PROFILE=<真机导出的 profile.json>（运行时按 S2A_SHADER_PROFILE_OUT 写出，host 不能猜设备能力）；S2A_VULKAN_REFS 为空格分隔的真机参考缓存目录列表，可省。包 manifest 绑定安装 revision 的内容根（index 去 shaders/ 行），要等 bundle.apk 里 make_pack 写出 index 才存在，所以在出包期执行而不在 refresh 共享阶段；未提供 profile 时明示跳过、不出离线包（不伪造），设备端按现行口径首遇现编。"
+      "condition": "S2A_VULKAN_PROFILE=<真机导出的 profile.json>（运行时按 S2A_SHADER_PROFILE_OUT 写出，host 不能猜设备能力）；S2A_VULKAN_REFS 为空格分隔的真机参考缓存目录列表，可省。包 manifest 绑定安装 revision 的内容根（index 去 shaders/ 行），要等 bundle.s2arm 里 make_pack 写出 index 才存在，所以在出包期执行而不在 refresh 共享阶段；未提供 profile 时明示跳过、不出离线包（不伪造），设备端按现行口径首遇现编。"
     },
     {
-      "id": "bundle.apk",
-      "description": "构建签名及资源账本",
-      "implementation": "pack/targets/android/package.py",
+      "id": "bundle.s2arm",
+      "description": "打两件套（.s2arm + .img）",
+      "implementation": "pack/targets/android/package.py（改写模块 + IMG 形态资源包）→ pack/targets/android/adapter.py deliver（.s2arm + .img，格式同 iOS）",
       "execution": "build",
       "startsGame": false,
       "observation": "declared"
     }
-  ]
+  ],
+  "refresh": {
+    "description": "安卓刷新阶段清单，只此一处：Mac / Linux（pack/refresh.sh 安卓段，经 package.py --refresh-plan bash）与 Windows（pack/orch/oneclick_win.py android_refresh）都按它跑，两端代码里不写阶段名。group 同号的并行、按号先后；fail=red 失败停出包，yellow 打黄照常出包；直连链三段红（12-10：缺直连库出包报红，同 iOS 直连单轨与 export_s2arm；原先黄口径让 Linux 出的 NVN 款安卓包一律静默不带库）；chain=direct 的几段跑不跑看下面 stages 里 direct 阶段的 enabled；platforms 缺省两端都跑；windows=direct_lib 表示 Windows 上这段由 graphics/tools/direct/direct_lib.py 一次做完（抽取 + 出库，同 iOS 出包）",
+    "stages": [
+      {
+        "id": "sysdata",
+        "group": 1,
+        "fail": "red"
+      },
+      {
+        "id": "aoc",
+        "group": 1,
+        "fail": "red"
+      },
+      {
+        "id": "caps",
+        "group": 2,
+        "fail": "red"
+      },
+      {
+        "id": "romfsidx",
+        "group": 3,
+        "fail": "red"
+      },
+      {
+        "id": "nacp",
+        "group": 3,
+        "fail": "red",
+        "platforms": [
+          "windows"
+        ],
+        "why": "Mac 一键出包播种时解包目录已带 ctl/control.nacp，刷新只核在不在；Windows 播种不保证带，由这段从原件补"
+      },
+      {
+        "id": "direct_profile",
+        "group": 4,
+        "fail": "red",
+        "chain": "direct",
+        "why": "直连库读本款配置档：登记过的档直接用，没登记的要这段推导（Mac 原先不跑，没登记档的款直连库必出不来）"
+      },
+      {
+        "id": "extract",
+        "group": 5,
+        "fail": "red",
+        "chain": "direct",
+        "windows": "direct_lib"
+      },
+      {
+        "id": "direct",
+        "group": 6,
+        "fail": "red",
+        "chain": "direct",
+        "windows": "direct_lib"
+      }
+    ]
+  }
 }

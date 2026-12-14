@@ -12,24 +12,26 @@ ck "取到本树的缓存键（${K}）" '[ ${#K} = 16 ]'
 PYC=$H/graphics/widen/scan/__pycache__/nxaot_lock_probe.cpython-314.pyc; mkdir -p "$(dirname "$PYC")"; echo x > "$PYC"
 K2=$(bash "$H/services/nxaot.sh" osx-arm64 2>&1 | grep -oE '键 [0-9a-f]{16}' | head -1 | cut -d' ' -f2); rm -f "$PYC"; rmdir "$(dirname "$PYC")" 2> /dev/null
 ck "键目录里多出 __pycache__/*.pyc 不改键（${K} / ${K2}）" '[ "$K2" = "$K" ]'
-mkdir -p $T/c/osx-arm64-$K; echo lib > $T/c/osx-arm64-$K/libs2a_cs.a; echo "/x/libs2a_cs.a -lc++" > $T/c/osx-arm64-$K/ldflags.txt; echo 假 > $T/c/osx-arm64-$K/info.txt
+mkdir -p $T/c/osx-arm64-$K/rt; echo lib > $T/c/osx-arm64-$K/libs2a_cs.a; echo "-lc++" > $T/c/osx-arm64-$K/ldflags.txt; echo 假 > $T/c/osx-arm64-$K/info.txt
 # 命中不等锁：判「锁的持有者还活着时就已返回」，不判墙钟（11-01 gate-host 无缓存全套：算键要哈希 compat/tree 等全部源，高负载下单这一步就超原 5 秒线，rc=124 误红）。
 #   持有者活到单测亲手杀它为止（sleep 600 只是寿命上界）；timeout 300 只防挂死——错的写法（命中也等锁）要等持有者死，到 300 秒被杀判红
-sleep 600 & LIVE=$!
-mkdir -p $T/c/.lock $T/c/.lock-osx-arm64-ffffffffffffffff; echo $LIVE > $T/c/.lock/pid; echo $LIVE > $T/c/.lock-osx-arm64-ffffffffffffffff/pid
+# 持锁 = 真起一个进程用 tools/plock.sh 占住锁文件（12-05 起编译锁 / 构建槽都是内核文件锁）；放锁 = 结束它。free <锁文件> 探锁空闲
+hold() { bash -c "source '$H/tools/plock.sh'; plock_take '$1' 0 && exec sleep 600" & }
+free() { python3 "$H/tools/flock_hold.py" "$1" $$ probe 2> /dev/null; }
+mkdir -p $T/c; hold $T/c/.lock-osx-arm64-ffffffffffffffff.flock; LIVE=$!; sleep 1
 touch -t 202610200000 $T/c/osx-arm64-$K; o=$(timeout 300 bash "$H/services/nxaot.sh" osx-arm64 2>&1); r=$?; kill -0 $LIVE 2> /dev/null && la=活着 || la=已退
 ck "命中即续租：成品目录时间刷新到现在（gc 30 分钟内用过的不删）" '[ -n "$(find $T/c/osx-arm64-$K -maxdepth 0 -mmin -1)" ]'
 ck "命中：别的键在编、整机锁被占也不等锁（rc=${r}，返回时持锁者${la}）" '[ $r = 0 ] && [ $la = 活着 ] && [[ "$o" == *🟢* ]] && [[ "$o" == *"$T/c/osx-arm64-$K/libs2a_cs.a -lc++"* ]]'
-rm -rf $T/c/osx-arm64-$K; mkdir -p $T/c/.lock-osx-arm64-$K; echo $LIVE > $T/c/.lock-osx-arm64-$K/pid
+rm -rf $T/c/osx-arm64-$K; kill $LIVE 2> /dev/null; wait $LIVE 2> /dev/null; hold $T/c/.lock-osx-arm64-$K.flock; LIVE=$!; sleep 1
 timeout 5 bash "$H/services/nxaot.sh" osx-arm64 > /dev/null 2>&1; r=$?
 ck "没命中、本键的锁被活进程占着 → 等（5 秒超时 rc=${r}）" '[ $r = 124 ]'
-kill $LIVE 2>/dev/null; wait $LIVE 2>/dev/null
+kill -9 $LIVE 2>/dev/null; wait $LIVE 2>/dev/null; sleep 0.5
 o=$(timeout 20 bash "$H/services/nxaot.sh" osx-arm64 2>&1); r=$?
-ck "持锁进程死了 → 接管、去编（假 dotnet 编失败 rc=${r}，不是超时）" '[ $r != 124 ] && [[ "$o" == *"dotnet publish 失败"* ]] && [ ! -d $T/c/.lock-osx-arm64-$K ]'
-rm -rf $T/c/osx-arm64-$K; sleep 60 & L2=$!; mkdir -p $T/c/.build-1 $T/c/.build-2; echo $L2 > $T/c/.build-1/pid; echo $L2 > $T/c/.build-2/pid
+ck "持锁进程死了 → 接管、去编（假 dotnet 编失败 rc=${r}，不是超时）" '[ $r != 124 ] && [[ "$o" == *"dotnet publish 失败"* ]] && free $T/c/.lock-osx-arm64-$K.flock'
+rm -rf $T/c/osx-arm64-$K; hold $T/c/.build-1.flock; L1=$!; hold $T/c/.build-2.flock; L2=$!; sleep 1
 timeout 4 bash "$H/services/nxaot.sh" osx-arm64 > /dev/null 2>&1; r=$?
 ck "没命中、两个构建槽都被活进程占着 → 等（4 秒超时 rc=${r}）" '[ $r = 124 ]'
-kill $L2 2>/dev/null; wait $L2 2>/dev/null
+kill -9 $L1 $L2 2>/dev/null; wait $L1 $L2 2>/dev/null; sleep 0.5
 o=$(timeout 20 bash "$H/services/nxaot.sh" osx-arm64 2>&1); r=$?
-ck "构建槽持有者死了 → 接管去编，编完（失败）放槽（rc=${r}）" '[ $r != 124 ] && [[ "$o" == *"dotnet publish 失败"* ]] && [ ! -d $T/c/.build-1 ] && [ ! -d $T/c/.build-2 ]'
+ck "构建槽持有者死了 → 接管去编，编完（失败）放槽（rc=${r}）" '[ $r != 124 ] && [[ "$o" == *"dotnet publish 失败"* ]] && free $T/c/.build-1.flock && free $T/c/.build-2.flock'
 rm -rf $T; [ $bad = 0 ] && echo "✓ nxaot 缓存锁单测全过" || { echo "nxaot 缓存锁单测有不通"; exit 1; }

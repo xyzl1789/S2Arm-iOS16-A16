@@ -8,6 +8,89 @@
         <item name="android:windowBackground">#101820</item>
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <!-- 全 App 的对话框都由 new android.app.AlertDialog.Builder(activity) 建，主题取这一条 -->
+        <item name="android:alertDialogTheme">@style/S2ArmDialogTheme</item>
+    </style>
+
+    <!-- 系统对话框主题：深色圆角卡片，取值逐项对应 iOS 端 shell/Sources/ShellUI/ShellStyle.swift
+         与安卓端 org.s2arm.android.ShellStyle。父主题是完整的 Material 对话框主题，不继承 AppTheme 的
+         windowFullscreen / windowBackground；窗口背景是不透明的 shape drawable，盖在游戏画面上不透底。 -->
+    <style name="S2ArmDialogTheme" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/s2arm_dialog_background</item>
+        <!-- 最小宽度：横屏（major 轴）沿用平台默认 65%；竖屏（minor 轴）平台默认 95% 时两侧各只留 2.5%，
+             16dp 圆角贴着屏幕圆角，这里收到 88%。 -->
+        <item name="android:windowMinWidthMajor">65%</item>
+        <item name="android:windowMinWidthMinor">88%</item>
+
+        <!-- 标题：cream #FFF0D6、16sp、sans-serif-medium -->
+        <item name="android:windowTitleStyle">@style/S2ArmDialogTitle</item>
+
+        <!-- 正文（setMessage）：平台 alert_dialog_material.xml 把 message 写死成 TextAppearance.Material.Subhead
+             （16sp、sans-serif-medium），字号与字重在资源层改不了；它的字色是 ?android:attr/textColorPrimary，
+             这里定为白 92%。说明小字 muted #91949B 放在 textColorSecondary。 -->
+        <item name="android:textColorPrimary">#EBFFFFFF</item>
+        <item name="android:textColorSecondary">#91949B</item>
+
+        <!-- 列表对话框的行文字：setItems 走 textAppearanceListItemSmall，
+             setSingleChoiceItems / setMultiChoiceItems 走 textAppearanceMedium，字色走 textColorAlertDialogListItem。 -->
+        <item name="android:textAppearanceListItemSmall">@style/S2ArmDialogListItemText</item>
+        <item name="android:textAppearanceMedium">@style/S2ArmDialogListItemText</item>
+        <item name="android:textColorAlertDialogListItem">#EBFFFFFF</item>
+
+        <!-- 按钮条不要背景色；三个按钮位（positive / negative / neutral）用同一个按钮样式 -->
+        <item name="android:buttonBarStyle">@style/S2ArmDialogButtonBar</item>
+        <item name="android:buttonBarButtonStyle">@style/S2ArmDialogButton</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/S2ArmDialogButton</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/S2ArmDialogButton</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/S2ArmDialogButton</item>
+
+        <!-- 强调色：cream #FFF0D6（按钮文字与勾选控件同一个强调色，理由见 PR）。
+             colorControlActivated 决定单选 / 多选对话框里勾选控件选中时的着色，colorControlNormal 是未选中那一圈。 -->
+        <item name="android:colorAccent">#FFF0D6</item>
+        <item name="android:colorControlActivated">#FFF0D6</item>
+        <item name="android:colorControlNormal">#91949B</item>
+    </style>
+
+    <!-- 对话框标题：平台 DialogWindowTitle.Material 不是公开样式，这里不带 parent、只换文字外观；
+         单行与末尾省略由平台 alert_dialog_title_material.xml 写死。 -->
+    <style name="S2ArmDialogTitle">
+        <item name="android:textAppearance">@style/S2ArmDialogTitleText</item>
+    </style>
+
+    <style name="S2ArmDialogTitleText" parent="android:style/TextAppearance.Material.DialogWindowTitle">
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">#FFF0D6</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <!-- 列表对话框的行文字：14sp、白 92%。不带 parent：平台 TextAppearance.Material.ListItem 不是公开样式。 -->
+    <style name="S2ArmDialogListItemText">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">#EBFFFFFF</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <!-- 按钮条：背景色置空 -->
+    <style name="S2ArmDialogButtonBar" parent="android:style/Widget.Material.ButtonBar">
+        <item name="android:background">@null</item>
+    </style>
+
+    <!-- 对话框按钮：平台 Widget.Material.Button.ButtonBar.AlertDialog 不是公开样式，改用公开的
+         Widget.Material.Button.Borderless（无边框墨水按钮，stateListAnimator 已是 @null），minWidth / minHeight
+         取平台 alert_dialog_button_bar_width / height（64dp / 48dp）。按压的墨水反馈保留，静止时没有背景色。 -->
+    <style name="S2ArmDialogButton" parent="android:style/Widget.Material.Button.Borderless">
+        <item name="android:minWidth">64dp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:textAppearance">@style/S2ArmDialogButtonText</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <!-- 按钮文字：不转大写、14sp、sans-serif-medium、cream #FFF0D6 -->
+    <style name="S2ArmDialogButtonText" parent="android:style/TextAppearance.Material.Widget.Button">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">#FFF0D6</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
     </style>
 </resources>
 

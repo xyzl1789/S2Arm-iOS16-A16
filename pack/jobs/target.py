@@ -24,11 +24,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # GPU 要 Apple7 及以上（A14 / M1 起，架构号 g13 起）；系统 iOS / iPadOS 18 起（10-26 维护者，依据 10-24 定的直连下限 iOS 18 / macOS 15）：
 #   26 起缺省 Metal 4 主路径，18–25 自动走 Metal 3 兼容路径——通用渲染器 graphics/metal/gal_core.m gal_be_select、直连 graphics/nvn/gfx/nvn/nvn_mtl.m nvn_be_pick 都按系统版本选；
-#   着色器库全部按 -mios-version-min=18.0 编（tools/toolchain.env），管线归档按目标系统大版本出（ipa.py S2A_PSO_OS）。M7 证据：milestones/M7_Metal3_1025（Mac 强制 Metal 3 直连动森到 MARK）
+#   着色器库全部按 -mios-version-min=18.0 编（tools/toolchain.env），管线归档按目标系统大版本出（ipa.py S2A_PSO_OS）。M7 证据：milestones/M7_Metal3_1025（Mac 强制 Metal 3 直连01006F8002326000到 MARK）
 MIN_GEN, MIN_OS = 13, 18
 # 架构要经「部署变体」表取（按系统版本各一行，老系统行是通用 air64，只取 applegpu_*）：Xcode 27.1 的库里 Devices.DeviceTraitSet 是占位，
 # 直接连会把 iPhone18,2 认成 g14g（10-23 实查；旧 Xcode 碰巧对）
@@ -41,15 +42,15 @@ class TargetError(Exception):
         self.code = code
 
 
-def traits_db(developer_dir):
-    db = Path(developer_dir) / "Platforms/iPhoneOS.platform/usr/standalone/device_traits.db"
+def traits_db(developer_dir, platform="iPhoneOS"):
+    db = Path(developer_dir) / f"Platforms/{platform}.platform/usr/standalone/device_traits.db"
     if not db.is_file():
         raise TargetError("所用 Xcode 里没有设备特征库（device_traits.db），认不出机型的 GPU：请装完整的 Xcode。", code="xcode_unavailable")
     return db
 
 
-def _query(developer_dir, sql, args=()):
-    con = sqlite3.connect(f"file:{traits_db(developer_dir)}?mode=ro", uri=True)
+def _query(developer_dir, sql, args=(), platform="iPhoneOS"):
+    con = sqlite3.connect(f"file:{traits_db(developer_dir, platform)}?mode=ro", uri=True)
     try:
         return con.execute(sql, args).fetchall()
     finally:
@@ -62,12 +63,54 @@ def gen(arch):
 
 
 def gpu_arch(product_type, developer_dir):
-    rows = _query(developer_dir, "select distinct t.GPUArchName " + JOIN +
-                  "where (d.ProductType = ? or d.ProductType like ? || '-%') and t.GPUArchName like 'applegpu_%'", (product_type, product_type))
+    # Apple Vision Pro（RealityDevice*，按 iPad 兼容装）只登记在 visionOS 平台的设备特征库（XROS.platform），iPhone 平台库里只有一条
+    #   「Apple Vision」家族占位（RealityFamily*），按机型号查不到——原先报「认不出机型的 GPU」挡住出包。理论支持、未真机验证
+    platform = "XROS" if product_type.startswith("RealityDevice") else "iPhoneOS"
+    known = model_table().get(re.sub(r"-[A-Z]$", "", product_type))   # 随引擎的机型表：玩家的 Xcode 比机型旧（A20 iPhone19,x 在 Xcode 26 里没有）或没有设备特征库时用
+    try:
+        rows = _query(developer_dir, "select distinct t.GPUArchName " + JOIN +
+                      "where (d.ProductType = ? or d.ProductType like ? || '-%') and t.GPUArchName like 'applegpu_%'", (product_type, product_type), platform)
+    except TargetError:
+        if known:
+            return known
+        raise
     archs = sorted({r[0] for r in rows})
+    if not archs and known:
+        return known
     if len(archs) != 1:
-        raise TargetError(f"这个 Xcode 认不出机型 {product_type} 的 GPU（{'查到多个：' + '、'.join(archs) if archs else '没有记录'}）：请把 Xcode 更新到最新版。", code="xcode_unavailable")
+        raise TargetError(f"这个 Xcode 认不出机型 {product_type} 的 GPU（{'查到多个：' + '、'.join(archs) if archs else '没有记录'}）：请把 Xcode 更新到最新版。", code="xcode_unavailable")  # 非玩家句
     return archs[0]
+
+
+MODEL_TABLE = Path(__file__).resolve().parents[1] / "gpu_models.tsv"
+_MODELS = None
+
+
+def model_table():
+    """随引擎的机型表 pack/gpu_models.tsv：机型号 → GPU 架构（target.py dump-models 从新版 Xcode 的设备特征库导出）。
+    玩家电脑上的 Xcode 比手机旧时 gpu_arch 查它：原先认不出就没有目标架构、随包管线整段不出（12-02 根因③）"""
+    global _MODELS
+    if _MODELS is None:
+        _MODELS = {}
+        try:
+            for line in MODEL_TABLE.read_text(encoding="utf-8").splitlines():
+                f = line.split("\t")
+                if len(f) == 2 and not line.startswith("#"):
+                    _MODELS[f[0]] = f[1]
+        except OSError:
+            pass
+    return _MODELS
+
+
+def dump_models(developer_dir):
+    """设备特征库 → 机型表行（机型号去掉 -A / -B 变体；同一机型查到几个架构的不收）"""
+    rows = _query(developer_dir, "select distinct d.ProductType, t.GPUArchName " + JOIN +
+                  "where (d.ProductType like 'iPhone%' or d.ProductType like 'iPad%') and t.GPUArchName like 'applegpu_%'")
+    m = {}
+    for pt, arch in rows:
+        m.setdefault(re.sub(r"-[A-Z]$", "", pt), set()).add(arch)
+    key = lambda k: (k.rstrip("0123456789,"), [int(x) for x in re.findall(r"\d+", k)])
+    return [f"{k}\t{next(iter(v))}" for k, v in sorted(m.items(), key=lambda kv: key(kv[0])) if len(v) == 1]
 
 
 def models(developer_dir):
@@ -85,6 +128,12 @@ def models(developer_dir):
     return sorted(out, key=key)
 
 
+def ios_equivalent(product_type, major):
+    """系统大版本按 iOS 口径：Apple Vision Pro 上 iPad 兼容 App 跑同年的 iOS 框架，visionOS 1 / 2 对应 iOS 17 / 18，26 起与 iOS 同号；
+    原样拿 visionOS 2 和 iOS 下限 18 比会判「系统太旧」。其余机型原样"""
+    return major + 16 if product_type.startswith("RealityDevice") and 0 < major < 26 else major
+
+
 def os_choices(env):
     """可选系统大版本：MIN_OS 到所用 iOS SDK 的大版本"""
     cmd = ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"]
@@ -94,24 +143,24 @@ def os_choices(env):
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace")
         lines = (stderr or "").strip().splitlines()
-        tail = lines[-1] if lines else "（空）"
-        return TargetError(f"{reason}；命令：{' '.join(cmd)}；退出码：{rc}；stderr 末行：{tail}", code=code)
+        tail = lines[-1] if lines else "（空）"  # 非玩家句
+        return TargetError(f"{reason}；命令：{' '.join(cmd)}；退出码：{rc}；stderr 末行：{tail}", code=code)  # 非玩家句
 
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired as e:
-        raise failure("读取 iOS SDK 超时（60 秒）", "未取得（超时）", e.stderr) from e
+        raise failure("读取 iOS SDK 超时（60 秒）", "未取得（超时）", e.stderr) from e  # 非玩家句
     except OSError as e:
-        raise failure(f"无法启动 iOS SDK 探测：{e}", "未启动", None) from e
+        raise failure(f"无法启动 iOS SDK 探测：{e}", "未启动", None) from e  # 非玩家句
     if p.returncode:
-        raise failure("读取 iOS SDK 失败", p.returncode, p.stderr)
+        raise failure("读取 iOS SDK 失败", p.returncode, p.stderr)  # 非玩家句
     version = p.stdout.strip()
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
-        raise failure(f"iOS SDK 版本输出为空或非法：{version!r}", p.returncode, p.stderr)
+        raise failure(f"iOS SDK 版本输出为空或非法：{version!r}", p.returncode, p.stderr)  # 非玩家句
     try:
         top = int(version.split(".")[0])
     except ValueError as e:
-        raise failure("iOS SDK 版本数值非法", p.returncode, p.stderr) from e
+        raise failure("iOS SDK 版本数值非法", p.returncode, p.stderr) from e  # 非玩家句
     if top < MIN_OS:
         raise failure(f"iOS SDK {version} 太旧，需要 iOS {MIN_OS} 或更新的 SDK", p.returncode, p.stderr,
                       code="xcode_sdk_too_old")
@@ -119,10 +168,11 @@ def os_choices(env):
 
 
 def _keep_device(d):
-    """连着的 iOS / iPadOS 真机：physical + 隧道通或有线已配对（与 connected() 同一判据，10-28 按维护方 A3 第 5 条抽出来共用）"""
-    from diag import reachable
-    h = d.get("hardwareProperties", {})
-    return h.get("reality") == "physical" and h.get("platform") in ("iOS", "iPadOS") and reachable(d)
+    """启动器列给玩家选的设备（connected() 用）"""
+    # 同装机选机（diag.is_candidate）：带硬件 UDID 的就列出来给玩家选，不按 reality / 配对 / 是否在线筛掉（11-13 维护者：插着手机硬说识别不了）。
+    #   在不在线、能不能装由各行的连接状态显示和装的那一步说
+    from diag import is_candidate
+    return is_candidate(d)
 
 
 def _row(d, dev_dir, with_link=False):
@@ -136,7 +186,7 @@ def _row(d, dev_dir, with_link=False):
         arch = ""
     row = dict(id=d.get("identifier", ""), udid=h.get("udid", ""), name=(p.get("name") or "").strip(),
                model=h.get("marketingName") or pt, productType=pt, gpuArch=arch,
-               os=int((p.get("osVersionNumber") or "0").split(".")[0]))
+               os=ios_equivalent(pt, int((p.get("osVersionNumber") or "0").split(".")[0])))
     if with_link:
         row.update(tunnel=cp.get("tunnelState") == "connected",
                    wired=cp.get("transportType") == "wired" and cp.get("pairingState") == "paired")
@@ -146,6 +196,51 @@ def _row(d, dev_dir, with_link=False):
 def cable_first(rows):
     """装机对象：有数据线连着的就只算线连的；同一网络上配对过的别的手机不算「连了两台」（11-08 单壳线：Spare-host 上 Duo 插线，测试设备2 经网络配对可见）。没有线连的才看网络的"""
     return [r for r in rows if r.get("wired")] or rows
+
+
+PROBE_LOG = "device-probe.log"   # 日志目录（logs/，诊断包整目录收）下：设备探测每次读不到记一行
+PROBE_LOG_MAX = 256 * 1024
+
+
+def probe_failed_note(c, rc, why, raw, seconds):
+    """设备探测读不到设备列表时记一行（#2715：玩家处偶发读不到、维护者环境没复现）：时间、devicectl 退出码、耗时、原因、devicectl 原文前 400 字。
+    启动器连续读不到清空设备列表时在同一个文件补一行汇总（S2ArmLauncherModel.refreshTargets）。超过 256 KB 换一份（上一份改名 device-probe-old.log，诊断包照收）。写不了不影响探测"""
+    try:
+        path = c.logs / PROBE_LOG
+        if path.exists() and path.stat().st_size > PROBE_LOG_MAX:
+            os.replace(path, path.with_name("device-probe-old.log"))
+        text = " ".join(str(raw or "").split())[:400]
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t读不到\trc={rc}\t{seconds:.1f}s\t{why}\t{text}\n")   # 非玩家句（诊断日志）
+    except OSError:
+        pass
+
+
+def device_list(c, timeout=60):
+    """devicectl 的原始设备表、读不到的原因（读到时为空）、退出码与原文。「读不到」和「没连」要分开报，玩家插着手机时不能说没连"""
+    from diag import devicectl, NO_COREDEVICE
+    try:
+        rc, data, raw = devicectl(c, "list", "devices", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return [], "读取设备列表超时：解锁手机，重新插一次数据线再试。", "timeout", f"超过 {timeout} 秒"
+    except OSError as e:
+        return [], "读不到设备列表：打开一次 Xcode，等它装完附加组件后再试。", "oserror", str(e)
+    if rc:
+        why = NO_COREDEVICE if rc == 127 else "读不到设备列表：打开一次 Xcode，等它装完附加组件后再试。"
+        return [], why, rc, raw
+    return data.get("result", {}).get("devices", []), "", 0, raw
+
+
+def usb_idevices():
+    """USB 上看得到的 iPhone / iPad 名称（devicectl 只列 Xcode 配对过的设备，没配对的要靠这里知道「其实插着」）"""
+    try:
+        # IORegistry 字符串可能包含无效 UTF-8 字节；先拿原始输出，再替换解码，
+        # 不能让 USB 辅助探测中断后续安装流程。
+        raw = subprocess.run(["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"], capture_output=True, timeout=10).stdout
+        out = raw.decode("utf-8", errors="replace")
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    return re.findall(r'"USB Product Name" = "((?:iPhone|iPad)[^"]*)"', out)
 
 
 def connected(c, with_link=False):
@@ -200,11 +295,11 @@ def _idevice_product_type(udid):
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
-def devices(dd=None):
+def devices(dd=None, timeout=60):
     """连着（physical + 隧道通 / 有线已配对）的 iPhone / iPad —— 与 connected() 同一筛选：
     [{id, udid, name, productType, model, os, gpuArch, tunnel, wired}]"""
     dd = dd or developer_dir()
-    data = _devicectl("list", "devices") or {}
+    data = _devicectl("list", "devices", timeout=timeout) or {}
     return [_row(d, dd, with_link=True) for d in data.get("result", {}).get("devices", []) if _keep_device(d)]
 
 
@@ -216,7 +311,7 @@ PROFILE_GLOBS = ("~/Library/MobileDevice/Provisioning Profiles/*.mobileprovision
 def profile_udids(paths=()):
     """开发描述文件里登记的设备 UDID（大写）：连着多台时用它缩小到「这个包能装的机器」。没给路径就扫本机两处缺省目录"""
     out = set()
-    files = [Path(p).expanduser() for p in paths if p] or [Path(p) for pat in PROFILE_GLOBS for p in glob.glob(os.path.expanduser(pat))]
+    files = [Path(p).expanduser() for p in paths if p] or [Path(p) for pat in PROFILE_GLOBS for p in glob.glob(os.path.join(glob.escape(os.path.expanduser(os.path.dirname(pat))), os.path.basename(pat)))]
     for f in files:
         try:
             r = subprocess.run(["security", "cms", "-D", "-i", str(f)], capture_output=True, timeout=60)
@@ -262,12 +357,12 @@ def pick(want="", profiles=(), dd=None):
             raise TargetError(f"devicectl 没列出设备「{want}」（没连着这条线，或没在这台电脑上点过信任）", code="target_unknown")
         return _answer(dict(gpuArch=gpu_arch(pt, dd), os=0, productType=pt, model=pt), f"--device {want}（ideviceinfo）")
     live = [d for d in allv if d.get("tunnel") or d.get("wired")]
-    source = "连着的那一台"
+    source = "连着的那一台"  # 非玩家句
     if len(live) != 1:
         uds = profile_udids(profiles)
         narrowed = [d for d in live if d["udid"].upper() in uds]
         if len(narrowed) == 1:
-            live, source = narrowed, "开发描述文件登记的那一台"
+            live, source = narrowed, "开发描述文件登记的那一台"  # 非玩家句
     if len(live) == 1:
         return _answer(live[0], source)
     if not live:
@@ -283,7 +378,8 @@ def check(target, sdk_top=None):
         raise TargetError(f"认不出 {label} 的 GPU：请把 Xcode 更新到最新版。", code="xcode_unavailable")
     if gen(arch) < MIN_GEN:
         raise TargetError(f"{label} 的芯片太老，S2Arm 暂时打不了这台设备的包（需要 A14 / M1 及更新的芯片）。", code="target_unsupported")
-    if osv < MIN_OS:
+    # os=0 = 读不到系统版本（devicectl 列不出、改问 ideviceinfo 只拿到机型）：不知道不等于太旧，不拦（11-14 诊断#6472c1：iPhone14,3 被报「系统是 iOS 0，请先升级系统」）
+    if osv and osv < MIN_OS:
         raise TargetError(f"{label} 的系统是 iOS {osv}，S2Arm 需要 iOS {MIN_OS} 或更新：请先升级系统。", code="target_unsupported")
     if sdk_top and osv > sdk_top:
         raise TargetError(f"{label} 的系统是 iOS {osv}，但所用 Xcode 只带 iOS {sdk_top} 的 SDK，出不了这个系统版本的着色器：请把 Xcode 更新到最新版。", code="xcode_sdk_too_old")
@@ -294,9 +390,11 @@ def probe(c):
     """前端「目标设备」：已连设备 + 可选机型 + 可选系统大版本。
     请求带 quick：只给可选机型与系统（静态数据：Xcode 设备特征库 + SDK 版本），不读连着的设备（devicectl 要 1 秒以上）——
     启动器先发 quick 让出包页立刻能选机型，再在后台发完整探测、探到设备再标出来（10-26 维护者：等机型表 61 秒）"""
-    if os.name == "nt":   # Windows 只出直连包（一包通用，不选机型 / 系统）：只报设备服务里连着的手机（UDID、连接方式）
+    if os.name == "nt" or sys.platform.startswith("linux"):   # Windows / Linux 只出直连包（一包通用，不选机型 / 系统）：只报设备服务里连着的手机（UDID、连接方式）
         from install import win_install_mod
+        import usbmuxd
         W = win_install_mod(c)
+        usbmuxd.ensure(c)   # 系统没有 /var/run/usbmuxd 时起随包那份（Linux；Windows 是空操作）
         try:
             devs = [] if c.r.get("quick") else W.mux_devices()
         except OSError:
@@ -309,7 +407,16 @@ def probe(c):
                     models=[], osChoices=[])
     env = c.env()
     try:
-        return dict(connected=[] if c.r.get("quick") else connected(c), models=models(env["DEVELOPER_DIR"]), osChoices=os_choices(env))
+        # 带上连接方式（wired / tunnel）：连着多台时出包页列出来让玩家选（#272），默认有线那台。
+        #   读不到设备列表（超时 / 组件没装好）时 connectedError 带原因：界面说「读不到」而不是「没插」——玩家插着线却被说没看到 iPhone（11-11 玩家反馈）
+        rows, why = [], ""
+        if not c.r.get("quick"):
+            t0 = time.monotonic()
+            devices, why, rc, raw = device_list(c)
+            if why:
+                probe_failed_note(c, rc, why, raw, time.monotonic() - t0)
+            rows = [_row(d, env["DEVELOPER_DIR"], True) for d in devices if _keep_device(d)]
+        return dict(connected=rows, connectedError=why, models=models(env["DEVELOPER_DIR"]), osChoices=os_choices(env))
     except TargetError as e:
         from core import Failure
         raise Failure(str(e), code=e.code) from e
@@ -329,6 +436,8 @@ if __name__ == "__main__":
         except TargetError as e:
             print(e, file=sys.stderr)
             sys.exit(1)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "dump-models":
+        print("\n".join(dump_models(sys.argv[2] if len(sys.argv) > 2 else developer_dir())))
     elif len(sys.argv) >= 2 and sys.argv[1] == "device":
         try:
             r = pick(_arg(sys.argv[2:], "--device"))

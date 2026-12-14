@@ -3,6 +3,6 @@
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../../../.." && pwd); OUT=$ROOT/build/zcpolicy
 mkdir -p "$OUT"
-timeout 900 dotnet build "$HERE/ZcPolicy.csproj" -c Release -o "$OUT/bin" -v quiet -nologo ${RYU_TREE:+-p:RyuTree=$RYU_TREE} > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 2; }
+env S2A_DOTNET_TIMEOUT_S=900 dotnet build "$HERE/ZcPolicy.csproj" -c Release -o "$OUT/bin" -v quiet -nologo ${RYU_TREE:+-p:RyuTree=$RYU_TREE} > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; exit 2; }
 cd "$OUT/bin"
 timeout 60 dotnet ZcPolicy.dll

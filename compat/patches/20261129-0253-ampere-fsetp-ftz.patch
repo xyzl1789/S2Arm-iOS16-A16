@@ -1,0 +1,44 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+index 059380db601a21e3ce0c130d277ae902b23cd266..1a72b9ae214e57ffd7eaecd0af409e41174f9409 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+@@ -190,13 +190,29 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             ASet(context, x, res);
+         }
+ 
++        // .FTZ (bit 80 of FSET and FSETP): a denormal operand compares as zero (NVIDIA's rule). S2Arm: this used to be left to the GPU, on the premise that
++        // Apple GPUs flush fp32 denormals themselves (measured on an M5 Max, 11-05); an M6 (macOS 27, Metal 4) keeps them, in the relaxed math mode the
++        // loaders use, so 2^-130 != 0 came out true there (tests/ampere_isa FTZ cases red). Vulkan devices are not bound to flush either. Flush explicitly:
++        // |v| below the smallest normal becomes 0 (the zero's sign does not matter to a comparison; NaN stays NaN, as |NaN| < x is false)
++        private static Operand AFtz(EmitterContext context, AmpereOp x, Operand v)
++        {
++            if (!x.Bit(80))
++            {
++                return v;
++            }
++
++            Operand denormal = context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f));
++
++            return context.ConditionalSelect(denormal, ConstF(0), v);
++        }
++
+         // FSET Rd, a, b: 1.0 where (a cmp b) bop P (87..90) holds, else 0.0
+         public static void AFset(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
+             (ASrc a, ASrc b) = ASecond(context, x);
+ 
+-            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFloat(context, a), AFloat(context, b));
++            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+             res = GetPredLogicalOp(context, (BoolOp)x.Bits(74, 76), res, APred(context, x, 87, 90));
+ 
+             ASet(context, x, context.ConditionalSelect(res, ConstF(1), Const(0)));
+@@ -208,7 +224,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             AmpereOp x = new(context.CurrOp);
+             (ASrc a, ASrc b) = ASecond(context, x);
+ 
+-            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFloat(context, a), AFloat(context, b));
++            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+             Operand p = APred(context, x, 87, 90);
+             BoolOp bop = (BoolOp)x.Bits(74, 76);
+ 

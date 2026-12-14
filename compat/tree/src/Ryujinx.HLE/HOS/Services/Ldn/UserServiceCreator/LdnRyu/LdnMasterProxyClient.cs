@@ -52,6 +52,8 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
         private byte[] _gameVersion = new byte[0x10];
 
         private readonly HleConfiguration _config;
+        private readonly IPAddress _serverAddress;
+        private readonly IPAddress _localAddress;
 
         public event EventHandler<NetworkChangeEventArgs> NetworkChange;
 
@@ -59,6 +61,14 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
 
         public LdnMasterProxyClient(string address, int port, HleConfiguration config) : base(address, port)
         {
+            _serverAddress = IPAddress.TryParse(address, out IPAddress parsed)
+                ? parsed
+                : Array.Find(Dns.GetHostAddresses(address), item => item.AddressFamily == AddressFamily.InterNetwork);
+
+            (_, UnicastIPAddressInformation selected) =
+                NetworkHelpers.GetLocalInterfaceForTarget(config.MultiplayerLanInterfaceId, _serverAddress);
+            _localAddress = selected?.Address;
+
             if (ProxyHelpers.SupportsNoDelay())
             {
                 OptionNoDelay = true;
@@ -84,6 +94,17 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
 
             _config = config;
             _useP2pProxy = !config.MultiplayerDisableP2p;
+        }
+
+        protected override Socket CreateSocket()
+        {
+            Socket socket = base.CreateSocket();
+            if (_localAddress != null && !socket.IsBound)
+            {
+                socket.Bind(new IPEndPoint(_localAddress, 0));
+            }
+
+            return socket;
         }
 
         private void TimeoutConnection()
@@ -260,9 +281,11 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
             _networkConnected = true;
             _disconnectReason = DisconnectReason.None;
 
-            _apConnected.Set();
-
+            // S2A：先把真房间信息送到订阅者（Station / AccessPoint 更新 NetworkInfo 与状态），再放行等在 ConnectCommon / CreateNetworkCommon 的调用方，
+            //   否则 Connect / CreateNetwork 返回后游戏立刻 GetNetworkInfo 可能读到建房 / 进房前的占位信息（ldn_mitm 的 LanDiscovery 本来就是先发事件后 Set）
             NetworkChange?.Invoke(this, new NetworkChangeEventArgs(info, true));
+
+            _apConnected.Set();
         }
 
         private void HandleDisconnected(LdnHeader header, DisconnectMessage message)
@@ -439,7 +462,13 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
                         Logger.NetLog?.Print(LogClass.ServiceLdn, $"Created a wireless P2P network on port {request.ExternalProxyPort}.");
                         _hostedProxy.Start();
 
-                        (_, UnicastIPAddressInformation unicastAddress) = NetworkHelpers.GetLocalInterface();
+                        (_, UnicastIPAddressInformation unicastAddress) =
+                            NetworkHelpers.GetLocalInterfaceForTarget(_config.MultiplayerLanInterfaceId, _serverAddress);
+
+                        if (unicastAddress == null)
+                        {
+                            throw new InvalidOperationException("No local IPv4 route is available for the RyuLDN relay.");
+                        }
 
                         unicastAddress.Address.GetAddressBytes().AsSpan().CopyTo(request.PrivateIp.AsSpan());
                         request.InternalProxyPort = _hostedProxy.PrivatePort;
@@ -493,9 +522,8 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
 
             UpdatePassphraseIfNeeded();
 
-            SendAsync(_protocol.Encode(PacketId.CreateAccessPoint, request, advertiseData));
-
             // Send a network change event with dummy data immediately. Necessary to avoid crashes in some games
+            // S2A：占位事件在发建房包之前送出——发包之后再送，收包线程可能先送到真房间信息（Connected），占位信息随后把它盖掉
             NetworkChangeEventArgs networkChangeEvent = new(new NetworkInfo()
             {
                 Common = new CommonNetworkInfo()
@@ -529,6 +557,8 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
             };
             "12345678123456781234567812345678"u8.ToArray().CopyTo(networkChangeEvent.Info.Common.Ssid.Name.AsSpan());
             NetworkChange?.Invoke(this, networkChangeEvent);
+
+            SendAsync(_protocol.Encode(PacketId.CreateAccessPoint, request, advertiseData));
 
             return CreateNetworkCommon();
         }
@@ -614,15 +644,16 @@ namespace Ryujinx.HLE.HOS.Services.Ldn.UserServiceCreator.LdnRyu
                 return NetworkError.Unknown;
             }
 
-            SendAsync(_protocol.Encode(PacketId.Connect, request));
-
             NetworkChangeEventArgs networkChangeEvent = new(new NetworkInfo()
             {
                 Common = request.NetworkInfo.Common,
                 Ldn = request.NetworkInfo.Ldn
             }, true);
 
+            // S2A：占位事件（扫到的旧房间信息）在发进房包之前送出，同 CreateNetwork：不让它盖掉收包线程先到的真房间信息
             NetworkChange?.Invoke(this, networkChangeEvent);
+
+            SendAsync(_protocol.Encode(PacketId.Connect, request));
 
             return ConnectCommon();
         }

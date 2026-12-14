@@ -1,0 +1,34 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+index 2e599f07a59b4bd4a84c54dc4159e8b3bdb283b8..477cd7ebea335c301733088fe3fce1757e5e635b 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+@@ -123,7 +123,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             private readonly Dictionary<LsKey, Dictionary<uint, SearchResult>> _sharedEntries;
+             private readonly HelperFunctionManager _hfm;
+ 
+-            // S2A：Ampere 代码（ShaderDefinitions.Ampere）：参考实现 的两处改动（统一寄存器相加的源序、追不到存储缓冲的原始指针访问）只对它生效
++            // S2A：Ampere 代码（ShaderDefinitions.Ampere）：参考实现 的统一寄存器相加的源序只对它生效（追不到存储缓冲的原始指针访问 #2320 起 Maxwell 也走）
+             public bool Ampere { get; init; }
+ 
+             // S2Arm: the raw pool table search shared by the shader's raw access helpers (GetRawLookup), and the private words of their range cache
+@@ -716,15 +716,14 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             targetCbs.Sort();
+ 
++            // S2Arm #2320: Maxwell code too. The hardware's LDG / STG / ATOM take a raw 64-bit address and need no storage buffer, so an address the search cannot trace
++            //   (loaded from memory: a sports game's vertex shader 441121bf63993bb0 reads each indirect draw record's address from a table and resets its header) goes
++            //   through the memory pool table like Ampere code. Dropping the access, as before, lost that reset: the record's count only grew, its instance count stayed 0,
++            //   and the count ran past the record into the next one's arguments (a draw the GPU cannot finish). Addresses in no pool are still read as 0 and not written.
+             if (targetCbs.Count == 0)
+             {
+-                gpuAccessor.Log(gtsContext.Ampere
+-                    ? $"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table."
+-                    : $"Failed to find storage buffer for global memory operation \"{operation.Inst}\".");
+-            }
++                gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table.");
+ 
+-            if (targetCbs.Count == 0 && gtsContext.Ampere)
+-            {
+                 return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, block, operation, out functionId);
+             }
+ 

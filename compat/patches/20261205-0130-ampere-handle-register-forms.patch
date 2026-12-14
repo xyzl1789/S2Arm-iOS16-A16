@@ -1,0 +1,181 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+index b1aac02b67e6a11edebfd6924f9b9e4b5d9c3737..644dd3e1dad8e44934b889bea4b8328d23da474c 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+@@ -58,12 +58,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             x(0xb6c, InstName.Txd, ATex, InstProps.Tex);
+             x(0xb6f, InstName.Txq, ATxq, InstProps.Tex);
+             x(0x370, InstName.Txq, ATxq, InstProps.Tex);
++            // S2Arm: handle-in-register forms of the instructions above (0400DDB020648000's 168 shaders, #2049: 100 refused, 91 of them compute). 0xf66 / 0xf6f are
++            // TLD / TXQ with the handle in a uniform register at 40..46 (as 0xf60 / 0xf63 / 0xf6c / 0xf69); 0x36d is TXD with the handle in a register (as 0x361 ...,
++            // but first in the first source block: Mesa NAK nak_nir_lower_tex puts a TXD's handle in src0, every other op's in src1). The surface instructions less
++            // 0x1ff (0x998 / 0x99a SULD, 0x99c / 0x99e SUST, 0x394 SUATOM, 0x3a0 SURED) take the handle in a register at 64..71, 40..59 clear (CuAssembler's sm_86
++            // SULD_R_ARI_R / SUST_ARI_R_R samples; the game's 74 encodings).
++            x(0xf66, InstName.Tld, ATex, InstProps.Tex);
++            x(0x36d, InstName.Txd, ATex, InstProps.Tex);
++            x(0xf6f, InstName.Txq, ATxq, InstProps.Tex);
+             x(0xb97, InstName.Suld, ASurface, N);
+             x(0xb99, InstName.Suld, ASurface, N);
+             x(0xb9b, InstName.Sust, ASurface, N, writesRd: false);
+             x(0xb9d, InstName.Sust, ASurface, N, writesRd: false);
++            x(0x998, InstName.Suld, ASurface, N);
++            x(0x99a, InstName.Suld, ASurface, N);
++            x(0x99c, InstName.Sust, ASurface, N, writesRd: false);
++            x(0x99e, InstName.Sust, ASurface, N, writesRd: false);
+             x(0x593, InstName.Suatom, ASuatom, N);
+             x(0x59f, InstName.Sured, ASured, N, writesRd: false);
++            x(0x394, InstName.Suatom, ASuatom, N);
++            x(0x3a0, InstName.Sured, ASured, N, writesRd: false);
+             x(0xb1d, InstName.Bar, ABar, N, writesRd: false);
+         }
+ 
+@@ -521,23 +535,41 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         // SULD Rd, [Ra] (0xb97 formatted with a channel mask at 72..76, 0xb99 binary with a size at 73..76) and SUST [Ra], Rb (0xb9b, 0xb9d): the handle as
+         // a texture's (40..59), the dimension at 61..64 (1D, 1D buffer, 1D array, 2D, 2D array, 3D: Maxwell's SuDim)
++        // 0x998 / 0x99a / 0x99c / 0x99e: the same with the handle in a register at 64..71 (see the table), bindless as Maxwell's SULD.B / SUST.B.
+         public static void ASurface(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
+-            (int handle, int cbufSlot) = ATexHandle(context, x);
+-            bool formatted = x.Opcode is 0xb97 or 0xb9b;
++            (bool bindless, int handleReg, int opcode) = ASurfaceHandleReg(context, x);
++            (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
++            bool formatted = opcode is 0xb97 or 0xb9b;
+             SuDim dim = (SuDim)x.Bits(61, 64);
+             SuSize size = formatted ? 0 : (SuSize)x.Bits(73, 76);
+             SuRgba mask = formatted ? (SuRgba)x.Bits(72, 76) : 0;
+ 
+-            if (x.Opcode is 0xb97 or 0xb99)
++            if (opcode is 0xb97 or 0xb99)
+             {
+-                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, 0, formatted, false, false, cbufSlot);
++                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, handleReg, formatted, false, bindless, cbufSlot);
+             }
+             else
+             {
+-                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, 0, formatted, false, false, cbufSlot);
++                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, handleReg, formatted, false, bindless, cbufSlot);
++            }
++        }
++
++        // A surface instruction's handle-in-register form (its opcode less 0x1ff): (true, the register at 64..71, the opcode it is a form of). A handle field at 40..59 too is refused.
++        private static (bool Bindless, int HandleReg, int Opcode) ASurfaceHandleReg(EmitterContext context, AmpereOp x)
++        {
++            if (x.Opcode is not (0x998 or 0x99a or 0x99c or 0x99e or 0x394 or 0x3a0))
++            {
++                return (false, 0, x.Opcode);
+             }
++
++            if (x.Bits(40, 60) != 0)
++            {
++                throw AFail(context, "surface handle register and handle field both set");
++            }
++
++            return (true, x.Bits(64, 72), x.Opcode + 0x1ff);
+         }
+ 
+         // SURED [Ra], Rb (0x59f): an image reduction through a handle, laid out as SUATOM with no result: the coordinates from Ra, the value in Rb, the handle at 40..59, the dimension
+@@ -548,16 +580,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
+         public static void ASured(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
++            (bool bindless, int handleReg, _) = ASurfaceHandleReg(context, x);   // 0x3a0: the handle in a register at 64..71 (the word-2 check below leaves those bits out)
+ 
+-            if ((x.Bits(64, 96) & ~(0xf << 23)) != 0x0010e000 || x.Bits(59, 61) != 0 || x.Bits(87, 91) > (int)RedOp.Xor)
++            if ((x.Bits(64, 96) & ~(0xf << 23) & ~(bindless ? 0xff : 0)) != 0x0010e000 || x.Bits(59, 61) != 0 || x.Bits(87, 91) > (int)RedOp.Xor)
+             {
+                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");
+             }
+ 
+-            (int handle, int cbufSlot) = ATexHandle(context, x);
++            (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
+ 
+             // S2Arm: no clamp argument (upstream's EmitSured takes one; ours has none, as EmitSuatom above). A handle in another bank goes with its bank, as SULD / SUST's (ASurface)
+-            EmitSured(context, (SuDim)x.Bits(61, 64), (RedOp)x.Bits(87, 91), SuatomSize.U32, handle, x.Ra, x.Rb, 0, false, isBindless: false, cbufSlot: cbufSlot);
++            EmitSured(context, (SuDim)x.Bits(61, 64), (RedOp)x.Bits(87, 91), SuatomSize.U32, handle, x.Ra, x.Rb, handleReg, false, isBindless: bindless, cbufSlot: cbufSlot);
+         }
+ 
+         // SUATOM Rd, [Ra], Rb (0x593): an atomic on an image through a handle, laid out as SUST's (handle 40..59, dimension 61..64) and as ATOMG's (operation
+@@ -566,14 +599,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
+         public static void ASuatom(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
+-            (int handle, int cbufSlot) = ATexHandle(context, x);
++            (bool bindless, int handleReg, _) = ASurfaceHandleReg(context, x);   // 0x394: the handle in a register at 64..71
++            (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
+ 
+             if (x.Bits(81, 84) != 7)
+             {
+                 throw AFail(context, "SUATOM with a predicate result");
+             }
+ 
+-            EmitSuatom(context, (SuDim)x.Bits(61, 64), (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, 0, x.Rd, false, isBindless: false, compareAndSwap: false, cbufSlot: cbufSlot);
++            EmitSuatom(context, (SuDim)x.Bits(61, 64), (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, handleReg, x.Rd, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
+         }
+ 
+         // BAR.SYNC: the workgroup barrier
+@@ -709,9 +743,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             Operand boundHandle = null;
+             // 0xf69 and 0x36a are TMML the same way (0xb69's other fields; Kirby Air Riders: 4,776 pixel shaders).
+             bool handleInB = opcode is 0x361 or 0x364 or 0x367 or 0x36a;
+-            bool bindless = handleInB || opcode is 0xf60 or 0xf63 or 0xf6c or 0xf69;
++            bool handleInA = opcode == 0x36d;   // TXD: the handle first in the first block (see the table)
++            bool bindless = handleInB || handleInA || opcode is 0xf60 or 0xf63 or 0xf66 or 0xf6c or 0xf69;
+ 
+-            if (opcode is 0xf60 or 0xf63 or 0xf6c or 0xf69)
++            if (opcode is 0xf60 or 0xf63 or 0xf66 or 0xf6c or 0xf69)
+             {
+                 int ur = x.Bits(40, 46);
+ 
+@@ -720,7 +755,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+             if (bindless)
+             {
+-                opcode = opcode is 0xf63 or 0xf6c or 0xf69 ? opcode - 0x400 : opcode is 0x364 or 0x367 or 0x36a ? opcode + 0x7ff : 0xb60;
++                opcode = opcode is 0xf63 or 0xf66 or 0xf6c or 0xf69 ? opcode - 0x400 : opcode is 0x364 or 0x367 or 0x36a or 0x36d ? opcode + 0x7ff : 0xb60;
+             }
+ 
+             TexDim dim = ATexDim(context, x.Bits(61, 64));
+@@ -798,7 +833,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             if (opcode == 0xb6c)
+             {
+                 int n0 = coords + (isArray || offset ? 1 : 0);
+-                (List<Operand> a, List<Operand> b) = ATexBlocks(context, x, n0, 2 * coords);
++                (List<Operand> a, List<Operand> b) = ATexBlocks(context, x, n0 + (handleInA ? 1 : 0), 2 * coords);
++
++                if (handleInA)
++                {
++                    boundHandle = a[0];
++                    a = a.GetRange(1, a.Count - 1);
++                }
+ 
+                 if (bindless)
+                 {
+@@ -1071,7 +1112,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             int mask = x.Bits(72, 76);
+             // 0x370 is to 0xb6f as 0x361 to 0xb60: the handle in a register, Ra, with the LOD after it (Fire Emblem Fortune's Weave's lighting: MOV R1c, R64; MOV R1d, RZ; TXQ R1d, R1c). The shape
+             // has no field here and the size query does not depend on it, so 2D, as Maxwell's bindless TXQ
+-            bool bindless = x.Opcode == 0x370;
++            // 0xf6f: the handle in a uniform register at 40..46 (as 0xf60's), Ra the LOD alone
++            bool handleInUr = x.Opcode == 0xf6f;
++            bool bindless = x.Opcode == 0x370 || handleInUr;
+             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
+             SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
+@@ -1086,7 +1129,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+             Operand Src(int reg) => reg >= RegisterConsts.RegisterZeroIndex ? Const(0) : context.Copy(Register(reg, RegisterType.Gpr));
+ 
+-            Operand[] sources = bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
++            Operand UrHandle()
++            {
++                int ur = x.Bits(40, 46);
++
++                return ur == RegisterConsts.UniformZeroIndex ? Const(0) : context.Copy(Register(ur, RegisterType.Uniform));
++            }
++
++            Operand[] sources = handleInUr ? [UrHandle(), Src(x.Ra)] : bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
+ 
+             if (query == 0)
+             {

@@ -14,9 +14,20 @@ Ryujinx（compat/tree，以及 graphics/vulkan/wsi）
 Copyright (c) Ryujinx Team and Contributors
 MIT License. 许可全文：compat/tree/LICENSE.txt
 
-直连图形层部分代码（graphics/nvn，以及 compat 中标注「Ported (MIT, Copyright (c) 2026 seedds …)」的文件）
+直连图形层部分代码（graphics/nvn、translator/tbdr_*.py，以及 compat 中标注「Ported (MIT, Copyright (c) 2026 seedds …)」的文件；
+graphics/nvn/gfx/nvn/nvn_stex.inc 移植自 nxnative 的分支 kartnative，https://github.com/pahorema/kartnative ）
 Copyright (c) 2026 seedds
 MIT License. 许可全文：graphics/nvn/LICENSE
+
+C 改写器的自旋锁 / 固定写入轮询识别规则（runtime/rewriter/rewriter.c）
+Adapted from nxnative, https://github.com/seedds/nxnative
+Copyright (c) 2026 seedds
+MIT License. 许可全文：runtime/rewriter/LICENSES/nxnative-MIT.txt
+
+离线网页小程序的网页视图（ios/web_page.m：页面注入脚本、手柄标准映射、方向键空间导航、页面结束判定）
+Adapted from nxnative, https://github.com/seedds/nxnative （dm/host/web_apple.m，提交 34a7b06a96d9）
+Copyright (c) 2026 seedds
+MIT License. 许可全文：runtime/rewriter/LICENSES/nxnative-MIT.txt
 
 ns2pro-bridge（runtime/ns2pro）
 Copyright 见 runtime/ns2pro/LICENSE（DanielZhangyc 等）
@@ -51,6 +62,11 @@ SMAA 着色器（graphics/metal/shaders/aa_*.metal）
 Copyright (C) Jorge Jimenez 等，版权与声明全文见 graphics/metal/shaders/AA-LICENSE.txt。
 MIT License.
 
+AMD FidelityFX Super Resolution 1（EASU + RCAS，移植于 graphics/nvn/gfx/nvn/nvn_present_fsr.inc，测试参考 graphics/nvn/tests/fsr1_ref.h）
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+Copyright (c) 2014 Michal Drobot (for concepts used in "FLOAT APPROXIMATIONS").
+MIT License. 全文：graphics/nvn/third_party/ffx_fsr1/LICENSE.txt；两段声明同时嵌在 nvn_present_fsr.inc 的着色器源码字符串里，随二进制带走。
+
 LumaDock 移植（launchers/macos、pack/jobs 中对应部分）
 Copyright (c) 2026 LumaDock contributors
 Copyright (c) 2026 jhaizhou (derived portions)
@@ -82,7 +98,8 @@ Python 3.12、NumPy
 PSF License（Python）、BSD-3-Clause（NumPy）。随 Mac .app 的 Runtime 分发。
 
 .NET 运行时
-MIT License. 随 Mac .app 的 Runtime 分发时带上 dotnet 的 LICENSE.txt 与 ThirdPartyNotices.txt。
+MIT License. 不再随 Mac .app 的 Runtime 分发共享运行时目录：出包用的 C# 工具（读取器、RomFS 索引、着色器烘焙器、直连批量进程）随引擎以 NativeAOT 单文件预编，
+运行时代码静态编进各工具；Mac 宿主与 iOS 宿主同样静态编入。
 
 SPIRV-Tools、glslang、zstd 命令行
 随 Mac .app 的 Runtime/bin 分发。SPIRV-Tools 为 Apache-2.0，zstd 为 BSD-3-Clause，
@@ -105,3 +122,46 @@ dmsh_xlate_bin 里的预编译程序集
 
 Gradle Wrapper（android/gradle/wrapper，Gradle 9.8.1）
 Apache-2.0. 只用于安卓构建，不进 .app / IPA。
+
+libadrenotools / liblinkernsbypass（android/third_party/libadrenotools）
+Copyright © 2021 Billy Laws
+BSD-2-Clause. 许可全文：该目录 LICENSE 与 lib/linkernsbypass/LICENSE。
+经 BananaNative（MIT，Copyright (c) 2026 seedds、Swap2-Native contributors 等，
+https://git.eden-emu.dev/moceure/BananaNative 分支 android 提交 3d43275）vendored；
+src/hook/adreno_binder_compat.c 来自 BananaNative（MIT）。只进安卓 APK，且只在选择外挂驱动时加载。
+
+安卓设备端出包环境组装（android/builder 下 12 个文件：build_payload.sh、build_payload_bin.sh、prebuilt_host.sh、
+prebuilt_vklib.sh、hostguest/plat_linux.c、hostguest/stubs_linux.c、hostguest/tool_main.c、shmredirect/libshmredirect.c、
+payload-tools/fix_globalization.py、guest_fix.py、patch_interp.py、two_piece.py）
+原作者 zFitness（https://github.com/zFitness/S2Arm-Builder ，a419eb1 的 packaging/），其后本仓有修改。
+Apache-2.0：作者书面同意直接使用，https://github.com/jhaizhou-ops/S2Arm/issues/2526#issuecomment-7457805209
+
+安卓 HMMA 读取合并（android/native/nvn/nvn_vk_hmma_gather.h 的打包行布局与 A / B 复用）
+参照 Swap2-Native（https://github.com/mamcjr/Swap2-Native 提交 55bc818 的 dm/gfx/tools/vk_android_spv.py）。
+MIT，Copyright (c) 2026 Swap2-Native contributors、moceure (Banana Native)、seedds；许可全文在该文件头。
+
+着色器清单数据（社区补丁统一包里 kind = pso 的 ext_<来源>.tsv：管线预建种子，只有着色器键与管线描述，不含游戏数据；
+由 tools/ext_pso_collect.py 按 tools/ext_pso_sources.tsv 定期从各来源取，每份首行记来源库与提交，出包时按本包直连库的键滤）
+nxnative（https://github.com/seedds/nxnative，dm/games/<程序号>/pso_manifest.tsv）
+nxnative_1128（同上仓库 seedds/nxnative 提交 9647b57bcdfb 时的 dm/games/<程序号>/pso_manifest.tsv，11-28 23:30 那轮已发布的数据原样冻结，与当前版取并集）
+Copyright (c) 2026 seedds
+MIT License. 许可全文：graphics/nvn/LICENSE
+MacNativeGames（https://github.com/ly05010419/MacNativeGames，games/<款>/assets/shader_list.tsv 与 games/<款>/runtime/games/<程序号>/pso_manifest.tsv）
+Copyright (c) 2026 MacNativeGames contributors
+MIT License. 许可全文：graphics/nvn/third_party/macnativegames/LICENSE
+hermit（https://github.com/azmasm/hermit，games/<款>/shader_list[-<构建>].tsv）
+Copyright (c) 2026 azmasm (Hermit, formerly switch2mac)
+Copyright (c) 2026 seedds (nxnative, on which this project and hermit-builds are built)
+MIT License. 许可全文：graphics/nvn/third_party/pso_lists/hermit/LICENSE
+AetherNX（https://github.com/iCosiSenpai/AetherNX）
+Copyright (c) 2026 Alessio Cosi (iCosiSenpai) - AetherNX and HorizonNative, https://github.com/iCosiSenpai/AetherNX
+MIT License. 许可全文：graphics/nvn/third_party/pso_lists/aethernx/LICENSE
+ffr-on-mac（https://github.com/DeDao2333/ffr-on-mac）
+Copyright (c) 2026 DeDao2333
+MIT License. 许可全文：graphics/nvn/third_party/pso_lists/ffr-on-mac/LICENSE
+OunceNative（https://github.com/kirakira-dev/OunceNative）
+Copyright (c) 2026 jhaizhou
+MIT License. 许可全文：graphics/nvn/third_party/pso_lists/ouncenative/LICENSE
+以下各仓库是 nxnative 的分叉或派生，许可与版权声明同 nxnative（Copyright (c) 2026 seedds，MIT License，许可全文：graphics/nvn/LICENSE），
+只收它们相对已收来源独有的清单行：
+plumber-racer-2（https://github.com/cheemu21/plumber-racer-2）、nxnative-easy（https://github.com/nalancer08/nxnative-easy）、kartnative（https://github.com/pahorema/kartnative）、nxnative-oot-framegen（https://github.com/pedroohaubert/nxnative-oot-framegen）、Jhoisaac/nxnative（https://github.com/Jhoisaac/nxnative）、no-lag-kart（https://github.com/kingbumi31/no-lag-kart）、UserDerezzed/nxnative（https://github.com/UserDerezzed/nxnative）、nxnative-ultimate（https://github.com/khalilgharbaoui/nxnative-ultimate）、Aeonitis/nxnative（https://github.com/Aeonitis/nxnative）、AmateurWizrd/nxnative（https://github.com/AmateurWizrd/nxnative）、Mighty-Green-Kokiri-Kid（https://github.com/Aznracer/Mighty-Green-Kokiri-Kid）、kid-with-sword-remake（https://github.com/ednofedulo/kid-with-sword-remake）、kid-with-sword-remake（https://github.com/cheemu21/kid-with-sword-remake）、iDams/nxnative（https://github.com/iDams/nxnative）、mizukico/nxnative（https://github.com/mizukico/nxnative）、yubismartlabs/nxnative（https://github.com/yubismartlabs/nxnative）、BorisChubiryaev/nxnative（https://github.com/BorisChubiryaev/nxnative）、forbesfields/nxnative（https://github.com/forbesfields/nxnative）

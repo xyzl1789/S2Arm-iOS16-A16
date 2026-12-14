@@ -1,5 +1,10 @@
+#if defined(__ANDROID__) || defined(__OHOS__)
+#include <android/log.h>
+#endif
 #include "runtime.h"
 #include "host_android.h"
+#include "../dguard_android.h"
+#include "../docs_android.h"
 #include "../direct/graphics.h"
 #include "../direct/json.h"
 #include "../direct/selection.h"
@@ -12,10 +17,13 @@
 #include "guest_main.h"
 #include "guest_signal.h"
 #include "s2a_native.h"
+#include "s2a_session.h"
 #include "s2a_gfx_mode.h"   // 冻结的图形模式（direct_session.c）：与选择器提交的 NVN 直连表对账
 #include "direct/provider_vk.h"   // 弱符号：没有 provider 的构建里为 NULL
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // 强引用：游戏目标必须链接真实共享 core 对象，诊断 s2a_native_stub.c 不能提供这些入口。
@@ -29,16 +37,22 @@ void s2a_det_init(void);
 void load_modules(const char *, const char **, int);
 void load_modules_from_source(const struct s2a_loader_source *, const char **, int);
 void s2a_caps_apply(const char *);   // runtime/src/caps.c
+void s2a_game_defaults_apply(const char *, const char *);   // runtime/src/gdefaults.c：逐款测过的缺省（11-27）
+const char *s2a_module_dir(void);   // runtime/src/loader.c
+void s2a_fps_start(const char *);    // runtime/src/fps.c
 unsigned s2a_unresolved_count(void);
 uint64_t s2a_mem_init(const char *);
+int s2a_npdm_ounce(const char *);   // runtime/src/svc_mem.c：装模块前认 Switch 2（1 / 0，读不到 −1）
 void *guest_sym(const char *);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
 // 同一 DSO 的私有 os.c 接缝，不扩展对外 native ABI。
 __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const char *, uint64_t);
 #endif
 // 可选：UI broker 只存在于 Android 外壳；宿主 runtime 单测没有它。调用是无条件的，
 // 所以弱声明也必须在 Android 条件之外，否则 host 单测在 -Werror 下编不过。
 __attribute__((weak)) int s2a_android_ui_bind_session(uint64_t);
+// 弱链接[runtime]：s2a_direct_diag_start
+__attribute__((weak)) int s2a_direct_diag_start(const char *, uint64_t);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct s2a_android_runtime_status g_status;
@@ -61,6 +75,10 @@ static int failed(int error, int services_error, const char *why) {
     g_status.services_error = services_error;
     pthread_mutex_unlock(&g_lock);
     // 既有 HostApi 异步请求退出；此处不销毁仍可能使用中的 guest 内存、服务或 lease。
+    // 结束原因同时进会话日志：stop detail 只交给外壳，外壳关窗后就看不到了。用户停止 / guest 正常返回不算红。
+    int red = error != S2A_RUNTIME_STOP && error != S2A_RUNTIME_RETURNED;
+    fprintf(stderr, "[s2a] %sruntime %s %d (services %d): %s\n", red ? "【红】" : "", red ? "failed" : "ended",
+            error, services_error, why ? why : "");
     g_host->stop->request_stop(g_host->host, S2A_HOST_STOP_ERROR, why);
     return error;
 }
@@ -114,12 +132,21 @@ static int run_common(const struct s2a_android_runtime_request *r,
     g_status.state = g_status.last_phase = S2A_RUNTIME_LOADING;
     pthread_mutex_unlock(&g_lock);
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
     int log_error = s2a_android_session_log_start(r->services.state_dir, r->services.session_id);
     if (log_error) {
         char reason[128];
         snprintf(reason, sizeof reason, "Android session log unavailable (errno=%d)", log_error);
         return failed(S2A_RUNTIME_LOG, 0, reason);
+    }
+    // 共用文档根（runtime/include/s2a_docs.h）：iOS / Mac 由启动上下文把 S2A_DOCS 写进进程环境，
+    //   安卓没有那一步——绑到本局 state 目录（应用私有、按款、可写），dguard 的 wire/direct_guard、
+    //   patch 的 S2A/patches 等 s2a_docs_path 消费者在这之后才跑。绑不上只退化成写不进文档根
+    //   （与此前的行为相同），不拦起局。
+    {
+        int drc = s2a_android_docs_bind(r->services.state_dir);
+        if (drc)
+            fprintf(stderr, "[s2a] 【红】S2A_DOCS bind failed (errno=%d): docs-root records (direct_guard, patches) unavailable\n", drc);
     }
 #endif
     if (!s2a_window_ok()) return failed(S2A_RUNTIME_WINDOW, 0, "native guest window unavailable");
@@ -175,6 +202,15 @@ static int run_common(const struct s2a_android_runtime_request *r,
             frozen->mode == 1 ? "direct" : "generic", frozen->reason,
             frozen->counts.devices, frozen->counts.queues, frozen->counts.workers,
             frozen->counts.consumers);
+#if defined(__ANDROID__) || defined(__OHOS__)
+        // 同一行也直接写系统日志：这时 stderr 还没被泵进 logcat，发布包上这一行只会在下一局
+        // 以「prev|」回放出现（真机实测），按本局进程核对实际图形路径的工具在当局读不到它。
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm",
+            "[s2a] graphics selection: %s (%s), devices=%u queues=%u workers=%u consumers=%u",
+            frozen->mode == 1 ? "direct" : "generic", frozen->reason,
+            frozen->counts.devices, frozen->counts.queues, frozen->counts.workers,
+            frozen->counts.consumers);
+#endif
         if (frozen->mode == 1) {
             if (!s2a_direct_frontend_ready || !s2a_direct_frontend_ready())
                 return failed(S2A_RUNTIME_DIRECT, S2A_DIRECT_RES_UNSUPPORTED,
@@ -182,6 +218,14 @@ static int run_common(const struct s2a_android_runtime_request *r,
             services_v2->graphics = &frozen->table;
             services_v2->graphics_mode = 1;
             frozen_direct = 1;
+            if (s2a_direct_diag_start && s2a_direct_diag_start(getenv("S2A_FRAME_LOG_DIR"), r->services.session_id))
+                fprintf(stderr, "[s2a] 【红】direct trace 初始化失败，采集不可用\n");
+            // 直连安全网（共用 dguard.c，接口 dguard_android.h）：NVN 直连已提交、客体代码
+            // 还没跑——武装点与 iOS host_main 的 begin/arm 时机一致。满限 + 无人值守收局，
+            // 有人局提示后照常武装继续；debug.s2a.dguard=0 整局不武装（launch 里判）。
+            int dg = s2a_android_dguard_launch(r->program_id, r->services.game_data_dir, frozen->table.version);
+            if (dg) return failed(S2A_RUNTIME_DIRECT, dg,
+                "direct safety guard stopped unattended launch (consecutive failures at limit)");
         } else {
             services_v2->graphics = NULL;
             services_v2->graphics_mode = 0;
@@ -201,14 +245,42 @@ static int run_common(const struct s2a_android_runtime_request *r,
         } else names[count++] = r->module_names[i];
     }
     // 包内能力清单（产物根 s2a_caps.tsv，tools/make_pack.py 放进游戏数据根，iOS / Mac 同一份）：装载前读，只在环境变量未设时写 S2A_WIDEN_CAPS / S2A_FPS60
+    // 停帧救场留下的「这款帧率补丁下次也关」（docs_android.h s2a_android_stall_off_apply；state 目录即上面绑的 S2A_DOCS）：要在能力清单之前，清单才不会把 60 帧写回 1
+    {
+        int stall = s2a_android_stall_off_apply(r->services.state_dir);
+        if (stall == 1) fprintf(stderr, "[s2a] 停帧救场标记 cpatch_stall_off 在：这款上次画面停住时关过帧率补丁，本局 60 帧 / 帧率补丁按关（S2A_FPS60=0）\n");
+        else if (stall == 2) fprintf(stderr, "[s2a] 停帧救场标记 cpatch_stall_off 在，但启动环境已给 S2A_FPS60，按启动环境\n");
+        else if (stall < 0) fprintf(stderr, "[s2a] 【红】停帧救场标记在，写 S2A_FPS60=0 失败（errno=%d），本局帧率补丁照清单\n", -stall);
+    }
     s2a_caps_apply(r->services.game_data_dir);
+    s2a_game_defaults_apply(r->module_dir, r->services.game_data_dir);   // 逐款缺省：清单之后、未设才写（模块目录 = main.npdm / 随行表所在；清单目录判杠杆）
+    char npdm[1100];
+    int n = r->npdm_path ? snprintf(npdm, sizeof npdm, "%s", r->npdm_path) :
+        snprintf(npdm, sizeof npdm, "%s/main.npdm", r->module_dir);
+    if (n < 0 || (size_t)n >= sizeof npdm) return failed(S2A_RUNTIME_ARGUMENT, 0, "module path too long");
+    // 重定位前先认出 Switch 2：直连的 Switch 2 SDK 接管（direct_session.c s2a_direct_lookup → nvn2.c nvn2_on）在重定位时问这个标志；
+    //   苹果侧模块装载经 s2a_mem_mod_base 读过 NPDM，APK 装载不经那条路。读不到（−1）不拦：照 Switch 1 往下走，s2a_mem_init 读 NPDM 失败会自己报。
+    if (s2a_npdm_ounce(npdm) < 0) fprintf(stderr, "[s2a] 装模块前读不到 NPDM（%s），Switch 2 SDK 接管本局不启用，由 s2a_mem_init 再读\n", npdm);
     if (r->module_source) {
         s2a_nro_table_load(r->services.game_data_dir);
         load_modules_from_source(r->module_source, names, (int)count);
     }
     else load_modules(r->module_dir, names, (int)count);
-    if (s2a_unresolved_count()) return failed(S2A_RUNTIME_IMPORT, 0, "unresolved guest imports");
+    // 运行模式跟社区宽屏补丁（同苹果 host_main.c）：loader.c 装模块前已按读面补丁表把 S2A_DOCKED 切成 1（runtime/src/cpatch.c s2a_cpatch_docked_follow），
+    //   服务层的起局档位同一结论改成主机（C# HostConfiguration.Docked 与宿主表 SetMode 都按请求里的这一项）
+    struct s2a_android_services_request services_v1 = r->services;
+    { int s2a_cpatch_ws_source_needs_docked(void) __attribute__((weak));   // runtime/src/cpatch.c（游戏库链它；只链 runtime.c 的宿主单测没有 = 不改）
+      if (s2a_cpatch_ws_source_needs_docked && s2a_cpatch_ws_source_needs_docked() == 1) { services_v1.console_mode = 1; if (services_v2) services_v2->base.console_mode = 1; } }
+    // 未解析导入不拦起局（12-02，同苹果 runtime/src/lifecycle.c 只记数）：这些位置起局绑在 unresolved_called 报错桩上，nn::ro 装进 NRO 后
+    //   由 nro_rebind 补绑，真被调到才按桩报错中止、报出真名字。起局就拒等于把只在 NRO 装上后才用的符号判死（大乱斗 main 的
+    //   lua2cpp::create_agent_* 1045 个由运行时装的 NRO 定义，原先一律 -103 起不来）
+    if (s2a_unresolved_count()) fprintf(stderr, "[s2a] 未解析导入 %u 个：已绑报错桩，NRO 装上后补绑，真被调到才中止\n", s2a_unresolved_count());
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop after module loading");
+#if defined(__OHOS__)
+    // Same order as the Apple host (runtime/src/host_main.c): widen scanner here. The 60 FPS table
+    // starts below with the upstream call, after the VM writers are ready (O-2 merge: was started twice).
+    { void s2a_widen_start(void); s2a_widen_start(); }
+#endif
     // vk-direct 实验开关（direct_session.c）冻结后，托管侧按 s2a_gfx_mode()==1 关掉通用 GPU、
     // 装一个成员一律抛错的 direct 渲染器；这只有 Vulkan 客体成立（客体自己的 vk* 导入由直连
     // Vulkan 前端应答）。同一个组合遇上 NVN 客体时，既没有 NVN 直连表（选择器是 generic），
@@ -224,22 +296,50 @@ static int run_common(const struct s2a_android_runtime_request *r,
             frozen && frozen->reason[0] ? frozen->reason : "unrecorded");
         return failed(S2A_RUNTIME_DIRECT, S2A_DIRECT_RES_UNSUPPORTED, detail);
     }
-    char npdm[1100];
-    int n = r->npdm_path ? snprintf(npdm, sizeof npdm, "%s", r->npdm_path) :
-        snprintf(npdm, sizeof npdm, "%s/main.npdm", r->module_dir);
-    if (n < 0 || (size_t)n >= sizeof npdm) return failed(S2A_RUNTIME_ARGUMENT, 0, "module path too long");
     uint64_t stack = s2a_mem_init(npdm);
-    if (!stack || (stack & 15) || s2a_program_id() != r->program_id)
-        return failed(S2A_RUNTIME_MEMORY, 0, "native layout or program identity mismatch");
+    if (!stack || (stack & 15))
+        return failed(S2A_RUNTIME_MEMORY, 0, "native layout mismatch");
+    // 程序本体（exefs/main.npdm 的 ACI0 程序号）与起局请求（元数据 control.nacp 的应用号）对不上：拼装转包（程序与元数据来自不同区域 / 版本）
+    //   常见。真机照样跑程序本体，图形描述、存档目录、直连守卫都按请求号走，没有一处要求两号相等——只报红、照常起局（维护者口径「不许堵门」；
+    //   出包期同一核对 a62f5a9bf 已是只报红不拦）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
+    if (s2a_program_id() != r->program_id) {
+        fprintf(stderr, "[s2a] 【红】程序本体号 %016llX 与起局请求号 %016llX 不同（程序与元数据可能来自不同区域 / 版本的原件），照常起局；"
+                        "画面或存档异常时换同区域、未拼装的原件\n",
+                (unsigned long long)s2a_program_id(), (unsigned long long)r->program_id);
+#if defined(__ANDROID__) || defined(__OHOS__)
+        __android_log_print(ANDROID_LOG_WARN, "S2Arm", "[s2a] program id %016llX != launch request %016llX; launching anyway",
+            (unsigned long long)s2a_program_id(), (unsigned long long)r->program_id);
+#endif
+    }
     phase(S2A_RUNTIME_MEMORY_READY);
     // prepared 只证资源、真实dispatcher安装和VM写入通道，最终同线程信号探针仍在SDK入口执行。
     if (s2a_android_guest_writers_init() || s2a_track_runtime_prepare() || s2a_android_tracking_vm_prepare())
         return failed(S2A_RUNTIME_TRACKING, 0, "native tracking preparation failed");
+    // 60 帧表（#48 D2）：改写器按包里 fps.tsv 打进的读槽指令要 fps.c 往键页槽里写值，没人写游戏就读到 0。
+    //   表与 s2a_caps.tsv 同在游戏数据根（tools/make_pack.py）；开关 S2A_FPS60 已由上面的能力清单 / 启动环境给定。
+    //   放在 VM 写入通道就绪之后：写入线程改游戏数据走 checked 写（fps_provider.c），要 writers / 跟踪已准备好。
+#if defined(__OHOS__)
+    // 鸿蒙出包把 fps.tsv 放在模块目录（<游戏>/ohos-<指纹>/fps.tsv，pack/targets/ohos），不在游戏数据根。
+    s2a_fps_start(r->module_dir ? r->module_dir : s2a_module_dir());
+#else
+    s2a_fps_start(r->services.game_data_dir);
+#endif
     // 在执行任何 SDK 指令前解析全部必需入口。DT_INIT 仍由共享 loader 按逆依赖顺序遍历。
     static const char *const sdk[] = {"_init_libc0", "nnosInitialize", "_init_libc1",
         "nninitInitializeSdkModule", "nninitStartup", "_init_libc2", "nnMain"};
-    for (size_t i = 0; i < sizeof sdk / sizeof sdk[0]; i++)
-        if (!guest_sym(sdk[i])) return failed(S2A_RUNTIME_SDK, 0, "required SDK entry missing");
+    //   缺了就点名缺哪几个；七个一个都没有＝程序不是用任天堂 SDK 编的（自制工具链移植，#2998），起局方式不同、目前不支持。
+    enum { SDK_ENTRIES = sizeof sdk / sizeof sdk[0] };
+    static char sdk_why[256];
+    size_t absent = 0, used = 0;
+    for (size_t i = 0; i < SDK_ENTRIES; i++) {
+        if (guest_sym(sdk[i])) continue;
+        int n = snprintf(sdk_why + used, sizeof sdk_why - used, "%s%s", absent++ ? ", " : "required SDK entry missing: ", sdk[i]);
+        if (n > 0) used = used + (size_t)n < sizeof sdk_why ? used + (size_t)n : sizeof sdk_why - 1;
+    }
+    if (absent == SDK_ENTRIES)
+        snprintf(sdk_why, sizeof sdk_why, "required SDK entry missing: none of the %d SDK entries exist "
+                 "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)", (int)SDK_ENTRIES);
+    if (absent) return failed(S2A_RUNTIME_SDK, 0, sdk_why);
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop before services");
     struct s2a_android_services_status services = {sizeof services, S2A_ANDROID_SERVICES_ABI, r->services.session_id, 0, 0};
     // 调用 Start 前就置 attempted（main 的时机）：一旦调用过，收局就要核验 managed 清理结果（含部分成功的 Start）。
@@ -247,7 +347,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
     g_services_attempted = 1;
     pthread_mutex_unlock(&g_lock);
     int rc = services_v2 ? s2a_android_services_start_v2(services_v2, &services)
-                         : s2a_android_services_start(&r->services, &services);
+                         : s2a_android_services_start(&services_v1, &services);
     fprintf(stderr, "[s2a] Android services start: v2=%d rc=%d state=%u error=%d\n",
             services_v2 ? 1 : 0, rc, services.state, services.error);
     if (rc || services.size < sizeof services || services.version != S2A_ANDROID_SERVICES_ABI ||
@@ -293,6 +393,7 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
         r->services.base.version != S2A_ANDROID_SERVICES_ABI_V2 ||
         r->services.graphics || r->services.graphics_mode || r->services.flags)
         return S2A_RUNTIME_ARGUMENT;
+    _Static_assert(S2A_ANDROID_GRAPHICS_DESCRIPTOR_MAX_BYTES == S2A_JSON_MAX_BYTES, "runtime ABI descriptor limit drifted from direct/json.h");
     if (r->graphics.bytes > S2A_JSON_MAX_BYTES || (r->graphics.bytes && !r->graphics.json))
         return S2A_RUNTIME_ARGUMENT;
     struct s2a_android_runtime_request v1;
@@ -376,7 +477,25 @@ uint64_t s2a_android_runtime_session(void) {
     return session;
 }
 // 强引用真实NativeAOT reverse-PInvoke，不能用Host.Init发生在另一线程代替附着。
+void s2a_capacity_child(void) __attribute__((weak));   // capacity_affinity.cpp（诊断探针等不带它的链接里没有）
+// 信号帧记录号 → 名字（Linux arm64 UAPI asm/sigcontext.h 的 *_MAGIC；1 = 帧里没有 FPSIMD 记录）
+static const char *sigframe_record_name(unsigned magic) {
+    switch (magic) {
+    case 1: return "FPSIMD 缺失";
+    case 0x54504902: return "TPIDR2（SME）";
+    case 0x54366345: return "ZA（SME，矩阵有内容）";
+    case 0x5a544e01: return "ZT（SME2）";
+    case 0x53564501: return "SVE（流式模式）";
+    case 0x46504d52: return "FPMR";
+    case 0x504f4530: return "POE";
+    case 0x45585401: return "EXTRA（帧外扩展）";
+    case 0x47435300: return "GCS";
+    default: return "未知";
+    }
+}
+_Static_assert(S2A_RUNTIME_STOP == -108, "同步 runtime/src/native.h 的 S2A_GUEST_ADMIT_STOPPING");
 int s2a_android_runtime_enter_guest_thread(void) {
+    if (s2a_capacity_child) s2a_capacity_child();   // 先把继承来的窄亲和掩码放宽，再做下面的准入
     uint64_t session = s2a_android_runtime_session();
     if (!session) return S2A_RUNTIME_ARGUMENT;
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop before managed thread attach");
@@ -387,9 +506,36 @@ int s2a_android_runtime_enter_guest_thread(void) {
         status.session_id != session || status.state != S2A_SERVICES_READY || status.error)
         return failed(S2A_RUNTIME_SERVICES, rc ? rc : status.error, "managed guest thread attach failed");
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop after managed thread attach");
-    if (s2a_android_fault_probe()) return failed(S2A_RUNTIME_SIGNALS, 0, "guest thread fault self-probe failed");
+    int probe = s2a_android_fault_probe();
+    if (probe) {
+        // 自检不让起局崩（#573）：信号帧里有本机认不出的记录时探针判 ENOTSUP 返回，这里说清是哪种记录、请玩家去 #573 反馈再停。
+        //   这句经 HostApi stop 原样进玩家看到的「S2Arm session ended: …」提示
+        static char why[320];
+        unsigned record = s2a_android_fault_unsupported_record();
+        if (probe == ENOTSUP)
+            snprintf(why, sizeof why, "缺页自检没过：这台设备的信号帧里有 S2Arm 还接不住的「%s」记录（0x%08x），游戏没法起局。"
+                     "请到 GitHub #573 留言告诉我们机型和系统版本 / Fault self-check failed: unsupported signal frame record %s (0x%08x); "
+                     "please report your device on GitHub #573", sigframe_record_name(record), record, sigframe_record_name(record), record);
+        else
+            snprintf(why, sizeof why, "缺页自检没过：故意制造的缺页没有被 S2Arm 接住（错误 %d），游戏没法起局。请到 GitHub #573 留言告诉我们机型和系统版本 / "
+                     "Fault self-check failed (error %d); please report your device on GitHub #573", probe, probe);
+        return failed(S2A_RUNTIME_SIGNALS, probe, why);
+    }
     if (!s2a_track_runtime_ready()) return failed(S2A_RUNTIME_TRACKING, 0, "guest thread final tracking admission failed");
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop after guest thread self-probe");
+    return 0;
+}
+
+static int publish_current(void) { return s2a_session_running(s2a_session_generation()); }
+int s2a_android_runtime_publish_running(void) {
+    int rc = s2a_android_host_publish_running(publish_current);
+    if (rc > 0) return failed(S2A_RUNTIME_STOP, 0, "stop before session RUNNING publication");
+    if (!rc) return 0;
+    int state = s2a_host_session_state();
+    if (state == S2A_SESSION_FAILED) return failed(S2A_RUNTIME_SERVICES, 0, "session failed before RUNNING publication");
+    if (s2a_session_stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "session exiting before RUNNING publication");
+    fprintf(stderr, "[s2a] 【红】共用会话运行态没发布：代 %u 状态 %d（期望本代 STARTING=%d），没有停止或失败，照常进 SDK\n",
+            s2a_session_generation(), state, S2A_SESSION_STARTING);
     return 0;
 }
 

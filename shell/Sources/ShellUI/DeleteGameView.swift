@@ -64,6 +64,7 @@ struct DeletePillStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.78 : 1)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .contentShape(Capsule())
+            .tvFocusLift()
     }
 }
 
@@ -75,5 +76,87 @@ extension EnvironmentValues {
     var shellAskDelete: ((GameTile) -> Void)? {
         get { self[ShellAskDeleteKey.self] }
         set { self[ShellAskDeleteKey.self] = newValue }
+    }
+}
+
+/// Opens a game's save management. The library provides it when the host has one. Without one, the card's menu has no
+/// Manage saves… item.
+private struct ShellManageSavesKey: EnvironmentKey {
+    nonisolated(unsafe) static let defaultValue: ((String) -> Void)? = nil
+}
+extension EnvironmentValues {
+    var shellManageSaves: ((String) -> Void)? {
+        get { self[ShellManageSavesKey.self] }
+        set { self[ShellManageSavesKey.self] = newValue }
+    }
+}
+/// Exports an installed game as the two files the computer's export makes (.s2arm and .img) into the Files app, to import
+/// it again into S2Arm after reinstalling it with another signature. Nil: no Export this game… item in the card's menu.
+private struct ShellExportGameKey: EnvironmentKey {
+    nonisolated(unsafe) static let defaultValue: ((String) -> Void)? = nil
+}
+extension EnvironmentValues {
+    var shellExportGame: ((String) -> Void)? {
+        get { self[ShellExportGameKey.self] }
+        set { self[ShellExportGameKey.self] = newValue }
+    }
+}
+/// Shows the three-step guide for adding the game to the Home Screen (Safari, Add to Home Screen). Nil: no item in the menu.
+private struct ShellAddToHomeKey: EnvironmentKey {
+    nonisolated(unsafe) static let defaultValue: ((String) -> Void)? = nil
+}
+extension EnvironmentValues {
+    var shellAddToHome: ((String) -> Void)? {
+        get { self[ShellAddToHomeKey.self] }
+        set { self[ShellAddToHomeKey.self] = newValue }
+    }
+}
+/// Goes back to the game's saved moment (instant snapshot). Nil, or no snapshot for the game: no item in the card's menu.
+private struct ShellSnapshotKey: EnvironmentKey {
+    nonisolated(unsafe) static let defaultValue: (available: (String) -> Bool, restore: (String) -> Void, delete: ((String) -> Void)?)? = nil
+}
+extension EnvironmentValues {
+    var shellSnapshot: (available: (String) -> Bool, restore: (String) -> Void, delete: ((String) -> Void)?)? {
+        get { self[ShellSnapshotKey.self] }
+        set { self[ShellSnapshotKey.self] = newValue }
+    }
+}
+public extension Notification.Name {
+    /// The host asks the library to open its own settings (the Home Screen quick action Settings).
+    static let shellOpenSettings = Notification.Name("S2AShellOpenSettings")
+    /// The library's settings ask to show "What's new" again.
+    static let shellOpenFeatureIntro = Notification.Name("S2AShellOpenFeatureIntro")
+}
+
+/// Long press on a library card: a menu with the game's settings and, where the library allows it, Delete game…
+/// (the same confirmation as the button at the bottom of the game's settings). Shared by the carousel and the portrait list.
+struct GameTileMenu: ViewModifier {
+    let detail: GameDetail
+    let select: (String) -> Void
+    let openSettings: () -> Void
+    @Environment(\.shellAskDelete) private var askDelete
+    @Environment(\.shellManageSaves) private var manageSaves
+    @Environment(\.shellExportGame) private var exportGame
+    @Environment(\.shellAddToHome) private var addToHome
+    @Environment(\.shellSnapshot) private var snapshot
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            if let snapshot, detail.game.state == .playable, snapshot.available(detail.id) {
+                Button { snapshot.restore(detail.id) } label: { Label(ShellStrings.text("Go back to the saved moment"), systemImage: "clock.arrow.circlepath") }
+            }
+            Button { select(detail.id); openSettings() } label: { Label(ShellStrings.text("Game settings"), systemImage: "slider.horizontal.3") }
+            if let manageSaves {
+                Button { manageSaves(detail.id) } label: { Label(ShellStrings.text("Manage saves…"), systemImage: "externaldrive") }
+            }
+            if let addToHome, detail.game.state == .playable {
+                Button { addToHome(detail.id) } label: { Label(ShellStrings.text("Add to Home Screen…"), systemImage: "plus.app") }
+            }
+            if let exportGame, detail.game.state == .playable {
+                Button { exportGame(detail.id) } label: { Label(ShellStrings.text("Export this game…"), systemImage: "square.and.arrow.up") }
+            }
+            if let askDelete {
+                Button(role: .destructive) { askDelete(detail.game) } label: { Label(ShellStrings.text("Delete game…"), systemImage: "trash") }
+            }
+        }
     }
 }

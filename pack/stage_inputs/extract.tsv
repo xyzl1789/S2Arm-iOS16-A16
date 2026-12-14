@@ -7,12 +7,16 @@
 入	translator/shader_split.py
 入	translator/uepak.py
 入	translator/ns2_shaders.py	Switch 2（NVN2）GLSLC 输出与控制段读取（shader_split 调用）
+入	translator/nvn_key.py	Switch 1 着色器键规则（第 2 代置零两段易变字段；shader_split / merge_extract / nxsh_extract / rt_dump_merge 调用）
+入	translator/mdb1.py	Media.Vision MVGL（MDB1）归档逐条目解出（nxsh_extract mdb1_visit 调用）
 入	translator/unityfs.py
 外	graphics/nvn/tools/gfx_api.py	只用它判出的类别：vulkan / gl 款没有 NVN 着色器、跳过抽取；抽取产物不依赖判定代码，类别本身进键（stage_extract.sh K），改判定规则不再让全款重抽取（11-01 维护者）
 入	graphics/nvn/tools/lz4blk.py
+入	graphics/nvn/tools/nso_image.py
 入	graphics/nvn/tools/nso_syms.py
-入	graphics/nvn/tools/romfs_list.py	仓库里唯一的 RomFS 遍历与文件头清单（11-03）：抽取 / 直连读哪些 RomFS 文件、文件头由它给（glslc_offline / nxsh_extract / ue_pak / spirv_msl / resource_input_key / direct_lib.sh 经它）
-入	graphics/tools/direct/extract.sh
+入	graphics/nvn/tools/romfs_list.py	仓库里唯一的 RomFS 遍历与文件头清单（11-03）：抽取 / 直连读哪些 RomFS 文件、文件头由它给（glslc_offline / nxsh_extract / ue_pak / spirv_msl / resource_input_key / direct_lib.py 经它）
+入	pack/romfs_img.py	标准 RomFS 镜像读取（11-16）：RomFS 目录不在、旁边有 <目录>.std 时 romfs_list.py 从镜像盘点 / 读头经它
+入	graphics/tools/direct/extract.py
 入	graphics/tools/shbake/casc_flat.py
 入	graphics/tools/shbake/cri_cpk.py
 入	graphics/tools/shbake/crilayla.c
@@ -42,6 +46,7 @@
 入	pack/stage_extract.sh
 入	pack/decoder_need.sh	要不要游戏自带解码器的 RomFS 容器判据（11-07）：决定抽取前编不编 Mac 宿主，宿主缺了解码器款抽取 0 支，改了会改产物
 入	tools/host_build.sh	stage_extract.sh 编宿主（离线编 GLSLC / 解码器）的唯一入口（11-04）
+入	tools/nso_plain.py	graphics/nvn/tools/nso_image.py（读 NSO 的共用加载器）遇 ZBIC 段经它规整：改了会改读出的映像
 入	pack/ue_pak.py
 入	runtime/src/glslc_tool.c
 入	runtime/src/oodle_tool.c
@@ -55,6 +60,7 @@
 外	tools/nostall.py	无进展看门狗，只决定挂死时停不停，不改产物
 外	tools/nospace.sh	无空格路径别名（编 Mac 宿主时给 make 用，不改产物）
 外	tools/progress.py	进度打印
+外	tools/pool_workers.py	进程池路数（Windows 至多 61）
 外	tools/progress.sh	进度打印
 外	pack/stage_keyfiles.sh	算键脚本本身（只读本表算键，不改产物）
 

@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
 
 stage, cache = (Path(os.path.abspath(p)) for p in sys.argv[1:])
 try:
@@ -44,6 +45,22 @@ try:
 except (OSError, ValueError) as error:
     print('【红】追加内容缓存发布失败：' + str(error), file=sys.stderr)
     sys.exit(1)
+# 同款旧键回收（11-13 一台出包机系统盘：键随工具代码变，同款旧键从没人删，58 份 39 GB 把系统盘挤到 18 GB；玩家机器每次更新后出包同样只增不减）：
+#   新键发布后，同款（名字同前缀「<款>-」）别的完整缓存只留最新 1 份，其余 AOC_CACHE_KEEP_S（缺省 6 小时）内没动过的删掉——
+#   产物根是克隆出去的独立副本，删缓存不影响已出的包；6 小时内动过的可能有旧版工具的出包正在从它克隆，不碰。回收失败只记黄，不拦出包。
+keep_s = float(os.environ.get('AOC_CACHE_KEEP_S', '21600'))
+prefix = cache.name.rsplit('-', 1)[0] + '-'
+try:
+    old = sorted((p for p in cache.parent.iterdir()
+                  if p.name.startswith(prefix) and p.name != cache.name and '.tmp.' not in p.name
+                  and not p.is_symlink() and (p / 'aoc.tsv').is_file()),
+                 key=lambda p: p.stat().st_mtime, reverse=True)[1:]
+    now = time.time()
+    for p in old:
+        if now - p.stat().st_mtime > keep_s:
+            shutil.rmtree(p)
+except OSError as error:
+    print('🟡 追加内容旧缓存回收失败（不影响出包）：' + str(error), file=sys.stderr)
 PY
 }
 # 逐份兜底解出的各份结果并进 <目标>（审计 P2-30）：aoc_merge_parts <目标> <分份目录…>；各份 aoc.tsv 按序号去重（卡带里自带的 DLC 每份都会解出一遍，留第一份），
@@ -69,6 +86,9 @@ with open(os.path.join(dst, 'aoc.tsv'), 'w', encoding='utf-8') as f:
     f.write(head + ''.join(rows[k] + '\n' for k in sorted(rows)))
 PY
 }
+# 单个文件进 / 出追加内容缓存：缓存在游戏库 tool-cache、现行在这款游戏的存放位置，两边可能不在同一卷（诊断 D-GHJC）。
+#   走共用的 root_copy（pack/roots.sh：克隆不了就普通复制、打【黄】）；两次都失败把原话打到 stderr
+aoc_cp() { root_copy 追加内容 "$@" || { printf '%s\n' "$COPY_ERR" >&2; return 1; }; }
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
 set -u
@@ -82,28 +102,37 @@ echo "$L" | awk -F'\t' -v t="$TID" 'toupper($4) == t {f=1} END {exit !f}' || { e
 # 工具只按内容进键：shasum 带文件名（完整检出 / 家目录路径）时换目录键就变，只取哈希列（同 pack/stage_rewrite.sh 10-23 那处）
 # 原件身份（pack/srcs.sh src_ident：大小 修改时间 ctime inode；审计 P1-54：src_ids 那行只有路径 / 大小 / 修改时间，保住这三样换了 DLC 原件照用旧的）。不读内容：原件可能软链在机械盘上
 SI=$(f=(); while IFS=$'\t' read -r x _; do [ -n "$x" ] && f+=("$x"); done <<< "$L"; [ ${#f[@]} = 0 ] || src_ident "${f[@]}") || { echo "【红】$G 读不出追加内容原件的身份（stat）"; exit 1; }
-K=$( { echo "$L"; echo "$SI"; for t in "$SRC_N.dll" "$SRC_N"; do [ -f "$t" ] && shasum -a 256 < "$t"; done; xxd -s 0x40 -l 16 -p "$CUR/exefs/main"; } | shasum -a 256 | cut -c1-16)
+# main 构建号用 od 读（P2-278：不依赖 xxd；输出与原 xxd -p 逐字节相同，键不变）
+BID=$(od -An -v -tx1 -j 64 -N 16 "$CUR/exefs/main" | tr -d ' \n')
+[[ "$BID" =~ ^[0-9a-f]{32}$ ]] || { echo "【红】$G 读不出 exefs/main 的构建号（0x40 起 16 字节，读到「${BID}」）"; exit 1; }
+K=$( { echo "$L"; echo "$SI"; for t in "$SRC_N.dll" "$SRC_N"; do [ -f "$t" ] && shasum -a 256 < "$t"; done; printf '%s\n' "$BID"; } | shasum -a 256 | cut -c1-16)
 KB=$K; K=$(stage_deps_key "$CUR" aoc "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" aoc "$K" && { echo "🟢 $G 现行已是追加内容 ${K}，跳过"; exit 0; }
 fs=(); while IFS=$'\t' read -r f _; do fs+=("$f"); done <<< "$L"
 C=${S2A_AOC_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/aoc}/$G-$K
+[ -f "$C/aoc.tsv" ] && touch "$C" 2> /dev/null   # 命中：刷新条目时刻，总量上限按最久没用回收（pack/jobs/cache_retention.py trim_build_caches）
 MISS=(); FROM=$C; KEEP=0   # MISS：「文件名<TAB>原因」；FROM：克隆来源（全部解出 = 共享缓存）；KEEP=1：一份都没解出，aoc/ 与 aoc.tsv 沿用现行
+# 一键出包 --consume（S2A_CONSUME=1，手机）：输出目录每次新建、用完即弃，播种用的解包目录刚从这同一批原件完整解过（nx_unpack 全解与 --aoc-only 同一套
+#   按内容认包与解法，写同样的 aoc/<序号>/ + aoc.tsv）——就用它，不再解第二遍、不进缓存；产物根软链过去（clonedir --link），整次出包只有这一份 DLC
+SX=$(sed -n 's/^src=//p' "$CUR/seed.txt" 2> /dev/null | head -1)
+[ "${S2A_CONSUME:-0}" = 1 ] && [ -n "$SX" ] && [ -f "$SX/aoc.tsv" ] && FROM=$SX
 miss() { MISS+=("$(basename "$1")	$(printf '%s' "$2" | tr '\t\n' '  ' | cut -c1-160)"); echo "🟡 ${G} 追加内容 $(basename "$1") 未能解出（$(printf '%s' "$2" | cut -c1-160)），跳过"; }
-if [ ! -f "$C/aoc.tsv" ]; then   # 缓存没有：解到 C.tmp.<pid>（带一份 main 供版本核对，解完删），再改名；并发时后到的丢弃自己那份
-  S=$C.tmp.$$; rm -rf "$S"; mkdir -p "$S/exefs" && _root_cp "$CUR/exefs/main" "$S/exefs/main" || { echo "【红】$G 建追加内容缓存失败"; exit 1; }
-  # 解不出（原始包与产物根程序版本不符、密钥缺等）只跳过不拦出包：DLC 是附加内容，拦住会让整款出不了包（10-20 动森：产物根 exefs 与本机 3.0.3 卡带版本不符，刷新全红）
+if [ "$FROM" = "$C" ] && [ ! -f "$C/aoc.tsv" ]; then   # 缓存没有：解到 C.tmp.<pid>（带一份 main 供版本核对，解完删），再改名；并发时后到的丢弃自己那份
+  S=$C.tmp.$$; rm -rf "$S"; mkdir -p "$S/exefs" && aoc_cp "$CUR/exefs/main" "$S/exefs/main" || { echo "【红】$G 建追加内容缓存失败"; exit 1; }
+  # 解不出（原始包与产物根程序版本不符、密钥缺等）只跳过不拦出包：DLC 是附加内容，拦住会让整款出不了包（10-20 01006F8002326000：产物根 exefs 与本机 3.0.3 卡带版本不符，刷新全红）
   if ! ${S2A_HDD_READ:-} "$SRC_N" "$SRC_K" "$S" --aoc-only --title-id="$TID" "${fs[@]}" > "$S/aoc.log" 2>&1; then   # S2A_HDD_READ：读原件锁前缀（见 pack/stages/unpack.sh）
     # 整份解不出时逐份兜底（审计 P2-30：原先一份解不出连带其余能解的全部跳过）。--aoc-only 要本体 + 更新做版本核对，所以每次给「上下文 + 一份纯 DLC 包」：
     #   上下文 = 程序号对上的包 + 内容清单里有本体 / 更新的单独包（nx_unpack --inspect 按内容分，不看文件名）；内容清单都读不出的那份直接记缺
     WHY=$(tail -1 "$S/aoc.log"); _root_rm "$S/aoc"; rm -f "$S/aoc.tsv"   # aoc.log 留着整份那次的日志，逐份的接在后面
     ctx=(); dl=(); while IFS=$'\t' read -r f _ _ id; do
       [ "$id" = - ] || { ctx+=("$f"); continue; }
-      ty=$("$SRC_N" "$SRC_K" --inspect "$f" 2> /dev/null | python3 -c 'import json, sys; print(" ".join(sorted({p["type"] for p in json.load(sys.stdin)["packages"]})))' 2> /dev/null) || { miss "$f" "读不出内容清单（nx_unpack --inspect）"; continue; }
+      ty=$("$SRC_N" "$SRC_K" --inspect "$f" 2> "$S/inspect.err" | python3 -c 'import json, sys; print(" ".join(sorted({p["type"] for p in json.load(sys.stdin)["packages"]})))' 2> /dev/null) || { miss "$f" "读不出内容清单（nx_unpack --inspect：$(awk 'NF' "$S/inspect.err" | tail -3 | awk '{printf "%s%s", (NR > 1 ? " / " : ""), $0}')）"; continue; }
       if [ "$ty" = dlc ]; then dl+=("$f"); else ctx+=("$f"); fi
     done <<< "$L"
+    rm -f "$S/inspect.err"
     if [ ${#dl[@]} = 0 ]; then for f in "${ctx[@]}"; do miss "$f" "$WHY"; done   # 没有单独的 DLC 包：DLC 在上下文包里，整份失败就是它们失败
     else ok=(); i=0
-      for f in "${dl[@]}"; do i=$((i + 1)); P=$S/part$i; mkdir -p "$P/exefs" && _root_cp "$S/exefs/main" "$P/exefs/main" || { echo "【红】$G 建追加内容分份目录失败"; exit 1; }
+      for f in "${dl[@]}"; do i=$((i + 1)); P=$S/part$i; mkdir -p "$P/exefs" && aoc_cp "$S/exefs/main" "$P/exefs/main" || { echo "【红】$G 建追加内容分份目录失败"; exit 1; }
         if ${S2A_HDD_READ:-} "$SRC_N" "$SRC_K" "$P" --aoc-only --title-id="$TID" "${ctx[@]}" "$f" > "$P/aoc.log" 2>&1; then ok+=("$P"); else miss "$f" "$(tail -1 "$P/aoc.log")"; fi
       done
       [ ${#ok[@]} = 0 ] || aoc_merge_parts "$S" "${ok[@]}" || { echo "【红】$G 合并逐份解出的追加内容失败"; exit 1; }
@@ -119,12 +148,15 @@ fi
 TAG=$(root_tag "$G" "aoc-${K:0:8}"); W=$(root_begin "$G" "$TAG") || exit 1
 if [ $KEEP = 1 ]; then   # 一份都没解出：aoc/ 与 aoc.tsv 沿用现行（与原先「现行不动」一致，键不记，下次刷新再试），只换 aoc.log 让出包收尾点名缺的包
   if cmp -s <(grep -a '^追加内容缺	' "$CUR/aoc.log" 2> /dev/null) <(grep -a '^追加内容缺	' "$FROM/aoc.log"); then root_abort "$G" "$TAG"
-  else _root_cp "$FROM/aoc.log" "$W/" || { echo "【红】$G 写追加内容日志失败"; root_abort "$G" "$TAG"; exit 1; }
+  else aoc_cp "$FROM/aoc.log" "$W/" || { echo "【红】$G 写追加内容日志失败"; root_abort "$G" "$TAG"; exit 1; }
     ROOT_REPLAY='aoc.log' root_commit "$G" "$TAG" || exit 1; fi
   echo "🟡 $G 追加内容 ${#MISS[@]} 份都没解出（$(printf '%s\n' "${MISS[@]}" | cut -f1 | tr '\n' ' ')），本体照常出包、现行追加内容不动"; exit 0
 fi
 _root_rm "$W/aoc"; rm -f "$W/aoc.tsv" "$W/aoc.log"
-{ [ ! -d "$FROM/aoc" ] || python3 "$R/tools/clonedir.py" "$FROM/aoc" "$W/aoc"; } && _root_cp "$FROM/aoc.tsv" "$FROM/aoc.log" "$W/" || { echo "【红】$G 从追加内容缓存克隆失败"; root_abort "$G" "$TAG"; exit 1; }
+# --consume 下软链到来源那一份（clonedir --link；同播种），解包目录没有 aoc.log（那是 --aoc-only 的日志），按 aoc.tsv 记一行来源
+{ [ ! -d "$FROM/aoc" ] || python3 "$R/tools/clonedir.py" --link '*' "$FROM/aoc" "$W/aoc"; } && aoc_cp "$FROM/aoc.tsv" "$W/" \
+  && { if [ -f "$FROM/aoc.log" ]; then aoc_cp "$FROM/aoc.log" "$W/"; else echo "追加内容取自本次解包 ${FROM}：$(($(wc -l < "$FROM/aoc.tsv") - 1)) 项" > "$W/aoc.log"; fi; } \
+  || { echo "【红】$G 从追加内容缓存克隆失败"; root_abort "$G" "$TAG"; exit 1; }
 K=$(stage_deps_save "$W" aoc "$KB" "$SELF") || { root_abort "$G" "$TAG"; exit 1; }
 echo "$K" > "$W/.stage_aoc"
 ROOT_REPLAY='aoc aoc.tsv aoc.log .stage_aoc .stage_aoc.deps' root_commit "$G" "$TAG" || exit 1   # 与改写 / 系统数据 / 界面布局并行：本阶段只写这些

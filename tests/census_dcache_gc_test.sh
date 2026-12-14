@@ -8,8 +8,9 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); PY=${S2A_PY:-$HOME/.s2arm/venv/bin/
 T=$(mktemp -d "${TMPDIR:-/tmp}/s2a-dcache-XXXXXX"); trap 'kill $HP 2> /dev/null; rm -rf "$T"' EXIT; R=$T/root; bad=0
 ck() { if [ "$1" = "$2" ]; then echo "通 $3：期望 $2 → 真结果 $1"; else echo "不通 $3：期望 $2 → 真结果 $1"; bad=$((bad + 1)); fi; }
 i=0; for k in a b c d; do i=$((i + 1)); mkdir -p "$R/$k/store"; head -c 4194304 /dev/urandom > "$R/$k/store/00.pack"; : > "$R/$k/store/.inuse"; : > "$R/$k/.used"; touch -t "20261101100$i" "$R/$k/.used"; done
-"$PY" -c "import fcntl,time,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_SH); time.sleep(30)" "$R/b/store/.inuse" & HP=$!
-for n in $(seq 1 50); do "$PY" -c "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)" "$R/b/store/.inuse" 2> /dev/null || break; sleep 0.1; done
+"$PY" -c "import fcntl,time,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_SH); time.sleep(120)" "$R/b/store/.inuse" & HP=$!
+# 等持锁者就位只防挂死（30 秒）；原 5 秒，满载起 python 慢一点就往下走、判据误红（12-07 墙钟判据清单第 9 项）
+for n in $(seq 1 300); do "$PY" -c "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)" "$R/b/store/.inuse" 2> /dev/null || break; sleep 0.1; done
 printf '#!/bin/bash\necho "$@" >> %s/rm.log; rm -rf "$@"\n' "$T" > "$T/fake_rm.sh"
 out=$(S2A_SAFE_RM=$T/fake_rm.sh "$PY" "$H/tools/census/dcache_gc.py" "$R" "$(python3 -c 'print(9/1024)')" d)
 ck "$(cd "$R" && ls -d */ | tr -d / | tr '\n' ' ')" "b d " "剩下的款"

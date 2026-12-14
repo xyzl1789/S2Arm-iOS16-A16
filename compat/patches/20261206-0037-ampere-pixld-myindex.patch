@@ -1,0 +1,36 @@
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+index 1a72b9ae214e57ffd7eaecd0af409e41174f9409..f583a53b3cabcbcb7dca1541e5771a1da4fe1b7f 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereAlu.cs
+@@ -1627,16 +1627,27 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             ASet(context, x, res, u);
+         }
+ 
+-        // 0x925 Rd（78..80 = 1，无谓词结果）：覆盖到的像素读 1，辅助调用（helper invocation）读 0（上游参考实现（MIT）7bccfc88a 按两支四元组效率视图着色器反推：
+-        // 它们经 SHFL / FSWZADD 把这个值在四元组里求和，一支拿和 - 1 当 4 项调色板的下标，一支画 0.03125 + 0.15625·和）。手头没有表给出名字；别的形式照旧拒。
++        // 0x925 PIXLD Rd（无谓词结果）。78..80 的取值按 Mesa NAK 的 SM70 编码表（src/nouveau/compiler/nak/sm70_encode.rs OpPixLd，MIT）：
++        //   0 MSCOUNT、1 COVMASK、2 CENTROID_OFFSET、3 MY_INDEX、4 INNER_COVERAGE。
++        //   1 COVMASK：单采样目标上覆盖到的像素读 1，辅助调用（helper invocation）读 0（上游参考实现（MIT）7bccfc88a 按两支四元组效率视图着色器反推出同值）；
++        //   3 MY_INDEX：本次调用的采样号（gl_SampleID）。宿主按像素着色、不开逐采样着色，单采样目标上它恒为 0，多采样目标上也只跑采样 0 那一次（#2049：6 支片元开头读它）；
++        //   别的形式照旧拒。
+         // 读辅助调用用 Ryujinx 已有的 IoVariable.ThreadKill（S2R SR_THREAD_KILL 同一内建量：SPIR-V HelperInvocation，MSL simd_is_helper_thread()），不另加枚举
+         public static void APixelCovered(EmitterContext context)
+         {
+             AmpereOp x = new(context.CurrOp);
+ 
+-            if (x.Bits(78, 81) != 1 || x.Bits(81, 84) != 7 || x.Bits(24, 32) != 0 || x.Bits(32, 48) != 0 || context.TranslatorContext.Definitions.Stage != ShaderStage.Fragment)
++            int form = x.Bits(78, 81);
++
++            if ((form != 1 && form != 3) || x.Bits(81, 84) != 7 || x.Bits(24, 32) != 0 || x.Bits(32, 48) != 0 || context.TranslatorContext.Definitions.Stage != ShaderStage.Fragment)
+             {
+-                throw AFail(context, $"0x925 form {x.Bits(78, 81)} outside a covered pixel's read in a pixel shader");
++                throw AFail(context, $"0x925 form {form} outside a coverage mask / sample index read in a pixel shader");
++            }
++
++            if (form == 3)
++            {
++                ASet(context, x, Const(0), false);
++                return;
+             }
+ 
+             Operand helper = context.Load(StorageKind.Input, IoVariable.ThreadKill);

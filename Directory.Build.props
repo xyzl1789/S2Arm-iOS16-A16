@@ -1,0 +1,10 @@
+<Project>
+  <!-- 全仓 .NET 工程共用（MSBuild 从工程目录往上找到的第一份 Directory.Build.props；compat/tree 有自己的一份，不经这里）。
+       对仓里打包类工具算源码身份的地方（pack/orch/oneclick_win.py nx_unpack_id、pack/jobs/toolchain.py reader_key）都把这份文件算进去：改这里，现编缓存和预编件跟着换 -->
+  <PropertyGroup>
+    <!-- 不用 Windows 系统线程池，用 .NET 自带线程池。只影响 Windows 上的 NativeAOT（其他运行时和平台缺省就是 false）：
+         .NET 10 系统线程池一侧的重叠 I/O 结构空闲链表有 ABA 竞态，同一块结构同时发给两个 I/O，完成回调报「'overlapped' has already been freed」、进程 0xC0000409 退出。
+         缺陷 dotnet/runtime#137737，修复（#137800）只进 .NET 12；升到 .NET 12 以后可以撤掉这一项 -->
+    <UseWindowsThreadPool>false</UseWindowsThreadPool>
+  </PropertyGroup>
+</Project>
