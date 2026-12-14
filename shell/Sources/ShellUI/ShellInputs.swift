@@ -137,6 +137,7 @@ public struct GameTile: Identifiable, Equatable, Sendable {
     }
 }
 
+#if !S2A_CATALOGUE_ONLY
 public struct SettingOption: Identifiable, Equatable, Sendable {
     public var id: String
     public var label: String
@@ -415,3 +416,4 @@ public struct ShellActions {
         self.onManageSaves = onManageSaves
     }
 }
+#endif

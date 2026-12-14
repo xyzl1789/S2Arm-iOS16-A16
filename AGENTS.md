@@ -3,8 +3,9 @@
 ## iOS 16.3 兼容目标
 
 - 从仓库根目录单独运行 `make -n ios16` 检查参数。在有 Xcode 的 Mac 上用 `make ios16` 生成未签名的 `build/ios16/S2ArmCheck.app`。完整宿主仍用原有构建入口。
-- 仓库启用 Actions 后，推送 `ios16-a16` 分支触发 `.github/workflows/ios16.yml`。检查壳、小组件和四个 Metal 测试程序按 iOS 16.3 链接。NVN 与 GAL 静态库分别编译，需包含 Metal 4 头文件的 Xcode。Mac 仅执行条件变量和离线参数回归，真机另跑 `graphics/nvn/tests/t_nvn_legacy_upload.m`（同 GPU 检查参数），预期 4×4 像素共 64 字节一致。此工作流不打包完整宿主。
-- 检查壳只读包内可选的 `s2a_catalogue.json`。签名安装后点「检查 Metal」，预期读回 42 且预览为绿色。此用例不验证游戏和多队列资源复用。
+- 仓库启用 Actions 后，推送 `ios16-a16` 分支触发 `.github/workflows/ios16.yml`。检查壳、小组件和四个 Metal 测试程序按 iOS 16.3 链接。NVN 与 GAL 静态库分别编译，需包含 Metal 4 头文件的 Xcode。Mac 执行目录、条件变量和离线参数回归，并用 Metal 工具链编译和链接 `Probe.metallib`，真机另跑 `graphics/nvn/tests/t_nvn_legacy_upload.m`（同 GPU 检查参数），预期 4×4 像素共 64 字节一致。此工作流不打包完整宿主。
+- 兼容目标共用原版 Catalogue、GameTile 和 C 桥接，读取包内 `s2a_catalogue.json` 和应用容器内程序目录，不登记游戏启动回调。Mac 上从根目录运行 `make -f ios/compat16/Makefile catalogue-test` 验证目录覆盖与异常处理。工作流还独立编译原宿主的 main 和场景对象，不等于已链接 NativeAOT。
+- 签名安装后在「游戏库」搜索名称或编号、刷新，切到「Metal 检查」点右上角按钮，预期读回 42 且预览为绿色。此用例不验证游戏和多队列资源复用。
 - 已配置 iPhoneOS SDK 的本机可用 `clang -arch arm64 -mios-version-min=16.3 -fobjc-arc -fblocks -Werror -Wunguarded-availability -fsyntax-only ios/compat16/Main.m ios/compat16/Probe.m` 做静态检查。同步用例为 `graphics/nvn/tests/t_addr_compat.c`，定义 `S2A_TEST_PTHREAD_WAIT=1` 可强制条件变量分支。
 
 - 本机独立测试用 `clang -arch arm64 -mios-version-min=16.3 -O2 -Wall -Werror`。跨文件交接加 `-DS2A_TEST_CROSS_FILE=1 graphics/nvn/tests/t_addr_compat.c graphics/nvn/tests/addr_compat/waker.c -o build/wait16`。GPU 检查加 `-fobjc-arc -fblocks graphics/metal/tests/t_legacy_resources.m -framework Foundation -framework Metal -o build/gpu16`。先建 build 目录，每次链接后使用允许访问 Metal 的测试签名，在真机上分别限时运行两个用例。预期交接 4000 轮，GPU 读回 42 至 73。

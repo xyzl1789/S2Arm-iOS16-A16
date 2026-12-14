@@ -13,7 +13,9 @@ on:
       - 'tools/pathfix.mk'
       - 'ios/compat16/**'
       - 'ios/widget/**'
-      - 'shell/Sources/S2ArmShellHost/WidgetFeed.swift'
+      - 'shell/Sources/**'
+      - 'ios/app.m'
+      - 'tests/ios16_catalogue.swift'
       - 'graphics/**'
       - 'runtime/include/**'
       - 'runtime/src/**'
@@ -40,15 +42,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: 编译 iOS 16.3 检查壳
+      - name: 用原版目录模型运行合并和异常回归
+        run: make -f ios/compat16/Makefile catalogue-test
+      - name: 编译原生宿主入口与应用场景（不链接服务层）
+        run: |
+          flags=(-target arm64-apple-ios16.3 -fblocks -Werror=unguarded-availability -Iruntime/include -Iruntime/src -Iruntime/ns2pro/include)
+          xcrun --sdk iphoneos clang "${flags[@]}" -c runtime/src/host_main.c -o "$RUNNER_TEMP/host_main.o"
+          xcrun --sdk iphoneos clang "${flags[@]}" -fobjc-arc -c ios/app.m -o "$RUNNER_TEMP/app.o"
+      - name: 检查离线编译工具（必要时由 Xcode 获取 Metal 组件）
+        run: |
+          if ! xcrun --sdk iphoneos metal -v -E -x metal /dev/null >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      - name: 链接 iOS 16.3 游戏库和 Metal 检查页
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           make ios16
+          xcrun nm -gU build/ios16/S2ArmCheck.app/S2ArmCheck > "$RUNNER_TEMP/symbols.txt"
+          grep -E ' T _s2a_shell_library_vc$' "$RUNNER_TEMP/symbols.txt"
+          grep -E ' T _s2a_shell_refresh$' "$RUNNER_TEMP/symbols.txt"
       - name: 核对应用清单与二进制最低版本
         run: |
           app=build/ios16/S2ArmCheck.app
+          test -s "$app/Probe.metallib"
           /usr/bin/plutil -lint "$app/Info.plist"
+          test "$(/usr/bin/plutil -extract UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName raw -o - "$app/Info.plist")" = CompatScene
           test "$(/usr/bin/plutil -extract MinimumOSVersion raw -o - "$app/Info.plist")" = 16.3
           xcrun lipo "$app/S2ArmCheck" -verify_arch arm64
           xcrun vtool -show-build "$app/S2ArmCheck" | tee "$RUNNER_TEMP/checker.txt"

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #import <UIKit/UIKit.h>
 #import "../../graphics/nvn/host/display_compat.h"
-#import "../../graphics/metal/msl_compat.h"
 #import "../../graphics/metal/legacy_resources.h"
 
 // 只用自有的 32 位整数与测试着色器。通过间接指针跨编码器传递 41 → 42，
@@ -9,19 +8,20 @@
 NSString *s2a_compat_probe(CAMetalLayer *layer) {
     id<MTLDevice> dev = layer.device;
     if (!dev || dev.argumentBuffersSupport != MTLArgumentBuffersTier2) return @"设备不支持二级参数缓冲";
-    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        @"struct Args { device const uint *src; device uint *dst; };\n"
-        @"kernel void inc(device const Args &a [[buffer(0)]]) { *a.dst = *a.src + 1u; }\n"
-        @"vertex float4 vert(uint i [[vertex_id]]) { float2 p[] = {float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[i],0,1); }\n"
-        @"fragment float4 frag(device const Args &a [[buffer(0)]]) { return *a.dst == 42u ? float4(0,0.65,0.4,1) : float4(1,0,0,1); }";
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"Probe" withExtension:@"metallib"];
+    if (!url) return @"找不到离线着色器库，请重新构建兼容版。";
     NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:s2a_msl_options(NO) error:&err];
-    if (!lib) return err.localizedDescription ?: @"着色器编译失败";
-    id<MTLComputePipelineState> compute = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"inc"] error:&err];
+    id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+    if (!lib) return err.localizedDescription ?: @"离线着色器库加载失败";
+    id<MTLFunction> inc = [lib newFunctionWithName:@"inc"];
+    id<MTLFunction> vert = [lib newFunctionWithName:@"vert"];
+    id<MTLFunction> frag = [lib newFunctionWithName:@"frag"];
+    if (!inc || !vert || !frag) return @"离线着色器库缺少计算、顶点或片元入口。";
+    id<MTLComputePipelineState> compute = [dev newComputePipelineStateWithFunction:inc error:&err];
     if (!compute) return err.localizedDescription ?: @"计算管线不可用";
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = [lib newFunctionWithName:@"vert"];
-    pd.fragmentFunction = [lib newFunctionWithName:@"frag"];
+    pd.vertexFunction = vert;
+    pd.fragmentFunction = frag;
     pd.colorAttachments[0].pixelFormat = layer.pixelFormat;
     id<MTLRenderPipelineState> render = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!render) return err.localizedDescription ?: @"渲染管线不可用";

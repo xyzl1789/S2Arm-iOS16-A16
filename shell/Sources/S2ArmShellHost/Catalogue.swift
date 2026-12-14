@@ -1,5 +1,10 @@
 import Foundation
+#if S2A_CATALOGUE_ONLY
+// 兼容目标把目录、封面和游戏条目编入同一模块，不载入新版 SwiftUI 设置资源。
+private func shellText(_ key: String.LocalizationValue) -> String { String(localized: key) }
+#else
 import ShellUI
+#endif
 
 /// 游戏目录清单（catalogue JSON）：S2Arm 出包 / 组装期写、库界面读。字段名取上游 `game.manifest.json`（schema 1）的必要子集，
 /// 同名同义，未来接对方 manifest 不改键；不认识的键忽略。
