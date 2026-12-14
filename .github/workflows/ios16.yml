@@ -30,6 +30,14 @@ on:
       - 'compat/tree/src/Ryujinx.Graphics.Vulkan/Effects/Textures/**'
       - 'tests/ios16_offline_test.py'
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 构建用的 Mac（iPhone 目标始终为 arm64）
+        type: choice
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
 permissions:
   contents: read
 concurrency:
@@ -43,7 +51,8 @@ defaults:
 jobs:
   checker:
     name: iOS 16.3 目录、渲染库和宿主链接
-    runs-on: macos-26
+    # ARM Mac 队列满时会在拿到机器前取消。默认用 Intel 交叉编译，手动运行可切回 ARM。
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
