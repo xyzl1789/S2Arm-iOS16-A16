@@ -161,7 +161,11 @@ IOS_LD_DET = -Wl,-objc_stubs_small
 #   表本身与表里的目录都进壳编号，开关和库界面源码一变壳编号必变，同一编号不会对应两种壳
 S2A_SHELLUI ?= 0
 IOS_SCENE := S2ASceneDelegate
+IOS_WEAK_FLAGS = $(call S2A_WEAK_U,ios)
 ifeq ($(S2A_HOST16),1)
+# 只读入口不会调用服务。链接时仍要求真实定义，保留映射以核对提供符号的归档成员。
+IOS_WEAK_FLAGS = $(filter-out %_S2A_Init,$(call S2A_WEAK_U,ios))
+IOS_LD_DET += -Wl,-u,_S2A_Init -Wl,-map,$(BUILD)/ios/host.map
 ifneq ($(S2A_SHELLUI),0)
 $(error 兼容宿主使用只读目录，不能同时链接原版界面)
 endif
@@ -258,7 +262,7 @@ endif
 	@for l in zh-Hans zh-Hant en ja es fr; do python3 launchers/shared/experience_strings.py --lang $$l > $(BUILD)/ios/error_$$l.strings || { echo "🔴 装机 / 导入失败文案生成失败（launchers/shared/experience_strings.py --lang $$l）"; exit 1; }; cat $(BUILD)/ios/error_$$l.strings >> $(IOS_APP)/$$l.lproj/S2ArmHost.strings; done   # 失败按码说人话（app.m install_error_text）：码表单一来源 experience.v1.json，生成的键只进包、不进仓库表
 	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(if $(S2A_HOST16),-DS2A_READONLY_HOST16=1) $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
 	$(IOS_LD_REPRO) $(IOS_CC) -fobjc-arc $(IOS_LD_DET) -Wl,-oso_prefix,$(IOS_BUILD_ABS)/ -o $(IOS_APP)/S2Arm $(call ios_objlist,$(BUILD)/ios/obj_app,$(IOS_SRCS)) $(IOS_LIBS) \
-	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(call S2A_WEAK_U,ios) $(IOS_ONPHONE_LD) -Wl,-S
+	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(IOS_WEAK_FLAGS) $(IOS_ONPHONE_LD) -Wl,-S
 	@rm -rf $(BUILD)/ios/S2Arm.dSYM $(IOS_APP)/S2Arm.dSYM   # 主程序链接带 -Wl,-S（不留调试映射），没有调试符号包可出；函数符号表照留，atos / 宿主 dladdr 照常符号化
 	@[ "$(S2A_SHELLUI)" != 1 ] || cp -R $(SHELLUI_PRODUCTS)/S2ArmShellUI_ShellUI.bundle $(IOS_APP)/   # 游戏库界面资源包（本地化 + 字体）
 	@[ "$(S2A_SHELLUI)" != 1 ] || python3 pack/feature_bundle.py docs/site $(IOS_APP)/Feature   # 新功能介绍（iPhone 两页，和电脑共用 docs/site/feature.json 与图）

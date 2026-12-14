@@ -16,6 +16,7 @@ on:
       - 'shell/Sources/**'
       - 'ios/app.m'
       - 'tests/ios16_catalogue.swift'
+      - 'tests/ios16_link_map.py'
       - 'graphics/**'
       - 'runtime/**'
       - 'services/**'
@@ -173,9 +174,13 @@ jobs:
           done
           test "$(/usr/bin/plutil -extract UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName raw -o - "$app/Info.plist")" = CompatScene
           xcrun nm -gU "$app/S2Arm" > "$RUNNER_TEMP/host-symbols.txt"
-          for sym in s2a_compat_main s2a_shell_library_vc s2a_shell_refresh S2A_Init; do
+          for sym in s2a_compat_main s2a_shell_library_vc s2a_shell_refresh; do
             grep -E " T _${sym}$" "$RUNNER_TEMP/host-symbols.txt" || { echo "::error::宿主缺少 $sym"; exit 1; }
           done
+          # NativeAOT 的代码段不一定被 nm 归为 T。核对已定义符号和实际提供它的库成员。
+          xcrun nm -U "$app/S2Arm" > "$RUNNER_TEMP/host-defined.txt"
+          grep -E '[[:space:]]_S2A_Init$' "$RUNNER_TEMP/host-defined.txt" || { echo '::error::主程序中没有已定义的 S2A_Init'; exit 1; }
+          python3 tests/ios16_link_map.py build/host16/ios/host.map
           test -s "$app/Probe.metallib"
           test -s "$app/s2a_catalogue.json"
           for lib in build/gal/ios16/gal_helpers/*.metallib; do
