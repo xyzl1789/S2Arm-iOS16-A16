@@ -43,6 +43,8 @@ static uint64_t g_m3_split;     // Metal 3 下同一 blit 编码器里第二条�
 static _Atomic uint64_t g_cb3_done;
 static id<MTLSharedEvent> g_pev3; static uint64_t g_pev3_n;   // Metal 3 预载缓冲做完时写的事件：在录缓冲推进主栅栏之前等它（在录缓冲里没有编码器时也保证预载先做完）
 #import "gal_legacy_context.h"
+@implementation S2AGalFunctionRef
+@end
 static GalLegacyContext g_legacy;
 
 GAL_MTL4_ZONE_BEGIN   // Metal 4 可用性区（gal_internal.h）

@@ -5,7 +5,7 @@
 //     （EnumConversion：GAL Clockwise → VK CounterClockwise），我们照做。10-18 曾按「GAL 值 = Vulkan 值」手算期望、把取反判成错，
 //     动森录像对拍（关剔除即全一致）证明前提错了——参照语义以 Ryujinx Vulkan 后端实际下发的值为准，不以 Vulkan 规范直套 GAL 枚举。
 // 管线：整编键 = 程序哈希 + 附件格式 / 采样数 + 混合 + 写掩码 + 顶点布局（步进函数）+ 拓扑类 + 光栅化开关 + alpha-to-coverage。
-//   顶点缓冲跨度不进键（参数表 setAddress:attributeStride: 动态给）。
+//   iOS 16 将固定跨度写入键，支持动态跨度的系统仍在绑定时指定。
 #import "gal_draw_internal.h"
 #include "gal_formats.h"
 #include <string.h>
@@ -176,7 +176,8 @@ NXGAL_API void nxgal_set_vertex_buffers(const nxgal_vbuf *b, int32_t n) { GAL_AP
         nxgal_vbuf nb; if (i < n) nb = b[i]; else memset(&nb, 0, sizeof nb);
         // 步进函数 / 速率进管线键：每顶点（跨度 > 0）、常量（跨度 0）、每实例（除数 > 0）
         int step_old = g_gs.vb[i].divisor ? 2 : g_gs.vb[i].stride ? 1 : 0, step_new = nb.divisor ? 2 : nb.stride ? 1 : 0;
-        if (step_old != step_new || g_gs.vb[i].divisor != nb.divisor) DIRTY(GS_PSO);
+        if (step_old != step_new || g_gs.vb[i].divisor != nb.divisor ||
+            (g_gs.vb[i].stride != nb.stride && gal_fixed_vertex_stride())) DIRTY(GS_PSO);
         g_gs.vb[i] = nb;
     }
     g_gs.nvb = n; DIRTY(GS_VB);
@@ -246,9 +247,14 @@ typedef struct {
     struct { uint8_t step; uint8_t pad[3]; uint32_t rate; } vb[16];
     uint32_t key_pad;   // 保留旧键末尾的 4 字节对齐零填充
     uint32_t m3_depth, m3_stencil;   // 仅 Metal 3 进键；Metal 4 仍使用此前的键字节范围
+    uint32_t m3_stride[16];   // 仅固定步长设备需要，追加在原 Metal 3 键后
 } pso_key;
 _Static_assert(offsetof(pso_key, m3_depth) == 672, "Metal 4 管线键布局必须保持 672 字节");
-static size_t pso_key_size(void) { return gal_be_kind() == GAL_BE_MTL3 ? sizeof(pso_key) : offsetof(pso_key, m3_depth); }
+_Static_assert(offsetof(pso_key, m3_stride) == 680, "动态步长 Metal 3 管线键布局必须保持 680 字节");
+static size_t pso_key_size(void) {
+    if (gal_be_kind() != GAL_BE_MTL3) return offsetof(pso_key, m3_depth);
+    return gal_fixed_vertex_stride() ? sizeof(pso_key) : offsetof(pso_key, m3_stride);
+}
 // color_round_mask：half 附件 RTZ 位图（建表项时按完整管线键算一次）
 // lop_addr：逻辑运算参数（S2ALop）在常驻表里的 GPU 地址（键有 lop 时建表项时算一次，0 = 不用 / 表满）
 typedef struct { pso_key k; id<MTLRenderPipelineState> p; uint8_t color_round_mask; uint64_t lop_addr; } pso_ent;
@@ -388,7 +394,13 @@ static int pso_key_build(pso_key *k, const gal_prog *pg) {
         if (!(pg->vs_inputs >> i & 1)) continue;   // 着色器不读的属性不进描述符（也不进键）
         const nxgal_vattr *a = &g_gs.attr[i];
         k->attr[i].on = 1; k->attr[i].fmt = (int16_t)a->format; k->attr[i].buf = (int16_t)(a->is_zero ? -1 : a->buffer); k->attr[i].offset = (int16_t)(a->is_zero ? 0 : a->offset);
-        if (!a->is_zero && (unsigned)a->buffer < 16) { const nxgal_vbuf *v = &g_gs.vb[a->buffer]; k->vb[a->buffer].step = v->divisor ? 2 : v->stride ? 1 : 0; k->vb[a->buffer].rate = (uint32_t)v->divisor; }
+        if (!a->is_zero && (unsigned)a->buffer < 16) {
+            const nxgal_vbuf *v = &g_gs.vb[a->buffer];
+            k->vb[a->buffer].step = v->divisor ? 2 : v->stride ? 1 : 0;
+            k->vb[a->buffer].rate = (uint32_t)v->divisor;
+            // 与重排后绑定的 4 字节对齐跨度一致，常量布局仍需非零跨度。
+            if (gal_fixed_vertex_stride()) k->m3_stride[a->buffer] = v->stride > 0 ? ((uint32_t)v->stride + 3u) & ~3u : 4u;
+        }
     }
     // 着色器读但 GAL 没给的属性：按零属性处理（同 Vulkan 后端：未设置的属性读 0）
     for (int i = 0; i < 32; i++) if ((pg->vs_inputs >> i & 1) && !k->attr[i].on) { k->attr[i].on = 1; k->attr[i].fmt = 45; k->attr[i].buf = -1; }
@@ -472,7 +484,7 @@ static MTLVertexDescriptor *pso_vertex_desc(const pso_key *k, const gal_prog *pg
     for (int b = 0; b < 16; b++) {
         if (!(used >> b & 1)) continue;   // 没有属性引用的缓冲槽不设布局（Metal 校验要求）
         MTLVertexBufferLayoutDescriptor *l = vd.layouts[GAL_VB_BASE + b];
-        l.stride = MTLBufferLayoutStrideDynamic;
+        l.stride = gal_fixed_vertex_stride() ? k->m3_stride[b] : MTLBufferLayoutStrideDynamic;
         if (k->vb[b].step == 2) { l.stepFunction = MTLVertexStepFunctionPerInstance; l.stepRate = k->vb[b].rate; }
         else if (k->vb[b].step == 0) { l.stepFunction = MTLVertexStepFunctionConstant; l.stepRate = 0; }
         else { l.stepFunction = MTLVertexStepFunctionPerVertex; l.stepRate = 1; }

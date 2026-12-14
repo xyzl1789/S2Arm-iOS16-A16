@@ -635,8 +635,7 @@ uint32_t gal_prog_register_builtin(gal_prog *p) {
 // 把一支着色器并进程序：同 (kind, set, binding) 且偏移相同的合成一条（stages 或位），偏移不同各留一条
 static void prog_merge(gal_prog *p, shd_ent *e) {
     int st = (int)e->r.stage; uint32_t bit = 1u << st;
-    __auto_type f = [MTL4LibraryFunctionDescriptor new]; f.library = e->lib; f.name = fn_name(e->r.hash);
-    p->fn[st] = f; p->stage_hash[st] = e->r.hash;
+    p->fn[st] = gal_be_fn_desc(e->lib, fn_name(e->r.hash)); p->stage_hash[st] = e->r.hash;
     p->args = realloc(p->args, (p->nargs + e->r.nargs + 1) * sizeof *p->args);
     for (uint32_t i = 0; i < e->r.nargs; i++) {
         const shd_arg *a = &e->r.args[i]; int merged = 0;
@@ -655,7 +654,7 @@ static void prog_merge(gal_prog *p, shd_ent *e) {
     if (st == 1 && (e->r.flags & GAL_REC_VT)) { p->vs_inputs = e->r.io_mask; memcpy(p->vs_input_ctype, e->r.io_ctype, 32); p->vs_pulled = (e->r.flags & 4) != 0; }   // 曲面前顶点计算核：点大小 / 层号看 TES
     else if (st == 1) { p->vs_inputs = e->r.io_mask; memcpy(p->vs_input_ctype, e->r.io_ctype, 32); p->vs_point_size = (e->r.flags & 1) != 0; p->vs_pulled = (e->r.flags & 4) != 0; p->vs_writes_layer = (e->r.flags & 8) != 0;
         p->vs_layer_np = (e->r.flags & 2) && e->lib_np;
-        if (p->vs_layer_np) { __auto_type g = [MTL4LibraryFunctionDescriptor new]; g.library = e->lib_np; g.name = [fn_name(e->r.hash) stringByAppendingString:@"_np"]; p->fn_np = g; }
+        if (p->vs_layer_np) p->fn_np = gal_be_fn_desc(e->lib_np, [fn_name(e->r.hash) stringByAppendingString:@"_np"]);
         else if (e->r.flags & 2) GRED_ONCE("顶点着色器 %016llx 写层号与点大小，但没有无点大小变体：画线 / 三角形的管线会建不出", (unsigned long long)e->r.hash); }
     if (st == 5) { p->fs_outputs = e->r.io_mask; memcpy(p->fs_output_ctype, e->r.io_ctype, 8); p->fs_color_round = (e->r.flags & GAL_REC_COLOR_ROUND) != 0; }
     if (e->r.flags & GAL_REC_BORDER) p->border_stages |= (uint8_t)(1u << st);

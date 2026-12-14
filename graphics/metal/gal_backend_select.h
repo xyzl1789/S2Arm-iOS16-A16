@@ -28,6 +28,12 @@ static inline int gal_be_select(int *compat, int *legacy) {
     return GAL_BE_NONE;
 }
 
+// iOS 16 没有 setVertexBuffer:offset:attributeStride:atIndex:，管线必须给定实际跨度。
+static inline BOOL gal_fixed_vertex_stride(void) {
+    if (@available(macOS 14.0, iOS 17.0, *)) return NO;
+    return YES;
+}
+
 static inline BOOL gal_device_supports_bc(id<MTLDevice> device) {
     if (@available(macOS 11.0, iOS 16.4, *)) return device.supportsBCTextureCompression;
     return NO;

@@ -53,6 +53,11 @@ static inline NSString *fx_dir(NSString *name, NSString *fp, BOOL (^generate)(NS
 //   （运行时 newLibraryWithSource 走系统级函数编译缓存，负载下文件锁长尾）。指纹 = 源码哈希 + 工具链（DEVELOPER_DIR，Makefile 导出）+ 系统版本 + GPU 架构。
 //   只给「编译不是被测对象」的单测用：被测代码生成的 MSL（翻译器 / 改写器产物）仍须现场编。
 static inline id<MTLLibrary> fx_lib(id<MTLDevice> dev, NSString *name, NSString *source, NSError **error) {
+#if TARGET_OS_IOS
+    // 真机没有 NSTask 和 xcrun，直接交给系统 Metal 编译服务。
+    (void)name;
+    return [dev newLibraryWithSource:source options:nil error:error];
+#else
     const char *dd = getenv("DEVELOPER_DIR");
     NSString *fp = fx_fingerprint([NSString stringWithFormat:@"lib v1|%@|%s", fx_sha([source dataUsingEncoding:NSUTF8StringEncoding]), dd ? dd : "-"], dev.architecture.name);
     NSString *dir = fx_dir(name, fp, ^BOOL(NSString *d) {
@@ -65,4 +70,5 @@ static inline id<MTLLibrary> fx_lib(id<MTLDevice> dev, NSString *name, NSString 
     }, NULL);
     if (!dir) { if (error) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"离线编 %@ 失败（xcrun metal）", name]}]; return nil; }
     return [dev newLibraryWithURL:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"lib.metallib"]] error:error];
+#endif
 }

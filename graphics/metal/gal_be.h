@@ -24,10 +24,27 @@ static inline int gal_be_kind(void) __attribute__((availability(macos, introduce
 static inline int gal_be_kind(void) { return g_gal_be; }
 #ifdef __OBJC__
 #import <Metal/Metal.h>
-// 库里按名取函数的描述（Metal 4：MTL4LibraryFunctionDescriptor；管线描述的顶点 / 片元函数字段收它）
-API_AVAILABLE(macos(26.0), ios(26.0)) static inline id gal_be_fn_desc(id<MTLLibrary> lib, NSString *name) { __auto_type g = [MTL4LibraryFunctionDescriptor new]; g.library = lib; g.name = name; return g; }
+// 旧系统没有 Metal 4 的函数描述类。保留库和名字，按管线需要取函数和特化常量。
+@interface S2AGalFunctionRef : NSObject
+@property(nonatomic, strong) id<MTLLibrary> library;
+@property(nonatomic, copy) NSString *name;
+@end
+API_AVAILABLE(macos(26.0), ios(26.0)) static inline id gal_be_fn_desc(id<MTLLibrary> lib, NSString *name) {
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        S2AGalFunctionRef *ref = [S2AGalFunctionRef new]; ref.library = lib; ref.name = name; return ref;
+    }
+    __auto_type g = [MTL4LibraryFunctionDescriptor new]; g.library = lib; g.name = name; return g;
+}
 // 计算管线的函数描述；常量为空时不特化。
 API_AVAILABLE(macos(26.0), ios(26.0)) static inline id gal_be_compute_desc(id fn, MTLFunctionConstantValues *values) {
+    if (gal_be_kind() == GAL_BE_MTL3) {
+        S2AGalFunctionRef *ref = fn;
+        if (!ref.library || !ref.name.length) return nil;
+        NSError *err = nil;
+        id<MTLFunction> f = values ? [ref.library newFunctionWithName:ref.name constantValues:values error:&err] : [ref.library newFunctionWithName:ref.name];
+        if (!f) { NSLog(@"[gal] 【红】无法加载计算函数 %@：%@", ref.name, err.localizedDescription ?: @"库中没有该函数"); return nil; }
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new]; desc.computeFunction = f; return desc;
+    }
     if (values) { __auto_type s = [MTL4SpecializedFunctionDescriptor new]; s.functionDescriptor = fn; s.constantValues = values; fn = s; }
     __auto_type d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fn; return d;
 }

@@ -162,7 +162,8 @@ static int run_m3_ds(void) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         [enc setRenderPipelineState:p];
-        [enc setVertexBuffer:vb offset:0 attributeStride:16 atIndex:GAL_VB_BASE];
+        if (gal_fixed_vertex_stride()) [enc setVertexBuffer:vb offset:0 atIndex:GAL_VB_BASE];
+        else [enc setVertexBuffer:vb offset:0 attributeStride:16 atIndex:GAL_VB_BASE];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
         id<MTLBuffer> read = [g_gdev newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
@@ -172,10 +173,39 @@ static int run_m3_ds(void) {
         CHECK(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil, "附件 %d GPU 提交成功：%s", i, cb.error.localizedDescription.UTF8String);
         const uint8_t *pixels = read.contents;
         CHECK(pixels[(32*64+32)*4] == 255, "附件 %d 中心像素红值 %u ≠ 255", i, pixels[(32*64+32)*4]);
+        unsigned bad = 0;
+        const uint8_t red[] = {255,0,0,255};
+        for (unsigned n = 0; n < 64*64; n++) bad += memcmp(pixels + n*4, red, 4) != 0;
+        CHECK(!bad, "附件 %d 的 4096 个像素中有 %u 个不符", i, bad);
     }
     nxgal_set_render_targets(&rt, 1, 0);
     CHECK(gal_pso_get(&pg, NULL, NULL) == first, "去掉附件后恢复原无附件管线");
     CHECK(gal_pso_count() == 4, "4 类附件键应有 4 条管线，实得 %d", gal_pso_count());
+    return g_fail ? 1 : 0;
+}
+
+static int run_stride(void) {
+    gal_prog pg; uint32_t rt = 0;
+    if (!pso_fixture(&pg, &rt)) return 2;
+    nxgal_set_topology(4);
+    BOOL fixed = gal_fixed_vertex_stride();
+    const int strides[] = {16, 24, 16};
+    id<MTLRenderPipelineState> first = nil;
+    for (int i = 0; i < 3; ++i) {
+        nxgal_vbuf vb = {0}; vb.stride = strides[i];
+        g_gs.dirty &= ~GS_PSO;
+        nxgal_set_vertex_buffers(&vb, 1);
+        if (i) CHECK(!!(g_gs.dirty & GS_PSO) == fixed, "切换至步长 %d 时重选管线状态错误", strides[i]);
+        MTLRenderPipelineDescriptor *d = nxgal_test_pso_desc(&pg, 0);
+        NSUInteger got = d.vertexDescriptor.layouts[GAL_VB_BASE].stride;
+        NSUInteger want = fixed ? (NSUInteger)strides[i] : MTLBufferLayoutStrideDynamic;
+        CHECK(got == want, "步长 %lu ≠ %lu", (unsigned long)got, (unsigned long)want);
+        id<MTLRenderPipelineState> p = gal_pso_get(&pg, NULL, NULL);
+        CHECK(p != nil, "步长 %d 建管线失败", strides[i]);
+        if (!i) first = p;
+        else CHECK((p == first) == (!fixed || i == 2), "切换至步长 %d 时管线复用错误", strides[i]);
+    }
+    CHECK(gal_pso_count() == (fixed ? 2 : 1), "两种步长的管线数错误，实得 %d", gal_pso_count());
     return g_fail ? 1 : 0;
 }
 
@@ -224,6 +254,7 @@ static int run_child(const char *mode) {
         if (!strcmp(mode, "m3")) rc = run_m3();
         else if (!strcmp(mode, "m3async")) rc = run_m3_async();
         else if (!strcmp(mode, "m3ds")) rc = run_m3_ds();
+        else if (!strcmp(mode, "m3stride")) rc = run_stride();
         else rc = run_m4();
     }
     printf("%s：%d / %d 项通过\n", rc ? "失败" : "通过", g_checks - g_fail, g_checks);
