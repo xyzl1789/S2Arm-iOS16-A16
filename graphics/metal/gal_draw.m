@@ -1093,6 +1093,24 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
             if (!out->value[first]) return 0;
             continue;
         }
+        if (a->kind == GAL_ARG_IMG) {
+            if (!(a->stages & 1u) || a->count != 1 || b >= GS_MAX_IMG) return 0;
+            uint32_t tid = bound_tex(GAL_ARG_IMG, b);
+            gal_tex *t = tid ? gal_tex_get(tid) : NULL;
+            if (!t || !t->root || !t->tex || t->storage.buf || !(t->tex.usage & MTLTextureUsageShaderWrite) || gal_pass_is_attachment(t->root)) return 0;
+            unsigned k = out->first[i]; out->indirect[k] = t->tex; out->root[k] = t->root; out->value[k] = res_id(t->tex);
+            if (!out->value[k]) return 0;
+            continue;
+        }
+        if (a->kind == GAL_ARG_BUFTEX || a->kind == GAL_ARG_BUFIMG) {
+            if (!(a->stages & 1u) || a->count != 1 || b >= GS_MAX_TEX) return 0;
+            uint32_t tid = bound_tex(a->kind, b);
+            gal_tex *t = tid ? gal_tex_get(tid) : NULL;
+            if (!t || !t->storage.buf || !t->tex || (a->kind == GAL_ARG_BUFIMG && !(t->tex.usage & MTLTextureUsageShaderWrite))) return 0;
+            unsigned k = out->first[i]; out->indirect[k] = t->tex; out->value[k] = res_id(t->tex);
+            if (!out->value[k]) return 0;
+            continue;
+        }
         if (a->kind != GAL_ARG_TEX && a->kind != GAL_ARG_SMP) return 0;
         int sampler = a->kind == GAL_ARG_SMP;
         const uint32_t *ids;
@@ -1181,12 +1199,20 @@ static int m3_bind_compute(id<MTLComputeCommandEncoder> enc, const gal_prog *pg,
         const gal_arg *a = &pg->args[i];
         unsigned first = args->first[i];
         if (!args->indirect[first]) continue;
-        MTLResourceUsage usage = MTLResourceUsageRead;
+        MTLResourceUsage usage = (a->kind == GAL_ARG_IMG || a->kind == GAL_ARG_BUFIMG) ? MTLResourceUsageWrite : MTLResourceUsageRead;
         if (a->kind == GAL_ARG_SSBO && g_gs.ssbo[a->binding].write) usage |= MTLResourceUsageWrite;
         for (uint32_t j = 0; j < a->count; ++j) {
             id<MTLResource> resource = args->indirect[first + j];
             if (!resource) return 0;
             [enc useResource:resource usage:usage];
+            if (args->root[first + j]) gal_pass_tex_note(args->root[first + j], a->kind == GAL_ARG_IMG);
+        }
+        if (a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) {
+            const nxgal_buf_range *r = a->kind == GAL_ARG_UBO ? &g_gs.ubo[a->binding] : &g_gs.ssbo[a->binding];
+            gal_buf_note_use(r->buf, r->offset, r->size);
+        } else if (a->kind == GAL_ARG_BUFTEX || a->kind == GAL_ARG_BUFIMG) {
+            gal_tex *t = gal_tex_get(bound_tex(a->kind, a->binding));
+            if (t) gal_buf_note_use(t->storage.buf, t->storage.offset, t->storage.size);
         }
     }
     for (int s = 0; s < GAL_MAX_SETS; ++s) {

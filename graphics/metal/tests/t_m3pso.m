@@ -47,8 +47,8 @@ static const char *k_msl =
 "    VOut o; o.pos = float4(in.pos,0,1); o.uv = float2(s.values[0], s.sizes[0] == lens[0] ? s.sizes[0] : 255u) + in.uv; return o; }\n"
 "fragment float4 fs_storage(VOut in [[stage_in]], constant Storage &s [[buffer(1)]], constant uint *lens [[buffer(24)]]) {\n"
 "    float n = s.sizes[0] == lens[0] ? s.sizes[0] : 255u; return float4(in.uv.x, s.values[0], in.uv.y + 2*n, 255) / 255.0; }\n"
-"struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; constant uint *bias [[id(2)]]; texture2d<float> tex [[id(3)]]; sampler smp [[id(4)]]; const device uint *sizes [[id(5)]]; };\n"
-"kernel void cs_args(constant CArgs &a [[buffer(0)]], constant uint *lens [[buffer(24)]], uint gid [[thread_position_in_grid]]) { float4 c = a.tex.sample(a.smp,float2(0.5)); a.output[gid] = a.input[gid] + a.bias[0] + (a.sizes[0] == lens[0] ? uint(c.r * 255.0) : 1000u); }\n"
+"struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; constant uint *bias [[id(2)]]; texture2d<float> tex [[id(3)]]; sampler smp [[id(4)]]; const device uint *sizes [[id(5)]]; texture2d<float, access::write> image [[id(6)]]; texture_buffer<uint> btex [[id(7)]]; texture_buffer<uint, access::write> bimg [[id(8)]]; };\n"
+"kernel void cs_args(constant CArgs &a [[buffer(0)]], constant uint *lens [[buffer(24)]], uint gid [[thread_position_in_grid]]) { float4 c = a.tex.sample(a.smp,float2(0.5)); a.output[gid] = a.input[gid] + a.bias[0] + (a.sizes[0] == lens[0] ? uint(c.r * 255.0) : 1000u) + a.btex.read(gid).x; a.image.write(float4(0,0,1,1),uint2(gid % 8,gid / 8)); a.bimg.write(90u,gid); }\n"
 "kernel void cs_main(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { o[gid] = gid; }\n";
 
 // 造一条「程序」：函数描述（库 + 名）+ 两个顶点输入属性 + 一张 RGBA8 渲染目标；成功返回 1
@@ -418,13 +418,15 @@ static int reopen_layer(void) {
     return g_fail ? 1 : 0;
 }
 
-// 计算参数缓冲：只读与可写 SSBO、UBO、纹理采样器和 SSBO 长度表；64 个线程逐项求 input + 17 + 红通道 3。
+// 计算参数：读写 SSBO、UBO、普通纹理采样、SSBO 长度表、2D 存储图像及 R8Uint 贴图缓冲读写；64 线程核对各资源对输出的影响。
 static int run_compute(void) {
     static gal_prog pg;
     static gal_arg args[] = {
         {GAL_ARG_SSBO,0,7,0,1,1u<<0,0}, {GAL_ARG_SSBO,0,9,8,1,1u<<0,1},
         {GAL_ARG_UBO,0,4,16,1,1u<<0,0}, {GAL_ARG_TEX,0,11,24,1,1u<<0,0},
         {GAL_ARG_SMP,0,11,32,1,1u<<0,0}, {GAL_ARG_SIZES,0,0xffff,40,1,1u<<0,0},
+        {GAL_ARG_IMG,0,12,48,1,1u<<0,0}, {GAL_ARG_BUFTEX,0,13,56,1,1u<<0,0},
+        {GAL_ARG_BUFIMG,0,14,64,1,1u<<0,0},
     };
     (void)memset((void *)&pg,0,sizeof pg);
     NSError *error = nil;
@@ -433,8 +435,8 @@ static int run_compute(void) {
     pg.hash = 0x0000011500000013ull;
     pg.fn[0] = gal_be_fn_desc(lib,@"cs_args");
     pg.live = 1; pg.is_compute = 1; pg.threadgroup = MTLSizeMake(64,1,1);
-    pg.args = args; pg.nargs = 6;
-    pg.set_size[0] = pg.stage_set_size[0][0] = 48; pg.set_stages[0] = 1;
+    pg.args = args; pg.nargs = 9;
+    pg.set_size[0] = pg.stage_set_size[0][0] = 72; pg.set_stages[0] = 1;
     for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
     pg.size_buf_index[0] = 24;
     uint32_t prog = gal_prog_register_builtin(&pg);
@@ -445,22 +447,45 @@ static int run_compute(void) {
     uint32_t tex = nxgal_tex_create(&ti); uint8_t pixel[4] = {3,0,0,255};
     nxgal_sampler_info si = {1,1,1,0,2,2,0,8,{0},0,1000,0,1};
     uint32_t smp = nxgal_sampler_create(&si);
-    if (!prog || !input || !output || !ubo || !tex || !smp) return 2;
-    nxgal_buf_set_data(input,0,src,sizeof src); nxgal_buf_set_data(ubo,0,&bias,sizeof bias);
+    nxgal_tex_info oi = {8,8,1,1,1,1,1,4,36,0,1,{2,3,4,5}};
+    uint32_t image = nxgal_tex_create(&oi);
+    uint32_t btbuf = nxgal_buf_create(N,0), bibuf = nxgal_buf_create(N,0), btex = 0, bimg = 0;
+    uint8_t btdata[N]; memset(btdata,7,sizeof btdata);
+    nxgal_tex_info bti = {N,1,1,1,1,1,1,1,2,0,9,{2,3,4,5}};
+    btex = nxgal_tex_create(&bti); bimg = nxgal_tex_create(&bti);
+    if (!prog || !input || !output || !ubo || !tex || !smp || !image || !btbuf || !bibuf || !btex || !bimg) return 2;
+    nxgal_buf_set_data(input,0,src,sizeof src); nxgal_buf_set_data(ubo,0,&bias,sizeof bias); nxgal_buf_set_data(btbuf,0,btdata,sizeof btdata);
     nxgal_tex_set_data(tex,0,0,NULL,pixel,sizeof pixel);
+    nxgal_buf_range btr = {btbuf,0,N,0}, bir = {bibuf,0,N,1};
+    nxgal_tex_set_storage(btex,&btr); nxgal_tex_set_storage(bimg,&bir);
+    CHECK(gal_tex_get(image)->tex && (gal_tex_get(image)->tex.usage & MTLTextureUsageShaderWrite), "存储图像没有 Metal 着色器写用途");
+    CHECK(gal_tex_get(btex)->storage.buf == btbuf && gal_tex_get(btex)->tex, "只读 R8Uint 纹理缓冲未成功创建");
+    CHECK(gal_tex_get(bimg)->storage.buf == bibuf && gal_tex_get(bimg)->tex && (gal_tex_get(bimg)->tex.usage & MTLTextureUsageShaderWrite), "可写 R8Uint 图像缓冲未成功创建");
     nxgal_buf_assign binds[] = {{7,{input,0,sizeof src,0}},{9,{output,0,sizeof got,1}}};
     nxgal_buf_assign ub = {4,{ubo,0,16,0}};
     nxgal_set_storage_buffers(binds,2); nxgal_set_uniform_buffers(&ub,1);
-    nxgal_set_texture_sampler(0,11,tex,smp);
+    nxgal_set_texture_sampler(0,11,tex,smp); nxgal_set_image(0,12,image);
+    nxgal_set_texture_sampler(0,13,btex,0); nxgal_set_image(0,14,bimg);
     nxgal_set_program(prog);
+    extern uint64_t g_disp_n[2];
+    uint64_t dispatchBefore = g_disp_n[0];
     nxgal_dispatch(1,1,1);
+    CHECK(g_disp_n[0] == dispatchBefore + 1, "Metal 3 计算参数预校验或绑定未进入实际派发（计数 %llu → %llu）", (unsigned long long)dispatchBefore, (unsigned long long)g_disp_n[0]);
     CHECK(nxgal_buf_get_data(output,0,sizeof got,got)==0,"Metal 3 计算输出读回失败");
-    for (uint32_t i=0;i<N;++i) CHECK(got[i]==src[i]+20,"计算元素 %u：期望 %u，实际 %u",i,src[i]+20,got[i]);
+    for (uint32_t i=0;i<N;++i) CHECK(got[i]==src[i]+27,"计算元素 %u：期望 %u，实际 %u",i,src[i]+27,got[i]);
+    uint8_t imagePixels[8][8][4]; CHECK(nxgal_tex_get_data(image,0,0,imagePixels,sizeof imagePixels)==sizeof imagePixels,"计算图像读回长度不符");
+    unsigned imageBad=0; for (int i=0;i<64;++i) { const uint8_t blue[] = {0,0,255,255}; imageBad += memcmp(imagePixels[i/8][i%8],blue,4)!=0; }
+    CHECK(!imageBad,"计算存储图像 64 个像素中 %u 个不符",imageBad);
+    uint8_t bufImagePixels[N]; CHECK(nxgal_buf_get_data(bibuf,0,N,bufImagePixels)==0,"计算图像缓冲读回失败");
+    unsigned bufImageBad=0; for (int i=0;i<N;++i) bufImageBad += bufImagePixels[i]!=90;
+    CHECK(!bufImageBad,"计算图像缓冲 64 个字节中 %u 个不符",bufImageBad);
     nxgal_buf_assign missing = {9,{0,0,0,1}}; nxgal_set_storage_buffers(&missing,1);
     nxgal_dispatch(1,1,1);
     uint32_t after[N]; CHECK(nxgal_buf_get_data(output,0,sizeof after,after)==0,"缺失输出后的保护读回失败");
     CHECK(!memcmp(after,got,sizeof got),"缺失可写 SSBO 时派发仍改动了输出");
-    nxgal_set_program(0); nxgal_sampler_release(smp); nxgal_tex_release(tex); nxgal_buf_delete(input); nxgal_buf_delete(output); nxgal_buf_delete(ubo);
+    nxgal_set_program(0); nxgal_set_texture_sampler(0,13,0,0); nxgal_set_image(0,12,0); nxgal_set_image(0,14,0);
+    nxgal_sampler_release(smp); nxgal_tex_release(tex); nxgal_tex_release(image); nxgal_tex_release(btex); nxgal_tex_release(bimg);
+    nxgal_buf_delete(input); nxgal_buf_delete(output); nxgal_buf_delete(ubo); nxgal_buf_delete(btbuf); nxgal_buf_delete(bibuf);
     return g_fail ? 1 : 0;
 }
 
