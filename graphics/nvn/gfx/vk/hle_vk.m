@@ -32,6 +32,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <dirent.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <TargetConditionals.h>
 #include <errno.h>
