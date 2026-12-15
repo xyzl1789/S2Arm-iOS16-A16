@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #pragma once
+#import "nvn_pfview.h"
 #import "../../../metal/legacy_resources.h"
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -49,6 +50,47 @@ static inline BOOL nv_legacy_idle(NvLegacyRegistry *reg, id object) {
     @synchronized (reg) { return ![reg->busy objectForKey:object]; }
 }
 
+// 一次锁内检查全部槽位、父纹理和堆，再声明和占用，防止出图或回收线程中途换掉登记。
+static inline BOOL nv_legacy_declare_resources(NvLegacyRegistry *reg, id<MTLCommandQueue> queue,
+                                               id<MTLCommandBuffer> cb, id encoder,
+                                               BOOL isRender, MTLRenderStages stages,
+                                               NSArray<id<MTLResource>> *reads,
+                                               NSArray<id<MTLResource>> *writes) {
+    if (!reg || !queue || !cb || cb.commandQueue != queue || cb.status != MTLCommandBufferStatusNotEnqueued ||
+        !encoder || (isRender && !stages) || (!reads.count && !writes.count)) return NO;
+    NSHashTable *objects = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    @synchronized (reg) {
+        for (NSArray *list in @[reads ?: @[], writes ?: @[]]) for (id<MTLResource> resource in list) {
+            if (resource.device != queue.device || resource.isAliasable ||
+                resource.storageMode == MTLStorageModeMemoryless || resource.hazardTrackingMode == MTLHazardTrackingModeUntracked) return NO;
+            [objects addObject:resource];
+            id<MTLResource> root = resource;
+            if ([resource conformsToProtocol:@protocol(MTLTexture)]) {
+                id<MTLTexture> texture = (id<MTLTexture>)resource;
+                while (texture.parentTexture) { texture = texture.parentTexture; [objects addObject:texture]; }
+                root = texture;
+                if (texture.buffer) { root = texture.buffer; [objects addObject:root]; }
+            }
+            if (![reg->live containsObject:resource] && ![reg->live containsObject:root]) return NO;
+            if (root.heap) [objects addObject:root.heap];
+        }
+        for (id object in objects) {
+            id owner = [reg->busy objectForKey:object];
+            if (owner && owner != cb && [owner commandQueue] != queue) return NO;
+        }
+        if (!s2a_m3_declare(cb, isRender ? nil : (id<MTLComputeCommandEncoder>)encoder,
+                            isRender ? (id<MTLRenderCommandEncoder>)encoder : nil, stages, reads ?: @[], writes ?: @[])) return NO;
+        for (id object in objects) [reg->busy setObject:cb forKey:object];
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        (void)objects.count;
+        @synchronized (reg) {
+            for (id object in objects) if ([reg->busy objectForKey:object] == finished) [reg->busy removeObjectForKey:object];
+        }
+    }];
+    return YES;
+}
+
 // 出图线程独占等待值。编码失败或没提交时保留它，下一张命令缓冲仍需等待。
 static inline BOOL nv_legacy_present_wait(id<MTLCommandBuffer> cb, id<MTLSharedEvent> event, uint64_t value) {
     if (!cb || cb.status != MTLCommandBufferStatusNotEnqueued) return NO;
@@ -62,7 +104,7 @@ static inline void nv_legacy_present_submitted(id<MTLCommandBuffer> cb, uint64_t
     if (cb && cb.status >= MTLCommandBufferStatusCommitted) *pending = 0;
 }
 
-// 普通二维彩色纹理，按实际拷贝区域校验最后一行。局部更新的源偏移可能已包含行列偏移。
+// 未压缩二维、数组及三维彩色纹理，按实际拷贝区域校验最后一行。局部更新的源偏移可能已包含行列偏移。
 static inline BOOL nv_legacy_upload(NvLegacyRegistry *reg, id<MTLCommandQueue> queue, id<MTLCommandBuffer> cb,
                                     id<MTLBlitCommandEncoder> blit, id<MTLBuffer> src, NSUInteger off,
                                     NSUInteger row, NSUInteger image, MTLSize size, id<MTLTexture> dst,
@@ -72,26 +114,29 @@ static inline BOOL nv_legacy_upload(NvLegacyRegistry *reg, id<MTLCommandQueue> q
         src.device != queue.device || dst.device != queue.device || src.heap || dst.heap || src.isAliasable ||
         dst.isAliasable || dst.parentTexture || dst.buffer || dst.iosurface || dst.isSparse || dst.framebufferOnly ||
         src.hazardTrackingMode == MTLHazardTrackingModeUntracked || dst.hazardTrackingMode == MTLHazardTrackingModeUntracked ||
-        dst.storageMode == MTLStorageModeMemoryless || dst.textureType != MTLTextureType2D || slice ||
-        level >= dst.mipmapLevelCount || level >= sizeof(NSUInteger)*8 || origin.z || size.depth != 1 ||
-        !size.width || !size.height || !row || !image) return NO;
-    NSUInteger unit;
-    switch (dst.pixelFormat) {
-        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
-        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: unit = 4; break;
-        case MTLPixelFormatRG8Unorm: unit = 2; break;
-        case MTLPixelFormatR8Unorm: unit = 1; break;
-        default: return NO;
-    }
+        dst.storageMode == MTLStorageModeMemoryless || level >= dst.mipmapLevelCount || !size.width || !size.height ||
+        !size.depth || !row || !image) return NO;
+    NSUInteger unit = mtl_pf_bytes(dst.pixelFormat);
+    if (!unit) return NO;
     NSUInteger width = MAX(dst.width >> level, 1u), height = MAX(dst.height >> level, 1u);
+    BOOL is3d = dst.textureType == MTLTextureType3D;
+    NSUInteger depth = is3d ? MAX(dst.depth >> level, 1u) : 1;
     if (origin.x >= width || origin.y >= height || size.width > width-origin.x || size.height > height-origin.y ||
-        off % unit || row % unit || image % unit || size.width > row/unit || size.height > image/row ||
-        row > 32767 * unit || off > src.length || size.width * unit > src.length-off ||
-        size.height-1 > (src.length-off-size.width*unit)/row) return NO;
+        size.width > NSUIntegerMax / unit || off % unit || row % unit || image % unit ||
+        size.width * unit > row || size.height > image / row || row > 32767 * unit ||
+        (is3d ? (slice || origin.z >= depth || size.depth > depth-origin.z) :
+                (origin.z || size.depth != 1 ||
+                 (dst.textureType == MTLTextureType2D ? slice != 0 :
+                  dst.textureType == MTLTextureType2DArray ? slice >= dst.arrayLength : YES)))) return NO;
+    NSUInteger tail = size.width * unit;
+    if (off > src.length || tail > src.length - off || size.depth - 1 > (src.length - off - tail) / image) return NO;
+    NSUInteger image_off = (size.depth - 1) * image;
+    if (size.height - 1 > (src.length - off - image_off - tail) / row) return NO;
     @synchronized (reg) {
         if (![reg->live containsObject:src] || ![reg->live containsObject:dst]) return NO;
         id reader = [reg->busy objectForKey:src], writer = [reg->busy objectForKey:dst];
-        if ((reader && reader != cb) || (writer && writer != cb)) return NO;
+        if ((reader && reader != cb && [reader commandQueue] != queue) ||
+            (writer && writer != cb && [writer commandQueue] != queue)) return NO;
         [reg->busy setObject:cb forKey:src];
         [reg->busy setObject:cb forKey:dst];
     }
@@ -150,7 +195,7 @@ static inline id<MTLRenderCommandEncoder> nv_legacy_textures_begin(
         for (id root in roots) if (![reg->live containsObject:root]) return nil;
         for (id key in keys) {
             id owner = [reg->busy objectForKey:key];
-            if (owner && owner != cb) return nil;
+            if (owner && owner != cb && [owner commandQueue] != queue) return nil;
         }
         encoder = [cb renderCommandEncoderWithDescriptor:pass];
         if (!encoder) return nil;
@@ -227,5 +272,88 @@ static inline BOOL nv_legacy_use(NvLegacyRegistry *reg, id<MTLCommandQueue> queu
             }
         }
     }];
+    return YES;
+}
+
+// 旧系统纹理读回。同步和异步取图共用，源视图链和目标缓冲均保留至完成。
+static inline BOOL nv_legacy_readback(NvLegacyRegistry *reg, id<MTLCommandQueue> queue,
+                                      id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> blit,
+                                      id<MTLTexture> source, id<MTLBuffer> destination) {
+    if (!reg || !queue || !cb || cb.commandQueue != queue || cb.status != MTLCommandBufferStatusNotEnqueued ||
+        ![blit conformsToProtocol:@protocol(MTLBlitCommandEncoder)] || blit.device != queue.device ||
+        source.device != queue.device || destination.device != queue.device || destination.isAliasable ||
+        destination.storageMode == MTLStorageModeMemoryless || destination.hazardTrackingMode == MTLHazardTrackingModeUntracked) return NO;
+
+    NSMutableArray *objects = [NSMutableArray array];
+    id<MTLTexture> root = source;
+    for (id<MTLTexture> texture = source; texture; texture = texture.parentTexture) {
+        if (texture.device != queue.device || texture.isAliasable || texture.isSparse ||
+            texture.storageMode == MTLStorageModeMemoryless || texture.hazardTrackingMode == MTLHazardTrackingModeUntracked) return NO;
+        [objects addObject:texture];
+        if (texture.heap) [objects addObject:texture.heap];
+        if (texture.buffer) [objects addObject:texture.buffer];
+        root = texture;
+    }
+    [objects addObject:destination];
+
+    @synchronized (reg) {
+        if (![reg->live containsObject:root] && !(root.buffer && [reg->live containsObject:root.buffer])) return NO;
+        for (id object in objects) {
+            id owner = [reg->busy objectForKey:object];
+            if (owner && owner != cb && [owner commandQueue] != queue) return NO;
+        }
+        for (id object in objects) [reg->busy setObject:cb forKey:object];
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        (void)objects.count;
+        @synchronized (reg) {
+            for (id object in objects) if ([reg->busy objectForKey:object] == finished) [reg->busy removeObjectForKey:object];
+        }
+    }];
+    return YES;
+}
+
+static inline BOOL nv_legacy_texture_copy(NvLegacyRegistry *reg, id<MTLCommandQueue> queue,
+                                          id<MTLCommandBuffer> cb, id<MTLBlitCommandEncoder> blit,
+                                          id<MTLTexture> source, NSUInteger sourceSlice, NSUInteger sourceLevel,
+                                          MTLOrigin sourceOrigin, MTLSize size, id<MTLTexture> destination,
+                                          NSUInteger destinationSlice, NSUInteger destinationLevel, MTLOrigin destinationOrigin) {
+    if (!reg || !queue || !cb || cb.commandQueue != queue || cb.status != MTLCommandBufferStatusNotEnqueued ||
+        ![blit conformsToProtocol:@protocol(MTLBlitCommandEncoder)] || blit.device != queue.device ||
+        !source || !destination || source.device != queue.device || destination.device != queue.device ||
+        source.pixelFormat != destination.pixelFormat || source.isAliasable || destination.isAliasable ||
+        source.isSparse || destination.isSparse || source.hazardTrackingMode == MTLHazardTrackingModeUntracked ||
+        destination.hazardTrackingMode == MTLHazardTrackingModeUntracked || source.storageMode == MTLStorageModeMemoryless ||
+        destination.storageMode == MTLStorageModeMemoryless || sourceLevel >= source.mipmapLevelCount ||
+        destinationLevel >= destination.mipmapLevelCount || !size.width || !size.height || !size.depth) return NO;
+    BOOL source3d = source.textureType == MTLTextureType3D, destination3d = destination.textureType == MTLTextureType3D;
+    NSUInteger sw = MAX(source.width >> sourceLevel, 1u), sh = MAX(source.height >> sourceLevel, 1u);
+    NSUInteger dw = MAX(destination.width >> destinationLevel, 1u), dh = MAX(destination.height >> destinationLevel, 1u);
+    NSUInteger sd = source3d ? MAX(source.depth >> sourceLevel, 1u) : 1;
+    NSUInteger dd = destination3d ? MAX(destination.depth >> destinationLevel, 1u) : 1;
+    BOOL sourceSliceOK = source3d ? (sourceSlice == 0 && sourceOrigin.z < sd && size.depth <= sd-sourceOrigin.z) :
+                         (sourceOrigin.z == 0 && size.depth == 1 && (source.textureType == MTLTextureType2D ? sourceSlice == 0 : source.textureType == MTLTextureType2DArray ? sourceSlice < source.arrayLength : NO));
+    BOOL destinationSliceOK = destination3d ? (destinationSlice == 0 && destinationOrigin.z < dd && size.depth <= dd-destinationOrigin.z) :
+                              (destinationOrigin.z == 0 && size.depth == 1 && (destination.textureType == MTLTextureType2D ? destinationSlice == 0 : destination.textureType == MTLTextureType2DArray ? destinationSlice < destination.arrayLength : NO));
+    if (!sourceSliceOK || !destinationSliceOK || sourceOrigin.x >= sw || sourceOrigin.y >= sh ||
+        destinationOrigin.x >= dw || destinationOrigin.y >= dh || size.width > sw-sourceOrigin.x ||
+        size.height > sh-sourceOrigin.y || size.width > dw-destinationOrigin.x || size.height > dh-destinationOrigin.y) return NO;
+    id<MTLTexture> sourceRoot = source, destinationRoot = destination;
+    while (sourceRoot.parentTexture) sourceRoot = sourceRoot.parentTexture;
+    while (destinationRoot.parentTexture) destinationRoot = destinationRoot.parentTexture;
+    NSMutableArray *objects = [NSMutableArray arrayWithObjects:source, sourceRoot, destination, destinationRoot, nil];
+    if (source.heap) [objects addObject:source.heap]; if (destination.heap) [objects addObject:destination.heap];
+    @synchronized (reg) {
+        if ((![reg->live containsObject:source] && ![reg->live containsObject:sourceRoot]) ||
+            (![reg->live containsObject:destination] && ![reg->live containsObject:destinationRoot])) return NO;
+        for (id object in objects) { id owner = [reg->busy objectForKey:object]; if (owner && owner != cb && [owner commandQueue] != queue) return NO; }
+        for (id object in objects) [reg->busy setObject:cb forKey:object];
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        (void)objects.count;
+        @synchronized (reg) { for (id object in objects) if ([reg->busy objectForKey:object] == finished) [reg->busy removeObjectForKey:object]; }
+    }];
+    [blit copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:size
+                 toTexture:destination destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
     return YES;
 }

@@ -44,6 +44,7 @@
 #include "tensor_rules.h"   // Switch 2 tensor-core upscaling networks: recognition and stand-in rules shared with the Android replay layer (nvn_tensor.inc)
 #include "nvn2_cmd.h"   // Switch 2: NVN2 push constants / DLSS records (OP_PUSH_CONST / OP_DLSS)
 #include "../tex/nvn_fmt_mtl.h"
+#include "../../../metal/gal_backend_select.h"
 #include "../tex/nvn_bcdec.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
@@ -180,6 +181,7 @@ static id<MTL4CommandAllocator> g_up_alloc4[3];
 static id<MTL4CommandAllocator> g_present_alloc4[3];
 static id<MTL4CommandBuffer> g_present_cb[3];
 static id g_vt, g_ft, g_ct, g_up_ct, g_ot;   // a Metal 4 argument table on Metal 4, DmTable3 on Metal 3 (tab_new); g_ot: a task shader's (object stage, nvn_geometry.inc mtk_encode; the mesh stage shares g_vt)
+static id g_cb;
 static int g_mesh_ok;   // the device runs object / mesh pipelines (MTLGPUFamilyMetal3: Apple7+ / Mac2); a task / mesh draw without it is reported red and skipped
 static int g_vbuf_cache = 1;   // DM_NVN_VBUF_CACHE=0 restores the uncached path for A/B measurements
 static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
@@ -639,6 +641,22 @@ enum { M3T_BUF = 31, M3T_TEX = 4, M3T_SMP = 4 };
 // then looked like the same encoder and got only the changed slots (Diablo II, forced Metal 3: the widen push at slot 13, set once and skipped by the vbuf cache, was never bound on the
 // new encoder; the scene draws read nothing and the frame stayed black)
 static __strong id g_m3_sent_enc[5], g_m3_sent_tab[5];
+static BOOL m3_legacy_declare_table(id encoder, int stage, DmTable3 *table) {
+    if (!g_legacy_res || !table) return YES;
+    NSMutableArray<id<MTLResource>> *reads = [NSMutableArray array], *writes = [NSMutableArray array];
+    for (NSUInteger i = 0; i < M3T_BUF; i++) if (table->buf[i]) { [reads addObject:table->buf[i]]; [writes addObject:table->buf[i]]; }
+    for (NSUInteger i = 0; i < M3T_TEX; i++) if (table->tex[i]) {
+        [reads addObject:table->tex[i]];
+        if (stage == 2) [writes addObject:table->tex[i]];
+    }
+    if (!reads.count && !writes.count) return YES;
+    BOOL render = stage != 2;
+    MTLRenderStages stages = stage == 0 ? MTLRenderStageVertex :
+                             stage == 1 ? MTLRenderStageFragment :
+                             stage == 3 ? MTLRenderStageObject : MTLRenderStageMesh;
+    res_commit();
+    return nv_legacy_declare_resources(g_legacy_res, g_q3, g_cb, encoder, render, stages, reads, writes);
+}
 // A table on either path: Metal 4 makes the MTL4ArgumentTable, Metal 3 a DmTable3. nb / nt / ns: buffer / texture / sampler slots
 static id tab_new(NSUInteger nb, NSUInteger nt, NSUInteger ns, NSError **e) {
     if (g_m3) { if (nb > M3T_BUF || nt > M3T_TEX || ns > M3T_SMP) { if (e) *e = [NSError errorWithDomain:@"DmTable3" code:1 userInfo:@{NSLocalizedDescriptionKey: @"too many slots"}]; return nil; } return [DmTable3 new]; }
@@ -670,6 +688,7 @@ static void m3_table_apply(id enc, int stage, id tab) {
     DmTable3 *t = tab; if (!t) return;
     int all = g_m3_sent_enc[stage] != enc || g_m3_sent_tab[stage] != t; g_m3_sent_enc[stage] = enc; g_m3_sent_tab[stage] = t;
     uint32_t mb = all ? ~0u : t->dbuf[stage], mt = all ? ~0u : t->dtex[stage], ms = all ? ~0u : t->dsmp[stage];
+    if (g_legacy_res && (all || mb || mt) && !m3_legacy_declare_table(enc, stage, t)) MDIE("旧系统参数表含未登记或跨队列在途资源");
     for (NSUInteger i = 0; i < M3T_BUF; i++) if ((mb >> i & 1) && t->buf[i]) {
         if (stage == 0) [(id<MTLRenderCommandEncoder>)enc setVertexBuffer:t->buf[i] offset:t->off[i] atIndex:i];
         else if (stage == 1) [(id<MTLRenderCommandEncoder>)enc setFragmentBuffer:t->buf[i] offset:t->off[i] atIndex:i];
@@ -1046,10 +1065,20 @@ static int present_link_from_env(void) {
 static void present_fsr_env_check(void);   // nvn_present_fsr.inc
 void mtl_init(void) {
     if (g_dev) return;
-    // 正常宿主在 main 拦截。独立调用也不能让无驻留集的命令进入队列。
-    if (@available(macOS 15.0, iOS 18.0, *)) {} else {
-        MDIE("当前渲染器依赖 Metal 驻留集，需要 iOS 18 或 macOS 15");
+    // iOS 16 起强制选择 Metal 3，后面的旧系统分支用 NvLegacyRegistry；不能在到达后端选择前用 Metal 4 驻留集门槛拒绝。
+#if TARGET_OS_IPHONE && !TARGET_OS_TV
+    if (@available(iOS 16.3, *)) {} else {
+        MDIE("NVN Metal 3 后端需要 iOS 16.3");
     }
+#elif TARGET_OS_TV
+    if (@available(tvOS 18.0, *)) {} else {
+        MDIE("Metal 驻留集需要 tvOS 18");
+    }
+#else
+    if (@available(macOS 15.0, *)) {} else {
+        MDIE("Metal 驻留集需要 macOS 15");
+    }
+#endif
     present_fsr_env_check();   // 选了 Fsr 且 S2A_SCALING_FILTER_LEVEL 非法：起局就报红退出，不等第一次上屏（present_options 是首次上屏编码时才读的）
     const char *vbc = getenv("DM_NVN_VBUF_CACHE"); g_vbuf_cache = !(vbc && !strcmp(vbc, "0"));
     const char *latency = getenv("DM_PRESENT_LATENCY");
@@ -1073,7 +1102,7 @@ void mtl_init(void) {
     MLOG("sampler reduction: %s; sampler LOD bias: %s (%s)", g_red_emu ? "in the shader" : "native", g_lb_emu ? "in the shader" : "native", g_dev.name.UTF8String);
     g_q = [g_dev newCommandQueue];
     NSError *re = nil;
-    // 保留 mtl_init 开头的全局拦截。这里只分离资源后端，不放行未登记的绘制、上传或出图。
+    // iOS 16–17 没有驻留集。按每次实际编码登记资源并延长其生命周期。
     if (@available(macOS 15.0, iOS 18.0, *)) {
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
         rd.initialCapacity = 4096;
@@ -1081,7 +1110,12 @@ void mtl_init(void) {
         if (!g_res) MDIE("failed to create the MTLResidencySet");
         [g_q addResidencySet:g_res];
     } else {
-        if (!g_m3 || rec_on()) MDIE("旧系统资源登记只支持直接编码的 Metal 3 命令");
+        if (!g_m3) MDIE("旧系统资源登记只支持 Metal 3 命令");
+        // 录制代理不是实际 MTLCommandBuffer，不能登记或查询 commandQueue。
+        // 在第一次 rec_on 前固定为直接编码，防止沿用其他设备的线程设置导致启动中止。
+        if (getenv("DM_NVN_ENC_THREAD") && atoi(getenv("DM_NVN_ENC_THREAD")) > 0)
+            MLOG("旧系统资源登记使用 Metal 3 直接编码，忽略独立编码线程选项");
+        g_rec = 0;
         g_legacy_res = [NvLegacyRegistry new];
         if (!g_legacy_res) MDIE("无法建立旧系统资源登记表");
     }
@@ -2091,7 +2125,6 @@ static zskip_zero g_zskip_zero[4096]; static int g_zskip_n, g_zskip_count;
 static zskip_zero g_zskip_cand[8]; static uint8_t g_zskip_cand_ok[8];
 static void zskip_clear(void);
 static int tbdr_on(void);
-static id g_cb;
 static void main_barrier_reset(void);
 static id<MTL4ComputeCommandEncoder> g_blit;
 static NSMutableArray<dispatch_block_t> *g_commit_blocks;
@@ -2128,8 +2161,12 @@ static void up_owner_check(const char *where) {
 // wait for the upload to complete after flushing it, and only then can the old queue read the upload result (nvn_be_read_texels waited first and flushed afterwards, the readback beat the upload, 4 failures on t_nvn upload content)
 static void up_wait_zero(_Atomic int *v);
 static id<MTLCommandBuffer> q_cb(void) {
-    if (g_legacy_res) MDIE("旧系统尚未覆盖读回队列和主队列的资源交接");
-    if (on_sub_thread()) { up_flush(); rec_drain(); up_wait_zero(&g_up_pending); } return [g_q commandBuffer]; }
+    if (on_sub_thread()) { up_flush(); rec_drain(); up_wait_zero(&g_up_pending); }
+    // Legacy Metal 3 has no residency set. Keep diagnostic/readback blits on
+    // the same queue as replay so ordinary queue ordering replaces the missing
+    // cross-queue resource handoff.
+    return [(g_legacy_res ? g_q3 : g_q) commandBuffer];
+}
 static post_op *g_post; static int g_npost, g_postcap;
 // One autorelease pool per submission: submissions run on a guest thread (long-lived, no run loop, never drains the implicit pool), so objects autoreleased in the Metal replay
 // (command buffers, encoders, pass descriptors, etc.) are never released unless put in a pool. Measured on the character select screen of a real iOS device: the host heap grows by about 47 objects per frame, 0.22 MiB/s.
@@ -2241,9 +2278,9 @@ static void m3_use_sparse_heaps(id e, int render) {
     if (render) [(id<MTLRenderCommandEncoder>)e useHeaps:arr count:n stages:MTLRenderStageVertex | MTLRenderStageFragment];
     else if ([e respondsToSelector:@selector(useHeaps:count:)]) [(id<MTLComputeCommandEncoder>)e useHeaps:arr count:n];
 }
-// 旧系统只准显式列齐资源的专用计算和缓冲拷贝入口，不能把全局堆列表当作间接资源清单。
+// Metal 3 参数表按当前槽位在 m3_table_apply 中声明，早于绘制和派发。
 static inline void m3_wait_known(id e, int render, int relaxed, int known) {
-    if (g_legacy_res && (!known || render || rec_on() || !g_fence3 || atomic_load(&g_sp_live_any)))
+    if (g_legacy_res && (rec_on() || !g_fence3 || atomic_load(&g_sp_live_any) || (!render && !known && !g_ct)))
         MDIE("旧系统尚未覆盖此编码器的间接资源或稀疏堆");
     if (render) [(id<MTLRenderCommandEncoder>)e waitForFence:g_fence3 beforeStages:relaxed ? (MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment) : (MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageVertex)];
     else [(id<MTLBlitCommandEncoder>)e waitForFence:g_fence3];   // the compute encoder's selector is the same
@@ -2592,9 +2629,18 @@ static inline void enc_b_copy_buffer(id e, id<MTLBuffer> s, NSUInteger so, id<MT
     }
     [e copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:doff size:n];
 }
-static inline void enc_b_copy_buffer_texture(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o) { [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o]; }
-static inline void enc_b_copy_texture_buffer(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLSize z, id<MTLBuffer> d, NSUInteger doff, NSUInteger row, NSUInteger img) { [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:z toBuffer:d destinationOffset:doff destinationBytesPerRow:row destinationBytesPerImage:img]; }
-static inline void enc_b_copy_texture(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin so, MTLSize z, id<MTLTexture> d, NSUInteger dl, NSUInteger dv, MTLOrigin doo) { [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:so sourceSize:z toTexture:d destinationSlice:dl destinationLevel:dv destinationOrigin:doo]; }
+static inline void enc_b_copy_buffer_texture(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o) {
+    if (g_legacy_res) { res_commit(); if (!nv_legacy_upload(g_legacy_res, g_q3, g_cb, e, s, so, row, img, z, d, sl, lv, o)) MDIE("旧系统 buffer→texture 拷贝资源未登记或仍在使用"); return; }
+    [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o];
+}
+static inline void enc_b_copy_texture_buffer(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLSize z, id<MTLBuffer> d, NSUInteger doff, NSUInteger row, NSUInteger img) {
+    if (g_legacy_res) { res_commit(); if (!nv_legacy_readback(g_legacy_res, g_q3, g_cb, e, s, d)) MDIE("旧系统纹理读回资源未登记或仍在使用"); }
+    [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:z toBuffer:d destinationOffset:doff destinationBytesPerRow:row destinationBytesPerImage:img];
+}
+static inline void enc_b_copy_texture(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin so, MTLSize z, id<MTLTexture> d, NSUInteger dl, NSUInteger dv, MTLOrigin doo) {
+    if (g_legacy_res) { res_commit(); if (!nv_legacy_texture_copy(g_legacy_res, g_q3, g_cb, e, s, sl, lv, so, z, d, dl, dv, doo)) MDIE("旧系统纹理拷贝资源未登记或仍在使用"); }
+    [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:so sourceSize:z toTexture:d destinationSlice:dl destinationLevel:dv destinationOrigin:doo];
+}
 static void blit_note(void);   // Per-pass dump: a copy / buffer update ended the render pass (defined after PD)
 // Ordering inside the copy encoder: Metal 4 does not order copies / fills within one encoder (no automatic hazard tracking); an operation reading or writing a range an earlier one wrote needs an intra-encoder barrier.
 // Without it, SMBW's two updates per frame to the same uniform slot ("write 4 bytes −1, then 16 bytes of coefficients") occasionally landed in reverse order; the fountain water wave simulation took −1 as its self coefficient, diverged, and the water vertices were pushed to the top of the screen.
@@ -2684,7 +2730,6 @@ static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64
 }
 // texture copies / readbacks: barrier if anything came before, and later operations must wait for it too
 static id<MTL4ComputeCommandEncoder> blit(void) {
-    if (g_legacy_res) MDIE("旧系统尚未覆盖纹理拷贝和读回");
     id<MTL4ComputeCommandEncoder> e = blit_raw();
     if (g_blit_ops) blit_barrier();
     g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // record as "everything written": the next operation always gets a barrier
@@ -4790,7 +4835,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 // Without it a BC game draws nothing on those phones, and the iOS 18 floor for direct mode means little. DM_TEST_NO_BC=1 forces the path on any machine (Mac checks)
 static int no_bc(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("DM_TEST_NO_BC"); v = (e && *e && strcmp(e, "0")) || ![g_dev supportsBCTextureCompression];
+    if (v < 0) { const char *e = getenv("DM_TEST_NO_BC"); v = (e && *e && strcmp(e, "0")) || !gal_device_supports_bc(g_dev);
         if (v) MLOG("GPU without BC compressed formats%s: BC textures are created decompressed and decoded at upload", e && *e && strcmp(e, "0") ? " (test switch DM_TEST_NO_BC)" : ""); }
     return v;
 }
@@ -5220,8 +5265,9 @@ static void up_flush(void) {
         up_blit *x = &g_up_blits[i];
         if (g_legacy_res) {
             if (!nv_legacy_upload(g_legacy_res, g_q3, g_up_cb, b, x->src, x->off, x->row, x->image,
-                                  x->size, x->dst, x->slice, x->level, MTLOriginMake(x->x0, x->y0, 0)))
+                                  x->size, x->dst, x->slice, x->level, MTLOriginMake(x->x0, x->y0, 0))) {
                 MDIE("旧系统纹理上传失败，检查格式、边界、登记和在途占用");
+            }
         } else enc_b_copy_buffer_texture(b, x->src, x->off, x->row, x->image, x->size, x->dst, x->slice, x->level, MTLOriginMake(x->x0, x->y0, 0));
     }
     if (b) { m4_end(b); g_up_ce = nil; }   // Metal 3: m4_end updates the fence
@@ -22560,6 +22606,7 @@ void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const N
         size_t swb = (size_t)sw * bpb;
         id<MTLBuffer> sb = [g_dev newBufferWithLength:swb * (size_t)sh * nz options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+        if (g_legacy_res) { res_commit(); if (!nv_legacy_readback(g_legacy_res, g_q3, cb, b, mt, sb)) MDIE("旧系统纹理读回资源未登记或仍在使用"); }
         for (int z = 0; z < nz; z++)
             [b copyFromTexture:mt sourceSlice:layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(sw, sh, 1)
                       toBuffer:sb destinationOffset:z * swb * sh destinationBytesPerRow:swb destinationBytesPerImage:swb * sh];
@@ -22573,6 +22620,7 @@ void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const N
     }
     id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+    if (g_legacy_res) { res_commit(); if (!nv_legacy_readback(g_legacy_res, g_q3, cb, b, mt, buf)) MDIE("旧系统纹理读回资源未登记或仍在使用"); }
     for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
                 sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * wb * hb destinationBytesPerRow:wb destinationBytesPerImage:wb * hb];
@@ -22594,6 +22642,7 @@ int nvn_be_tex_storage_read(const void *nvntex, uint8_t *dst, size_t row) {
     mtl_finish_gpu();
     size_t wb = mt.width * bpp; id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * mt.height options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+    if (g_legacy_res) { res_commit(); if (!nv_legacy_readback(g_legacy_res, g_q3, cb, b, mt, buf)) return -1; }
     [b copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(mt.width, mt.height, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:wb destinationBytesPerImage:wb * mt.height];
     [b endEncoding]; if (!cb_run(cb)) return -1;
     for (NSUInteger y = 0; y < mt.height; y++) memcpy(dst + y * row, (uint8_t *)buf.contents + y * wb, wb);
@@ -24142,13 +24191,20 @@ static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz, uint6
     if (!out || !buf || out.width != w || out.height != h) {   // !buf：显存不足放掉后，上次只建成离屏图时也要重建
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;
-        out = w && h ? [g_dev newTextureWithDescriptor:d] : nil; buf = out ? [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared] : nil; }
+        // 旧系统离屏目标没有 drawable，按纹理登记。取图回调完成后才会换尺寸。
+        if (g_legacy_res && out) res_remove(out);
+        out = w && h ? [g_dev newTextureWithDescriptor:d] : nil; buf = out ? [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared] : nil;
+        if (g_legacy_res && out) res_add(out);
+    }
     id<MTLCommandBuffer> cb2 = !buf ? nil : g_m3 ? [g_q3 commandBuffer] : [g_q commandBuffer];   // retained references: out / buf / src live until it is done
     if (!cb2) { MLOG("【红】 full-window screenshot: no command buffer (%zux%zu)", w, h); cb(NULL, 0, 0, 0); return; }
     if (!g_m3 && g_ev && g_fence) [cb2 encodeWaitForEvent:g_ev value:g_fence];   // the frame that drew src (and anything committed before it); the old queue is not ordered with g_q4
     if (g_ext_cur && g_ext_ev) [cb2 encodeWaitForEvent:g_ext_ev value:g_ext_cur];   // an external producer's frame (the Vulkan layer)
     if (!present_encode(cb2, src, out, crop)) { MLOG("【红】 full-window screenshot: offscreen encoding of the game image failed (%zux%zu)", w, h); cb_put(cb2); cb(NULL, 0, 0, 0); return; }
     id<MTLBlitCommandEncoder> b = [cb2 blitCommandEncoder];
+    if (g_legacy_res && !nv_legacy_readback(g_legacy_res, g_q3, cb2, b, out, buf)) {
+        [b endEncoding]; cb_put(cb2); MLOG("【红】 离屏取图读回资源未登记或跨队列占用"); cb(NULL, 0, 0, 0); return;
+    }
     [b copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
     [b endEncoding];
     uint64_t tok = fit_pick();   // the content check itself runs on the consumer's thread (mtl_fit_judge_shot)
@@ -25152,8 +25208,8 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     id<MTL4CommandBuffer> cb = nil; id<MTLCommandBuffer> cb3 = nil;
     if (g_m3) {
         // 这里只验证单源直通。拒绝时不让 ext_wait3 消耗尚未提交的外部等待值。
-        if (g_legacy_res && (g_present_aa || g_present_fx || g_present_fsr || g_ext_cur)) {
-            MLOG("【红】 旧系统直通绘制尚不支持多遍特效或外部生产者");
+        if (g_legacy_res && (g_present_aa || g_present_fx || g_present_fsr)) {
+            MLOG("【红】 旧系统直通绘制尚不支持多遍特效");
             present_dropped(ticket, "Metal 3"); return 0;
         }
         cb3 = [g_q3 commandBuffer];   // retained references: keeps the drawable and the source until it is done
@@ -25802,7 +25858,7 @@ int mtl_tab_selftest(char *why, size_t n) {
     tab_addr(t, buf.gpuAddress + 16, 0); tab_addr(t, buf.gpuAddress + 1024, 3);   // destination: 1024 bytes in
     tab_addr(t, 0x10, 5);   // in no resident buffer: not bound, counted
     id<MTLCommandBuffer> cb = [g_q3 commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:ps]; enc_c_table(ce, t); m3_bind_dispatch(ce);
+    [ce setComputePipelineState:ps]; enc_c_table(ce, t); g_cb = cb; m3_bind_dispatch(ce);
     [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
     DmTable3 *x = t; int bad = 0;
     for (int i = 0; i < 4; i++) bad |= p[256 + i] != 0xa5a50000u + (uint32_t)i;
@@ -25813,9 +25869,9 @@ int mtl_tab_selftest(char *why, size_t n) {
     for (int i = 0; i < 4; i++) { p[512 + i] = 0x5a5a0000u + (uint32_t)i; p[384 + i] = 0; }
     id t2 = tab_new(31, 0, 0, &e); tab_addr(t2, buf.gpuAddress + 2048, 0); tab_addr(t2, buf.gpuAddress + 3072, 3);
     cb = [g_q3 commandBuffer]; ce = [cb computeCommandEncoder]; [ce setComputePipelineState:ps];
-    enc_c_table(ce, t); m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
-    enc_c_table(ce, t2); m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
-    tab_addr(t, buf.gpuAddress + 1536, 3); enc_c_table(ce, t); m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    enc_c_table(ce, t); g_cb = cb; m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    enc_c_table(ce, t2); g_cb = cb; m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    tab_addr(t, buf.gpuAddress + 1536, 3); enc_c_table(ce, t); g_cb = cb; m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
     [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (int i = 0; i < 4; i++) bad |= p[384 + i] != 0xa5a50000u + (uint32_t)i;
     if (bad) { snprintf(why, n, "back on this table after a helper's: slot 0 read %#x (want a5a50000, 5a5a0000 = the helper's slot left bound)", p[384]); return 1; }
@@ -25823,11 +25879,12 @@ int mtl_tab_selftest(char *why, size_t n) {
     for (int k = 0; k < 64 && !bad; k++) @autoreleasepool {
         for (int i = 0; i < 4; i++) p[384 + i] = 0;
         cb = [g_q3 commandBuffer]; ce = [cb computeCommandEncoder]; [ce setComputePipelineState:ps];
-        enc_c_table(ce, t); m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+        enc_c_table(ce, t); g_cb = cb; m3_bind_dispatch(ce); [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
         [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
         for (int i = 0; i < 4; i++) bad |= p[384 + i] != 0xa5a50000u + (uint32_t)i;
         if (bad) { snprintf(why, n, "fresh encoder %d with the table unchanged: read %#x (want a5a50000)", k, p[384]); return 1; }
     }
+    g_cb = nil;
     res_remove(buf); id<MTLBuffer> b2; NSUInteger o2 = 0;
     if (m3_buf_at(buf.gpuAddress + 16, &b2, &o2)) { snprintf(why, n, "the address still resolves after res_remove"); return 1; }
     snprintf(why, n, "slot 0 at +16 and slot 3 at +1024 read back, an address in no resident buffer left unbound, only the compute stage marked sent, slot 0 back from this table after a helper table on the same encoder, 64 fresh encoders each bound in full, removed buffer no longer resolves");

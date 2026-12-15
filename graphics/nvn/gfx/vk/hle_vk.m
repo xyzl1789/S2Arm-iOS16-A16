@@ -20,6 +20,7 @@
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_fps.h"
 #include "vk_lib.h"
+#include "../../../metal/gal_backend_select.h"
 #include "../tex/nvn_bcdec.h"   // 显卡不认 BC 时在 CPU 上解（vk_no_bc）
 #include "../../../metal/gal_samp_caps.h"   // 采样器 LOD 偏置在本机 GPU 上原生生效没有（s2a_lodbias_native，直连 / 通用同一份判法，#800）
 #include <vulkan/vulkan_core.h>
@@ -804,7 +805,7 @@ static uint32_t wd_new_id(void); static uint32_t wd_image(uint32_t id, uint32_t 
 // 特性位与格式能力照报「支持 BC」：游戏的资源只有 BC，报不支持它也拿不出别的。
 static int vk_no_bc(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("DM_TEST_NO_BC"); int t = e && *e && strcmp(e, "0"); v = t || ![g_dev supportsBCTextureCompression];
+    if (v < 0) { const char *e = getenv("DM_TEST_NO_BC"); int t = e && *e && strcmp(e, "0"); v = t || !gal_device_supports_bc(g_dev);
         if (v) LOG("[vk] 显卡不认 BC 压缩格式%s：BC 图像建成解压格式，上传时解码", t ? "（测试开关 DM_TEST_NO_BC）" : ""); }
     return v;
 }

@@ -4,8 +4,7 @@
 //   everything else takes Metal 3: systems below 26, GPUs without Metal 4 on 26 (A12X / A12Z / A13 class), and iOS / iPadOS 26.x (below 27):
 //   11-09 #311 iPhone18,2 iOS 26.5.2：Metal 4 上屏时系统合成进程 backboardd 在 CA::OGL::MetalContext::add_shared_event（capture_detached ← 分离图层）断言崩溃、
 //   连崩 3 次带走整个系统界面；玩家用 NXGAL_BE=mtl3 绕开。我方设备都是 iOS 27，复现不了也降不了级：26.x 一律走 Metal 3（玩家实测能绕开的那条），27 起照旧。Mac 不受影响。
-//   The Metal 3 path needs the residency set on an old queue,
-//   macOS 15 / iOS 18 on, which is the build's deployment floor (tools/toolchain.env).
+//   iOS 16.3–17 使用逐次登记，iOS 18 和 macOS 15 起使用驻留集。
 // gal decides by system version only (gal_core.m gal_be_select); the device check is the direct layer's own until gal takes it too.
 // Pure C without Metal: nvn_mtl.m passes in what it read, graphics/nvn/tests/t_nvn_be.c checks every case
 #pragma once

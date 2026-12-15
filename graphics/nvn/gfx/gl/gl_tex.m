@@ -9,6 +9,7 @@
 // 体纹理（glTexImage3D / glTexSubImage3D）：GL_TEXTURE_2D_ARRAY 存 Metal 2D 数组、GL_TEXTURE_3D 存 Metal 3D，每级一张（level[0][l]），采样组链同 2D。
 // 读回（glGetTexImage / glGetCompressedTexImage）：等 GPU 写完后取存储原始字节，按要的格式 / 类型与 GL_PACK_ALIGNMENT 写给客户端。
 #include "gl_int.h"
+#include "../../../metal/gal_backend_select.h"
 #include "../tex/nvn_bcdec.h"   // nvn_bc_unpacked / nvn_bc_decode（GPU 不支持 BC 时解码，#749）
 const char gl_slice_gl_tex = 1;   // 分片锚（gl_core.m 引用：静态链接时整片进来，见 gl_int.h「分片锚」）
 #include <math.h>
@@ -136,7 +137,7 @@ static uint32_t bc_nvn(int f) {   // GL 存储格式 → NVN 格式号（nvn_bcd
 static int gl_no_bc(void) {
     static int v = -1;
     if (v < 0) { gl_dev_init(); const char *e = getenv("DM_TEST_NO_BC"); int forced = e && *e && strcmp(e, "0");
-        v = forced || ![gl_dev supportsBCTextureCompression];
+        v = forced || !gal_device_supports_bc(gl_dev);
         if (v) GLOG("GPU 不支持 BC 压缩格式%s：GL 的 BC 纹理按解压格式建存储、上传时 CPU 解码", forced ? "（测试开关 DM_TEST_NO_BC）" : ""); }
     return v;
 }

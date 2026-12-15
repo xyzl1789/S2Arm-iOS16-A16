@@ -46,7 +46,7 @@ static void wire_path(char *out, size_t n, const char *name) {
 }
 
 void *s2a_nvn_bootstrap_entry(void) __attribute__((weak_import));   // 直连图形层（graphics/nvn）；没链 = 不能直连
-int s2a_direct_device_ok(void) __attribute__((weak_import));      // 直连图形层（graphics/nvn/host_adapt.m）：这台设备能不能跑直连（Metal 4 家族，或 Metal 3 家族 + 系统 ≥ macOS 15 / iOS 18，见 nvn_be.h）
+int s2a_direct_device_ok(void) __attribute__((weak_import));      // 直连图形层（graphics/nvn/host_adapt.m）：这台设备能不能跑直连（Metal 4 家族，或有可用资源后端的 Metal 3 家族，见 nvn_be.h）
 int s2a_vk_lib_ready(const char *game_data) __attribute__((weak_import));   // graphics/nvn/gfx/vk/hle_vk.m：Vulkan 款的直连库在不在、口径对不对
 int s2a_gl_lib_ready(const char *game_data) __attribute__((weak_import));   // graphics/nvn/gfx/gl/gl_prog.m：OpenGL 款的直连库在不在、口径对不对
 // 游戏数据 = S2A_GAME_DATA；iOS 上判模式时它还没设（host_main.c 装载后才设），取同一个缺省 Documents/资源包。没有 = NULL

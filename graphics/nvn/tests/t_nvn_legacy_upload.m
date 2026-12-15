@@ -90,6 +90,9 @@ int main(void) {
             id<MTLBlitCommandEncoder> otherBlit = [other blitCommandEncoder];
             CHECK(other && otherBlit);
             CHECK(!nv_legacy_upload(reg, aux, other, otherBlit, src, 0, 8, 16, MTLSizeMake(2,2,1), a, 0, 0, MTLOriginMake(0,0,0)));
+            CHECK(!nv_legacy_readback(reg, aux, other, otherBlit, a, result));
+            CHECK(!nv_legacy_texture_copy(reg, aux, other, otherBlit, a, 0, 0, MTLOriginMake(0,0,0),
+                                          MTLSizeMake(2,2,1), b, 0, 0, MTLOriginMake(0,0,0)));
             [otherBlit endEncoding];
             [blit endEncoding];
             CHECK(!nv_legacy_textures_begin(reg, aux, other, pass(dst), nil, @[a,b], pipeline, @[sampler,sampler]));

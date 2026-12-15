@@ -29,6 +29,9 @@
 #include "../../../runtime/include/s2a_gfx_mode.h"
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/tex/nvn_deswizzle.h"
+#include "../gfx/tex/nvn_bcdec.h"
+#include "../../metal/gal_backend_select.h"
+int nvn_be_tex_storage_read(const void *, uint8_t *, size_t);
 
 void mtl_init(void); void nvn_be_sub_begin(void); uint64_t nvn_be_sub_commit(void); int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v); void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n);
@@ -44,6 +47,18 @@ void nvn_be_set_frame(uint64_t f);
 
 #include "host_stubs.h"   // 宿主替身（与 Vulkan 层单测共用）
 
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+UIView *s2a_ios_root_view(void) { return nil; }
+UIView *s2a_ios_present_view(void) { return nil; }
+CGRect s2a_ios_game_area(void) { return CGRectZero; }
+int s2a_ios_game_top(void) { return 0; }
+void s2a_ios_attach_game_layer(UIView *root, CALayer *game) { (void)root; (void)game; }
+int s2a_screen_reaspect(void) { return 0; }
+void *s2a_nvn_test_layer(void) { return (__bridge void *)g_layer; }
+#endif
+void nvn_be_present_progress(uint64_t out[6]);
+int s2a_direct_device_ok(void);
 static int fail;
 #define CHECK(c, ...) do { if (!(c)) { fail = 1; printf("✗ "); } else printf("✓ "); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
 
@@ -52,6 +67,11 @@ static int child(int m3) {
     if (m3 && getenv("T_M3_ENC")) setenv("DM_NVN_ENC_THREAD", "1", 1);  // Metal 3 编码线程测试
     if (getenv("T_GPUPROF")) setenv("DM_NVN_GPUPROF", "0", 1);          // ⑥ GPUPROF：第 0 帧（gp_active 第一次调用就锁存环境变量，必须在这里设）
     g_layer = [CAMetalLayer layer]; g_layer.drawableSize = CGSizeMake(64, 64);
+#if TARGET_OS_IOS
+    CHECK(s2a_direct_device_ok(), "宿主设备判据允许直连");
+    g_layer.device = MTLCreateSystemDefaultDevice(); g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    g_layer.framebufferOnly = NO;
+#endif
     mtl_init();
     // ② 5 次提交，各带一个完成后写的事件值
     static volatile uint32_t ev[5]; uint64_t f = 0;
@@ -133,12 +153,26 @@ static int child(int m3) {
             size_t row = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh, img = row * rows;
             uint8_t *got = calloc(z, img), *want = calloc(z, img);
             NVNcopyRegion r = {0, 0, c->layer, (int)w, (int)h, (int)z};   // 3D：zoffset 切片、整段深度；数组：zoffset 选层
-            nvn_be_sub_begin(); nvn_be_read_texels(&t, c->level, 0, &r, got, row, img); uint64_t fc = nvn_be_sub_commit();
-            int okc = nvn_be_wait(fc, 5000000000ull);
             int dzc = nvn_deswizzle(&t.d, c->level, (unsigned)c->layer, mem, want, row);
-            int same = !dzc && !memcmp(got, want, img * z);
+            // A16 不存 BC 块。比较实际 GPU 存储和 CPU 解码，BC1/3 的浮点插值允许相差一个色阶。
+            int decoded = (c->format == NVN_FORMAT_RGBA_DXT1 || c->format == NVN_FORMAT_RGBA_DXT5) &&
+                          !gal_device_supports_bc(MTLCreateSystemDefaultDevice());
+            int same = !dzc, okc;
+            nvn_be_sub_begin();
+            if (decoded) {
+                size_t stride = w * 4, n = stride * h;
+                uint8_t *rgba = calloc(1, n), *ref = calloc(1, n);
+                same = same && rgba && ref && !nvn_bc_decode(c->format, want, row, w, h, ref, stride) &&
+                       !nvn_be_tex_storage_read(&t, rgba, stride);
+                for (size_t j = 0; same && j < n; ++j) same = abs((int)rgba[j] - ref[j]) <= 1;
+                free(rgba); free(ref);
+            } else {
+                nvn_be_read_texels(&t, c->level, 0, &r, got, row, img);
+            }
+            uint64_t fc = nvn_be_sub_commit(); okc = nvn_be_wait(fc, 5000000000ull);
+            if (!decoded) same = same && !memcmp(got, want, img * z);
             ncase++; if (!(okc && same)) nbad++;
-            printf("  %s %s：读回 = CPU 解交错 %s（%ux%u%s，行 %zu 字节、%d 片）\n", okc && same ? "✓" : "✗", c->name, same ? "是" : "否",
+            printf("  %s %s：读回 = CPU 解交错%s %s（%ux%u%s，行 %zu 字节、%d 片）\n", okc && same ? "✓" : "✗", c->name, decoded ? "并解码" : "", same ? "是" : "否",
                    w, h, c->target == NVN_TEXTURE_TARGET_3D ? "x深" : "", row, (int)z);
             free(got); free(want);
         }
@@ -191,7 +225,8 @@ static int child(int m3) {
     CHECK(tk == 1 && ms >= 280, "上屏 1 次：等外部事件后才完成（%.0f ms，事件 300 ms 置位）", ms);
     tk = mtl_present_ext(ser, 0, (__bridge void *)xev, 1, NULL); nvn_be_present_wait(tk);
     nvn_be_drain();
-    CHECK(tk == 2, "上屏 2 次（事件已到，直接画），全部完成");
+    uint64_t progress[6]; nvn_be_present_progress(progress);
+    CHECK(tk == 2 && progress[2] >= 2 && progress[3] >= 2 && progress[4] >= 2, "上屏 2 次（事件已到，直接画），全部完成");
     // ⑥ GPUPROF（DM_NVN_GPUPROF=0）：第 0 帧收尾——帧号推到 1 后再提交一次，帧末尾那次提交把累计的编码器时间解析出来（gp_report）
     if (getenv("T_GPUPROF")) {
         nvn_be_set_frame(1);
@@ -274,6 +309,11 @@ static int child(int m3) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--child")) return child(atoi(argv[2]));
+#if TARGET_OS_IOS
+    // iOS 命令行不跑 Mac 的 fork 和 Metal 4 对照。每次启动单独验证一种 Metal 3 配置。
+    setenv("NXGAL_BE", "mtl3", 1);
+    return child(1);
+#else
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) { printf("✗ t_nvn_m3：没有 Metal 设备\n"); return 1; }
     int os26 = 0; if (@available(macOS 26.0, *)) os26 = 1;
@@ -320,4 +360,5 @@ int main(int argc, char **argv) {
     }
     printf("%s t_nvn_m3：四路后端冒烟（Metal 4、Metal 3、Metal 3 编码线程、Metal 3 GPUPROF），%d 路不过\n", bad ? "✗" : "✓", bad);
     return bad != 0;
+#endif
 }
