@@ -25,6 +25,13 @@ export DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET MSBUILDDISABLENODEREUSE   # iOS �
 # Apple 移动端出哪个平台（11-15 Apple TV 版）：ios（缺省）| tvos。`make ios S2A_APPLE_OS=tvos` 出 Apple TV 壳，与 iOS 同一套配方，
 #   只换 SDK / 目标三元组 / 系统下限 / C# 运行时标识 / 渲染器库产物目录；没显式给 BUILD 时 tvOS 产物放 build/tvos，与 iOS 的 build/ 互不覆盖
 S2A_APPLE_OS ?= ios
+ifeq ($(S2A_FULL_HOST16),1)
+ifneq ($(S2A_APPLE_OS):$(or $(S2A_PACK_PLAT),ios):$(_IOS_COMPAT_REQUEST):$(S2A_CS),ios:ios:16.3:1)
+$(error 完整兼容宿主要求 make ios S2A_IOS_COMPAT_MIN=16.3 S2A_FULL_HOST16=1 S2A_CS=1)
+endif
+BUILD ?= build/full16
+IOS_BUNDLE ?= com.xyzl.s2arm.full16
+endif
 ifeq ($(S2A_APPLE_OS),tvos)
 BUILD ?= build/tvos
 APPLE_SDK := appletvos

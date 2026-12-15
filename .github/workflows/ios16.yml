@@ -20,6 +20,7 @@ on:
       - 'ios/app.m'
       - 'tests/ios16_catalogue.swift'
       - 'tests/ios16_link_map.py'
+      - 'tests/ios16_link_map_test.py'
       - 'graphics/**'
       - 'runtime/**'
       - 'services/**'
@@ -53,7 +54,7 @@ jobs:
     name: iOS 16.3 目录、渲染库和宿主链接
     # ARM Mac 队列满时会在拿到机器前取消。默认用 Intel 交叉编译，手动运行可切回 ARM。
     runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -105,6 +106,10 @@ jobs:
           DOWNLOAD_URL: ${{ steps.check_download.outputs.artifact-url }}
         run: |
           echo "[下载轻量检查版]($DOWNLOAD_URL) · 独立游戏库和 Metal 检查页" >> "$GITHUB_STEP_SUMMARY"
+      - name: 检查宿主入口和构建目录隔离
+        run: |
+          python3 ios/compat16/tests/t_host_modes.py
+          python3 tests/ios16_link_map_test.py
       - name: 编译并链接四个 iOS 16.3 Metal 测试程序
         run: |
           for src in graphics/nvn/tests/t_nvn_legacy.m graphics/nvn/tests/t_nvn_legacy_upload.m \
@@ -143,6 +148,8 @@ jobs:
           lib=build/nvn/ios16/ios/libnvn.a
           xcrun lipo "$lib" -verify_arch arm64
           ar t "$lib" | grep -E '(^|_)nvn_mtl\.m\.o$'
+      - name: 链接 NVN 真机回放测试（运行需 A16 设备）
+        run: make -C graphics/nvn ios-m3-test IPHONEOS_DEPLOYMENT_TARGET=16.3 OUT="$PWD/build/nvn/ios16"
       - name: 编译 GAL 并确认包含出图文件
         run: |
           lib="$PWD/build/gal/ios16/libnxgal.a"
@@ -252,9 +259,56 @@ jobs:
           echo "[下载只读宿主]($DOWNLOAD_URL) · 包含 NativeAOT 和渲染库" >> "$GITHUB_STEP_SUMMARY"
           echo '登录 GitHub 后下载并解开 ZIP，得到 IPA 和 SHA256SUMS。测试版使用临时签名，普通设备安装前需重签，游戏启动关闭。' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 编译完整兼容宿主与游戏库
+        run: |
+          set -eo pipefail
+          if ! make -s ios S2A_IOS_COMPAT_MIN=16.3 S2A_FULL_HOST16=1 S2A_CS=1 IOS_BUNDLE=com.xyzl.s2arm.full16 2>&1 | tee "$RUNNER_TEMP/full16.log"; then
+            grep -Ei 'error[: ]|undefined symbols|失败|not found' "$RUNNER_TEMP/full16.log" | tail -8 | cut -c1-450 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+          if grep -Ei 'built for newer|built for .+ than being linked|built for .+ which is newer' "$RUNNER_TEMP/full16.log"; then
+            echo '::error::完整宿主混入较高部署版本的对象'
+            exit 1
+          fi
+      - name: 核对完整宿主的系统版本、游戏入口和服务实现
+        run: |
+          app=build/full16/ios/S2Arm.app
+          for exe in "$app/S2Arm" "$app/Frameworks/NS2Pro.framework/NS2Pro"; do
+            xcrun lipo "$exe" -verify_arch arm64
+            xcrun nm -u "$exe" > "$RUNNER_TEMP/full16-imports.txt"
+            if grep -F '__ZNSt3__122__libcpp_verbose_abortEPKcz' "$RUNNER_TEMP/full16-imports.txt"; then
+              echo "::error::$exe 引用了旧系统缺失的 libc++ 终止函数"
+              exit 1
+            fi
+            xcrun vtool -show-build "$exe" > "$RUNNER_TEMP/full16-target.txt"
+            grep -Eq 'platform +IOS$' "$RUNNER_TEMP/full16-target.txt"
+            grep -Eq 'minos +16\.3(\.0)?$' "$RUNNER_TEMP/full16-target.txt"
+            test "$(/usr/bin/plutil -extract MinimumOSVersion raw -o - "$(dirname "$exe")/Info.plist")" = 16.3
+          done
+          python3 tests/ios16_link_map.py build/full16/ios/host.map --full
+          for lib in build/gal/ios16/gal_helpers/*.metallib; do
+            cmp "$lib" "$app/gal_helpers/m3/${lib##*/}"
+          done
+      - name: 签名并回读完整宿主
+        run: bash ios/compat16/ci_archive.sh full
+      - name: 上传完整宿主
+        id: full_download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: S2Arm-Full-iOS16
+          path: build/download/S2Arm-Full-iOS16/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: 在摘要显示完整宿主下载入口
+        env:
+          DOWNLOAD_URL: ${{ steps.full_download.outputs.artifact-url }}
+        run: |
+          echo "[下载实验性完整宿主]($DOWNLOAD_URL) · 空游戏库，含导入与启动入口。需签名安装，游戏运行能力待真机验证。" >> "$GITHUB_STEP_SUMMARY"
+
   libraries:
-    name: 发行实验性静态库
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ios16-a16' && vars.IOS16_LIBRARY_RELEASE == 'true'
+    name: 发行本轮已验证的实验性产物
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ios16-a16' && github.repository == 'xyzl1789/S2Arm-iOS16-A16'
     needs: checker
     runs-on: ubuntu-latest
     permissions:
@@ -264,14 +318,25 @@ jobs:
         with:
           pattern: ios16-*
           merge-multiple: true
-          path: libraries
-      - name: 附加本轮已编译的静态库及校验值
+          path: release
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: S2Arm-*-iOS16
+          path: applications
+      - name: 附加本轮已编译的应用、静态库与校验值
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd libraries
-          sha256sum libnvn.a libnxgal.a > SHA256SUMS
-          gh release create "ios16-libs-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+          set -euo pipefail
+          for kind in Check Host Full; do
+            source="applications/S2Arm-$kind-iOS16"
+            (cd "${source:?}" && sha256sum -c SHA256SUMS)
+            cp "$source/S2Arm-$kind-iOS16.ipa" release/
+          done
+          cd release
+          sha256sum libnvn.a libnxgal.a S2Arm-*-iOS16.ipa > SHA256SUMS
+          gh release create "ios16-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "iOS 16 实验性静态库 #$GITHUB_RUN_NUMBER" \
-            --notes '仅含 arm64 兼容性编译结果。完整宿主仍需 iOS 18。' libnvn.a libnxgal.a SHA256SUMS
+            --title "iOS 16 实验性宿主 #$GITHUB_RUN_NUMBER" \
+            --notes '本轮编译并校验的 arm64 产物。Check 为轻量检查壳，Host 为只读宿主，Full 接入导入与 Play。临时签名，普通设备安装前需重签。完整游戏运行仍需真机验证。' \
+            libnvn.a libnxgal.a S2Arm-*-iOS16.ipa SHA256SUMS

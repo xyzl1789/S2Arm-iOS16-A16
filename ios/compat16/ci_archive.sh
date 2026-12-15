@@ -3,6 +3,11 @@
 # 保存当前作业已链接的应用目录。归档解开后应保留签名、执行权限及全部资源。
 set -euo pipefail
 case ${1:-} in
+  full)
+    app=build/full16/ios/S2Arm.app
+    identifier=com.xyzl.s2arm.full16
+    archive=S2Arm-Full-iOS16
+    ;;
   host)
     app=build/host16/ios/S2Arm.app
     identifier=com.xyzl.s2arm.host16
@@ -13,7 +18,7 @@ case ${1:-} in
     identifier=com.xyzl.s2arm.compat16
     archive=S2Arm-Check-iOS16
     ;;
-  *) echo '请指定 host 或 check' >&2; exit 2 ;;
+  *) echo '请指定 host、full 或 check' >&2; exit 2 ;;
 esac
 out=build/download/$archive
 bundle=${app##*/}
@@ -27,10 +32,14 @@ export COPYFILE_DISABLE=1
 mkdir "$stage/source" "$stage/readback"
 cp -R "$app" "$stage/source/"
 copy=$stage/source/$bundle
-if [[ $1 == host ]]; then
+if [[ $1 != check ]]; then
   codesign --force --sign - --timestamp=none "$copy/Frameworks/NS2Pro.framework"
 fi
-codesign --force --sign - --timestamp=none "$copy"
+if [[ $1 == full ]]; then
+  codesign --force --sign - --timestamp=none --entitlements pack/app.entitlements "$copy"
+else
+  codesign --force --sign - --timestamp=none "$copy"
+fi
 codesign --verify --strict --deep "$copy"
 # 复用 S2Arm 的归档入口，直接保存本轮原生构建的签名字节。
 python3 pack/app_bundle.py write_ipa "$copy" "${out:?}/$archive.ipa"
@@ -43,7 +52,12 @@ test -s "$restored/Probe.metallib"
 test -s "$restored/s2a_catalogue.json"
 test "$(plutil -extract CFBundleIdentifier raw -o - "$restored/Info.plist")" = "$identifier"
 test "$(plutil -extract MinimumOSVersion raw -o - "$restored/Info.plist")" = 16.3
-if [[ $1 == host ]]; then
+if [[ $1 != check ]]; then
   test -x "$restored/Frameworks/NS2Pro.framework/NS2Pro"
+fi
+if [[ $1 == full ]]; then
+  scene=UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName
+  test "$(plutil -extract "$scene" raw -o - "$restored/Info.plist")" = S2ASceneDelegate
+  codesign --display --entitlements - "$restored" | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read).get("com.apple.developer.kernel.increased-memory-limit") is not True)'
 fi
 (cd "${out:?}" && shasum -a 256 "$archive.ipa" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)

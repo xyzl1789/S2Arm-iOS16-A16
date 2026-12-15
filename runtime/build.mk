@@ -163,15 +163,22 @@ S2A_SHELLUI ?= 0
 IOS_SCENE := S2ASceneDelegate
 IOS_WEAK_FLAGS = $(call S2A_WEAK_U,ios)
 ifeq ($(S2A_HOST16),1)
-# 只读入口不会调用服务。链接时仍要求真实定义，保留映射以核对提供符号的归档成员。
+# 兼容目标要求真实服务定义，保留映射以核对提供符号的归档成员。
 IOS_WEAK_FLAGS = $(filter-out %_S2A_Init,$(call S2A_WEAK_U,ios))
 IOS_LD_DET += -Wl,-u,_S2A_Init -Wl,-map,$(BUILD)/ios/host.map
 ifneq ($(S2A_SHELLUI),0)
-$(error 兼容宿主使用只读目录，不能同时链接原版界面)
+$(error 兼容宿主使用独立游戏库，不能同时链接原版界面)
 endif
 include ios/compat16/Makefile
+IOS_SRCS += ios/compat16/LibcppAbort.c
+ifeq ($(S2A_FULL_HOST16),1)
+IOS16_APP_FLAGS := -DS2A_FULL_HOST16=1
+IOS16_SWIFT_FLAGS := -D S2A_FULL_HOST16
+else
+IOS16_APP_FLAGS := -DS2A_READONLY_HOST16=1
 IOS_SCENE := CompatScene
-IOS_SRCS += ios/compat16/Main.m ios/compat16/Probe.m ios/compat16/LibcppAbort.c
+IOS_SRCS += ios/compat16/Main.m ios/compat16/Probe.m
+endif
 IOS_SHELLUI_LINK = $(BUILD)/ios/library.o $(BUILD)/ios/bridge.o -framework SwiftUI \
   -L$(shell xcrun --sdk iphoneos --find swiftc | sed 's|/bin/swiftc$$||')/lib/swift/iphoneos -L$(IOS_SDK)/usr/lib/swift
 .PHONY: ios16-catalogue
@@ -179,7 +186,7 @@ ios: ios16-catalogue
 ios16-catalogue:
 	mkdir -p $(BUILD)/ios
 	$(IOS_CC) -I$(IOS16_BRIDGE)/include -c $(IOS16_BRIDGE)/s2a_shell.c -o $(BUILD)/ios/bridge.o
-	xcrun --sdk iphoneos swiftc $(IOS16_TARGET) -sdk $(IOS_SDK) -parse-as-library -O -wmo -D S2A_CATALOGUE_ONLY \
+	xcrun --sdk iphoneos swiftc $(IOS16_TARGET) -sdk $(IOS_SDK) -parse-as-library -O -wmo -D S2A_CATALOGUE_ONLY $(IOS16_SWIFT_FLAGS) \
 	  -import-objc-header $(IOS16_BRIDGE)/include/s2a_shell.h $(IOS16_MODEL) ios/compat16/Library.swift -emit-object -o $(BUILD)/ios/library.o
 	xcrun --sdk iphoneos metal -std=metal3.0 $(APPLE_MINFLAG) -c ios/compat16/Probe.metal -o $(BUILD)/ios/Probe.air
 	xcrun --sdk iphoneos metallib $(BUILD)/ios/Probe.air -o $(BUILD)/ios/Probe.metallib
@@ -260,7 +267,7 @@ endif
 	@cp -R ios/Settings.bundle $(IOS_APP)/Settings.bundle
 	@cp -R ios/l10n/*.lproj $(IOS_APP)/   # 宿主界面字符串表（ios/s2a_l10n.h S2AL）：<语言>.lproj/S2ArmHost.strings 放主 bundle；同目录 InfoPlist.strings 是权限说明的译文（#316）
 	@for l in zh-Hans zh-Hant en ja es fr; do python3 launchers/shared/experience_strings.py --lang $$l > $(BUILD)/ios/error_$$l.strings || { echo "🔴 装机 / 导入失败文案生成失败（launchers/shared/experience_strings.py --lang $$l）"; exit 1; }; cat $(BUILD)/ios/error_$$l.strings >> $(IOS_APP)/$$l.lproj/S2ArmHost.strings; done   # 失败按码说人话（app.m install_error_text）：码表单一来源 experience.v1.json，生成的键只进包、不进仓库表
-	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(if $(S2A_HOST16),-DS2A_READONLY_HOST16=1) $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
+	@$(call ios_objs_cached,$(BUILD)/ios/obj_app,-fobjc-arc $(IOS16_APP_FLAGS) $(NATIVE_INC) -Iruntime/src -Iruntime/ns2pro/include,$(IOS_SRCS))
 	$(IOS_LD_REPRO) $(IOS_CC) -fobjc-arc $(IOS_LD_DET) -Wl,-oso_prefix,$(IOS_BUILD_ABS)/ -o $(IOS_APP)/S2Arm $(call ios_objlist,$(BUILD)/ios/obj_app,$(IOS_SRCS)) $(IOS_LIBS) \
 	  -framework UIKit -framework Foundation -framework CoreGraphics $(IOS_SHELLUI_LINK) $(IOS_WEAK_FLAGS) $(IOS_ONPHONE_LD) -Wl,-S
 	@rm -rf $(BUILD)/ios/S2Arm.dSYM $(IOS_APP)/S2Arm.dSYM   # 主程序链接带 -Wl,-S（不留调试映射），没有调试符号包可出；函数符号表照留，atos / 宿主 dladdr 照常符号化
@@ -303,8 +310,8 @@ endif
 	@[ $(S2A_APPLE_OS) != ios ] || /usr/bin/plutil -insert BGTaskSchedulerPermittedIdentifiers -json '["$(IOS_BUNDLE).onphonepack.*"]' $(IOS_APP)/Info.plist   # 手机出包的「继续处理」后台任务（iOS 26+ BGContinuedProcessingTask，ios/onphone_pack_ui.m）：名字要以包名开头、通配结尾；包名被改（装机工具改包名）时注册不上，只剩 beginBackgroundTask
 	@/usr/bin/plutil -insert NSMicrophoneUsageDescription -string "Lets games that use the microphone (such as humming or blowing into it) hear you." $(IOS_APP)/Info.plist   # 游戏开输入流时收音（#2151，C# AppleHardwareDeviceSessionInput）；没有这键首次收音即被系统杀掉。译文在 ios/l10n/*.lproj/InfoPlist.strings
 	@/usr/bin/plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneConfigurationName":"Default","UISceneDelegateClassName":"$(IOS_SCENE)"}]}}' $(IOS_APP)/Info.plist   # iOS 27 场景生命周期（27.1 SDK 强制 UIScene adoption，否则启动即崩）：指向 app.m 的 S2ASceneDelegate
-	@[ "$(S2A_SHELLUI)" != 1 ] || /usr/bin/plutil -insert CFBundleURLTypes -json '[{"CFBundleURLName":"s2arm","CFBundleURLSchemes":["s2arm"]}]' $(IOS_APP)/Info.plist   # 主屏小组件点封面：s2arm://play/<游戏号>（app.m 场景代理交给游戏库「开始」）
-	@[ "$(S2A_SHELLUI)" != 1 ] || /usr/bin/plutil -insert LSApplicationQueriesSchemes -json '["sidestore"]' $(IOS_APP)/Info.plist   # 「获取签名证书」按这台手机装没装 SideStore 选路（ios/cert_import.m canOpenURL；不声明一律答没装）
+	@[ "$(S2A_SHELLUI)" != 1 ] && [ "$(S2A_FULL_HOST16)" != 1 ] || /usr/bin/plutil -insert CFBundleURLTypes -json '[{"CFBundleURLName":"s2arm","CFBundleURLSchemes":["s2arm"]}]' $(IOS_APP)/Info.plist   # 主屏小组件点封面：s2arm://play/<游戏号>（app.m 场景代理交给游戏库「开始」）
+	@[ "$(S2A_SHELLUI)" != 1 ] && [ "$(S2A_FULL_HOST16)" != 1 ] || /usr/bin/plutil -insert LSApplicationQueriesSchemes -json '["sidestore"]' $(IOS_APP)/Info.plist   # 「获取签名证书」按这台手机装没装 SideStore 选路（ios/cert_import.m canOpenURL；不声明一律答没装）
 	@[ "$(S2A_SHELLUI)" != 1 ] || [ $(S2A_APPLE_OS) = tvos ] || $(MAKE) --no-print-directory ios-widget   # 主屏小组件只给 iPhone / iPad（tvOS 没有第三方主屏小组件；按 iOS 三元组编、tvOS SDK 下编不过）
 	@echo "iOS App：$(IOS_APP)（$$(du -sh $(IOS_APP) | cut -f1)，包名 $(IOS_BUNDLE)，未签名）"
 

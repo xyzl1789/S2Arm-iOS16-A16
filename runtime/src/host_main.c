@@ -543,11 +543,18 @@ int main(int argc, char **argv) {
     extern int s2a_compat_main(int, char **);
     return s2a_compat_main(argc, argv);
 #endif
-    // 先于探针、宿主初始化与游戏选择。两条渲染路径均依赖 iOS 18 的资源驻留集。
+    // 普通宿主仍要求驻留集。只有显式构建的兼容宿主在旧系统选择 Metal 3。
 #if TARGET_OS_IPHONE && !TARGET_OS_TV
     if (__builtin_available(iOS 18.0, *)) {} else {
+#if defined(S2A_FULL_HOST16)
+        if (setenv("NXGAL_M3_RUNTIME", "1", 1)) {
+            perror("无法启用 Metal 3 兼容后端");
+            return EXIT_FAILURE;
+        }
+#else
         fprintf(stderr, "当前渲染器需要 iOS 18 的 Metal 驻留集，请使用 iOS 16 兼容目录版。\n");
         return EXIT_FAILURE;
+#endif
     }
 #endif
 #if TARGET_OS_IPHONE
