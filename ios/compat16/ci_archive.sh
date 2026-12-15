@@ -58,6 +58,6 @@ fi
 if [[ $1 == full ]]; then
   scene=UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName
   test "$(plutil -extract "$scene" raw -o - "$restored/Info.plist")" = S2ASceneDelegate
-  codesign --display --entitlements - "$restored" | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read).get("com.apple.developer.kernel.increased-memory-limit") is not True)'
+  codesign --display --entitlements - "$restored" | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("com.apple.developer.kernel.increased-memory-limit") is not True)'
 fi
 (cd "${out:?}" && shasum -a 256 "$archive.ipa" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
