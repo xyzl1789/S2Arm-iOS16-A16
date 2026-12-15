@@ -1033,6 +1033,25 @@ static int m3_prepare_sizes(const gal_prog *pg, int st, int set, m3_size_table *
     return 1;
 }
 
+static int m3_prepare_ubo_lengths(const gal_arg *arg, m3_read_args *out, unsigned first) {
+    uint32_t count = arg->slot ? arg->slot : 1;
+    if (count > M3_ARG_LIMIT) return 0;
+    void *cpu = NULL;
+    uint64_t offset = 0;
+    id<MTLBuffer> buffer = gal_transient_mtl((uint64_t)count * sizeof(uint32_t), &offset, &cpu);
+    if (!buffer || !buffer.gpuAddress || !cpu) return 0;
+    uint32_t *lengths = cpu;
+    for (uint32_t binding = 0; binding < count; ++binding) {
+        const nxgal_buf_range *range = &g_gs.ubo[binding % GS_MAX_BUF];
+        uint64_t bytes = range->buf && range->size > 0 ? (uint64_t)range->size : 0;
+        uint64_t vec4_count = (bytes + 15) / 16;
+        lengths[binding] = (uint32_t)(vec4_count > 4096 ? 4096 : vec4_count);
+    }
+    out->indirect[first] = buffer;
+    out->value[first] = buffer.gpuAddress + offset;
+    return out->value[first] != 0;
+}
+
 static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
     const uint32_t supported = (1u << 0) | (1u << 1) | (1u << 5);
     if ((unsigned)pg->nargs > M3_ARG_LIMIT || (pg->nargs && (!pg->args ||
@@ -1076,6 +1095,11 @@ static int m3_prepare_args(const gal_prog *pg, m3_read_args *out) {
                 if (!m3_prepare_sizes(pg, st, a->set, &out->tables[st][a->set])) return 0;
             }
             size_stages |= a->stages;
+            continue;
+        }
+        if (a->kind == GAL_ARG_UBOLEN) {
+            if (b != 0xffff || a->count != 1 || !(a->stages & 1u) || (a->stages & ~1u)) return 0;
+            if (!m3_prepare_ubo_lengths(a, out, out->first[i])) return 0;
             continue;
         }
         if ((a->kind == GAL_ARG_UBO || a->kind == GAL_ARG_SSBO) && b < GS_MAX_BUF) {

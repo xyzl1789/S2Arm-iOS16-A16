@@ -49,6 +49,8 @@ static const char *k_msl =
 "    float n = s.sizes[0] == lens[0] ? s.sizes[0] : 255u; return float4(in.uv.x, s.values[0], in.uv.y + 2*n, 255) / 255.0; }\n"
 "struct CArgs { const device uint *input [[id(0)]]; device uint *output [[id(1)]]; constant uint *bias [[id(2)]]; texture2d<float> tex [[id(3)]]; sampler smp [[id(4)]]; const device uint *sizes [[id(5)]]; texture2d<float, access::write> image [[id(6)]]; texture_buffer<uint> btex [[id(7)]]; texture_buffer<uint, access::write> bimg [[id(8)]]; };\n"
 "kernel void cs_args(constant CArgs &a [[buffer(0)]], constant uint *lens [[buffer(24)]], uint gid [[thread_position_in_grid]]) { float4 c = a.tex.sample(a.smp,float2(0.5)); a.output[gid] = a.input[gid] + a.bias[0] + (a.sizes[0] == lens[0] ? uint(c.r * 255.0) : 1000u) + a.btex.read(gid).x; a.image.write(float4(0,0,1,1),uint2(gid % 8,gid / 8)); a.bimg.write(90u,gid); }\n"
+"struct CLengths { device uint *output [[id(0)]]; constant uint *lengths [[id(1)]]; constant uint *bias [[id(2)]]; };\n"
+"kernel void cs_lengths(constant CLengths &a [[buffer(0)]], uint gid [[thread_position_in_grid]]) { if (gid == 0) { a.output[0] = a.lengths[4]; a.output[1] = a.lengths[5]; a.output[2] = a.lengths[11]; a.output[3] = a.bias[0]; } }\n"
 "kernel void cs_main(device uint *o [[buffer(0)]], uint gid [[thread_position_in_grid]]) { o[gid] = gid; }\n";
 
 // 造一条「程序」：函数描述（库 + 名）+ 两个顶点输入属性 + 一张 RGBA8 渲染目标；成功返回 1
@@ -489,6 +491,59 @@ static int run_compute(void) {
     return g_fail ? 1 : 0;
 }
 
+static int run_ubo_lengths(void) {
+    static gal_prog pg;
+    static gal_arg args[] = {
+        {GAL_ARG_SSBO,0,15,0,1,1u<<0,0},
+        {GAL_ARG_UBOLEN,0,0xffff,8,1,1u<<0,16},
+        {GAL_ARG_UBO,0,4,16,1,1u<<0,0},
+        {GAL_ARG_UBOLEN,0,0xffff,24,1,1u<<0,12},
+    };
+    (void)memset((void *)&pg,0,sizeof pg);
+    NSError *error = nil;
+    id<MTLLibrary> lib = fx_lib(g_gdev,@"m3ubo-lengths",@(k_msl),&error);
+    if (!lib) { printf("  ✗ 建常量长度表着色器库失败：%s\n",error.localizedDescription.UTF8String); return 2; }
+    pg.hash = 0x0000011500000014ull;
+    pg.fn[0] = gal_be_fn_desc(lib,@"cs_lengths");
+    pg.live = 1; pg.is_compute = 1; pg.threadgroup = MTLSizeMake(1,1,1);
+    pg.args = args; pg.nargs = 4;
+    pg.set_size[0] = pg.stage_set_size[0][0] = 32; pg.set_stages[0] = 1;
+    for (int i = 0; i < 6; ++i) pg.size_buf_index[i] = -1;
+    uint32_t prog = gal_prog_register_builtin(&pg);
+    uint32_t output = nxgal_buf_create(16,0), ubo4 = nxgal_buf_create(32,0), ubo5 = nxgal_buf_create(31,0);
+    uint32_t ubo11 = nxgal_buf_create(70000,0), bias = 0x13579bdf;
+    if (!prog || !output || !ubo4 || !ubo5 || !ubo11 || !bias) return 2;
+    uint8_t ubo4_data[16] = {0}, ubo5_data[17] = {0};
+    uint8_t *ubo11_data = calloc(70000,1);
+    if (!ubo11_data) return 2;
+    memcpy(ubo4_data,&bias,sizeof bias); memcpy(ubo5_data,&bias,sizeof bias); memcpy(ubo11_data,&bias,sizeof bias);
+    nxgal_buf_set_data(ubo4,0,ubo4_data,sizeof ubo4_data);
+    nxgal_buf_set_data(ubo5,0,ubo5_data,sizeof ubo5_data);
+    nxgal_buf_set_data(ubo11,0,ubo11_data,70000); free(ubo11_data);
+    nxgal_buf_assign out = {15,{output,0,16,1}};
+    nxgal_buf_assign binds[] = {{4,{ubo4,0,16,0}},{5,{ubo5,0,17,0}},{11,{ubo11,0,65537,0}}};
+    nxgal_set_storage_buffers(&out,1); nxgal_set_uniform_buffers(binds,3); nxgal_set_program(prog);
+    extern uint64_t g_disp_n[2];
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            // 只更新绑定：同一命令会话里，新长度表必须看到新的范围长度。
+            nxgal_buf_assign changed[] = {{4,{ubo4,0,32,0}},{5,{ubo5,0,31,0}},{11,{ubo11,0,70000,0}}};
+            nxgal_set_uniform_buffers(changed,3);
+        } else if (pass == 2) {
+            // 未绑定项的长度必须为零；另两个项继续使用当前绑定长度。
+            nxgal_buf_assign missing = {5,{0,0,0,0}}; nxgal_set_uniform_buffers(&missing,1);
+        }
+        uint64_t before = g_disp_n[0];
+        nxgal_dispatch(1,1,1);
+        CHECK(g_disp_n[0] == before+1,"常量长度表第 %d 次派发未执行（%llu → %llu）",pass+1,(unsigned long long)before,(unsigned long long)g_disp_n[0]);
+        uint32_t got[4] = {0}; CHECK(nxgal_buf_get_data(output,0,sizeof got,got)==0,"常量长度表第 %d 次读回失败",pass+1);
+        const uint32_t expected[3][4] = {{1,2,4096,bias},{2,2,4096,bias},{2,0,4096,bias}};
+        CHECK(!memcmp(got,expected[pass],sizeof got),"常量长度表第 %d 次结果不符：[%u,%u,%u,%08x]，期望 [%u,%u,%u,%08x]",pass+1,got[0],got[1],got[2],got[3],expected[pass][0],expected[pass][1],expected[pass][2],expected[pass][3]);
+    }
+    nxgal_set_program(0); nxgal_buf_delete(output); nxgal_buf_delete(ubo4); nxgal_buf_delete(ubo5); nxgal_buf_delete(ubo11);
+    return g_fail ? 1 : 0;
+}
+
 static int run_arrays(void) {
     static gal_prog pg;
     static gal_arg args[] = {
@@ -768,6 +823,7 @@ static int run_child(const char *mode) {
         else if (!strcmp(mode, "m3indexed")) rc = run_indexed();
         else if (!strcmp(mode, "m3direct")) rc = run_direct();
         else if (!strcmp(mode, "m3compute")) rc = run_compute();
+        else if (!strcmp(mode, "m3ubo-lengths")) rc = run_ubo_lengths();
         else if (!strcmp(mode, "m3arrays")) rc = run_arrays();
         else if (!strcmp(mode, "m3storage")) rc = run_storage();
         else if (!strcmp(mode, "m3args")) rc = run_args(0);
@@ -832,6 +888,7 @@ int main(int argc, char **argv) {
     run_case("NXGAL_BE=mtl3：双色三角形与顶点区间", "mtl3", "m3direct", 6, gal_fixed_vertex_stride() ? 2 : 1, 0, 0);
     run_case("NXGAL_BE=mtl3：索引宽度、顶点偏移与区间", "mtl3", "m3indexed", 9, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：计算参数只读输入与可写输出", "mtl3", "m3compute", 12, 0, 1, 0);
+    run_case("NXGAL_BE=mtl3：计算常量缓冲长度表", "mtl3", "m3ubo-lengths", 13, 0, 1, 0);
     run_case("NXGAL_BE=mtl3：纹理和采样器数组", "mtl3", "m3arrays", 11, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：双阶段存储缓冲与长度表", "mtl3", "m3storage", 10, 1, 0, 0);
     run_case("NXGAL_BE=mtl3：常量、纹理和采样器", "mtl3", "m3args", 7, 1, 0, 0);
