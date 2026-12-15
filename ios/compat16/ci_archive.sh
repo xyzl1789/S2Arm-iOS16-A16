@@ -58,6 +58,14 @@ fi
 if [[ $1 == full ]]; then
   scene=UIApplicationSceneManifest.UISceneConfigurations.UIWindowSceneSessionRoleApplication.0.UISceneDelegateClassName
   test "$(plutil -extract "$scene" raw -o - "$restored/Info.plist")" = S2ASceneDelegate
-  codesign --display --entitlements - "$restored" | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("com.apple.developer.kernel.increased-memory-limit") is not True)'
+  if ! codesign -d --entitlements :- "$restored" > "$stage/entitlements.plist" 2> "$stage/codesign-entitlements.log"; then
+    cat "$stage/codesign-entitlements.log"
+    echo '::error title=签名权限回读::codesign 无法导出应用 entitlement plist'
+    exit 1
+  fi
+  if ! python3 ios/compat16/check_entitlements.py "$stage/entitlements.plist"; then
+    echo '::error title=签名权限校验::回读的 entitlement plist 缺失提高内存上限权限，或无法解析'
+    exit 1
+  fi
 fi
 (cd "${out:?}" && shasum -a 256 "$archive.ipa" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
